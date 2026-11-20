@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -91,11 +92,34 @@ class Statement:
     #: (relation as written, operation): every operation it performs on what it
     #: reads and writes -- ``READ_OPERATIONS``, ``WRITE_OPERATIONS``.
     operations: set[tuple[str, str]] = field(default_factory=set)
+    #: The variables and parameters it assigns, by name (#1469).
+    assigns: set[str] = field(default_factory=set)
+    #: The variables and parameters it uses, by name, each with the ordinals of
+    #: the statements whose assignment can reach this use in the routine's order
+    #: and control flow; 0 is the initial value (the default, or the caller's
+    #: argument). Never every assignment: only those that can reach it.
+    uses: dict[str, set[int]] = field(default_factory=dict)
 
 
 #: The one member of a created table whose columns its CREATE statement does not
 #: state -- a ``SELECT *``, a ``LIKE`` (#1469).
 ALL_COLUMNS = "all_columns"
+
+
+@dataclass(frozen=True)
+class Variable:
+    """A variable a PL/pgSQL routine declares (#1469): a member of its routine.
+
+    ``ordinal`` is its place in the declaration order; ``data_type`` its declared
+    type as the parser states it (``record`` for a record); ``line`` its line in
+    the definition; ``default`` its default value as written, empty for none.
+    """
+
+    name: str
+    ordinal: int
+    data_type: str
+    line: int | None
+    default: str
 
 
 @dataclass(frozen=True)
@@ -151,9 +175,13 @@ class RoutineAnalysis:
     created: list[CreatedTable] = field(default_factory=list)
     #: (relation as written, operation): every operation the body performs (#1469).
     operations: set[tuple[str, str]] = field(default_factory=set)
+    #: The variables the body declares, in declaration order (#1469).
+    declared: list[Variable] = field(default_factory=list)
 
 
-def analyse_routine(definition: str, language: str) -> RoutineAnalysis:
+def analyse_routine(definition: str, language: str,
+                    outputs_of: Callable[[str], dict[int, str]] | None = None,
+                    ) -> RoutineAnalysis:
     """Read one routine definition.
 
     Takes the **whole** ``CREATE FUNCTION``/``CREATE PROCEDURE`` statement, as
@@ -166,6 +194,9 @@ def analyse_routine(definition: str, language: str) -> RoutineAnalysis:
     Args:
         definition: The complete routine definition from the provider.
         language: The routine's language, lowercased by the caller.
+        outputs_of: For a procedure as a CALL names it, the positions of the
+            arguments it gives back and their modes (``OUT``, ``INOUT``) -- the
+            variables a CALL assigns (#1469). ``None``: no CALL assigns.
 
     Returns:
         What it references, and how far analysis got. **This never raises for a
@@ -222,8 +253,10 @@ def analyse_routine(definition: str, language: str) -> RoutineAnalysis:
             # Recorded, never skipped. This is the invariant.
             found.gaps.append(f"unparseable fragment: {fragment[:120]}")
 
-    _derive_plpgsql(tree, found)
-    found.statements = _StatementReader(definition).read(tree)
+    reader = _StatementReader(definition)
+    found.statements = reader.read(tree)
+    found.declared = _ValueFlow(reader, outputs_of).run(tree)
+    _derive_plpgsql(tree, found, reader.of_node)
     return found.as_analysis()
 
 
@@ -331,6 +364,7 @@ class _Found:
     #: name -> columns, for each table created, in the order first written.
     created: dict[str, tuple[str, ...]] = field(default_factory=dict)
     operations: set[tuple[str, str]] = field(default_factory=set)
+    declared: list[Variable] = field(default_factory=list)
 
     def as_analysis(self) -> RoutineAnalysis:
         """Settle reads against CTEs, and state the status."""
@@ -352,6 +386,7 @@ class _Found:
             statements=list(self.statements),
             created=[CreatedTable(name, columns) for name, columns in self.created.items()],
             operations=_without_ctes(self.operations, self.ctes),
+            declared=list(self.declared),
         )
 
 
@@ -580,6 +615,22 @@ class _StatementReader:
         opening = _BODY_DELIMITER.search(definition)
         self._first_line = definition[:opening.end()].count("\n") + 1 if opening else None
         self._statements: list[Statement] = []
+        #: The statement each tree node was read as: a statement, an ELSIF / WHEN
+        #: branch, an exception handler.
+        self.of_node: dict[int, Statement] = {}
+
+    def line(self, lineno: Any) -> int | None:
+        """A parser line number as the definition's own line."""
+        return (self._first_line + int(lineno) - 1
+                if lineno and int(lineno) > 0 and self._first_line is not None else None)
+
+    @staticmethod
+    def body(tree: Any) -> list[dict[str, Any]]:
+        """The block the author wrote, of each function in the tree."""
+        return [_StatementReader._written(
+                    ((function.get("PLpgSQL_function") or {}).get("action") or {})
+                    .get(f"{_STATEMENT_NODE}block") or {})
+                for function in (tree if isinstance(tree, list) else [tree])]
 
     def read(self, tree: Any) -> list[Statement]:
         """Every statement of the routine's body, in the order written."""
@@ -619,6 +670,7 @@ class _StatementReader:
     def _statement(self, kind: str, node: dict[str, Any], path: str) -> None:
         """One statement, then the statements it holds."""
         statement = self._add(path, self._operation(kind, node), node, node.get("lineno"))
+        self.of_node[id(node)] = statement
         if kind in _DYNAMIC:
             statement.gaps.append(_DYNAMIC_GAP)
         if kind == "block":
@@ -639,7 +691,8 @@ class _StatementReader:
             for number, item in enumerate(node.get(key) or (), start=1):
                 branch = item.get(branch_node) or {}
                 place = f"{path}.{label}.{number}"
-                self._add(place, label, {condition: branch.get(condition)}, branch.get("lineno"))
+                self.of_node[id(branch)] = self._add(
+                    place, label, {condition: branch.get(condition)}, branch.get("lineno"))
                 self._sequence(branch.get("stmts"), f"{place}.")
 
     def _handlers(self, block: dict[str, Any], prefix: str) -> None:
@@ -650,8 +703,9 @@ class _StatementReader:
             names = [one.get("PLpgSQL_condition", {}).get("condname", "")
                      for one in handler.get("conditions") or ()]
             place = f"{prefix}exception.{number}"
-            self._add(place, "exception", {}, handler.get("lineno"),
-                      text=f"WHEN {' OR '.join(name for name in names if name)}")
+            self.of_node[id(handler)] = self._add(
+                place, "exception", {}, handler.get("lineno"),
+                text=f"WHEN {' OR '.join(name for name in names if name)}")
             self._sequence(handler.get("action"), f"{place}.")
 
     def _add(self, path: str, operation: str, node: dict[str, Any], lineno: Any,
@@ -705,6 +759,391 @@ class _StatementReader:
                 return "sql"
             return _operation_of_sql(parsed[0].stmt) if parsed else "sql"
         return _OPERATION_NAMES.get(kind, kind)
+
+
+#: Variables PL/pgSQL declares itself -- FOUND, and a handler block's SQLSTATE and
+#: SQLERRM -- not the author's: no member, no tracing.
+_DECLARED_BY_PLPGSQL = frozenset({"found", "sqlstate", "sqlerrm"})
+#: A RAISE at this level or above is an error: it ends its path.
+_ERROR_LEVEL = 21
+#: Loops, and whether each evaluates its own expressions on every pass (WHILE's
+#: condition) rather than once before the first (a FOR's bounds, query, array).
+_LOOPS = {"loop": False, "while": True, "fori": False, "fors": False, "forc": False,
+          "dynfors": False, "foreach_a": False}
+#: A value set: the assignments (statement ordinals) a variable's value may come from.
+_Values = frozenset[int]
+#: What each variable may hold at one point, by datum; ``None`` where no path arrives.
+_State = dict[int, _Values] | None
+
+
+@dataclass
+class _Exit:
+    """Where EXIT and CONTINUE take the values they leave with: a loop or block."""
+
+    label: str
+    loop: bool
+    breaks: list[_State] = field(default_factory=list)
+    continues: list[_State] = field(default_factory=list)
+
+
+def _join(*states: _State) -> _State:
+    """What a variable may hold where paths meet: every value any path brings."""
+    arriving = [state for state in states if state is not None]
+    if not arriving:
+        return None
+    joined: dict[int, set[int]] = {}
+    for state in arriving:
+        for datum, values in state.items():
+            joined.setdefault(datum, set()).update(values)
+    return {datum: frozenset(values) for datum, values in joined.items()}
+
+
+class _ValueFlow:
+    """Which assignments can reach each use of a variable (#1469).
+
+    Read from the same tree, over the statements :class:`_StatementReader` read,
+    in the routine's own order and control flow: an assignment replaces what a
+    variable holds; branches join what their paths bring; a loop repeats until
+    nothing new arrives; RETURN, an error, EXIT and CONTINUE end their path and
+    take what it holds where they go; an exception handler may see anything its
+    block held. Each statement then states the variables it assigns and, for each
+    variable it uses, only the assignments that can reach that use -- 0 the
+    initial value. A variable is identified by its name in the scope it is
+    used in; a name a nested block declares again is not traced, and says so.
+    """
+
+    def __init__(self, reader: _StatementReader,
+                 outputs_of: Callable[[str], dict[int, str]] | None) -> None:
+        self._reader = reader
+        self._outputs_of = outputs_of
+        self._datums: list[dict[str, Any]] = []
+        self._names: dict[int, str] = {}
+        #: Datums with a member: parameters, and variables declared once by name.
+        self._traced: set[int] = set()
+        self._parameters: dict[str, int] = {}
+        #: Block line -> the datums it declares; (name, line) -> an integer FOR's own.
+        self._declared_in: dict[int, list[int]] = {}
+        self._loop_variable: dict[tuple[str, int], int] = {}
+        self._scopes: list[dict[str, int]] = []
+        self._exits: list[_Exit] = []
+        #: Per enclosing block with handlers, every state reached inside it.
+        self._witnessed: list[list[_State]] = []
+
+    def run(self, tree: Any) -> list[Variable]:
+        """State every statement's assignments and reaching uses; answer the variables."""
+        declared: list[Variable] = []
+        for function, body in zip(tree if isinstance(tree, list) else [tree],
+                                  _StatementReader.body(tree)):
+            self._datums = (function.get("PLpgSQL_function") or {}).get("datums") or []
+            declared += self._classify(body)
+            self._scopes = [dict(self._parameters)]
+            start: _State = {index: frozenset({0}) for index in self._names}
+            self._block(body, start)
+        return declared
+
+    # -- what the routine declares ----------------------------------------------
+
+    def _classify(self, body: dict[str, Any]) -> list[Variable]:
+        """Parameters, declared variables and where each is in scope."""
+        blocks = sorted({int(node["lineno"])
+                         for node in [body, *_nodes(body, f"{_STATEMENT_NODE}block")]
+                         if node.get("lineno")})
+        loops = {(str(((node.get("var") or {}).get("PLpgSQL_var") or {}).get("refname", "")),
+                  int(((node.get("var") or {}).get("PLpgSQL_var") or {}).get("lineno") or 0))
+                 for node in _nodes(body, f"{_STATEMENT_NODE}fori")}
+        declared: list[Variable] = []
+        seen: set[str] = set()
+        for index, datum in enumerate(self._datums):
+            kind, value = next(iter(datum.items()))
+            if kind not in ("PLpgSQL_var", "PLpgSQL_rec"):
+                continue
+            name, line = str(value.get("refname", "")), int(value.get("lineno") or 0)
+            if name in _DECLARED_BY_PLPGSQL:
+                continue
+            self._names[index] = name
+            if line <= 0:
+                # A parameter -- not a positional alias.
+                if not name.startswith("$"):
+                    self._parameters[name] = index
+                    self._traced.add(index)
+                    seen.add(name)
+                continue
+            if (name, line) in loops:
+                self._loop_variable[(name, line)] = index
+            else:
+                block = next((one for one in blocks if one >= line), None)
+                self._declared_in.setdefault(block or 0, []).append(index)
+            if name in seen:
+                continue
+            seen.add(name)
+            self._traced.add(index)
+            declared.append(Variable(
+                name=name, ordinal=len(declared) + 1,
+                data_type=("record" if kind == "PLpgSQL_rec" else str(
+                    ((value.get("datatype") or {}).get("PLpgSQL_type") or {}).get("typname", ""))),
+                line=self._reader.line(line),
+                default=str(((value.get("default_val") or {}).get("PLpgSQL_expr") or {})
+                            .get("query", ""))))
+        return declared
+
+    # -- control flow -------------------------------------------------------------
+
+    def _block(self, node: dict[str, Any], state: _State) -> _State:
+        """A block: its variables start again on entry; handlers see all it held."""
+        own = {self._names[index]: index
+               for index in self._declared_in.get(int(node.get("lineno") or 0), ())}
+        self._scopes.append(own)
+        state = self._set(state, own.values(), 0)
+        handlers = ((node.get("exceptions") or {}).get("PLpgSQL_exception_block") or {})
+        exit_to = _Exit(label=str(node.get("label") or ""), loop=False)
+        self._exits.append(exit_to)
+        if handlers:
+            self._witnessed.append([state])
+        out = self._sequence(node.get("body"), state)
+        if handlers:
+            entry = _join(*self._witnessed.pop(), out)
+            outs = [out]
+            for item in handlers.get("exc_list") or ():
+                handler = item.get("PLpgSQL_exception") or {}
+                outs.append(self._sequence(handler.get("action"), entry))
+            out = _join(*outs)
+        self._exits.pop()
+        self._scopes.pop()
+        return _join(out, *exit_to.breaks)
+
+    def _sequence(self, items: Any, state: _State) -> _State:
+        """Statements in the order written."""
+        for item in items or ():
+            key, node = next(iter(item.items()))
+            if not key.startswith(_STATEMENT_NODE) or not node.get("lineno"):
+                continue
+            state = self._statement(key[len(_STATEMENT_NODE):], node, state)
+            for witnessed in self._witnessed:
+                witnessed.append(state)
+        return state
+
+    def _statement(self, kind: str, node: dict[str, Any], state: _State) -> _State:
+        """One statement: what it uses, then what it assigns; where its path goes."""
+        if state is None:
+            return None
+        statement = self._reader.of_node.get(id(node))
+        if kind == "block":
+            return self._block(node, state)
+        if kind in _LOOPS:
+            return self._loop(kind, statement, node, state)
+        if kind in ("if", "case"):
+            return self._branch(kind, statement, node, state)
+        assigned, out_only = self._assigned(kind, node)
+        self._use(statement, node, state, out_only)
+        if kind == "exit":
+            exit_to = self._exit_to(str(node.get("label") or ""), bool(node.get("is_exit")))
+            if exit_to is not None:
+                (exit_to.breaks if node.get("is_exit") else exit_to.continues).append(state)
+            return state if node.get("cond") else None
+        if kind == "return" or (kind == "raise"
+                                and int(node.get("elog_level") or _ERROR_LEVEL) >= _ERROR_LEVEL):
+            return None
+        return self._assign(statement, state, assigned)
+
+    def _branch(self, kind: str, statement: Statement | None, node: dict[str, Any],
+                state: _State) -> _State:
+        """IF / CASE: each branch from the same point; where they meet, every value."""
+        self._use(statement, node, state)
+        outs = [self._sequence(node.get("then_body"), state)] if kind == "if" else []
+        for key, branch_node, _label, condition in _BRANCHES:
+            for item in node.get(key) or ():
+                branch = item.get(branch_node) or {}
+                self._use(self._reader.of_node.get(id(branch)),
+                          {condition: branch.get(condition)}, state)
+                outs.append(self._sequence(branch.get("stmts"), state))
+        if kind == "if":
+            outs.append(self._sequence(node.get("else_body"), state)
+                        if node.get("else_body") else state)
+        elif node.get("have_else") or node.get("else_stmts"):
+            outs.append(self._sequence(node.get("else_stmts"), state))
+        # A CASE with no ELSE that matches nothing raises: there is no path past it.
+        return _join(*outs)
+
+    def _loop(self, kind: str, statement: Statement | None, node: dict[str, Any],
+              state: _State) -> _State:
+        """A loop: its body repeats until nothing new arrives at its head."""
+        assigned = self._loop_assigns(kind, node)
+        if not _LOOPS[kind]:
+            self._use(statement, node, state)
+        exit_to = _Exit(label=str(node.get("label") or ""), loop=True)
+        self._exits.append(exit_to)
+        if kind == "fori":
+            self._scopes.append({self._names[one]: one for one in assigned})
+        head = state
+        while True:
+            if _LOOPS[kind]:
+                self._use(statement, node, head)
+            out = self._sequence(node.get("body"), self._assign(statement, head, assigned))
+            following = _join(head, out, *exit_to.continues)
+            if following == head:
+                break
+            head = following
+        if kind == "fori":
+            self._scopes.pop()
+        self._exits.pop()
+        # A plain LOOP is left only by EXIT; the others also when their test fails.
+        return _join(*exit_to.breaks) if kind == "loop" else _join(head, *exit_to.breaks)
+
+    def _exit_to(self, label: str, is_exit: bool) -> _Exit | None:
+        """The loop or block an EXIT / CONTINUE leaves for."""
+        for exit_to in reversed(self._exits):
+            if (label and exit_to.label == label) or (not label and exit_to.loop):
+                return exit_to
+        return None
+
+    # -- assignments and uses -------------------------------------------------------
+
+    def _assigned(self, kind: str, node: dict[str, Any]) -> tuple[list[int], set[str]]:
+        """The datums a statement assigns, and the arguments a CALL only gives back."""
+        if kind == "assign":
+            return [int(node["varno"])], set()
+        if kind == "getdiag":
+            return [int((item.get("PLpgSQL_diag_item") or {}).get("target"))
+                    for item in node.get("diag_items") or ()
+                    if (item.get("PLpgSQL_diag_item") or {}).get("target") is not None], set()
+        if kind == "call":
+            return self._call_outputs(node)
+        if node.get("target"):
+            return self._targets(node.get("target")), set()
+        return [], set()
+
+    def _loop_assigns(self, kind: str, node: dict[str, Any]) -> list[int]:
+        """The variable a FOR / FOREACH sets on every pass."""
+        if kind == "foreach_a":
+            return [int(node["varno"])] if node.get("varno") is not None else []
+        if kind == "fori":
+            var = (node.get("var") or {}).get("PLpgSQL_var") or {}
+            found = self._loop_variable.get((str(var.get("refname", "")),
+                                             int(var.get("lineno") or 0)))
+            return [found] if found is not None else []
+        return self._targets(node.get("var"))
+
+    def _targets(self, target: Any) -> list[int]:
+        """The datums an INTO / loop target names: a row's fields, or one record."""
+        if not isinstance(target, dict) or not target:
+            return []
+        kind, value = next(iter(target.items()))
+        if kind == "PLpgSQL_row":
+            return [int(one["varno"]) for one in value.get("fields") or ()]
+        return [int(value["dno"])] if value.get("dno") is not None else []
+
+    def _call_outputs(self, node: dict[str, Any]) -> tuple[list[int], set[str]]:
+        """The variables a CALL's OUT / INOUT arguments assign, as the procedure states."""
+        from pglast import ast as A
+        import pglast
+
+        query = ((node.get("expr") or {}).get("PLpgSQL_expr") or {}).get("query", "")
+        try:
+            parsed = pglast.parse_sql(query)
+        except pglast.Error:
+            return [], set()
+        call = parsed[0].stmt if parsed else None
+        if not isinstance(call, A.CallStmt) or call.funccall is None or self._outputs_of is None:
+            return [], set()
+        modes = self._outputs_of(_dotted(call.funccall.funcname))
+        assigned: list[int] = []
+        out_only: set[str] = set()
+        for position, argument in enumerate(call.funccall.args or (), start=1):
+            if position not in modes or not isinstance(argument, A.ColumnRef):
+                continue
+            name = _column_head(argument)
+            datum = self._resolve(name) if name else None
+            if datum is not None:
+                assigned.append(datum)
+                if modes[position] == "OUT":
+                    out_only.add(name)
+        return assigned, out_only
+
+    def _use(self, statement: Statement | None, node: dict[str, Any], state: _State,
+             ignored: set[str] | None = None) -> None:
+        """The variables a statement's own expressions read, each with what reaches it."""
+        if statement is None or state is None:
+            return
+        for name in _variable_names(_own(node)) - (ignored or set()):
+            datum = self._resolve(name)
+            if datum is None:
+                continue
+            if datum not in self._traced:
+                self._untraced(statement, name)
+                continue
+            statement.uses.setdefault(name, set()).update(state.get(datum, frozenset({0})))
+
+    def _assign(self, statement: Statement | None, state: _State,
+                datums: list[int]) -> _State:
+        """What a statement assigns replaces what each variable held."""
+        if state is None or not datums or statement is None:
+            return state
+        for datum in datums:
+            if datum in self._traced:
+                statement.assigns.add(self._names[datum])
+            elif datum in self._names:
+                self._untraced(statement, self._names[datum])
+        return {**state, **{datum: frozenset({statement.ordinal}) for datum in datums}}
+
+    @staticmethod
+    def _set(state: _State, datums: Any, value: int) -> _State:
+        if state is None:
+            return None
+        return {**state, **{datum: frozenset({value}) for datum in datums}}
+
+    @staticmethod
+    def _untraced(statement: Statement, name: str) -> None:
+        gap = f"variable {name}: declared again in a nested block, not traced"
+        if gap not in statement.gaps:
+            statement.gaps.append(gap)
+
+    def _resolve(self, name: str) -> int | None:
+        """The datum a name is in the innermost scope that declares it."""
+        for scope in reversed(self._scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+
+def _nodes(tree: Any, key: str) -> list[dict[str, Any]]:
+    """Every node of one kind in a PL/pgSQL tree."""
+    found: list[dict[str, Any]] = []
+    if isinstance(tree, dict):
+        for name, value in tree.items():
+            if name == key and isinstance(value, dict):
+                found.append(value)
+            found += _nodes(value, key)
+    elif isinstance(tree, list):
+        for item in tree:
+            found += _nodes(item, key)
+    return found
+
+
+def _variable_names(own: dict[str, Any]) -> set[str]:
+    """The names a statement's own expressions read that could be variables: a
+    bare name, or the record a ``record.field`` reads."""
+    import pglast
+    from pglast import ast as A
+
+    names: set[str] = set()
+    for fragment, mode in _fragments(own):
+        for attempt in _readings(fragment, mode):
+            try:
+                parsed = pglast.parse_sql(attempt)
+            except pglast.Error:
+                continue
+            names.update(head for node in _walk(parsed) if isinstance(node, A.ColumnRef)
+                         for head in [_column_head(node)] if head)
+            break
+    return names
+
+
+def _column_head(node: Any) -> str:
+    """The first name of a column reference: a variable, a record, or a relation."""
+    from pglast import ast as A
+
+    fields = node.fields or ()
+    return str(fields[0].sval) if fields and isinstance(fields[0], A.String) else ""
 
 
 def _own(node: dict[str, Any]) -> dict[str, Any]:
@@ -875,7 +1314,9 @@ VALUE, JOIN, FILTER, GROUP = "value", "join", "filter", "group"
 #:   relation     -- a column of ``output_relation`` (INSERT, UPDATE)
 #:   return       -- the routine's output column at ``output_position``
 #:   intermediate -- read only by other transforms (a CTE, a subquery)
+#:   variable     -- the variable or record ``output_column`` (a SELECT INTO, #1469)
 SELF, RELATION, RETURN, INTERMEDIATE = "self", "relation", "return", "intermediate"
+VARIABLE = "variable"
 
 
 @dataclass(frozen=True)
@@ -921,6 +1362,9 @@ class Derivation:
     conditions: list[str] = field(default_factory=list)
     #: Function names the expression calls, as written.
     calls: set[str] = field(default_factory=set)
+    #: The ordinal of the routine statement it belongs to (#1469); 0 where none
+    #: is stated (a view, a SQL-language routine).
+    routine_statement: int = 0
 
 
 def analyse_view(definition: str) -> RoutineAnalysis:
@@ -969,28 +1413,47 @@ def _derive_sql_body(body: str, found: _Found) -> None:
         _Deriver(ordinal, found).statement(raw.stmt, RETURN if is_return else "")
 
 
-def _derive_plpgsql(tree: Any, found: _Found) -> None:
+def _derive_plpgsql(tree: Any, found: _Found,
+                    of_node: dict[int, Statement] | None = None) -> None:
     """A PL/pgSQL body's derivations: its SQL statements and RETURN QUERY.
 
-    Only statements whose results land in columns are derived: INSERT and
-    UPDATE into relations, a created table's query into that table (#1469),
-    RETURN QUERY into the routine's output columns. A
-    SELECT INTO feeds a variable, which v1 does not trace; a later statement
-    reading that variable records it as an input that binds to no column.
+    Only statements whose results land in columns or variables are derived:
+    INSERT and UPDATE into relations, a created table's query into that table
+    (#1469), RETURN QUERY into the routine's output columns, a SELECT INTO into
+    its variables (#1469) -- a record taking every column as one member. Each
+    derivation knows the routine statement it belongs to (``of_node``), so a
+    variable it reads is bound to the assignments that reach that statement.
     """
+    from pglast import ast as A
     from pglast import parse_sql
     from pglast.parser import ParseError
 
     found.variables = frozenset(_declared_variables(tree))
-    for ordinal, (query, context) in enumerate(_statement_fragments(tree), start=1):
+    for ordinal, (query, context, node) in enumerate(_statement_fragments(tree), start=1):
         try:
             statements = parse_sql(query)
         except ParseError:
             # Already recorded as an unparseable fragment by the reference pass.
             continue
+        statement = (of_node or {}).get(id(node))
+        deriver = _Deriver(ordinal, found, statement.ordinal if statement else 0)
+        into = _into_variables(node.get("target")) if context == "execsql" else None
         for raw in statements:
-            _Deriver(ordinal, found).statement(
-                raw.stmt, RETURN if context == "return_query" else "")
+            if into is not None and isinstance(raw.stmt, A.SelectStmt):
+                names, record = into
+                deriver.statement(raw.stmt, VARIABLE, into=(names, record))
+            else:
+                deriver.statement(raw.stmt, RETURN if context == "return_query" else "")
+
+
+def _into_variables(target: Any) -> tuple[list[str], str] | None:
+    """What a SELECT INTO fills: its variables by position, or one record."""
+    if not isinstance(target, dict) or not target:
+        return None
+    kind, value = next(iter(target.items()))
+    if kind == "PLpgSQL_row":
+        return [str(one.get("name", "")) for one in value.get("fields") or ()], ""
+    return [], str(value.get("refname", ""))
 
 
 def _declared_variables(tree: Any) -> list[str]:
@@ -1004,9 +1467,9 @@ def _declared_variables(tree: Any) -> list[str]:
     return names
 
 
-def _statement_fragments(tree: Any, out: list[tuple[str, str]] | None = None,
-                         ) -> list[tuple[str, str]]:
-    """Each SQL statement in a PL/pgSQL tree, with what holds it.
+def _statement_fragments(tree: Any, out: list[tuple[str, str, Any]] | None = None,
+                         ) -> list[tuple[str, str, Any]]:
+    """Each SQL statement in a PL/pgSQL tree, with what holds it and its node.
 
     ``execsql`` for a statement run in place, ``return_query`` for RETURN QUERY.
     Expressions and assignments are not statements and are not derived.
@@ -1019,7 +1482,7 @@ def _statement_fragments(tree: Any, out: list[tuple[str, str]] | None = None,
             if held and isinstance(value, dict):
                 expr = (value.get(held[0]) or {}).get("PLpgSQL_expr") or {}
                 if expr.get("query"):
-                    out.append((expr["query"], held[1]))
+                    out.append((expr["query"], held[1], value))
             _statement_fragments(value, out)
     elif isinstance(tree, list):
         for item in tree:
@@ -1058,9 +1521,11 @@ class _Scope:
 class _Deriver:
     """Derives one statement's transforms into ``found``."""
 
-    def __init__(self, statement_ordinal: int, found: _Found) -> None:
+    def __init__(self, statement_ordinal: int, found: _Found,
+                 routine_statement: int = 0) -> None:
         self._ordinal = statement_ordinal
         self._found = found
+        self._routine_statement = routine_statement
         # Subqueries are numbered in the order the statement is read, so a
         # transform's key is the same on every run over the same definition.
         self._subqueries = 0
@@ -1071,11 +1536,16 @@ class _Deriver:
 
     # -- statements -----------------------------------------------------------
 
-    def statement(self, stmt: Any, sink: str) -> None:
-        """Derive one statement. ``sink`` says where a top-level SELECT's results go."""
+    def statement(self, stmt: Any, sink: str,
+                  into: tuple[list[str], str] | None = None) -> None:
+        """Derive one statement. ``sink`` says where a top-level SELECT's results go;
+        ``into`` the variables by position, or the one record, a SELECT INTO fills."""
         from pglast import ast as A
 
-        if isinstance(stmt, A.CreateTableAsStmt) and isinstance(stmt.query, A.SelectStmt):
+        if sink == VARIABLE and isinstance(stmt, A.SelectStmt) and into is not None:
+            names, record = into
+            self._select(stmt, "q", VARIABLE, _Scope(), record, columns=names or None)
+        elif isinstance(stmt, A.CreateTableAsStmt) and isinstance(stmt.query, A.SelectStmt):
             # A created table is a destination its query's results land in (#1469).
             self._select(stmt.query, "q", RELATION, _Scope(), _created_name(stmt.into.rel),
                          columns=[one.sval for one in stmt.into.colNames or ()])
@@ -1135,6 +1605,7 @@ class _Deriver:
     def _select(self, stmt: Any, path: str, sink: str, parent: _Scope, target: str,
                 columns: list[str] | None = None) -> list[tuple[str, list[str]]]:
         """Derive one SELECT; answer its output columns as (name, keys) by position."""
+        from pglast import ast as A
         from pglast.enums import SetOperation
 
         if stmt.op not in (None, SetOperation.SETOP_NONE):
@@ -1149,6 +1620,13 @@ class _Deriver:
             names = [one.sval for one in cte.aliascolnames or ()]
             cte_path = f"{path}.cte:{cte.ctename}"
             query = cte.ctequery
+            if not isinstance(query, A.SelectStmt):
+                # A data-modifying WITH (INSERT / UPDATE / DELETE ... RETURNING):
+                # its own operation is recorded (#1469); its columns are not derived.
+                self._gap(f"WITH {cte.ctename} ({type(query).__name__}): "
+                          "column derivations not analysed")
+                scope.ctes[cte.ctename] = {}
+                continue
             if recursive and query.op not in (None, SetOperation.SETOP_NONE):
                 # WITH RECURSIVE: the anchor states the columns; the recursive
                 # term reads the CTE itself, so it is named before that term.
@@ -1265,8 +1743,10 @@ class _Deriver:
             VALUE, path, position, name or f"column{position}", _deparse(node, self),
             inputs, conditions=conditions, calls=calls, output_kind=sink,
             output_relation=target if sink == RELATION else "",
-            output_column=column if sink == RELATION else "",
-            output_position=position if sink in (SELF, RETURN, RELATION) else 0)
+            # A SELECT INTO a record fills the record; into variables, each its own.
+            output_column=(column if sink == RELATION
+                           else (target or column) if sink == VARIABLE else ""),
+            output_position=position if sink in (SELF, RETURN, RELATION, VARIABLE) else 0)
 
     def _transform(self, role: str, path: str, ordinal: int, name: str, expression: str,
                    inputs: list[DerivationInput], *, conditions: list[str] | None = None,
@@ -1279,7 +1759,7 @@ class _Deriver:
             expression=expression, inputs=inputs, output_kind=output_kind,
             output_relation=output_relation, output_column=output_column,
             output_position=output_position, conditions=list(conditions or ()),
-            calls=set(calls or ())))
+            calls=set(calls or ()), routine_statement=self._routine_statement))
         return key
 
     # -- expressions ----------------------------------------------------------

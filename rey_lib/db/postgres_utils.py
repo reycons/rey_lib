@@ -1577,8 +1577,10 @@ def inspect_database_references(
     routines = _reference_routines(conn, schema)
     relations = _reference_relations(conn, schema)
     triggers = _reference_triggers(conn, schema)
+    builtins = _builtin_functions(conn)
+    outputs_of = _call_outputs(routines)
     analyses = [
-        analyse_routine(routine["definition"], str(routine["language"]).lower())
+        analyse_routine(routine["definition"], str(routine["language"]).lower(), outputs_of)
         if str(routine["language"]).lower() in ANALYZABLE_LANGUAGES
         else _unsupported()
         for routine in routines
@@ -1694,7 +1696,7 @@ def inspect_database_references(
         for kind, names in (("read", analysis.reads), ("write", analysis.writes),
                             ("call", analysis.calls), ("derivation_output", created)):
             for written in sorted(names):
-                target = _target(written, in_scope, kind)
+                target = _target(written, in_scope, kind, builtins)
                 if target is None:
                     continue
                 typed[(origin[0], origin[1], target["schema"], target["name"])] = kind
@@ -1720,7 +1722,7 @@ def inspect_database_references(
             ))
         members.extend(derived_members)
         observations.extend(derived)
-        members_of, observed = _statement_rows(routine, origin, analysis, in_scope)
+        members_of, observed = _statement_rows(routine, origin, analysis, in_scope, builtins)
         members.extend(members_of)
         observations.extend(observed)
 
@@ -1734,6 +1736,7 @@ def inspect_database_references(
 def _statement_rows(
     routine: dict[str, Any], origin: tuple[str, str, str, str], analysis: Any,
     in_scope: dict[tuple[str, str], list[dict[str, str]]],
+    builtins: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """A routine's statements as members of it, and what each references (#1469).
 
@@ -1763,7 +1766,7 @@ def _statement_rows(
             for written in sorted(names):
                 for operation in _operations(statement, written, kind):
                     observations.append(_observation(
-                        origin, _target(written, in_scope, kind), kind,
+                        origin, _target(written, in_scope, kind, builtins), kind,
                         routine["definition_hash"], fact_source="parsed",
                         evidence="routine_definition", observed_target=written,
                         statement_ordinal=statement.ordinal, from_member=member,
@@ -1776,13 +1779,102 @@ def _statement_rows(
                 statement_ordinal=statement.ordinal, from_member=member,
                 source_line=statement.line,
             ))
+        observations.extend(_value_rows(routine, origin, analysis, statement, member))
+    members.extend(_variable_rows(origin, analysis))
     return members, observations
+
+
+def _variable_rows(origin: tuple[str, str, str, str], analysis: Any) -> list[dict[str, Any]]:
+    """A routine's declared variables as members of it (#1469)."""
+    return [{
+        "schema_name": origin[0], "object_name": origin[1],
+        "object_type": origin[2], "signature": origin[3],
+        "member_kind": "variable", "member_name": variable.name,
+        "ordinal": variable.ordinal, "data_type": variable.data_type,
+        "member_mode": "", "provider_member_id": "", "has_default": bool(variable.default),
+        "expression": variable.default or None, "source_line": variable.line,
+    } for variable in getattr(analysis, "declared", ())]
+
+
+def _value_rows(
+    routine: dict[str, Any], origin: tuple[str, str, str, str], analysis: Any,
+    statement: Any, member: tuple[str, str, int],
+) -> list[dict[str, Any]]:
+    """What a statement assigns and uses, as derivations to and from the variable (#1469).
+
+    An assignment is ``derivation_output`` from the statement to the variable or
+    parameter, its ``statement_ordinal`` the assigning statement. A use is
+    ``derivation_input`` observed in the statement, one per assignment that can
+    reach it -- its ``statement_ordinal`` that assignment, 0 the initial value --
+    so a value is traced only from where it can come from.
+    """
+    holders = {parameter["member_name"]: ("parameter", parameter["member_name"],
+                                         parameter["ordinal"])
+               for parameter in routine.get("parameters") or () if parameter["member_name"]}
+    holders.update({variable.name: ("variable", variable.name, variable.ordinal)
+                    for variable in getattr(analysis, "declared", ())})
+    own = {"schema": origin[0], "name": origin[1], "object_type": origin[2],
+           "signature": origin[3], "resolution": "exact"}
+    rows: list[dict[str, Any]] = []
+    flows = [("derivation_output", name, statement.ordinal) for name in sorted(statement.assigns)]
+    flows += [("derivation_input", name, source)
+              for name, sources in sorted(statement.uses.items()) for source in sorted(sources)]
+    for kind, name, source in flows:
+        holder = holders.get(name)
+        if holder is None:
+            continue
+        rows.append({
+            **_observation(origin, own, kind, routine["definition_hash"], fact_source="parsed",
+                           evidence="routine_definition", observed_target=name,
+                           statement_ordinal=source, from_member=member,
+                           source_line=statement.line),
+            "to_member_kind": holder[0], "to_member_name": holder[1], "to_ordinal": holder[2],
+        })
+    return rows
 
 
 def _unsupported() -> Any:
     from rey_lib.db.postgres_references import RoutineAnalysis
 
     return RoutineAnalysis(status="unsupported")
+
+
+def _call_outputs(routines: list[dict[str, Any]]) -> Any:
+    """For a procedure as a CALL names it, the argument positions it gives back (#1469).
+
+    Bound as :func:`_target` binds a call: a qualified name naming exactly one
+    procedure of this scan. Anything else gives nothing back that is known.
+    """
+    procedures: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for routine in routines:
+        if routine["object_type"] == "procedure":
+            procedures.setdefault((routine["schema"], routine["name"]), []).append(routine)
+
+    def outputs_of(written: str) -> dict[int, str]:
+        schema_name, _, name = written.rpartition(".")
+        found = procedures.get((schema_name, name), [])
+        if not schema_name or len(found) != 1:
+            return {}
+        ordered = sorted(found[0]["parameters"], key=lambda one: one["ordinal"])
+        return {position: str(parameter["member_mode"])
+                for position, parameter in enumerate(ordered, start=1)
+                if parameter["member_mode"] in ("OUT", "INOUT")}
+
+    return outputs_of
+
+
+def _builtin_functions(conn: Any) -> frozenset[str]:
+    """The functions PostgreSQL itself supplies, by name, as this server states them (#1469).
+
+    Read from the catalog at indexing time -- never a list kept here -- so a call
+    to one is known for what it is: built in, not an application call that
+    failed to resolve.
+    """
+    return frozenset(name for (name,) in _reference_rows(conn, """
+        SELECT DISTINCT p.proname
+        FROM pg_proc p
+        WHERE p.pronamespace = 'pg_catalog'::regnamespace
+    """, []))
 
 
 #: What a table a routine creates is, when the database model does not hold it.
@@ -1897,6 +1989,7 @@ _UNRESOLVED = {"schema": "", "name": "", "object_type": "", "signature": "",
 
 def _target(
     written: str, in_scope: dict[tuple[str, str], list[dict[str, str]]], kind: str,
+    builtins: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """One name as written, resolved against this scan's own object set.
 
@@ -1918,7 +2011,15 @@ def _target(
     session's temporary tables before every schema on ``search_path``, so a
     relation named as a temp table a routine creates is that table (#1469).
     Functions are never looked up there.
+
+    A call to a function PostgreSQL supplies (``builtins``, read from
+    ``pg_catalog``) is ``builtin`` (#1469): not an application call that failed
+    to resolve. ``pg_catalog`` is searched before every schema on ``search_path``,
+    so an unqualified name it holds is its function. It has no node in the index.
     """
+    if kind == "call" and written.rpartition(".")[0] in ("", "pg_catalog") \
+            and written.rpartition(".")[2] in builtins:
+        return {**dict(_UNRESOLVED), "resolution": "builtin"}
     if "." not in written:
         temporary = in_scope.get(("pg_temp", written), ())
         if kind != "call" and len(temporary) == 1:
@@ -2043,6 +2144,9 @@ class _DerivationBinder:
         self._origin, self._hash, self._evidence = origin, owner["definition_hash"], evidence
         self._parameters = list(parameters or ())
         self._variables = getattr(analysis, "variables", frozenset())
+        # A declared variable's member, and what reaches each statement's uses (#1469).
+        self._declared = {one.name: one.ordinal for one in getattr(analysis, "declared", ())}
+        self._uses_at = {one.ordinal: one.uses for one in getattr(analysis, "statements", ())}
         self._own = {one.key: one for one in analysis.derivations}
         members: list[dict[str, Any]] = []
         observations: list[dict[str, Any]] = []
@@ -2143,10 +2247,20 @@ class _DerivationBinder:
                                       ("parameter", parameter["member_name"],
                                        parameter["ordinal"]),
                                       "derivation_input", "exact", one.observed, derivation)]
+        reaching = self._uses_at.get(derivation.routine_statement, {}).get(one.name)
+        if one.name in self._declared and reaching:
+            # A declared variable: from each assignment that reaches this
+            # statement, never from every assignment to it (#1469). A name that
+            # were also a column of an unindexed relation would be an error in
+            # PL/pgSQL, so in a routine that runs, the declared name is the variable.
+            member = ("variable", one.name, self._declared[one.name])
+            return [self._observe(transform, self._origin, member, "derivation_input",
+                                  "exact", one.observed, derivation, ordinal=source)
+                    for source in sorted(reaching)]
         if unknowable:
             reason = f"{one.observed}: from {', '.join(sorted(set(unknowable)))}, not indexed"
         elif one.name in self._variables:
-            reason = f"{one.observed}: a variable, not traced in v1"
+            reason = f"{one.observed}: a variable, no assignment reaching it is stated"
         else:
             reason = f"{one.observed}: binds to no column"
         return [self._gap(transform, "derivation_input", "unresolved", reason, derivation)]
@@ -2234,14 +2348,29 @@ class _DerivationBinder:
                               f"{derivation.output_relation}."
                               f"{derivation.output_column or derivation.output_position}: "
                               "not indexed", derivation), "unknown")
+        if kind == "variable":
+            # A SELECT INTO: assigned at its statement (#1469).
+            name = derivation.output_column
+            parameter = next((p for p in self._parameters if p["member_name"] == name), None)
+            member = (("parameter", name, parameter["ordinal"]) if parameter
+                      else ("variable", name, self._declared[name])
+                      if name in self._declared else None)
+            if member is None:
+                return (self._gap(transform, "derivation_output", "unresolved",
+                                  f"into {name or derivation.output_position}: "
+                                  "not a traced variable", derivation), "unknown")
+            return (self._observe(transform, self._origin, member, "derivation_output",
+                                  "exact", name, derivation,
+                                  ordinal=derivation.routine_statement), "")
         return None, "unknown"
 
     # -- rows -------------------------------------------------------------------
 
     def _observe(self, transform: _Member, target: tuple[str, str, str, str],
                  member: _Member | None, kind: str, resolution: str, observed: str,
-                 derivation: Any) -> dict[str, Any]:
-        """One observation from a transform of this object."""
+                 derivation: Any, ordinal: int | None = None) -> dict[str, Any]:
+        """One observation from a transform of this object. ``ordinal``: on a
+        variable's derivation, the assignment its value comes from (#1469)."""
         exact = resolution == "exact"
         return {
             "from_schema_name": self._origin[0], "from_object_name": self._origin[1],
@@ -2258,7 +2387,7 @@ class _DerivationBinder:
             "reference_kind": kind, "observed_target": observed,
             "resolution": resolution,
             "observed_definition_hash": self._hash,
-            "statement_ordinal": derivation.statement_ordinal,
+            "statement_ordinal": derivation.statement_ordinal if ordinal is None else ordinal,
             "source_line": 0, "source_column": 0,
             "fact_source": "parsed",
             "evidence": self._evidence if exact else "analysis_gap",

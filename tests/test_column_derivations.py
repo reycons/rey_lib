@@ -152,10 +152,13 @@ class TestTheAnalyserReadsRoutines:
         returned = found["1.q.value.1.?column?"]
         assert (returned.output_kind, returned.output_position) == ("return", 1)
 
-    def test_a_select_into_a_variable_is_not_a_column_derivation(self) -> None:
+    def test_a_select_into_a_variable_derives_into_that_variable(self) -> None:
+        # #1469: what the query selects into a variable fills that variable.
         analysis = analyse_routine(_sql("select_into"), "plpgsql")
 
-        assert analysis.derivations == [] and "v" in analysis.variables
+        assert "v" in analysis.variables
+        assert {(one.output_kind, one.output_column) for one in analysis.derivations} == {
+            ("variable", "v")}
 
 
 # -- binding --------------------------------------------------------------------
@@ -241,14 +244,20 @@ class TestTheBinder:
         assert (gap["resolution"], gap["to_object_name"]) == ("unresolved", "")
         assert gap["observed_target"].endswith("not indexed")
 
-    def test_a_variable_is_said_to_be_a_variable(self) -> None:
+    def test_a_variable_binds_to_its_member_from_the_assignments_reaching_it(self) -> None:
+        # #1469: a declared variable is a member; its value comes from the
+        # assignments that reach the statement, 0 its initial value.
         routine = _routine("app", "p", _sql("variable_insert"))
+        analysis = analyse_routine(routine["definition"], "plpgsql")
         _members, rows, gaps = _binder([STAGE], [routine]).bind(
-            routine, analyse_routine(routine["definition"], "plpgsql"),
-            "routine_definition", routine["parameters"])
+            routine, analysis, "routine_definition", routine["parameters"])
 
-        assert gaps == 1
-        assert any(r["observed_target"] == "v: a variable, not traced in v1" for r in rows)
+        assert gaps == 0
+        read = [r for r in rows if r["reference_kind"] == "derivation_input"
+                and r["to_member_kind"] == "variable"]
+        assert {(r["to_member_name"], r["resolution"]) for r in read} == {("v", "exact")}
+        using = next(one for one in analysis.statements if "v" in one.uses)
+        assert {r["statement_ordinal"] for r in read} == using.uses["v"]
 
     def test_a_function_in_from_reads_the_functions_output_parameter(self) -> None:
         function = _routine("app", "f_totals", "-- not read", ("p_run", "IN"),
