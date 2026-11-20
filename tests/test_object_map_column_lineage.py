@@ -647,17 +647,31 @@ def test_right_click_on_a_line_or_transform_states_its_expression_and_evidence()
     assert ["Evidence", "sql · resolved · b.name"] in transform
 
 
-def test_the_focused_lineage_is_marked_and_described_from_the_column() -> None:
+def test_the_focused_lineage_is_marked_only_as_selected_and_described_from_the_column() -> None:
     held, _ = _focused()
 
     projected = held.projection()
 
-    marks = {n["id"]: n["highlight"] for n in projected["nodes"]}
-    assert (marks["db:22"], marks["db:31"], marks["db:51"]) == (
-        ["focus"], ["downstream"], ["downstream"])
-    assert {e["id"]: e["highlight"] for e in projected["edges"]} == {
-        "reference:41": ["downstream"], "reference:42": ["downstream"]}
-    assert projected["details"]["rows"] == [
+    # The universal map rule (#1466): nothing is marked until something is selected.
+    assert projected["selected"] is None
+    assert not any(n["highlight"] for n in projected["nodes"])
+    assert not any(e["highlight"] for e in projected["edges"])
+    # A selected column: what it feeds, as on the map it was zoomed from.
+    held.click("db:22")
+    selected = held.projection()
+    marks = {n["id"]: n["highlight"] for n in selected["nodes"]}
+    assert (marks["db:22"], marks["db:51"]) == (["focus"], ["downstream"])
+    assert {e["id"]: e["highlight"] for e in selected["edges"]} == {
+        "column_flow:db:22:db:51": ["downstream"]}
+    # A selected object: its genealogy, as on the map it was zoomed from.
+    held.click("db:3")
+    marks = {n["id"]: n["highlight"] for n in held.projection()["nodes"]}
+    assert (marks["db:3"], marks["db:2"]) == (["focus", "first"], ["first"])
+    # A click on empty space clears it.
+    held.click(None)
+    cleared = held.projection()
+    assert not any(n["highlight"] for n in cleared["nodes"] + cleared["edges"])
+    assert cleared["details"]["rows"] == [
         ["Column", "name"], ["Type", "text"], ["Object", "risk.books"], ["Depth", 0],
         ["Lineage", "0 upstream, 1 downstream columns in its lineage"]]
 

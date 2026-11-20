@@ -174,7 +174,8 @@ _COLUMN_FOCUS_DIRECTION: Final = "RIGHT"
 _COLUMN_FOCUS_LEGEND: Final = (
     {"label": "Table / View", "shape": "round-rectangle", "color": "var(--border)"},
     {"label": "Column", "shape": "round-rectangle", "color": "var(--ink)"},
-    {"label": "Transform", "shape": "diamond", "color": "var(--progress-fill)"},
+    # A transform is a rounded pill on every map screen (#1466).
+    {"label": "Transform", "shape": "round-rectangle", "color": "var(--progress-fill)"},
     {"label": "Column derivation (flow)", "shape": "line", "color": "var(--progress-fill)"},
 )
 
@@ -1046,7 +1047,9 @@ class ObjectMap:
             names = set(self._table_names())
             self.focus(column=node_id,
                        opened=[one for one in self._focus.get("opened", []) if one in names])
-            self._selected = node_id
+            # A drill clears the selection, as an object's does (#1466): the new screen
+            # is marked only once something on it is selected.
+            self._selected = None
             self._edge_inspection = None
             return
         if self.projection_kind in (SCHEMA_PROJECTION, FLOW_PROJECTION) and (
@@ -2941,37 +2944,45 @@ class ObjectMap:
         self._lineage_ids = ({f"{_HEADER}{box['id']}" for box in boxes} | set(columns)
                              | (set(transforms) & used) | {edge["id"] for edge in edges})
         held = self._lineage_ids | {box["id"] for box in boxes}
-        selected = self._selected if self._selected in held else self._focus["column"]
+        # Marked only as explicitly selected (#1466), as on every map screen; the
+        # details describe the focused column until something is.
+        selected = self._selected if self._selected in held else None
         self._focus_marks(nodes, edges, selected)
         return {"nodes": nodes, "edges": edges, "path": self._path(),
-                "details": self._focus_details(selected, columns, transforms, edges),
+                "details": self._focus_details(selected or self._focus["column"], columns,
+                                               transforms, edges),
                 "marked": True, "selected": selected,
                 "direction": _COLUMN_FOCUS_DIRECTION, "legend": _COLUMN_FOCUS_LEGEND}
 
     def _focus_marks(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
-                     selected: str) -> None:
-        """The selection in focus; every member and line upstream or downstream of the column."""
-        column = self._focus["column"]
-        upstream = {node["id"] for node in nodes if node.get("upstream")}
-        downstream = {node["id"] for node in nodes if node.get("downstream")}
-        # A selected line's columns read as selected columns (#1426).
-        joined = _line_columns(nodes, next((edge for edge in edges if edge["id"] == selected), None),
-                               {})
-        lit: set[str] = set()
-        for node in nodes:
-            node["highlight"] = (["focus"] if node["id"] == selected or node["id"] in joined else
-                                 ["upstream"] if node["id"] in upstream else
-                                 ["downstream"] if node["id"] in downstream else [])
-            if node["highlight"] and node.get("parent"):
-                lit.add(node["parent"])
-        _mark_holding_objects(nodes, lit, selected)
+                     selected: str | None) -> None:
+        """The focused lineage marked as every map screen marks (#1466): nothing
+        unless selected; a selected column, transform or line its upstream and
+        downstream over the lines drawn (``_lineage_marks``); a selected object its
+        genealogy (``_marked``)."""
+        if selected is None or selected not in self._lineage_ids:
+            self._marked(nodes, edges)
+            return
+        feeds: dict[str, set[str]] = {}
+        fed: dict[str, set[str]] = {}
         for edge in edges:
-            edge["highlight"] = (
-                ["focus"] if edge["id"] == selected else
-                ["upstream"] if edge["source"] in upstream
-                and edge["target"] in upstream | {column} else
-                ["downstream"] if edge["target"] in downstream
-                and edge["source"] in downstream | {column} else [])
+            feeds.setdefault(edge["source"], set()).add(edge["target"])
+            fed.setdefault(edge["target"], set()).add(edge["source"])
+
+        def reached(start: str, step: dict[str, set[str]]) -> set[str]:
+            found: set[str] = set()
+            pending = list(step.get(start, set()))
+            while pending:
+                one = pending.pop()
+                if one not in found:
+                    found.add(one)
+                    pending.extend(step.get(one, set()))
+            return found
+
+        line = next((edge for edge in edges if edge["id"] == selected), None)
+        upstream = reached(line["source"] if line else selected, fed)
+        downstream = reached(line["target"] if line else selected, feeds)
+        self._lineage_marks(nodes, edges, upstream, downstream, {})
 
     def _focus_details(self, selected: str, columns: dict[str, dict[str, Any]],
                        transforms: dict[str, dict[str, Any]],
