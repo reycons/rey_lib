@@ -168,6 +168,10 @@ def _correlated(record: dict[str, Any], task: Any, task_run_id: str = "") -> dic
     named = str(task_run_id or getattr(task, "run_id", "") or "")
     if named:
         record["task_run_id"] = named
+    record["task_id"] = str(getattr(task, "id", "") or "")
+    record["task_key"] = str(getattr(task, "task_key", "") or "")
+    record["model_identifier"] = str(getattr(task, "model_identifier", "") or "")
+    record["execution_mechanism"] = str(getattr(task, "execution_mechanism", "") or "")
     return record
 
 

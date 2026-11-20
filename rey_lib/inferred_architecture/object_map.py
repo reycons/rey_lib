@@ -120,6 +120,8 @@ _LINKS: Final = "links:"
 #: The relationships control on a header row (#1426): a click hides or restores
 #: the object's header-to-header lines only; its column lines stay.
 _RELATIONS: Final = "relations:"
+#: The per-object visibility toggle for its immediate relations in this map.
+_NEIGHBOURS: Final = "neighbours:"
 #: Each header control that hides a kind of line (#1426), and the focus key that
 #: holds the objects whose lines of that kind are hidden: the connections control
 #: the column-to-column lines, the relationships control the header-to-header ones.
@@ -146,7 +148,7 @@ _SHOW: Final = "show"
 #: The pill a header's controls sit in (#1426): drawn only, never pressed.
 _CONTROLS: Final = "controls:"
 #: An ER box's own parts, never marked for a selection: its header and its controls.
-_BOX_PARTS: Final = frozenset({"header", "toggle", "links", "relations", "controls", "group"})
+_BOX_PARTS: Final = frozenset({"header", "toggle", "links", "relations", "neighbours", "controls", "group"})
 #: One column pair of a foreign key drawn between rows or boxes (#1426).
 _FK_COLUMN_EDGE: Final = "fk_column:"
 #: The column keys of an object the map holds no catalog read of (#1441): none known --
@@ -468,7 +470,8 @@ class ObjectMap:
         self._layout_control = control
 
     def _layout_scope(self) -> dict[str, Any]:
-        return {"reading": self.projection_kind, "focus": dict(self._focus)}
+        return {"reading": self.projection_kind,
+                "focus": {key: value for key, value in self._focus.items() if key != "shown_neighbours"}}
 
     def _layout(self, scope: dict[str, Any]) -> dict[str, Any]:
         if self._layout_control is None:
@@ -725,7 +728,7 @@ class ObjectMap:
             drawn = {f"{_TABLE}{name}" for name in names} | (
                 {n["id"] for n in context["nodes"]} if step is not None and not column else set())
             hidden_lines: dict[str, list[str]] = {}
-            for _, key in _HIDDEN_LINES:
+            for key in [key for _, key in _HIDDEN_LINES] + ["shown_neighbours"]:
                 hidden = [str(one) for one in focus.get(key) or []]
                 if set(hidden) - drawn:
                     raise ConfigError(
@@ -938,6 +941,9 @@ class ObjectMap:
             # The header's +/- (#1426) shows or hides its object's columns; the
             # selection stays as it was.
             self._toggle_open(node_id[len(_TOGGLE):])
+            return
+        if node_id.startswith(_NEIGHBOURS) and node_id in self._lineage_ids:
+            self._toggle_connections(node_id[len(_NEIGHBOURS):], "shown_neighbours")
             return
         for prefix, key in _HIDDEN_LINES:
             if node_id.startswith(prefix) and node_id in self._lineage_ids:
@@ -2663,6 +2669,7 @@ class ObjectMap:
         code = {element["id"] for element in panels}
         hidden = set(self._focus.get("hidden_connections") or [])
         unrelated = set(self._focus.get("hidden_relationships") or [])
+        neighbours = set(self._focus.get("shown_neighbours") or [])
         for node in list(nodes):
             if node["id"] not in boxes | code:
                 continue
@@ -2686,16 +2693,26 @@ class ObjectMap:
             if node["id"] in boxes:
                 nodes.append({"id": f"{_TOGGLE}{node['id']}", "kind": "toggle",
                               "parent": node["id"], "beside": header, "label": "",
-                              "expanded": node["id"] in expanded, "ordinal": 0})
+                              "expanded": node["id"] in expanded, "pressed": node["id"] in expanded,
+                              "action_id": "toggle_object_columns",
+                              "ordinal": 0})
                 self._lineage_ids.add(f"{_TOGGLE}{node['id']}")
             nodes.append({"id": f"{_LINKS}{node['id']}", "kind": "links",
                           "parent": node["id"], "beside": header, "label": "",
-                          "hidden": node["id"] in hidden, "ordinal": 1})
+                          "hidden": node["id"] in hidden, "pressed": node["id"] not in hidden,
+                          "action_id": "hide_connections",
+                          "ordinal": 1})
             self._lineage_ids.add(f"{_LINKS}{node['id']}")
             nodes.append({"id": f"{_RELATIONS}{node['id']}", "kind": "relations",
                           "parent": node["id"], "beside": header, "label": "",
-                          "hidden": node["id"] in unrelated, "ordinal": 2})
+                          "hidden": node["id"] in unrelated, "pressed": node["id"] not in unrelated,
+                          "action_id": "hide_relationships",
+                          "ordinal": 2})
             self._lineage_ids.add(f"{_RELATIONS}{node['id']}")
+            nodes.append({"id": f"{_NEIGHBOURS}{node['id']}", "kind": "neighbours",
+                          "parent": node["id"], "beside": header, "label": "", "ordinal": 3,
+                          "pressed": node["id"] in neighbours, "action_id": "toggle_immediate_relations"})
+            self._lineage_ids.add(f"{_NEIGHBOURS}{node['id']}")
             # The pill the header's controls sit in, one outline around them all.
             nodes.append({"id": f"{_CONTROLS}{node['id']}", "kind": "controls",
                           "parent": node["id"], "wraps": header, "label": ""})
@@ -2723,15 +2740,14 @@ class ObjectMap:
     def _header_object(self, node_id: str) -> str:
         """A header row, its +/-, or a function's group heading stands for its
         object: right-click and drill act on the object, and a click selects it."""
-        for prefix in (_HEADER, _TOGGLE, _LINKS, _RELATIONS,
+        for prefix in (_HEADER, _TOGGLE, _LINKS, _RELATIONS, _NEIGHBOURS,
                        *(group for group, _, _ in _PARAMETER_GROUPS)):
             if node_id.startswith(prefix) and node_id in self._lineage_ids:
                 return node_id[len(prefix):]
         return node_id
 
     def _toggle_connections(self, element_id: str, key: str) -> None:
-        """Hide or restore a drawn object's lines of one kind (#1426): its column
-        lines (``hidden_connections``) or its header lines (``hidden_relationships``)."""
+        """Toggle a drawn object's existing map visibility option."""
         hidden = list(self._focus.get(key) or [])
         if element_id in hidden:
             hidden.remove(element_id)
@@ -2764,9 +2780,17 @@ class ObjectMap:
         generations = set(self._focus.get("hidden_generations") or [])
         types = set(self._focus.get("hidden_object_types") or [])
         root = self._subject_id()
+        neighbours = set(self._focus.get("shown_neighbours") or [])
+        shown = set(neighbours)
+        if neighbours:
+            for edge, _ in self._schema_scope()[1]:
+                if edge["source"] in neighbours:
+                    shown.add(edge["target"])
+                if edge["target"] in neighbours:
+                    shown.add(edge["source"])
         hidden = set() if self._focus.get("column") else {
             node["id"] for node in objects if node["id"] != root and (
-                (root is not None and node.get("depth") in generations)
+                (root is not None and node.get("depth") in generations and node["id"] not in shown)
                 or _object_type_of(node) in types)}
         if hidden:
             nodes[:] = [node for node in nodes

@@ -728,6 +728,15 @@ class AI:
         for any other task) or its failure or cancellation (LLM_ANALYSIS_FAILURE).
         Every record is that caller's run's: ``RunLog.append_under``.
 
+        The canonical PhaseTimeline partitions this execution's package preparation,
+        model/adapter time and tool-request-to-result waiting. Parallel tool waits
+        form one interval, never a sum that double-counts overlap. This is a task
+        execution's timing inside its existing result/failure record, not the
+        hosting process's RUN_PHASES partition. first_activity_ms is the first
+        observable content, artifact or tool request; it is unknown for an
+        unobserved non-streaming execution and does not claim provider first-token
+        time (envelope text is buffered by the existing execution boundary).
+
         Tool executions also journal canonical lifecycle/call/result events as
         INFO records, incrementally, so failure does not discard the exchange.
         These use the caller's parent when supplied, otherwise the hosting
@@ -751,14 +760,46 @@ class AI:
                 cancellation has been recorded.
         """
         from rey_lib.ai import evidence as recording
+        from rey_lib.logs.phase_timeline import PhaseTimeline
+        import time
 
         parent = recording.origin_of(task)
         task_run_id = task.run_id
+        if evidence is None:
+            return self.execute_task(task, operations, observe=observe)
+        started = time.monotonic()
+        phases = PhaseTimeline(started=started, phase="package")
+        pending_tools: set[str] = set()
+        first_activity_ms: int | None = None
+
+        def timing() -> dict[str, Any]:
+            phases.finish()
+            return {"phases": phases.phases(), "total_ms": phases.total_ms(),
+                    "unattributed_ms": phases.unattributed_ms(),
+                    "first_activity_ms": first_activity_ms}
 
         def trace(event: AIEvent) -> None:
+            nonlocal first_activity_ms
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if first_activity_ms is None and event.kind in {
+                AIEventKind.CONTENT_DELTA, AIEventKind.STRUCTURED_DELTA,
+                AIEventKind.TOOL_CALL_REQUESTED, AIEventKind.ARTIFACT_PRODUCED,
+            }:
+                first_activity_ms = elapsed_ms
+            if event.tool_call is not None:
+                if not pending_tools:
+                    phases.enter("tool_wait")
+                pending_tools.add(event.tool_call.id)
+            elif event.tool_result is not None:
+                pending_tools.discard(event.tool_result.call_id)
+                if not pending_tools and phases.active_phase() == "tool_wait":
+                    phases.enter("model")
+            if not task.tools:
+                return
             payload = recording.trace_of(task, event, task_run_id=task_run_id)
             if payload is None:
                 return
+            payload["elapsed_ms"] = elapsed_ms
             fields = {"record_group": "results", "ai_trace": payload}
             if parent is not None:
                 evidence.append_under(parent, "INFO", message="AI execution trace", **fields)
@@ -767,9 +808,15 @@ class AI:
                 # remains the owner; task_run_id links its INFO to the task run.
                 evidence.append("INFO", message="AI execution trace", **fields)
 
-        tracing = {"record": trace} if evidence is not None and task.tools else {}
-        if evidence is None:
-            return self.execute_task(task, operations, observe=observe, **tracing)
+        tracing = {"record": trace} if task.tools else {}
+        # Preserve the provider's existing streamed/unstreamed execution choice.
+        # Without tools, an existing live observer can supply timing events;
+        # absent one, first_activity_ms stays unknown rather than forcing streaming.
+        observer = observe
+        if not task.tools and observe is not None:
+            def observer(event: AIEvent) -> None:
+                trace(event)
+                observe(event)
 
         def record(record_type: str, **fields: Any) -> None:
             # Under the caller's place when it gave one; otherwise the hosting
@@ -782,23 +829,24 @@ class AI:
         record(recording.PACKAGE_RECORD,
                **recording.package_of(task, source, source_record_type, runtime,
                                       task_run_id=task_run_id))
+        phases.enter("model")
         try:
-            result = self.execute_task(task, operations, observe=observe, **tracing)
+            result = self.execute_task(task, operations, observe=observer, **tracing)
         except AICancelled as withdrawn:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "cancelled", str(withdrawn),
-                                          task_run_id=task_run_id))
+                                          task_run_id=task_run_id), timing=timing())
             raise
         except AIError as error:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "failed", str(error),
                                           getattr(error, "attempts", ()),
-                                          task_run_id=task_run_id))
+                                          task_run_id=task_run_id), timing=timing())
             raise
         record_type = (recording.INTERPRETATION_RECORD
                        if task.task_key == recording.INTERPRETATION_TASK
                        else recording.RESULT_RECORD)
-        record(record_type, **recording.result_of(task, result, task_run_id=task_run_id))
+        record(record_type, **recording.result_of(task, result, task_run_id=task_run_id), timing=timing())
         return result
 
     def _run_pydantic_ai(

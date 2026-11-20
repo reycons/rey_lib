@@ -204,3 +204,62 @@ def test_an_unknown_option_is_refused(focus: dict[str, Any]) -> None:
 
     with pytest.raises(ConfigError):
         held.focus(table="books", **focus)
+
+
+def test_each_objects_pill_offers_an_immediate_relations_toggle() -> None:
+    held, _ = _map()
+    held.focus(table="books")
+    projected = held.projection()
+    for object_id in _objects(projected):
+        control = next(n for n in projected["nodes"] if n["id"] == f"neighbours:{object_id}")
+        assert control["parent"] == object_id
+        assert control["beside"] == f"header:{object_id}"
+        assert control["ordinal"] == 3
+        assert control["kind"] == "neighbours"
+        assert any(n["id"] == f"controls:{object_id}" for n in projected["nodes"])
+
+
+def test_object_pill_toggles_immediate_relations_without_refocusing() -> None:
+    from copy import deepcopy
+
+    held, control = _map()
+    held.focus(table="books")
+    held.projection()
+    held.click("table:books")
+    before = held.projection()
+    focus = deepcopy(held._focus)
+    scope = deepcopy(held._layout_scope())
+    selected = held._selected
+    reads = control.context_reads
+    held.click("neighbours:db:3")
+    shown = held.projection()
+    assert _objects(shown) == _objects(before) | {"db:4"}
+    assert shown["center"] == before["center"]
+    assert held._selected == selected
+    assert held._layout_scope() == scope
+    assert {k: v for k, v in held._focus.items() if k != "shown_neighbours"} == focus
+    assert next(n for n in shown["nodes"] if n["id"] == "neighbours:db:3")["pressed"]
+    held.click("neighbours:db:1")
+    assert _objects(held.projection()) == _objects(before) | {"db:4", "db:5"}
+    held.click("neighbours:db:3")
+    assert _objects(held.projection()) == _objects(before) | {"db:5"}
+    held.click("neighbours:db:1")
+    restored = held.projection()
+    assert _objects(restored) == _objects(before)
+    assert restored["edges"] == before["edges"]
+    assert held._focus == focus
+    assert control.context_reads == reads
+
+
+def test_pill_controls_project_the_owners_on_off_state() -> None:
+    held, _ = _map()
+    held.focus(table="books")
+    for prefix, initial in (("toggle", False), ("links", True), ("relations", True), ("neighbours", False)):
+        before = held.projection()
+        button_id = f"{prefix}:table:books"
+        button = next(n for n in before["nodes"] if n["id"] == button_id)
+        assert button["pressed"] is initial
+        assert button["action_id"]
+        held.click(button_id)
+        after = held.projection()
+        assert next(n for n in after["nodes"] if n["id"] == button_id)["pressed"] is not initial

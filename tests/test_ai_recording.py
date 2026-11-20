@@ -126,6 +126,9 @@ def test_the_package_is_recorded_before_the_engine_and_the_result_after(
                          "purpose": "Interpret."},
         "source": SUMMARY,
         "task_key": "log_interpretation",
+        "task_id": task.id,
+        "model_identifier": task.model_identifier,
+        "execution_mechanism": task.execution_mechanism,
     }
     parent, _, answered = evidence.appended[1]
     assert parent == ORIGIN
@@ -493,3 +496,87 @@ def test_a_structured_answer_the_engine_refused_is_still_kept(
     assert error is not None
     _, record_type, failed = evidence.appended[-1]
     assert (record_type, failed["raw_output"]) == ("LLM_ANALYSIS_FAILURE", "no json here")
+
+
+@pytest.mark.parametrize("origin", ["", json.dumps(ORIGIN)], ids=["host", "caller"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+def test_canonical_execution_timing_partitions_parallel_tool_wait(monkeypatch, origin, outcome):
+    from rey_lib.ai import AIEvent, AIEventKind, AIToolCall, AIToolResult
+    from rey_lib.ai.errors import AICancelled, AIExecutionError
+    from rey_lib.ai.tools import AITool
+
+    ai = _ai(_Engine(), monkeypatch)
+    answer = ai.execute_task(_task(origin_id=""))
+    clock = {"now": 0.0}
+    monkeypatch.setattr("time.monotonic", lambda: clock["now"])
+
+    class TimedEvidence(_Evidence):
+        def append(self, kind, **fields):
+            if kind == "LLM_PACKAGE":
+                clock["now"] += 0.5
+            return super().append(kind, **fields)
+
+        def append_under(self, parent, kind, **fields):
+            if kind == "LLM_PACKAGE":
+                clock["now"] += 0.5
+            return super().append_under(parent, kind, **fields)
+
+    evidence = TimedEvidence()
+    task = _task(origin_id=origin, tools=(AITool(name="lookup", description="Read",
+                 input_schema={"type": "object", "properties": {}}, replay_safe=True,
+                 capability_key="lookup"),))
+    task.record_run("5416")
+
+    def execute(task, operations, observe=None, *, record=None):
+        for instant, event in [
+            (0.5, AIEvent.started("execution")),
+            (1.0, AIEvent(AIEventKind.TOOL_CALL_REQUESTED, tool_call=AIToolCall(id="a", name="lookup"))),
+            (2.0, AIEvent(AIEventKind.TOOL_CALL_REQUESTED, tool_call=AIToolCall(id="b", name="lookup"))),
+            (3.0, AIEvent(AIEventKind.TOOL_RESULT_ACCEPTED, tool_result=AIToolResult(call_id="a", value=None))),
+            (4.0, AIEvent(AIEventKind.TOOL_RESULT_ACCEPTED, tool_result=AIToolResult(call_id="b", value=None))),
+        ]:
+            clock["now"] = instant
+            record(event)
+        clock["now"] = 5.0
+        if outcome == "failure":
+            raise AIExecutionError("failed")
+        if outcome == "cancelled":
+            raise AICancelled("cancelled")
+        return answer
+
+    monkeypatch.setattr(ai, "execute_task", execute)
+    if outcome == "success":
+        assert ai.execute_recorded(task, evidence=evidence) is answer
+    else:
+        with pytest.raises(AICancelled if outcome == "cancelled" else AIExecutionError):
+            ai.execute_recorded(task, evidence=evidence)
+    payload = evidence.appended[-1][2]
+    assert payload["task_id"] == task.id
+    assert payload["task_run_id"] == "5416"
+    assert payload["timing"] == {
+        "phases": [{"phase": "package", "duration_ms": 500},
+                   {"phase": "model", "duration_ms": 500},
+                   {"phase": "tool_wait", "duration_ms": 3000},
+                   {"phase": "model", "duration_ms": 1000}],
+        "total_ms": 5000, "unattributed_ms": 0, "first_activity_ms": 1000,
+    }
+    traces = [fields["ai_trace"] for _, kind, fields in evidence.appended if kind == "INFO"]
+    assert [one["elapsed_ms"] for one in traces] == [500, 1000, 2000, 3000, 4000]
+
+
+def test_numeric_usage_and_timing_survive_canonical_jsonl_and_database_writers(monkeypatch, tmp_path):
+    from tests.conftest import make_db_run_log
+    log = make_db_run_log(tmp_path, app="ai_app")
+    ai = _ai(_Engine(), monkeypatch)
+    result = ai.execute_recorded(_task(origin_id=""), evidence=log)
+    disk = [json.loads(line) for line in log.path().read_text().splitlines()]
+    result_record = next(row for row in disk if row["record_type"] == "LLM_INTERPRETATION")
+    stored = next(row["llm_interpretation"] for row in log.writer._database.rows
+                  if row.get("llm_interpretation"))
+    expected = {"input_tokens": result.usage.input_tokens, "output_tokens": result.usage.output_tokens}
+    assert result_record["usage"] == stored["usage"] == expected
+    assert all(type(value) is int for value in stored["usage"].values())
+    assert stored["timing"] == result_record["timing"]
+    assert stored["timing"]["unattributed_ms"] == 0
+    # This non-streaming engine is not forced to stream for instrumentation.
+    assert stored["timing"]["first_activity_ms"] is None

@@ -118,8 +118,13 @@ def sanitize_log_value(value: Any) -> Any:
         sanitized: dict[str, Any] = {}
         for key, item in value.items():
             key_text = str(key)
+            # Canonical AI usage counts are integers, not authentication tokens.
+            # Only the exact count fields with non-negative integer values pass;
+            # strings, booleans and every other secret-like key stay masked.
+            count = (key_text in {"input_tokens", "output_tokens"}
+                     and type(item) is int and item >= 0)
             sanitized[key_text] = (
-                "[REDACTED]" if _SECRET_WRITE_KEY_RE.search(key_text)
+                "[REDACTED]" if _SECRET_WRITE_KEY_RE.search(key_text) and not count
                 else sanitize_log_value(item)
             )
         return sanitized

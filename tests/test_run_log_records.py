@@ -883,3 +883,20 @@ def test_every_other_type_answers_the_maps_column() -> None:
 
     assert {kind: payload_column(kind) for kind in TYPE_PAYLOAD_COLUMNS} == TYPE_PAYLOAD_COLUMNS
     assert payload_column("MYSTERY") is None
+
+
+@pytest.mark.parametrize("value", ["secret", True, -1, 1.5, {"token": "secret"}, [1]])
+def test_usage_count_exemption_never_preserves_credentials_or_invalid_counts(value):
+    assert sanitize_log_value({"usage": {"input_tokens": value, "output_tokens": value}}) == {
+        "usage": {"input_tokens": "[REDACTED]", "output_tokens": "[REDACTED]"}}
+
+
+def test_only_exact_numeric_usage_keys_bypass_secret_key_redaction():
+    given = {"usage": {"input_tokens": 12, "output_tokens": 0},
+             "token": "secret", "access_token": "secret", "api_key": 123,
+             "input_tokens_secret": 456, "nested": [{"password": "secret"}]}
+    written = sanitize_log_value(given)
+    assert written["usage"] == {"input_tokens": 12, "output_tokens": 0}
+    assert all(written[key] == "[REDACTED]" for key in ("token", "access_token", "api_key", "input_tokens_secret"))
+    assert written["nested"] == [{"password": "[REDACTED]"}]
+    assert given["token"] == "secret"
