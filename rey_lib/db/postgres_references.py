@@ -39,6 +39,7 @@ from typing import Any
 __all__ = [
     "RoutineAnalysis", "analyse_routine", "analyse_view", "ANALYZABLE_LANGUAGES",
     "Derivation", "DerivationInput", "derivation_place", "expression_head",
+    "CreatedTable", "ALL_COLUMNS",
 ]
 
 #: Languages this module can read. A routine in any other language is
@@ -57,6 +58,56 @@ ANALYZABLE_LANGUAGES = frozenset({"sql", "plpgsql"})
 _STATEMENT_MODE = 0
 _EXPRESSION_MODE = 2
 _ASSIGNMENT_MODES = frozenset({3, 4, 5})
+
+
+@dataclass
+class Statement:
+    """One statement of a routine body, in its place in the control flow (#1469).
+
+    ``path`` is its position within THIS version of the routine -- the body's own
+    statements ``1``, ``2`` ...; a branch's under its statement (``2.then.1``,
+    ``2.elsif.1`` with its statements ``2.elsif.1.1``, ``2.else.1``, ``3.loop.1``,
+    ``4.when.1``, ``exception.1``) -- never an identity across source changes.
+    ``ordinal`` is its place in the statement order as written; ``operation``
+    its type (``if``, ``raise``, ``select``, ``insert``, ``call``, ``execute`` ...);
+    ``expression`` its condition or SQL text; ``line`` its line in the routine's
+    definition, ``None`` where the parser states none. What it reads, writes and
+    calls is named as written, and binding is the caller's, as for the routine.
+    """
+
+    path: str
+    ordinal: int
+    operation: str
+    expression: str
+    line: int | None
+    reads: set[str] = field(default_factory=set)
+    writes: set[str] = field(default_factory=set)
+    calls: set[str] = field(default_factory=set)
+    #: Why what it references could not be established: dynamic SQL, or a
+    #: fragment that does not parse. Recorded, never skipped.
+    gaps: list[str] = field(default_factory=list)
+    #: The tables it creates, named as :class:`CreatedTable` names them.
+    creates: set[str] = field(default_factory=set)
+
+
+#: The one member of a created table whose columns its CREATE statement does not
+#: state -- a ``SELECT *``, a ``LIKE`` (#1469).
+ALL_COLUMNS = "all_columns"
+
+
+@dataclass(frozen=True)
+class CreatedTable:
+    """A table a routine creates (#1469): a workflow from the objects its query
+    reads to this destination.
+
+    ``name`` is where the server puts it: ``schema.table`` as written, a TEMP
+    table in ``pg_temp``. ``columns`` are the CREATE statement's, in order:
+    its column list, else its query's output names, ``ALL_COLUMNS`` where the
+    statement does not state them.
+    """
+
+    name: str
+    columns: tuple[str, ...]
 
 
 @dataclass
@@ -91,6 +142,10 @@ class RoutineAnalysis:
     #: they are not a transform; they are kept because the catalog counts them
     #: among a view's input columns, and the two are compared.
     ordering: list["DerivationInput"] = field(default_factory=list)
+    #: What the body does, statement by statement, in its control flow (#1469).
+    statements: list[Statement] = field(default_factory=list)
+    #: The tables the body creates, in the order first written (#1469).
+    created: list[CreatedTable] = field(default_factory=list)
 
 
 def analyse_routine(definition: str, language: str) -> RoutineAnalysis:
@@ -133,6 +188,7 @@ def analyse_routine(definition: str, language: str) -> RoutineAnalysis:
         except Exception:
             return RoutineAnalysis(status="unparsed")
         _derive_sql_body(body, found)
+        found.statements = _sql_statements(definition, body, parse_sql)
         return found.as_analysis()
 
     tree = None
@@ -162,6 +218,7 @@ def analyse_routine(definition: str, language: str) -> RoutineAnalysis:
             found.gaps.append(f"unparseable fragment: {fragment[:120]}")
 
     _derive_plpgsql(tree, found)
+    found.statements = _StatementReader(definition).read(tree)
     return found.as_analysis()
 
 
@@ -265,6 +322,9 @@ class _Found:
     derivation_gaps: list[str] = field(default_factory=list)
     variables: frozenset[str] = frozenset()
     ordering: list["DerivationInput"] = field(default_factory=list)
+    statements: list[Statement] = field(default_factory=list)
+    #: name -> columns, for each table created, in the order first written.
+    created: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def as_analysis(self) -> RoutineAnalysis:
         """Settle reads against writes and CTEs, and state the status."""
@@ -281,6 +341,8 @@ class _Found:
             derivation_gaps=list(self.derivation_gaps),
             variables=self.variables,
             ordering=list(self.ordering),
+            statements=list(self.statements),
+            created=[CreatedTable(name, columns) for name, columns in self.created.items()],
         )
 
 
@@ -382,22 +444,238 @@ def _fragments(tree: Any, out: list[tuple[str, int]] | None = None) -> list[tupl
 
 
 def _collect(tree: Any, found: _Found) -> None:
-    """Read one parsed statement into reads, writes, calls and CTE names."""
+    """Read one parsed statement into reads, writes, calls, CTE names and the
+    tables it creates."""
     from pglast import ast as A
 
+    # The table a statement creates is its destination, never something it reads.
+    destinations: list[Any] = []
     for node in _walk(tree):
+        created = _created(node)
+        if created is not None:
+            relation, columns = created
+            destinations.append(relation)
+            found.created.setdefault(_created_name(relation), columns)
         if isinstance(node, A.CommonTableExpr):
             found.ctes.add(node.ctename)
         elif isinstance(node, (A.InsertStmt, A.UpdateStmt, A.DeleteStmt)):
             if node.relation is not None:
                 found.writes.add(_qualified(node.relation))
         elif isinstance(node, A.RangeVar):
-            found.reads.add(_qualified(node))
+            if not any(node is one for one in destinations):
+                found.reads.add(_qualified(node))
         elif isinstance(node, A.CallStmt):
             if node.funccall is not None:
                 found.calls.add(_dotted(node.funccall.funcname))
         elif isinstance(node, A.FuncCall):
             found.calls.add(_dotted(node.funcname))
+
+
+# -- a routine's statements, in their control flow (#1469) ----------------------
+
+#: How the PL/pgSQL parser names a statement node.
+_STATEMENT_NODE = "PLpgSQL_stmt_"
+#: Statement types whose parser name is not the language's own word for them.
+#: Every other type is named as the parser names it (``if``, ``raise``,
+#: ``assign`` ...), and an SQL statement by what it is (``select``, ``insert`` ...).
+_OPERATION_NAMES = {
+    "fori": "for", "fors": "for_query", "forc": "for_cursor", "foreach_a": "foreach",
+    "dynfors": "for_execute", "dynexecute": "execute", "getdiag": "get_diagnostics",
+    "return_next": "return_next", "return_query": "return_query",
+}
+#: Statement types that run SQL of their own: named by that SQL's type.
+_SQL_RUNNING = frozenset({"execsql"})
+#: Statement types whose SQL is built at run time.
+_DYNAMIC = frozenset({"dynexecute", "dynfors"})
+#: Where a statement holds statements of its own, and the path label each place
+#: takes. A block's own body is numbered directly under it.
+_NESTED = {"then_body": "then", "else_body": "else", "else_stmts": "else", "body": "loop"}
+#: Branches that test a condition of their own: (list key, node, label, condition key).
+_BRANCHES = (
+    ("elsif_list", "PLpgSQL_if_elsif", "elsif", "cond"),
+    ("case_when_list", "PLpgSQL_case_when", "when", "expr"),
+)
+#: The gap a statement whose SQL is built at run time records.
+_DYNAMIC_GAP = "dynamic EXECUTE: target not statically determinable"
+
+
+def _operation_of_sql(statement: Any) -> str:
+    """An SQL statement's type, as its parse node names it: ``SelectStmt`` is
+    ``select``, ``CreateTableAsStmt`` ``create_table_as``."""
+    name = type(statement).__name__
+    name = name[:-len("Stmt")] if name.endswith("Stmt") else name
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def _sql_statements(definition: str, body: str, parse_sql: Any) -> list[Statement]:
+    """A SQL-language routine's statements, in order: no control flow (#1469)."""
+    import pglast
+
+    try:
+        parsed = parse_sql(body)
+    except pglast.Error:
+        return []
+    start = definition.find(body)
+    statements: list[Statement] = []
+    for ordinal, raw in enumerate(parsed, start=1):
+        location = raw.stmt_location or 0
+        text = body[location:location + raw.stmt_len] if raw.stmt_len else body[location:]
+        lead = len(text) - len(text.lstrip())
+        found = _Found()
+        _collect(raw.stmt, found)
+        statements.append(Statement(
+            path=str(ordinal), ordinal=ordinal, operation=_operation_of_sql(raw.stmt),
+            expression=text.strip().rstrip(";").strip(),
+            line=(definition[:start + location + lead].count("\n") + 1) if start >= 0 else None,
+            reads=found.reads - found.writes - found.ctes, writes=set(found.writes),
+            calls=set(found.calls), creates=set(found.created)))
+    return statements
+
+
+class _StatementReader:
+    """A PL/pgSQL routine's statements, in their control flow (#1469).
+
+    Read from the tree :func:`analyse_routine` already parsed: each statement
+    with its path, its order as written, its type, its text, its line in the
+    definition, and what its own SQL reads, writes and calls -- by the same
+    readings the routine's own references are collected with.
+    """
+
+    def __init__(self, definition: str) -> None:
+        # The parser numbers a body's lines from the line its opening quote is on.
+        opening = _BODY_DELIMITER.search(definition)
+        self._first_line = definition[:opening.end()].count("\n") + 1 if opening else None
+        self._statements: list[Statement] = []
+
+    def read(self, tree: Any) -> list[Statement]:
+        """Every statement of the routine's body, in the order written."""
+        for function in tree if isinstance(tree, list) else [tree]:
+            block = (function.get("PLpgSQL_function") or {}).get("action") or {}
+            outer = self._written(block.get(f"{_STATEMENT_NODE}block") or {})
+            # The routine's own block is its body: its statements are numbered
+            # from 1, and its handlers under ``exception``.
+            self._sequence(outer.get("body"), "")
+            self._handlers(outer, "")
+        return self._statements
+
+    @staticmethod
+    def _written(outer: dict[str, Any]) -> dict[str, Any]:
+        """The block the author wrote. A body with exception handlers is wrapped by
+        the parser in a block of its own -- no line, holding the written block and
+        an added RETURN -- which is not part of what the routine says."""
+        if outer.get("lineno"):
+            return outer
+        written = [node for item in outer.get("body") or ()
+                   for key, node in item.items()
+                   if key == f"{_STATEMENT_NODE}block" and node.get("lineno")]
+        return written[0] if len(written) == 1 else outer
+
+    def _sequence(self, items: Any, prefix: str) -> None:
+        """A list of statements, numbered under ``prefix``."""
+        number = 0
+        for item in items or ():
+            key, node = next(iter(item.items()))
+            # A statement the parser added (a procedure's closing RETURN) was not
+            # written, so it has no line and is not stated.
+            if not key.startswith(_STATEMENT_NODE) or not node.get("lineno"):
+                continue
+            number += 1
+            self._statement(key[len(_STATEMENT_NODE):], node, f"{prefix}{number}")
+
+    def _statement(self, kind: str, node: dict[str, Any], path: str) -> None:
+        """One statement, then the statements it holds."""
+        statement = self._add(path, self._operation(kind, node), node, node.get("lineno"))
+        if kind in _DYNAMIC:
+            statement.gaps.append(_DYNAMIC_GAP)
+        if kind == "block":
+            self._sequence(node.get("body"), f"{path}.")
+            self._handlers(node, f"{path}.")
+            return
+        # In the order written: THEN, the ELSIF / WHEN branches, ELSE, a loop's body.
+        self._sequence(node.get("then_body"), f"{path}.then.")
+        self._branches(node, path)
+        for key, label in _NESTED.items():
+            if key != "then_body":
+                self._sequence(node.get(key), f"{path}.{label}.")
+
+    def _branches(self, node: dict[str, Any], path: str) -> None:
+        """An IF's ELSIF branches and a CASE's WHEN branches, each its own
+        condition and statements."""
+        for key, branch_node, label, condition in _BRANCHES:
+            for number, item in enumerate(node.get(key) or (), start=1):
+                branch = item.get(branch_node) or {}
+                place = f"{path}.{label}.{number}"
+                self._add(place, label, {condition: branch.get(condition)}, branch.get("lineno"))
+                self._sequence(branch.get("stmts"), f"{place}.")
+
+    def _handlers(self, block: dict[str, Any], prefix: str) -> None:
+        """A block's exception handlers, each its conditions and statements."""
+        handlers = ((block.get("exceptions") or {}).get("PLpgSQL_exception_block") or {})
+        for number, item in enumerate(handlers.get("exc_list") or (), start=1):
+            handler = item.get("PLpgSQL_exception") or {}
+            names = [one.get("PLpgSQL_condition", {}).get("condname", "")
+                     for one in handler.get("conditions") or ()]
+            place = f"{prefix}exception.{number}"
+            self._add(place, "exception", {}, handler.get("lineno"),
+                      text=f"WHEN {' OR '.join(name for name in names if name)}")
+            self._sequence(handler.get("action"), f"{place}.")
+
+    def _add(self, path: str, operation: str, node: dict[str, Any], lineno: Any,
+             text: str = "") -> Statement:
+        """State one statement, its own text and what its own SQL references."""
+        fragments = _fragments(_own(node))
+        message = node.get("message") if isinstance(node.get("message"), str) else ""
+        statement = Statement(
+            path=path, ordinal=len(self._statements) + 1, operation=operation,
+            expression=(text or message
+                        or ", ".join(fragment.strip() for fragment, _ in fragments)
+                        or operation.upper().replace("_", " ")),
+            line=(self._first_line + int(lineno) - 1
+                  if lineno and self._first_line is not None else None))
+        found = _Found()
+        for fragment, mode in fragments:
+            if not self._read(fragment, mode, found):
+                statement.gaps.append(f"unparseable fragment: {fragment[:120]}")
+        statement.reads = found.reads - found.writes - found.ctes
+        statement.writes, statement.calls = set(found.writes), set(found.calls)
+        statement.creates = set(found.created)
+        self._statements.append(statement)
+        return statement
+
+    @staticmethod
+    def _read(fragment: str, mode: Any, found: _Found) -> bool:
+        """One fragment's references, by the routine's own readings; False when none parses."""
+        import pglast
+
+        for attempt in _readings(fragment, mode):
+            try:
+                _collect(pglast.parse_sql(attempt), found)
+                return True
+            except pglast.Error:
+                continue
+        return False
+
+    @staticmethod
+    def _operation(kind: str, node: dict[str, Any]) -> str:
+        """A statement's type: what its SQL is, or the language's word for it."""
+        import pglast
+
+        if kind == "exit" and not node.get("is_exit"):
+            return "continue"
+        if kind in _SQL_RUNNING:
+            query = ((node.get("sqlstmt") or {}).get("PLpgSQL_expr") or {}).get("query", "")
+            try:
+                parsed = pglast.parse_sql(query)
+            except pglast.Error:
+                return "sql"
+            return _operation_of_sql(parsed[0].stmt) if parsed else "sql"
+        return _OPERATION_NAMES.get(kind, kind)
+
+
+def _own(node: dict[str, Any]) -> dict[str, Any]:
+    """A statement's own parts: everything but the statements it holds."""
+    held = set(_NESTED) | {key for key, *_ in _BRANCHES} | {"exceptions"}
+    return {key: value for key, value in node.items() if key not in held}
 
 
 def _walk(node: Any, seen: list[Any] | None = None) -> list[Any]:
@@ -424,6 +702,53 @@ def _qualified(relation: Any) -> str:
 
 def _dotted(funcname: Any) -> str:
     return ".".join(part.sval for part in funcname)
+
+
+def _created(node: Any) -> tuple[Any, tuple[str, ...]] | None:
+    """The table a statement creates and its columns (#1469), or ``None``.
+
+    A query that creates its destination names the columns by its column list,
+    else by the query's output names; a plain table definition by its column
+    definitions. Columns the statement does not state -- a star, a ``LIKE`` --
+    are ``ALL_COLUMNS``.
+    """
+    from pglast import ast as A
+
+    if isinstance(node, A.CreateTableAsStmt) and node.into is not None:
+        return node.into.rel, _into_columns(node.into, node.query)
+    if isinstance(node, A.SelectStmt) and node.intoClause is not None:
+        return node.intoClause.rel, _into_columns(node.intoClause, node)
+    if isinstance(node, A.CreateStmt) and node.relation is not None:
+        columns = [one.colname if isinstance(one, A.ColumnDef) else ALL_COLUMNS
+                   for one in node.tableElts or ()
+                   if isinstance(one, (A.ColumnDef, A.TableLikeClause))]
+        return node.relation, tuple(dict.fromkeys(columns))
+    return None
+
+
+def _into_columns(into: Any, query: Any) -> tuple[str, ...]:
+    """A created table's columns: its column list, else the query's output names."""
+    from pglast import ast as A
+    from pglast.enums import SetOperation
+
+    if into.colNames:
+        return tuple(one.sval for one in into.colNames)
+    # A set operation's columns are named by its first branch.
+    while isinstance(query, A.SelectStmt) and query.op not in (None, SetOperation.SETOP_NONE):
+        query = query.larg
+    targets = query.targetList if isinstance(query, A.SelectStmt) else None
+    if not targets:
+        return (ALL_COLUMNS,)
+    names = [_output_name(None, position, one)
+             for position, one in enumerate(targets, start=1)]
+    return tuple(dict.fromkeys(ALL_COLUMNS if name == "*" else name for name in names))
+
+
+def _created_name(relation: Any) -> str:
+    """Where the server puts a created table: a temporary one in ``pg_temp``."""
+    if relation.relpersistence == "t":
+        return f"pg_temp.{relation.relname}"
+    return _qualified(relation)
 
 
 # -- column derivations (#1425) ------------------------------------------------
@@ -536,7 +861,8 @@ def _derive_sql_body(body: str, found: _Found) -> None:
         return
     last = len(statements)
     for ordinal, raw in enumerate(statements, start=1):
-        is_return = ordinal == last and isinstance(raw.stmt, A.SelectStmt)
+        is_return = (ordinal == last and isinstance(raw.stmt, A.SelectStmt)
+                     and raw.stmt.intoClause is None)
         _Deriver(ordinal, found).statement(raw.stmt, RETURN if is_return else "")
 
 
@@ -544,7 +870,8 @@ def _derive_plpgsql(tree: Any, found: _Found) -> None:
     """A PL/pgSQL body's derivations: its SQL statements and RETURN QUERY.
 
     Only statements whose results land in columns are derived: INSERT and
-    UPDATE into relations, RETURN QUERY into the routine's output columns. A
+    UPDATE into relations, a created table's query into that table (#1469),
+    RETURN QUERY into the routine's output columns. A
     SELECT INTO feeds a variable, which v1 does not trace; a later statement
     reading that variable records it as an input that binds to no column.
     """
@@ -645,7 +972,14 @@ class _Deriver:
         """Derive one statement. ``sink`` says where a top-level SELECT's results go."""
         from pglast import ast as A
 
-        if isinstance(stmt, A.SelectStmt):
+        if isinstance(stmt, A.CreateTableAsStmt) and isinstance(stmt.query, A.SelectStmt):
+            # A created table is a destination its query's results land in (#1469).
+            self._select(stmt.query, "q", RELATION, _Scope(), _created_name(stmt.into.rel),
+                         columns=[one.sval for one in stmt.into.colNames or ()])
+        elif isinstance(stmt, A.SelectStmt) and stmt.intoClause is not None:
+            self._select(stmt, "q", RELATION, _Scope(), _created_name(stmt.intoClause.rel),
+                         columns=[one.sval for one in stmt.intoClause.colNames or ()])
+        elif isinstance(stmt, A.SelectStmt):
             if sink:
                 self._select(stmt, "q", sink, _Scope(), "")
         elif isinstance(stmt, A.InsertStmt):

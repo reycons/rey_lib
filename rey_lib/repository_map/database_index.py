@@ -57,8 +57,10 @@ _MEMBER_COLUMNS = (
     "provider_member_id",
     # Whether a caller may omit this argument. Always false for a column.
     "has_default",
-    # A transform's expression (#1425); empty for every other member.
+    # A transform's expression (#1425), a statement's text (#1469); empty otherwise.
     "expression",
+    # A statement's line in its routine's definition (#1469); NULL where unknown.
+    "source_line",
 )
 _OBSERVATION_COLUMNS = (
     "from_source_key", "from_schema_name", "from_object_name",
@@ -147,7 +149,8 @@ class DatabaseIndexWriter:
         )
         self._stage(
             "db_member_stage",
-            [{"expression": None, **row, "source_key": source_key} for row in members],
+            [{"expression": None, "source_line": None, **row, "source_key": source_key}
+             for row in members],
             _MEMBER_COLUMNS,
         )
         # The origin always carries the source key. The TARGET carries it only

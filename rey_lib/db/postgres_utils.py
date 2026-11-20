@@ -1577,6 +1577,15 @@ def inspect_database_references(
     routines = _reference_routines(conn, schema)
     relations = _reference_relations(conn, schema)
     triggers = _reference_triggers(conn, schema)
+    analyses = [
+        analyse_routine(routine["definition"], str(routine["language"]).lower())
+        if str(routine["language"]).lower() in ANALYZABLE_LANGUAGES
+        else _unsupported()
+        for routine in routines
+    ]
+    # A table a routine creates is in the index like any table (#1469): one
+    # already in the model is that table, replaced; one that is not is a temp.
+    relations.extend(_created_tables(relations, analyses, schema))
     # (schema, name) -> every object of that name. A list rather than a set
     # because identity includes object_type and signature: a body names
     # `control.f_x` and the snapshot must supply the rest, or say it cannot.
@@ -1639,13 +1648,7 @@ def inspect_database_references(
                 "has_default": False,
             })
 
-    for routine in routines:
-        language = str(routine["language"]).lower()
-        analysis = (
-            analyse_routine(routine["definition"], language)
-            if language in ANALYZABLE_LANGUAGES
-            else _unsupported()
-        )
+    for routine, analysis in zip(routines, analyses):
         derived_members, derived, binding_gaps = binder.bind(
             routine, analysis, "routine_definition", routine["parameters"])
         objects.append({
@@ -1685,8 +1688,11 @@ def inspect_database_references(
             })
         origin = (routine["schema"], routine["name"], routine["object_type"],
                   routine["signature"])
+        # Creating a table is not writing to an existing one: it is the output of
+        # the workflow from what its query reads (#1469).
+        created = {one.name for one in getattr(analysis, "created", ())}
         for kind, names in (("read", analysis.reads), ("write", analysis.writes),
-                            ("call", analysis.calls)):
+                            ("call", analysis.calls), ("derivation_output", created)):
             for written in sorted(names):
                 target = _target(written, in_scope, kind)
                 if target is None:
@@ -1711,6 +1717,9 @@ def inspect_database_references(
             ))
         members.extend(derived_members)
         observations.extend(derived)
+        members_of, observed = _statement_rows(routine, origin, analysis, in_scope)
+        members.extend(members_of)
+        observations.extend(observed)
 
     observations.extend(
         _catalog_observations(conn, schema, in_scope, typed, relations,
@@ -1719,10 +1728,93 @@ def inspect_database_references(
     return {"objects": objects, "members": members, "observations": observations}
 
 
+def _statement_rows(
+    routine: dict[str, Any], origin: tuple[str, str, str, str], analysis: Any,
+    in_scope: dict[tuple[str, str], list[dict[str, str]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """A routine's statements as members of it, and what each references (#1469).
+
+    Each statement is a ``statement`` member: its path the member name, its order
+    the ordinal, its operation type the member mode, its text the expression and
+    its line the source line. What it reads, writes and calls is observed IN that
+    statement, resolved as the routine's own references are; a gap -- dynamic SQL,
+    an unreadable fragment -- is an unresolved ``analysis_gap`` from it. The
+    routine's own references are untouched.
+    """
+    members: list[dict[str, Any]] = []
+    observations: list[dict[str, Any]] = []
+    for statement in getattr(analysis, "statements", ()):
+        member = ("statement", statement.path, statement.ordinal)
+        members.append({
+            "schema_name": origin[0], "object_name": origin[1],
+            "object_type": origin[2], "signature": origin[3],
+            "member_kind": "statement", "member_name": statement.path,
+            "ordinal": statement.ordinal, "data_type": "",
+            "member_mode": statement.operation, "provider_member_id": "",
+            "has_default": False, "expression": statement.expression,
+            "source_line": statement.line,
+        })
+        for kind, names in (("read", statement.reads), ("write", statement.writes),
+                            ("call", statement.calls),
+                            ("derivation_output", statement.creates)):
+            for written in sorted(names):
+                observations.append(_observation(
+                    origin, _target(written, in_scope, kind), kind,
+                    routine["definition_hash"], fact_source="parsed",
+                    evidence="routine_definition", observed_target=written,
+                    statement_ordinal=statement.ordinal, from_member=member,
+                    source_line=statement.line,
+                ))
+        for gap in statement.gaps:
+            observations.append(_observation(
+                origin, None, "call", routine["definition_hash"], fact_source="parsed",
+                evidence="analysis_gap", observed_target=gap,
+                statement_ordinal=statement.ordinal, from_member=member,
+                source_line=statement.line,
+            ))
+    return members, observations
+
+
 def _unsupported() -> Any:
     from rey_lib.db.postgres_references import RoutineAnalysis
 
     return RoutineAnalysis(status="unsupported")
+
+
+#: What a table a routine creates is, when the database model does not hold it.
+_TEMP = "temp"
+
+
+def _created_tables(
+    relations: list[dict[str, Any]], analyses: list[Any], schema: str | None,
+) -> list[dict[str, Any]]:
+    """The tables routines create that the database model does not hold (#1469).
+
+    Each is one object, as any table is, whichever routines create it: the
+    creating routine and every routine using it bind to it. Its columns are its
+    CREATE statements', in the order first stated, without a data type the
+    statement does not state. A table the model holds is that table, replaced:
+    the catalog states it. Outside a one-schema scan's schema it is out of scope,
+    as that schema's tables are.
+    """
+    modelled = {(rel["schema"], rel["name"]) for rel in relations}
+    columns_of: dict[tuple[str, str], dict[str, None]] = {}
+    for analysis in analyses:
+        for table in getattr(analysis, "created", ()):
+            table_schema, _, name = table.name.rpartition(".")
+            if not table_schema or (table_schema, name) in modelled:
+                continue
+            if schema is not None and table_schema not in (schema, "pg_temp"):
+                continue
+            columns_of.setdefault((table_schema, name), {}).update(
+                dict.fromkeys(table.columns))
+    return [{
+        "oid": "", "schema": table_schema, "name": name, "object_type": _TEMP,
+        # Like a table, it has no definition of its own to hash.
+        "definition_hash": "", "definition": "",
+        "columns": [{"name": column, "ordinal": ordinal, "data_type": ""}
+                    for ordinal, column in enumerate(columns, start=1)],
+    } for (table_schema, name), columns in sorted(columns_of.items())]
 
 
 def _view_derivations(
@@ -1817,8 +1909,16 @@ def _target(
     Resolution also supplies the ``object_type`` and ``signature`` the body
     never stated. Identity includes both, so an observation carrying only a
     name cannot be joined to anything.
+
+    The one unqualified binding that IS authoritative: the server searches a
+    session's temporary tables before every schema on ``search_path``, so a
+    relation named as a temp table a routine creates is that table (#1469).
+    Functions are never looked up there.
     """
     if "." not in written:
+        temporary = in_scope.get(("pg_temp", written), ())
+        if kind != "call" and len(temporary) == 1:
+            return {**temporary[0], "resolution": "exact"}
         return dict(_UNRESOLVED)
     schema, _, name = written.rpartition(".")
     candidates = in_scope.get((schema, name), ())
@@ -1839,13 +1939,21 @@ def _observation(
     evidence: str,
     observed_target: str,
     statement_ordinal: int = 0,
+    from_member: tuple[str, str, int] | None = None,
+    source_line: int | None = None,
 ) -> dict[str, Any]:
-    """One staged observation, in the index's own vocabulary."""
+    """One staged observation, in the index's own vocabulary.
+
+    ``from_member`` is the member of ``origin`` it was observed in -- a statement
+    (#1469) -- as (member_kind, member_name, ordinal); ``source_line`` its line.
+    """
     resolved = bool(target and target["resolution"] == "exact")
+    member_kind, member_name, member_ordinal = from_member or ("", "", 0)
     return {
         "from_schema_name": origin[0], "from_object_name": origin[1],
         "from_object_type": origin[2], "from_signature": origin[3],
-        "from_member_kind": "", "from_member_name": "", "from_ordinal": 0,
+        "from_member_kind": member_kind, "from_member_name": member_name,
+        "from_ordinal": member_ordinal,
         "to_schema_name": target["schema"] if resolved else "",
         "to_object_name": target["name"] if resolved else "",
         "to_object_type": target["object_type"] if resolved else "",
@@ -1858,7 +1966,7 @@ def _observation(
         ) if not resolved else "exact",
         "observed_definition_hash": definition_hash,
         "statement_ordinal": statement_ordinal,
-        "source_line": 0, "source_column": 0,
+        "source_line": source_line or 0, "source_column": 0,
         "fact_source": fact_source, "evidence": evidence,
     }
 
