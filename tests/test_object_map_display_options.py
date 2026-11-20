@@ -97,9 +97,28 @@ def _press(held: ObjectMap, projected: dict[str, Any], on: str) -> dict[str, Any
     return held.projection()
 
 
-def test_a_hidden_generation_takes_its_objects_and_their_lines_and_never_reads_again() -> None:
+def test_a_newly_focused_object_shows_its_first_order_its_second_there_to_show() -> None:  # #1462
     held, control = _map()
     held.focus(table="books")
+    projected = held.projection()
+    # The first order only: the second is hidden, its toggle there to show it.
+    assert _objects(projected) == {"table:books", "db:1", "db:3"}
+    assert _action(projected, "second_order")["role"]["act"] == "show"
+    reads = control.context_reads
+    shown = _press(held, projected, "second_order")
+    assert _objects(shown) == {"table:books", "db:1", "db:3", "db:4", "db:5"}
+    assert control.context_reads == reads
+    # A display option changed on the same object keeps the second order shown.
+    held.focus(table="books", hidden_object_types=["procedure"])
+    assert "db:4" in _objects(held.projection())
+    # Another object focused starts at its first order again.
+    held.double_click("db:3")
+    assert held._focus.get("hidden_generations") == [2]
+
+
+def test_a_hidden_generation_takes_its_objects_and_their_lines_and_never_reads_again() -> None:
+    held, control = _map()
+    held.focus(table="books", hidden_generations=[])
     assert _objects(held.projection()) == {"table:books", "db:1", "db:3", "db:4", "db:5"}
     reads = control.context_reads
 
@@ -127,7 +146,7 @@ def test_each_generation_hides_on_its_own() -> None:
 
 def test_a_hidden_type_takes_its_objects_and_their_lines() -> None:
     held, _ = _map()
-    held.focus(table="books", hidden_object_types=["view", "procedure"])
+    held.focus(table="books", hidden_generations=[], hidden_object_types=["view", "procedure"])
     projected = held.projection()
 
     assert _objects(projected) == {"table:books", "db:1", "db:4"}
@@ -140,16 +159,17 @@ def test_the_toggles_are_declared_actions_a_press_flips() -> None:
     projected = held.projection()
     reads = control.context_reads
 
+    # A newly focused object's second order starts hidden (#1462): its toggle shows it.
     assert [a["role"] for a in projected["actions"]][:6] == [
-        {"act": "hide", "on": on} for on in
-        ("first_order", "second_order", "tables", "views", "functions", "procedures")]
-    hidden = _press(held, projected, "second_order")
-    assert _objects(hidden) == {"table:books", "db:1", "db:3"}
-    assert _action(hidden, "second_order")["role"]["act"] == "show"
-    shown = _press(held, hidden, "second_order")
+        {"act": "hide", "on": "first_order"}, {"act": "show", "on": "second_order"},
+        *({"act": "hide", "on": on} for on in ("tables", "views", "functions", "procedures"))]
+    shown = _press(held, projected, "second_order")
     assert _objects(shown) == {"table:books", "db:1", "db:3", "db:4", "db:5"}
     assert _action(shown, "second_order")["role"]["act"] == "hide"
     assert "hidden_generations" not in held._focus
+    hidden = _press(held, shown, "second_order")
+    assert _objects(hidden) == {"table:books", "db:1", "db:3"}
+    assert _action(hidden, "second_order")["role"]["act"] == "show"
     assert control.context_reads == reads
 
 
@@ -164,7 +184,7 @@ def test_the_schema_overview_offers_the_types_and_no_generations() -> None:
 
 def test_expand_and_collapse_act_on_the_objects_shown_and_keep_a_hidden_ones_state() -> None:
     held, _ = _map()
-    held.focus(table="books", opened=["db:3"], hidden_object_types=["view"])
+    held.focus(table="books", opened=["db:3"], hidden_generations=[], hidden_object_types=["view"])
     projected = held.projection()
 
     expand = _action(projected, "opened")

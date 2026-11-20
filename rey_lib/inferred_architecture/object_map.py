@@ -266,6 +266,34 @@ def _line_columns(nodes: list[dict[str, Any]], edge: dict[str, Any] | None,
     return {node["id"] for node in nodes if node["id"] in ends and node.get("kind") == "column"}
 
 
+def _python_object(node: dict[str, Any]) -> bool:
+    """Whether a drawn node is an application code object (#1461) -- a Python class
+    or a function belonging to no class -- as the index read names it: by its
+    dotted identity, where a database object is named by schema and name."""
+    return bool((node.get("identity") or {}).get("dotted_identity"))
+
+
+def _python_member_rows(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                        expanded: set[str], rows: set[str]) -> None:
+    """An expanded Python class's members as its rows (#1461), in the read's order --
+    a collapsed class shows its header alone -- and every line that names a member
+    ending at that member's row where it is drawn, at its class where it is not."""
+    drawn: set[str] = set()
+    for node in list(nodes):
+        if not _python_object(node) or node["id"] not in expanded:
+            continue
+        for ordinal, member in enumerate(node.get("members") or [], start=1):
+            nodes.append({"id": member["id"], "kind": "column", "role": "member",
+                          "parent": node["id"], "label": member["name"],
+                          "member_kind": member["member_kind"], "ordinal": ordinal})
+            drawn.add(member["id"])
+    rows |= drawn
+    for edge in edges:
+        for end, member in (("source", "from_member"), ("target", "to_member")):
+            if edge.get(member) in drawn:
+                edge[end] = edge[member]
+
+
 def _object_type_of(node: dict[str, Any]) -> str | None:
     """A drawn object's database type (#1426 Map Options): its identity's, or a
     schema overview's table (an external table too) or view; None for code."""
@@ -597,6 +625,12 @@ class ObjectMap:
                            and table == str(self._focus.get("table") or "")
                            and node == str(self._focus.get("node") or "")
                            and object_focus == self._focus.get("object"))
+            # A map about a new object shows its first order (#1462): its second order
+            # starts hidden, there to be shown by its toggle, unless the focus says
+            # otherwise. A display option changed on the same object never re-hides it.
+            if (not same_object and not column and "hidden_generations" not in focus
+                    and (table or node or object_focus is not None)):
+                hidden_generations = [2]
             step = None
             if column:
                 # A column's own lineage (#1426), to the map's depth.
@@ -2265,7 +2299,11 @@ class ObjectMap:
         root_id = alias or node or (f"{_TABLE}{table}" if object_type == "table" else root)
         nodes = [dict(node) for node in read.get("nodes") or []]
         for node in nodes:
-            if (node.get("identity") or {}).get("object_type"):
+            if _python_object(node):
+                # A Python class or function (#1461): drawn as itself, labelled by its
+                # dotted identity as the read states it -- never as its source file.
+                pass
+            elif (node.get("identity") or {}).get("object_type"):
                 node["label"] = IndexedDatabaseObject(**node["identity"]).label
             elif (node.get("identity") or {}).get("relative_path"):
                 node["role"] = "file"
@@ -2338,7 +2376,9 @@ class ObjectMap:
         panels = ([element for element, _ in elements
                    if self._is_code_object(element) and not self._opens(element)]
                   if self._control is not None else [])
-        with_lineage = bool(openable)
+        # The column lineage is the database objects' (#1461): a Python class's rows
+        # are its members, as the context read lists them.
+        with_lineage = any(not _python_object(element) for element in openable)
         nodes = []
         for element, table in elements:
             if table is None:
@@ -2358,11 +2398,14 @@ class ObjectMap:
         expanded = {element["id"] for element in openable
                     if element["id"] in opened or element.get("table") in opened}
         self._er_headers(nodes, openable, expanded, panels)
+        _python_member_rows(nodes, edges, expanded, self._lineage_ids)
+        database = [element for element in openable if not _python_object(element)]
+        expanded_database = expanded & {element["id"] for element in database}
         if with_lineage:
             toggles = {"toggles": [self._lineage_toggle()]}
-            if expanded:
+            if expanded_database:
                 rows = {element["id"]: self._schema_row(element, row) for element, row in elements}
-                lineage = self._column_lineage(nodes, edges, openable, expanded, rows)
+                lineage = self._column_lineage(nodes, edges, database, expanded_database, rows)
                 if lineage is not None:
                     shown = self._drop_hidden_objects(nodes, edges)
                     self._drop_hidden_connections(nodes, edges)
@@ -2457,12 +2500,18 @@ class ObjectMap:
         for node in list(nodes):
             if node["id"] not in boxes | code:
                 continue
-            schema, name, object_type = self._opened_identity(node)
+            if _python_object(node):
+                # A Python class or function (#1461): its dotted identity and its kind.
+                title = str(node.get("label") or "")
+                object_type = str((node.get("identity") or {}).get("object_type") or "")
+            else:
+                schema, name, object_type = self._opened_identity(node)
+                title = f"{schema}.{name}"
             node["expandable"] = True
             node["expanded"] = node["id"] in expanded
             header = f"{_HEADER}{node['id']}"
             nodes.append({"id": header, "kind": "header", "parent": node["id"],
-                          "label": f"{schema}.{name}", "object_type": object_type,
+                          "label": title, "object_type": object_type,
                           "ordinal": 0})
             self._lineage_ids.add(header)
             if node["id"] in boxes:
@@ -2493,7 +2542,10 @@ class ObjectMap:
     @classmethod
     def _opens(cls, element: dict[str, Any]) -> bool:
         """Whether a drawn object opens to show its rows (#1426): its type contains
-        members (#1442) -- a table's or view's columns, a routine's parameters."""
+        members (#1442) -- a table's or view's columns, a routine's parameters, a
+        Python class's members as the read lists them (#1461)."""
+        if _python_object(element):
+            return bool(element.get("members"))
         if element.get("kind") in _OPENABLE:
             return _members_of(element["kind"]) is not None
         return cls._is_code_object(element) and _members_of(
@@ -2635,9 +2687,9 @@ class ObjectMap:
             self.subject["catalog"], self._database_provider,
             list(identities.values()), selected_member)
         owner_of = {identity: element_id for element_id, identity in identities.items()}
-        # Database objects only: a source file on the screen has no schema identity.
+        # Database objects only: a Python class or function (#1461) has no schema identity.
         drawn_owner = {self._opened_identity(n): n["id"] for n in nodes
-                       if (n.get("identity") or {}).get("object_type")}
+                       if (n.get("identity") or {}).get("object_type") and not _python_object(n)}
         columns: dict[str, dict[str, Any]] = {}
         display: dict[str, str] = {}
         member_of: dict[tuple[str, str], str] = {}

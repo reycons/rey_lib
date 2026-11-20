@@ -566,7 +566,9 @@ def test_the_transforms_toggle_carries_the_focus_a_press_sends() -> None:
     toggle = held.projection()["toggles"][0]
 
     assert toggle["pressed"] is True
-    assert toggle["focus"] == {"opened": ["books"], "table": "books", "lineage": "columns"}
+    # The object's display options carried as they are (#1462: its second order hidden).
+    assert toggle["focus"] == {"opened": ["books"], "table": "books", "lineage": "columns",
+                               "hidden_generations": [2]}
 
 
 def _focused() -> tuple[ObjectMap, _Control]:
@@ -672,7 +674,9 @@ def test_on_the_focused_lineage_a_row_refocuses_a_header_selects_and_the_path_re
     assert projected["path"][-1]["label"] == "risk.exposure.book_name"
 
     held.focus(**projected["path"][1]["focus"])
-    assert held.projection()["focus"] == {"opened": ["books"], "table": "books"}
+    # Back on the table: a newly focused object, at its first order (#1462).
+    assert held.projection()["focus"] == {"opened": ["books"], "table": "books",
+                                          "hidden_generations": [2]}
 
 
 @pytest.mark.parametrize("expression, head", [

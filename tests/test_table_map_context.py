@@ -16,6 +16,11 @@ from rey_lib.inferred_architecture import object_map as module
 from tests.test_object_map import _schema
 
 
+def projected_focus(held):
+    """The map's focus as its projection states it."""
+    return held.projection()["focus"]
+
+
 def _holding(schema, kind, signatures, name="named_object"):
     """The schema, also holding a view, or a routine in each of ``signatures`` (#1441)."""
     def identity(signature):
@@ -63,6 +68,9 @@ def test_context_projects_the_index_graph_and_returns_to_the_same_schema(monkeyp
         "edges": [{"id": "fk:1", "kind": "foreign_key", "source": "db:2", "target": "db:1"}],
     }])
     assert held.double_click("table:run") is None
+    # A newly focused object starts at its first order (#1462); this test reads both.
+    assert projected_focus(held) == {"table": "run", "opened": [], "hidden_generations": [2]}
+    held.focus(table="run", hidden_generations=[])
     projected = held.projection()
     assert projected["focus"] == {"table": "run", "opened": []}
     assert projected["selected"] is None
@@ -95,6 +103,8 @@ def test_a_table_map_states_its_centre_and_an_overview_none(monkeypatch) -> None
     }])
     assert "center" not in held.projection()
     held.double_click("table:run")
+    # Its second order shown (#1462: a newly focused object starts at its first).
+    held.focus(table="run", hidden_generations=[])
     projected = held.projection()
     by_id = {n["id"]: n for n in projected["nodes"]}
     # The centre is the subject as drawn (its alias), generation 0; the rest keep theirs.
@@ -136,7 +146,8 @@ def test_initial_view_or_routine_focus_uses_exact_identity_and_existing_breadcru
 
     held.focus(object=identity)
     projected = held.projection()
-    assert projected["focus"] == {"opened": [], "object": identity}
+    # A newly focused object starts at its first order (#1462).
+    assert projected["focus"] == {"opened": [], "object": identity, "hidden_generations": [2]}
     assert projected["path"][-1]["value"] == "db:80"
     assert calls[-1][1] == {"catalog": "rey_apps", "provider": "postgres", "schema": "control",
                              "table": "named_object", "node": None, "installation": "admin",
@@ -259,6 +270,99 @@ def test_overview_table_and_external_table_use_the_same_database_opening():
         "kind": "database_object", "subject_kind": "tables", "connection": "rey apps",
         "catalog": "rey_apps", "schema": "control", "name": "run"}}
     assert held.context_click("external:code.installation")["identity"]["schema"] == "code"
+
+
+def _python_context():
+    """ai.ai_instruction's neighbourhood as the #1461 read states it: a Python class
+    (Control) whose member calls a routine, and a function that belongs to no class."""
+    python = {"repository_key": "rey_lib", "relative_path": "rey_lib/control/control.py"}
+    return [{
+        "root_count": 1, "root_id": "db:1",
+        "nodes": [
+            {"id": "db:1", "kind": "table", "label": "ai.ai_instruction", "depth": 0},
+            {"id": "db:2", "kind": "code", "depth": 1, "identity": {
+                "schema": "ai", "name": "f_ai_instruction_get", "object_type": "function",
+                "signature": ""}},
+            {"id": "symbol:10", "kind": "code", "depth": 2, "label": "rey_lib.control.control.Control",
+             "identity": {**python, "object_type": "class", "name": "Control",
+                          "dotted_identity": "rey_lib.control.control.Control"},
+             "members": [
+                 {"id": "symbol:11", "name": "ai_instructions", "member_kind": "method", "ordinal": 40},
+                 {"id": "symbol:12", "name": "ai_settings", "member_kind": "method", "ordinal": 52},
+                 {"id": "symbol:13", "name": "run_log", "member_kind": "variable", "ordinal": 60}]},
+            {"id": "symbol:20", "kind": "code", "depth": 2, "label": "rey_lib.ai.load.load_instructions",
+             "identity": {**python, "object_type": "function", "name": "load_instructions",
+                          "dotted_identity": "rey_lib.ai.load.load_instructions"}},
+        ],
+        "edges": [
+            {"id": "reference:1", "kind": "select", "source": "db:2", "target": "db:1"},
+            {"id": "bridge:1:2", "kind": "invoke", "source": "symbol:10", "target": "db:2",
+             "from_member": "symbol:11"},
+            {"id": "call:1", "kind": "call", "source": "symbol:20", "target": "symbol:10",
+             "to_member": "symbol:12"},
+        ],
+    }]
+
+
+def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_rows(monkeypatch) -> None:  # #1461
+    held, _ = _index(monkeypatch, _python_context())
+    # The fixture's schema is control: its run table stands for the read's root here.
+    # Control and the function are the second order: shown (#1462 starts at the first).
+    held.double_click("table:run")
+    held.focus(table="run", hidden_generations=[])
+    nodes = {n["id"]: n for n in held.projection()["nodes"]}
+    edges = {e["id"]: e for e in held.projection()["edges"]}
+    # The class: a panel, collapsed to its header -- its dotted identity, its kind.
+    control = nodes["symbol:10"]
+    assert (control["expandable"], control["expanded"]) == (True, False)
+    assert (nodes["header:symbol:10"]["label"], nodes["header:symbol:10"]["object_type"]) == (
+        "rey_lib.control.control.Control", "class")
+    assert "toggle:symbol:10" in nodes
+    assert not any(n.get("parent") == "symbol:10" and n["kind"] == "column" for n in nodes.values())
+    # Collapsed, its lines end at the class.
+    assert edges["bridge:1:2"]["source"] == "symbol:10"
+    assert edges["call:1"]["target"] == "symbol:10"
+    # The function that belongs to no class: its own panel, no members to open.
+    assert nodes["symbol:20"]["expandable"] is True
+    assert "toggle:symbol:20" not in nodes
+    assert nodes["header:symbol:20"]["label"] == "rey_lib.ai.load.load_instructions"
+    # No node is a source file.
+    assert not any(n.get("role") == "file" for n in nodes.values())
+
+    # Expanded: its members as rows, in the read's order; each line at its member's row.
+    held.click("toggle:symbol:10")
+    nodes = {n["id"]: n for n in held.projection()["nodes"]}
+    edges = {e["id"]: e for e in held.projection()["edges"]}
+    rows = sorted((n for n in nodes.values() if n.get("parent") == "symbol:10" and n["kind"] == "column"),
+                  key=lambda n: n["ordinal"])
+    assert [(r["id"], r["label"], r["member_kind"]) for r in rows] == [
+        ("symbol:11", "ai_instructions", "method"), ("symbol:12", "ai_settings", "method"),
+        ("symbol:13", "run_log", "variable")]
+    assert edges["bridge:1:2"]["source"] == "symbol:11"
+    assert edges["call:1"]["target"] == "symbol:12"
+
+
+def test_a_database_object_expands_beside_python_objects(monkeypatch) -> None:  # #1463
+    held, _ = _index(monkeypatch, _python_context())
+    opened = []
+
+    def column_lineage(catalog, provider, identities, selected):
+        """The column lineage read: the database objects asked for, nothing found."""
+        opened.extend(identities)
+        return {"columns": [], "transforms": [], "edges": [], "upstream": [], "downstream": []}
+
+    held._control.object_map_column_lineage = column_lineage
+    held.double_click("table:run")
+    held.focus(table="run", hidden_generations=[])
+    held.projection()
+    # The routine expanded, with the Python class and function drawn beside it.
+    held.click("toggle:db:2")
+    nodes = {n["id"]: n for n in held.projection()["nodes"]}
+    assert nodes["db:2"]["expanded"] is True
+    assert {"symbol:10", "symbol:20"} <= set(nodes)
+    # The lineage is asked of the database objects only.
+    assert ("ai", "f_ai_instruction_get", "function") in opened
+    assert not any(name in ("Control", "load_instructions") for _, name, _ in opened)
 
 
 @pytest.mark.parametrize("kind", ["code", "database"])
