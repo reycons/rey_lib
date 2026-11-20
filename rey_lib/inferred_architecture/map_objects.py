@@ -1,0 +1,276 @@
+"""The mapped extensions: one object that is the canonical subject and a map object (#1487).
+
+Each mapped extension inherits its canonical subject and ``BaseMapObject`` --
+never a wrapper around the subject, never a second object for it:
+
+    MapTable(DatabaseTable, BaseMapObject)      MapClass(IndexClass, BaseMapObject)
+    MapViewObject(DatabaseView, BaseMapObject)  MapCodeFunction(IndexFunction, BaseMapObject)
+    MapProcedure(DatabaseProcedure, BaseMapObject)  MapMethod(IndexMethod, BaseMapObject)
+    MapFunction(DatabaseFunction, BaseMapObject)    MapProperty(IndexProperty, BaseMapObject)
+
+**Construction (#1486, verified).** A subject is read through its existing
+canonical class and factory -- a database read, ``IndexObject.read`` -- and the
+extension is built from that object's typed fields (:meth:`BaseMapObject.mapped`):
+the same identity and member objects, no serialization, no class reassignment, no
+field shadowing; canonical classes and factories are not modified. ``BaseMapObject``
+is a frozen dataclass whose per-object mapping state is its own keyword-only field,
+created once per mapped object and never shared between maps.
+
+**Who decides what.** A mapped object owns its expansion and visibility on a map
+(:class:`MapObjectState`). The Map stays authoritative for selection, navigation and
+graph membership. Live database metadata is authoritative for a database object's
+structure -- its inherited fields; the published index is authoritative for its
+relationships and analysis, asked through ``IndexedDatabaseObject``'s own governed
+methods, which the database extensions use directly with their own identity: one
+object combining both, never a contained second subject.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, fields, replace
+from typing import Any, ClassVar, TypeVar
+
+from rey_lib.db.database_objects import (
+    DatabaseFunction, DatabaseProcedure, DatabaseTable, DatabaseView,
+)
+from rey_lib.repository_map.index_object import (
+    IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexProperty,
+)
+from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
+
+__all__ = [
+    "BaseMapObject", "MapClass", "MapCodeFunction", "MapFunction", "MapMethod",
+    "MapObjectState", "MapProcedure", "MapProperty", "MapTable", "MapViewObject",
+]
+
+_Mapped = TypeVar("_Mapped", bound="BaseMapObject")
+
+
+@dataclass
+class MapObjectState:
+    """How one mapped object shows on one map: its expansion and the visibility of
+    its lines and neighbours. Its own, never shared between maps."""
+
+    #: Its members (columns, parameters, a class's members) are shown.
+    expanded: bool = False
+    #: Its column-level lines are hidden.
+    connections_hidden: bool = False
+    #: Its object-to-object relationship lines are hidden.
+    relationships_hidden: bool = False
+    #: Its immediate neighbours are shown whatever the map's generations.
+    neighbours_shown: bool = False
+
+
+@dataclass(frozen=True)
+class BaseMapObject:
+    """What every mapped object has as a map object -- never subject behaviour.
+
+    Its mapping state is its own keyword-only field: it never shifts a subject's
+    positional fields, is created once per mapped object, and is out of equality
+    and hashing.
+    """
+
+    map_state: MapObjectState = field(default_factory=MapObjectState, compare=False,
+                                      kw_only=True)
+
+    #: The canonical class an extension is built from.
+    SUBJECT: ClassVar[type]
+    #: A routine: a database object whose members are its parameters.
+    IS_ROUTINE: ClassVar[bool] = False
+    #: A code object, drawn as a code panel -- not a table or view.
+    IS_CODE_OBJECT: ClassVar[bool] = True
+
+    def __post_init__(self) -> None:
+        """Hold its own copy of the mapping state it was constructed with.
+
+        ``dataclasses.replace`` hands the source object's state back to the
+        constructor; holding a copy keeps the two objects' states independent.
+        """
+        object.__setattr__(self, "map_state", replace(self.map_state))
+
+    def __copy__(self: _Mapped) -> _Mapped:
+        """A shallow copy built through its constructor, so it holds its own state."""
+        return replace(self)
+
+    @classmethod
+    def mapped(cls: type[_Mapped], canonical: Any) -> _Mapped:
+        """This extension of one canonical subject, built from its typed fields.
+
+        The subject must be exactly the canonical class -- read through its own
+        factory -- so nothing is lost or re-typed on the way: the same identity and
+        member objects are carried, never serialized.
+
+        Raises:
+            TypeError: When ``canonical`` is not exactly this extension's subject class.
+        """
+        if type(canonical) is not cls.SUBJECT:
+            raise TypeError(f"{cls.__name__} is built from a {cls.SUBJECT.__name__}, "
+                            f"not a {type(canonical).__name__}")
+        return cls(**{one.name: getattr(canonical, one.name)
+                      for one in fields(cls.SUBJECT) if one.init})
+
+    @property
+    def opens(self) -> bool:
+        """Whether it opens to show its members on a map."""
+        return False
+
+    def toggle_open(self) -> None:
+        """Show its members if hidden, hide them if shown."""
+        self.map_state.expanded = not self.map_state.expanded
+
+    def toggle_connections(self) -> None:
+        """Hide its column-level lines if shown, restore them if hidden."""
+        self.map_state.connections_hidden = not self.map_state.connections_hidden
+
+
+# -- database extensions: live structure, published index knowledge ----------------
+
+
+def _database_identity(self: Any) -> tuple[str, str, str, str]:
+    """Its natural identity as the published index asks it -- schema, name, the
+    index's word for its type, and its signature (empty for a table or view) --
+    from its inherited canonical identity. What IndexedDatabaseObject's governed
+    methods read through ``_identity()``."""
+    return (self.identity.schema, self.identity.name, self.INDEX_OBJECT_TYPE,
+            getattr(self.identity, "signature", "") or "")
+
+
+def _database_map_identity(self: Any) -> tuple[str, str, str]:
+    """(schema, name, type) -- how the map names a database object it holds."""
+    return self.identity.schema, self.identity.name, self.INDEX_OBJECT_TYPE
+
+
+@dataclass(frozen=True)
+class MapTable(DatabaseTable, BaseMapObject):
+    """A table on a map: its live structure, its published index knowledge, its mapping state."""
+
+    SUBJECT: ClassVar[type] = DatabaseTable
+    INDEX_OBJECT_TYPE: ClassVar[str] = "table"
+    IS_CODE_OBJECT: ClassVar[bool] = False
+
+    _identity = _database_identity
+    is_indexed = IndexedDatabaseObject.is_indexed
+    related = IndexedDatabaseObject.related
+    reached_by_code = IndexedDatabaseObject.reached_by_code
+    map_identity = property(_database_map_identity)
+
+    @property
+    def opens(self) -> bool:
+        return self.MEMBERS is not None
+
+
+@dataclass(frozen=True)
+class MapViewObject(DatabaseView, BaseMapObject):
+    """A view on a map: its live structure, its published index knowledge, its mapping state."""
+
+    SUBJECT: ClassVar[type] = DatabaseView
+    INDEX_OBJECT_TYPE: ClassVar[str] = "view"
+    IS_CODE_OBJECT: ClassVar[bool] = False
+
+    _identity = _database_identity
+    is_indexed = IndexedDatabaseObject.is_indexed
+    related = IndexedDatabaseObject.related
+    reached_by_code = IndexedDatabaseObject.reached_by_code
+    map_identity = property(_database_map_identity)
+
+    @property
+    def opens(self) -> bool:
+        return self.MEMBERS is not None
+
+
+def _member_groups(self: Any,
+                   returns: tuple[Any, ...] = ()) -> tuple[tuple[str, tuple[Any, ...]], ...]:
+    """Its members as a routine panel shows them: Inputs, then Outputs.
+
+    The groups are its parameters' own roles (``DatabaseRoutine.inputs`` /
+    ``outputs``) -- an INOUT parameter is in both. ``returns`` are the columns of
+    its returned result as the published index states them (return members, #1481):
+    after its output parameters under Outputs, never made parameters. A group with
+    no members is not shown.
+    """
+    groups = (("Inputs", tuple(self.inputs)), ("Outputs", (*self.outputs, *returns)))
+    return tuple((label, members) for label, members in groups if members)
+
+
+@dataclass(frozen=True)
+class MapProcedure(DatabaseProcedure, BaseMapObject):
+    """A procedure on a map: live structure, published index knowledge, its mapping state."""
+
+    SUBJECT: ClassVar[type] = DatabaseProcedure
+    INDEX_OBJECT_TYPE: ClassVar[str] = "procedure"
+    IS_ROUTINE: ClassVar[bool] = True
+
+    _identity = _database_identity
+    is_indexed = IndexedDatabaseObject.is_indexed
+    related = IndexedDatabaseObject.related
+    reached_by_code = IndexedDatabaseObject.reached_by_code
+    map_identity = property(_database_map_identity)
+    member_groups = _member_groups
+
+    @property
+    def opens(self) -> bool:
+        return self.MEMBERS is not None
+
+
+@dataclass(frozen=True)
+class MapFunction(DatabaseFunction, BaseMapObject):
+    """A function on a map: its live structure, its published index knowledge, its mapping state."""
+
+    SUBJECT: ClassVar[type] = DatabaseFunction
+    INDEX_OBJECT_TYPE: ClassVar[str] = "function"
+    IS_ROUTINE: ClassVar[bool] = True
+
+    _identity = _database_identity
+    is_indexed = IndexedDatabaseObject.is_indexed
+    related = IndexedDatabaseObject.related
+    reached_by_code = IndexedDatabaseObject.reached_by_code
+    map_identity = property(_database_map_identity)
+    member_groups = _member_groups
+
+    @property
+    def opens(self) -> bool:
+        return self.MEMBERS is not None
+
+
+# -- code extensions over the published index ---------------------------------------
+
+
+def _code_map_identity(self: Any) -> IndexIdentity:
+    """Its published identity: a code symbol's or a class attribute's."""
+    return self.identity
+
+
+@dataclass(frozen=True)
+class MapClass(IndexClass, BaseMapObject):
+    """A class on a map: its published members -- methods and class attributes -- are its rows."""
+
+    SUBJECT: ClassVar[type] = IndexClass
+    map_identity = property(_code_map_identity)
+
+    @property
+    def opens(self) -> bool:
+        return bool(self.class_members)
+
+
+@dataclass(frozen=True)
+class MapCodeFunction(IndexFunction, BaseMapObject):
+    """A function no class owns, on a map as its own object."""
+
+    SUBJECT: ClassVar[type] = IndexFunction
+    map_identity = property(_code_map_identity)
+
+
+@dataclass(frozen=True)
+class MapMethod(IndexMethod, BaseMapObject):
+    """A method on a map: an owned member of its class, never a standalone map object."""
+
+    SUBJECT: ClassVar[type] = IndexMethod
+    map_identity = property(_code_map_identity)
+
+
+@dataclass(frozen=True)
+class MapProperty(IndexProperty, BaseMapObject):
+    """A property on a map: an owned member of its class, from a published classification."""
+
+    SUBJECT: ClassVar[type] = IndexProperty
+    map_identity = property(_code_map_identity)

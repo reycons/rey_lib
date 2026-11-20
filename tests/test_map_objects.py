@@ -1,0 +1,289 @@
+"""The mapped extensions (#1487): one object that is the canonical subject and a map object.
+
+Pins the verified construction requirements (#1486) on the real extensions, each
+object's own mapping state, the approved method dispositions, and the contract the
+database extensions hold with ``IndexedDatabaseObject``: they use its governed
+methods directly, and those methods read their ``_identity()``.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+from typing import Any
+
+import pytest
+
+from rey_lib.db.database_objects import (
+    DatabaseFunction, DatabaseObjectIdentity, DatabaseParameter, DatabaseProcedure,
+    DatabaseRoutineIdentity, DatabaseTable, DatabaseView,
+)
+from rey_lib.inferred_architecture.map_objects import (
+    BaseMapObject, MapClass, MapCodeFunction, MapFunction, MapMethod, MapObjectState,
+    MapProcedure, MapProperty, MapTable, MapViewObject,
+)
+from rey_lib.repository_map.index_object import (
+    CODE_SYMBOL, IndexClass, IndexFunction, IndexIdentity, IndexLocation, IndexMethod,
+    IndexProperty,
+)
+from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
+
+
+def _table_identity(name: str = "orders") -> DatabaseObjectIdentity:
+    """A table or view identity in one schema."""
+    return DatabaseObjectIdentity(connection="c", catalog="rey", schema="sales", name=name)
+
+
+def _routine_identity(name: str, signature: str) -> DatabaseRoutineIdentity:
+    """A routine identity, its signature included."""
+    return DatabaseRoutineIdentity(connection="c", catalog="rey", schema="sales", name=name,
+                                   signature=signature)
+
+
+def _parameter(name: str, ordinal: int, mode: str) -> DatabaseParameter:
+    """One routine parameter."""
+    return DatabaseParameter(name=name, ordinal=ordinal, type="bigint", mode=mode,
+                             has_default=False)
+
+
+def _location() -> IndexLocation:
+    """Where an indexed symbol is published."""
+    return IndexLocation(repository_key="rey", relative_path="pkg/mod.py", language="python",
+                         revision="r1", working_tree_status="clean", start_line=1,
+                         start_column=0, end_line=9, end_column=0, name_line=1,
+                         name_column=6, code_file_id=1, repository_id=1)
+
+
+def _index(cls: type, symbol_id: int, kind: str, *, owner: int | None = None,
+           members: tuple[Any, ...] = ()) -> Any:
+    """An index object of one canonical class, as IndexObject.read builds it."""
+    return cls(code_symbol_id=symbol_id, symbol_kind=kind, name=f"n{symbol_id}",
+               qualified_name=f"mod.n{symbol_id}", dotted_identity=f"pkg.mod.n{symbol_id}",
+               is_public=True, location=_location(), returns_annotation=None,
+               is_generator=False, owner_code_symbol_id=owner,
+               owner_symbol_kind="class" if owner else None, members=members,
+               outgoing=(), incoming=())
+
+
+def _subjects() -> list[tuple[type, Any]]:
+    """Every extension with one canonical subject it is built from."""
+    return [
+        (MapTable, DatabaseTable(identity=_table_identity(), columns=())),
+        (MapViewObject, DatabaseView(identity=_table_identity("order_vw"), columns=())),
+        (MapProcedure, DatabaseProcedure(identity=_routine_identity("p_load", "p_id bigint"),
+                                         parameters=())),
+        (MapFunction, DatabaseFunction(identity=_routine_identity("f_get", "p_id bigint"),
+                                       parameters=())),
+        (MapClass, _index(IndexClass, 1, "class")),
+        (MapCodeFunction, _index(IndexFunction, 2, "function")),
+        (MapMethod, _index(IndexMethod, 3, "method", owner=1)),
+        (MapProperty, _index(IndexProperty, 4, "method", owner=1)),
+    ]
+
+
+class _Control:
+    """Records the identity each governed index read is asked by."""
+
+    def __init__(self) -> None:
+        """No call asked yet."""
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def indexed_object_exists(self, *identity: Any) -> bool:
+        """Records the existence read."""
+        self.calls.append(("exists", identity))
+        return True
+
+    def indexed_object_related(self, *arguments: Any) -> list[dict[str, Any]]:
+        """Records the relationship read; one dependency."""
+        self.calls.append(("related", arguments))
+        return [{"schema_name": "sales", "object_name": "customers", "object_type": "table",
+                 "signature": None, "definition": "", "reference_kind": "select"}]
+
+    def indexed_object_reached_by_code(self, *identity: Any) -> list[dict[str, Any]]:
+        """Records the code-reach read; none."""
+        self.calls.append(("reached", identity))
+        return []
+
+
+# -- construction (#1486 requirements on the real extensions) -----------------------
+
+
+@pytest.mark.parametrize(("extension", "canonical"), _subjects())
+def test_an_extension_is_its_subject_and_a_map_object(extension: type, canonical: Any) -> None:
+    """Built from typed fields: the subject's class and BaseMapObject, the same field objects."""
+    mapped = extension.mapped(canonical)
+    assert type(mapped) is extension
+    assert isinstance(mapped, type(canonical))
+    assert isinstance(mapped, BaseMapObject)
+    for one in dataclasses.fields(type(canonical)):
+        assert getattr(mapped, one.name) is getattr(canonical, one.name)
+    assert mapped == extension(**{one.name: getattr(canonical, one.name)
+                                  for one in dataclasses.fields(type(canonical))})
+
+
+@pytest.mark.parametrize(("extension", "canonical"), _subjects())
+def test_the_canonical_subject_is_left_unchanged(extension: type, canonical: Any) -> None:
+    """No class reassignment and no mapping state added to the subject."""
+    extension.mapped(canonical)
+    assert type(canonical) is extension.SUBJECT
+    assert not hasattr(canonical, "map_state")
+
+
+def test_only_the_exact_subject_class_builds_an_extension() -> None:
+    """A subclass or another kind is refused -- nothing is re-typed on the way."""
+    method = _index(IndexMethod, 3, "method", owner=1)
+    with pytest.raises(TypeError):
+        MapCodeFunction.mapped(method)
+    with pytest.raises(TypeError):
+        MapClass.mapped(_index(IndexFunction, 2, "function"))
+    with pytest.raises(TypeError):
+        MapTable.mapped(DatabaseView(identity=_table_identity(), columns=()))
+
+
+def test_the_mapping_state_is_its_own_and_out_of_equality() -> None:
+    """Each mapped object has its own state; equality and hashing ignore it."""
+    canonical = DatabaseTable(identity=_table_identity(), columns=())
+    first, second = MapTable.mapped(canonical), MapTable.mapped(canonical)
+    assert first.map_state is not second.map_state
+    first.toggle_open()
+    assert first.map_state.expanded and not second.map_state.expanded
+    assert first == second
+    assert hash(first) == hash(second)
+
+
+@pytest.mark.parametrize(("extension", "canonical"), _subjects())
+@pytest.mark.parametrize("duplicate", [copy.copy, dataclasses.replace, copy.deepcopy],
+                         ids=["copy", "replace", "deepcopy"])
+def test_a_copy_holds_its_own_mapping_state(extension: type, canonical: Any,
+                                            duplicate: Any) -> None:
+    """A copy starts from the source's state but never shares it, either way round."""
+    source = extension.mapped(canonical)
+    source.toggle_open()
+    duplicated = duplicate(source)
+    assert type(duplicated) is extension
+    assert duplicated.map_state is not source.map_state
+    assert duplicated.map_state == source.map_state
+    duplicated.toggle_connections()
+    assert not source.map_state.connections_hidden
+    source.toggle_open()
+    assert duplicated.map_state.expanded
+
+
+def test_a_state_given_at_construction_is_not_shared() -> None:
+    """A state passed to the constructor is copied, never held by two objects."""
+    given = MapObjectState(expanded=True)
+    mapped = MapTable(identity=_table_identity(), columns=(), map_state=given)
+    assert mapped.map_state is not given
+    assert mapped.map_state == given
+
+
+def test_a_replaced_copy_keeps_the_subject_fields() -> None:
+    """replace still changes only the named subject field."""
+    source = MapTable.mapped(DatabaseTable(identity=_table_identity(), columns=()))
+    renamed = dataclasses.replace(source, identity=_table_identity("invoices"))
+    assert renamed.identity.name == "invoices" and source.identity.name == "orders"
+    assert renamed.columns is source.columns
+
+
+def test_the_mapping_state_is_keyword_only() -> None:
+    """Never taken positionally: the subject's own fields keep their order."""
+    one = next(f for f in dataclasses.fields(MapProcedure) if f.name == "map_state")
+    assert one.kw_only and not one.compare
+    assert [f.name for f in dataclasses.fields(MapProcedure) if not f.kw_only] == [
+        f.name for f in dataclasses.fields(DatabaseProcedure) if not f.kw_only]
+
+
+# -- mapping state and method dispositions ------------------------------------------
+
+
+def test_toggles_flip_only_their_own_state() -> None:
+    """toggle_open flips expansion, toggle_connections the column lines."""
+    mapped = MapFunction.mapped(DatabaseFunction(identity=_routine_identity("f", ""),
+                                                 parameters=()))
+    mapped.toggle_open()
+    assert mapped.map_state == MapObjectState(expanded=True)
+    mapped.toggle_connections()
+    mapped.toggle_open()
+    assert mapped.map_state == MapObjectState(connections_hidden=True)
+
+
+def test_opens_and_kind_facts() -> None:
+    """Tables, views and routines contain members; a class opens on published members."""
+    by_class = {extension: extension.mapped(canonical) for extension, canonical in _subjects()}
+    assert by_class[MapTable].opens and by_class[MapViewObject].opens
+    assert by_class[MapProcedure].opens and by_class[MapFunction].opens
+    assert not by_class[MapClass].opens
+    assert not by_class[MapCodeFunction].opens
+    assert {e for e in by_class if e.IS_ROUTINE} == {MapProcedure, MapFunction}
+    assert {e for e in by_class if not e.IS_CODE_OBJECT} == {MapTable, MapViewObject}
+
+
+def test_map_identity() -> None:
+    """(schema, name, type) for a database object; the published identity for code."""
+    by_class = {extension: extension.mapped(canonical) for extension, canonical in _subjects()}
+    assert by_class[MapTable].map_identity == ("sales", "orders", "table")
+    assert by_class[MapFunction].map_identity == ("sales", "f_get", "function")
+    assert by_class[MapClass].map_identity == IndexIdentity(CODE_SYMBOL, 1)
+
+
+def test_member_groups_inputs_then_outputs_with_return_members() -> None:
+    """INOUT is in both; return members follow the output parameters; empty groups drop."""
+    routine = DatabaseFunction(
+        identity=_routine_identity("f", "p_a bigint, INOUT p_b bigint"),
+        parameters=(_parameter("p_a", 1, "IN"), _parameter("p_b", 2, "INOUT"),
+                    _parameter("p_c", 3, "OUT")))
+    mapped = MapFunction.mapped(routine)
+    groups = mapped.member_groups(returns=("total",))
+    assert [label for label, _ in groups] == ["Inputs", "Outputs"]
+    assert [one.name for one in groups[0][1]] == ["p_a", "p_b"]
+    assert [getattr(one, "name", one) for one in groups[1][1]] == ["p_b", "p_c", "total"]
+    only_inputs = MapProcedure.mapped(DatabaseProcedure(
+        identity=_routine_identity("p", "p_a bigint"), parameters=(_parameter("p_a", 1, "IN"),)))
+    assert [label for label, _ in only_inputs.member_groups()] == ["Inputs"]
+
+
+# -- the contract with IndexedDatabaseObject ----------------------------------------
+
+
+@pytest.mark.parametrize("extension", [MapTable, MapViewObject, MapProcedure, MapFunction])
+def test_database_extensions_use_the_governed_methods_themselves(extension: type) -> None:
+    """The same functions, no IndexedDatabaseObject instance and no other superclass."""
+    for name in ("is_indexed", "related", "reached_by_code"):
+        assert extension.__dict__[name] is IndexedDatabaseObject.__dict__[name]
+    assert not issubclass(extension, IndexedDatabaseObject)
+    assert "indexed" not in {f.name for f in dataclasses.fields(extension)}
+
+
+@pytest.mark.parametrize(("extension", "canonical", "expected"), [
+    (MapTable, DatabaseTable(identity=_table_identity(), columns=()),
+     ("sales", "orders", "table", "")),
+    (MapViewObject, DatabaseView(identity=_table_identity("order_vw"), columns=()),
+     ("sales", "order_vw", "view", "")),
+    (MapProcedure, DatabaseProcedure(identity=_routine_identity("p_load", "p_id bigint"),
+                                     parameters=()),
+     ("sales", "p_load", "procedure", "p_id bigint")),
+    (MapFunction, DatabaseFunction(identity=_routine_identity("f_get", "p_id bigint"),
+                                   parameters=()),
+     ("sales", "f_get", "function", "p_id bigint")),
+])
+def test_identity_is_the_shape_indexed_database_object_asks_by(
+        extension: type, canonical: Any, expected: tuple[str, ...]) -> None:
+    """_identity() equals IndexedDatabaseObject's own for the same subject, signature included."""
+    mapped = extension.mapped(canonical)
+    assert mapped._identity() == expected
+    assert mapped._identity() == IndexedDatabaseObject(*expected)._identity()
+
+
+def test_the_governed_reads_are_asked_by_the_mapped_identity() -> None:
+    """is_indexed, related and reached_by_code reach Control with its own identity."""
+    mapped = MapFunction.mapped(DatabaseFunction(
+        identity=_routine_identity("f_get", "p_id bigint"), parameters=()))
+    control = _Control()
+    identity = ("sales", "f_get", "function", "p_id bigint")
+    assert mapped.is_indexed(control) is True
+    related = mapped.related(control, reverse=False)
+    assert mapped.reached_by_code(control) == ()
+    assert control.calls == [("exists", identity), ("related", (*identity, False)),
+                             ("reached", identity)]
+    assert [(one.schema, one.name, one.signature) for one in related] == [
+        ("sales", "customers", "")]
