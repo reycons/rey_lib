@@ -1517,6 +1517,13 @@ class Control:
             "schema": schema, "name": name, "object_type": object_type, "signature": signature,
         }, required=True)]
 
+    def index_object(self, code_symbol_id: int) -> dict[str, Any] | None:
+        """One published code symbol with its owner, members and published relationships
+        (#1485): code.f_index_object. None where the id names no published symbol."""
+        rows = self._call_rows("get_index_object", {"code_symbol_id": code_symbol_id},
+                               required=True)
+        return dict(rows[0]) if rows else None
+
     def update_workflow(self, workflow_id: int, definition: dict[str, Any],
                         required: bool = True) -> dict[str, list[int]]:
         """Save a Workflow's complete definition; answer the saved ids in order (#1325).
