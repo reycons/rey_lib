@@ -104,6 +104,8 @@ def _member(member: int, kind: str, name: str, obj: str, obj_node: int, depth: i
             "ordinal": ordinal, "role": "value" if kind == "transform" else None,
             "expression": expression or None, "schema": "risk", "object": obj,
             "object_type": "view" if obj == "exposure" else "table", "signature": "",
+            # The panel its object is drawn as, as the focus read states it (#1476).
+            "kind": "view" if obj == "exposure" else "table",
             "object_id": f"db:{obj_node}", "depth": depth, "upstream": upstream,
             "downstream": downstream}
 
@@ -442,8 +444,10 @@ def test_both_ends_collapsed_leave_the_object_map_unchanged() -> None:
     projected = held.projection()
 
     assert _edges(projected, "derivation") == {}
+    # The view's call to the function runs through its pill (#1477); the rest as drawn.
     assert {e["id"] for e in projected["edges"]} == {"reference:60", "reference:61",
-                                                      "reference:62"}
+                                                      "reference:62:to-pill",
+                                                      "reference:62:from-pill"}
     assert control.lineage_calls == []
 
 
@@ -613,7 +617,7 @@ def test_a_transform_on_no_path_between_drawn_columns_is_not_drawn() -> None:
     held.projection()
     dead_end = {"id": "db:33", "member_kind": "transform", "name": "x", "data_type": None,
                 "ordinal": 0, "role": "filter", "expression": "b.name IS NOT NULL",
-                "schema": "risk", "object": "exposure", "object_type": "view",
+                "schema": "risk", "object": "exposure", "object_type": "view", "kind": "view",
                 "signature": "", "object_id": "db:3", "depth": 1, "upstream": False,
                 "downstream": True}
     FOCUS["nodes"].append(dead_end)

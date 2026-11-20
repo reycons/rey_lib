@@ -180,6 +180,31 @@ _COLUMN_FOCUS_LEGEND: Final = (
 )
 
 
+#: A relationship line's pill (#1477): its id is the line's, prefixed; its two
+#: halves are the line's id with these suffixes.
+_PILL: Final = "pill:"
+_FROM_PILL: Final = ":to-pill"
+_TO_PILL: Final = ":from-pill"
+#: The role of a pill that is a relationship (a call, a read, a reference): drawn
+#: without the transform's icon. A pill whose operations change data has none.
+_RELATIONSHIP_PILL: Final = "relationship"
+#: The operation a line with none published reads as: Python code invoking a
+#: routine calls it; a routine's read selects.
+_PILL_KIND_LABELS: Final = {"invoke": "call", "read": "select"}
+#: The lines that are a column's, never an object's relationship (#1477).
+_COLUMN_LINE_KINDS: Final = frozenset({"derivation", "foreign_key"})
+
+
+def _operation_label(operation: str, created: str = "") -> str:
+    """An operation as its pill shows it, upper-cased (``insert``: INSERT). An
+    operation that creates also names the panel kind it creates -- ``create`` of
+    a table panel reads as the operation and then the word table."""
+    from rey_lib.db.postgres_references import CREATE_OPERATIONS
+
+    word = operation.replace("_", " ").upper()
+    return f"{word} {created.upper()}" if operation in CREATE_OPERATIONS and created else word
+
+
 def _transform_label(role: str, expression: str | None, key: str) -> str:
     """A transform's short label (#1426): where it sits, what it produces and from what.
 
@@ -296,12 +321,14 @@ def _python_member_rows(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
 
 
 def _object_type_of(node: dict[str, Any]) -> str | None:
-    """A drawn object's database type (#1426 Map Options): its identity's, or a
-    schema overview's table (an external table too) or view; None for code."""
+    """A drawn object's database type (#1426 Map Options): a table or view panel's
+    -- an external table and a temporary one (#1476) are tables -- else its
+    identity's; None for code with no identity."""
+    drawn = {"table": "table", "external": "table", "view": "view"}.get(str(node.get("kind") or ""))
+    if drawn:
+        return drawn
     stated = (node.get("identity") or {}).get("object_type")
-    if stated:
-        return str(stated)
-    return {"table": "table", "external": "table", "view": "view"}.get(str(node.get("kind") or ""))
+    return str(stated) if stated else None
 
 
 def _evidence_rows(edge: dict[str, Any]) -> list[list[Any]]:
@@ -337,6 +364,10 @@ def _members_of(object_type: str | None) -> str | None:
 #: An INOUT parameter (``input_output``) is in both groups (#1451).
 _PARAMETER_GROUPS: Final = (("inputs:", "Inputs", frozenset({"input", "input_output"})),
                             ("outputs:", "Outputs", frozenset({"output", "input_output"})))
+#: A function's return member (#1481): a column of its returned result, shown
+#: among its Outputs -- the output role -- yet never a parameter.
+_RETURN: Final = "return"
+_OUTPUT_ROLE: Final = "output"
 
 #: A claim's owner file is a configured file beneath the apps root: its
 #: ``owner_subject_id`` is the path relative to it (#1218).
@@ -416,6 +447,10 @@ class ObjectMap:
         #: last drew for its opened tables and views (#1426). Selectable; they
         #: never open or drill.
         self._lineage_ids: set[str] = set()
+        #: The relationship pills the schema projection last drew (#1477): each its
+        #: line and the statements responsible; and each half line's pill.
+        self._pills: dict[str, dict[str, Any]] = {}
+        self._pill_lines: dict[str, str] = {}
 
     @property
     def _database(self) -> DatabaseSchema:
@@ -910,8 +945,9 @@ class ObjectMap:
                 # column lines; its relationships control its header lines.
                 self._toggle_connections(node_id[len(prefix):], key)
                 return
-        # A header names its object: a click on it selects that object.
-        node_id = self._header_object(node_id)
+        # A header names its object: a click on it selects that object; a line
+        # through a relationship pill (#1477) is its pill's.
+        node_id = self._pill_lines.get(node_id, self._header_object(node_id))
         if node_id not in self._lineage_ids and not self._holds[self.projection_kind](node_id) \
                 and not any(e["id"] == node_id for e, _ in self._scope()[1]):
             raise ConfigError(f"The map has no node {node_id!r}.")
@@ -2453,13 +2489,15 @@ class ObjectMap:
                 rows = {element["id"]: self._schema_row(element, row) for element, row in elements}
                 lineage = self._column_lineage(nodes, edges, database, expanded_database, rows)
                 if lineage is not None:
+                    self._relationship_pills(nodes, edges)
                     shown = self._drop_hidden_objects(nodes, edges)
                     self._drop_hidden_connections(nodes, edges)
                     return {"nodes": nodes, "edges": edges, "path": self._path(),
                             **self._center(), **toggles, **self._view_actions(
                                 [one for one in openable if one["id"] in shown],
                                 [one for one in panels if one["id"] in shown]), **lineage}
-        details = None
+        self._relationship_pills(nodes, edges)
+        details = self._pill_details(nodes)
         selected_edge = next(((edge, key) for edge, key in relations
                               if edge["id"] == self._selected), None)
         if selected_edge is not None:
@@ -2479,6 +2517,88 @@ class ObjectMap:
                 **self._center(), **toggles,
                 **self._view_actions([one for one in openable if one["id"] in shown],
                                      [one for one in panels if one["id"] in shown])}
+
+    # -- relationship pills (#1477) --------------------------------------------
+
+    def _relationship_pills(self, nodes: list[dict[str, Any]],
+                            edges: list[dict[str, Any]]) -> None:
+        """Draw each relationship line of a procedure or function through a pill
+        (#1477): the existing transform node, inline between its two objects,
+        labelled with what the relationship does.
+
+        A line whose published operations change data -- creating the table, a
+        write -- is a transform and keeps the transform's icon; any other (a call,
+        a read, a reference) is a relationship, its pill without it. The line is
+        replaced by its two halves through the pill -- one node, two lines, never
+        a second connection for the same operation. Only object-to-object lines
+        between drawn database or code objects: column lines are untouched.
+        """
+        from rey_lib.db.postgres_references import CREATE_OPERATIONS, WRITE_OPERATIONS
+
+        self._pills = {}
+        self._pill_lines = {}
+        drawn = {node["id"]: node for node in nodes if not node.get("parent")
+                 and node.get("kind") != "transform"}
+        # A line may end at a panel's row -- a Python member's (#1461): its object
+        # is the panel holding it.
+        holder = {node["id"]: node["parent"] for node in nodes if node.get("parent") in drawn}
+        changing = set(WRITE_OPERATIONS) | set(CREATE_OPERATIONS)
+        kept: list[dict[str, Any]] = []
+        for edge in edges:
+            statements = edge.pop("statements", None) or []
+            ends = (drawn.get(holder.get(edge["source"], edge["source"])),
+                    drawn.get(holder.get(edge["target"], edge["target"])))
+            # Column lines (a derivation, a key between columns) are never a relationship's.
+            if (edge.get("kind") in _COLUMN_LINE_KINDS or None in ends
+                    or not any(self._is_routine(one) for one in ends)):
+                kept.append(edge)
+                continue
+            operations = [str(one) for one in edge.get("operations") or []]
+            pill = f"{_PILL}{edge['id']}"
+            relationship = not changing & set(operations)
+            created = str(ends[1].get("kind") or "")
+            nodes.append({"id": pill, "kind": "transform", "relationship": edge["id"],
+                          "label": " · ".join(_operation_label(one, created) for one in operations)
+                          or _operation_label(_PILL_KIND_LABELS.get(edge["kind"], edge["kind"])),
+                          **({"role": _RELATIONSHIP_PILL} if relationship else {})})
+            halves = [{**edge, "id": f"{edge['id']}{_FROM_PILL}", "target": pill},
+                      {**edge, "id": f"{edge['id']}{_TO_PILL}", "source": pill}]
+            for half in halves:
+                half.pop("operations", None)
+                self._pill_lines[half["id"]] = pill
+            kept.extend(halves)
+            self._pills[pill] = {"edge": edge, "statements": statements}
+            self._lineage_ids |= {pill, *(half["id"] for half in halves)}
+        edges[:] = kept
+
+    @staticmethod
+    def _is_routine(node: dict[str, Any]) -> bool:
+        """A drawn procedure or function: a database object whose members are its
+        parameters (DatabaseObject.MEMBERS) -- never a Python function or class."""
+        return (not _python_object(node)
+                and _members_of((node.get("identity") or {}).get("object_type")) == "parameters")
+
+    def _pill_details(self, nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """A selected pill's relationship and the statements responsible for it (#1477),
+        as the index states them; None when no pill is selected."""
+        held = self._pills.get(self._selected or "")
+        if held is None:
+            return None
+        edge = held["edge"]
+        names = {node["id"]: node.get("label", node["id"]) for node in nodes}
+        label = next((node["label"] for node in nodes if node["id"] == self._selected), "")
+        rows = [["Relationship", label],
+                ["Source", names.get(edge["source"], edge["source"])],
+                ["Target", names.get(edge["target"], edge["target"])]]
+        created = next((str(node.get("kind") or "") for node in nodes
+                        if node["id"] == edge["target"]), "")
+        for one in held["statements"]:
+            rows.append([f"Statement {one['path']} · line {one.get('line') or '?'}",
+                         f"{_operation_label(one.get('operation') or one['statement'], created)}: "
+                         f"{one.get('text') or ''}"])
+        if not held["statements"]:
+            rows.append(["Statements", "none published for this relationship"])
+        return {"rows": rows}
 
     # -- column lineage on the schema projection (#1426) ----------------------
 
@@ -2553,6 +2673,9 @@ class ObjectMap:
             else:
                 schema, name, object_type = self._opened_identity(node)
                 title = f"{schema}.{name}"
+                # A table or view panel heads as its panel (#1476): a temporary table
+                # as a table; its identity keeps its own type.
+                object_type = node["kind"] if node.get("kind") in _OPENABLE else object_type
             node["expandable"] = True
             node["expanded"] = node["id"] in expanded
             header = f"{_HEADER}{node['id']}"
@@ -2677,15 +2800,30 @@ class ObjectMap:
         owner = {node["id"]: node.get("parent") or node["id"] for node in nodes}
         objects = {node["id"] for node in nodes
                    if not node.get("parent") and node.get("kind") != "transform"}
+        # A relationship pill (#1477) stands on its object-to-object line: both its
+        # halves are that line, and hide with its objects' relationships.
+        pills = {node["id"]: node["relationship"] for node in nodes if node.get("relationship")}
+        ends = {pill: [edge for edge in edges if pill in (edge["source"], edge["target"])]
+                for pill in pills}
+        beyond = {pill: {owner.get(end, end) for edge in lines
+                         for end in (edge["source"], edge["target"]) if end != pill}
+                  for pill, lines in ends.items()}
 
         def shown(edge: dict[str, Any]) -> bool:
             """Whether a line stays: no end's object hides lines of its kind."""
+            pill = next((one for one in (edge["source"], edge["target"]) if one in pills), None)
+            if pill is not None:
+                return not beyond[pill] & unrelated
             header_line = edge["source"] in objects and edge["target"] in objects
             off = unrelated if header_line else hidden
             return (owner.get(edge["source"], edge["source"]) not in off
                     and owner.get(edge["target"], edge["target"]) not in off)
 
         edges[:] = [edge for edge in edges if shown(edge)]
+        # A pill whose line is hidden goes with it.
+        gone = {pill for pill in pills
+                if not any(pill in (edge["source"], edge["target"]) for edge in edges)}
+        nodes[:] = [node for node in nodes if node["id"] not in gone]
 
     def _toggle_open(self, element_id: str) -> None:
         """Show or hide a drawn table's or view's columns: tables by name, others by node."""
@@ -2761,6 +2899,8 @@ class ObjectMap:
                 "type_category": data_type_category(data_type),
                 "ordinal": column["ordinal"],
                 **({"mode": column["mode"]} if column.get("mode") else {}),
+                # A column of a function's returned result (#1481): no parameter.
+                **({"member_kind": _RETURN} if column.get("member_kind") == _RETURN else {}),
                 **{key: column["column"] in held for key, held in keys.items()},
             }
             self._member_identities[column["id"]] = {
@@ -2832,7 +2972,11 @@ class ObjectMap:
             ordinal = 0
             placed: set[str] = set()
             for prefix, label, roles in _PARAMETER_GROUPS:
-                members = [one for one in held if parameter_role(one.get("mode")) in roles]
+                # A return member is a column of the function's result (#1481): an
+                # output, never a parameter with a mode.
+                members = [one for one in held
+                           if (_OUTPUT_ROLE if one.get("member_kind") == _RETURN
+                               else parameter_role(one.get("mode"))) in roles]
                 if not members:
                     continue
                 ordinal += 1
@@ -2877,7 +3021,8 @@ class ObjectMap:
                 continue
             boxes[one["object_id"]] = {
                 "id": one["object_id"],
-                "kind": one["object_type"] if one["object_type"] in _OPENABLE else "code",
+                # The panel the read states (#1476): a temporary table is a table.
+                "kind": one["kind"],
                 "label": f"{one['schema']}.{one['object']}",
                 "identity": {"schema": one["schema"], "name": one["object"],
                              "object_type": one["object_type"],

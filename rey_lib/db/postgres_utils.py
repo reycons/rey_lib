@@ -1579,8 +1579,10 @@ def inspect_database_references(
     triggers = _reference_triggers(conn, schema)
     builtins = _builtin_functions(conn)
     outputs_of = _call_outputs(routines)
+    columns_of = _relation_columns(relations)
     analyses = [
-        analyse_routine(routine["definition"], str(routine["language"]).lower(), outputs_of)
+        analyse_routine(routine["definition"], str(routine["language"]).lower(), outputs_of,
+                        columns_of)
         if str(routine["language"]).lower() in ANALYZABLE_LANGUAGES
         else _unsupported()
         for routine in routines
@@ -1627,7 +1629,7 @@ def inspect_database_references(
         # for its column derivations (#1425), which can leave it partial.
         status = "complete"
         if rel["object_type"] in ("view", "materialized_view") and rel.get("definition"):
-            status = _view_derivations(rel, analyse_view(rel["definition"]), binder,
+            status = _view_derivations(rel, analyse_view(rel["definition"], columns_of), binder,
                                        view_inputs, members, observations)
         objects.append({
             "schema_name": rel["schema"], "object_name": rel["name"],
@@ -1687,6 +1689,15 @@ def inspect_database_references(
                 "member_kind": "parameter",
                 "provider_member_id": "",
                 **parameter,
+            })
+        # The columns of its returned result (#1481): RETURN members, its result's
+        # structure -- never parameters.
+        for returned in routine.get("returns") or ():
+            members.append({
+                "schema_name": routine["schema"], "object_name": routine["name"],
+                "object_type": routine["object_type"], "signature": routine["signature"],
+                "member_kind": "return", "member_mode": "", "provider_member_id": "",
+                "has_default": False, **returned,
             })
         origin = (routine["schema"], routine["name"], routine["object_type"],
                   routine["signature"])
@@ -1837,6 +1848,24 @@ def _unsupported() -> Any:
     from rey_lib.db.postgres_references import RoutineAnalysis
 
     return RoutineAnalysis(status="unsupported")
+
+
+def _relation_columns(relations: list[dict[str, Any]]) -> Any:
+    """A relation, as a body names it, to its columns in order (#1481): what a
+    ``*`` expands against. Bound as :func:`_target` binds a read: a qualified name
+    naming exactly one relation of this scan; anything else is not known."""
+    columns: dict[tuple[str, str], list[list[str]]] = {}
+    for relation in relations:
+        columns.setdefault((relation["schema"], relation["name"]), []).append(
+            [column["name"] for column in sorted(relation["columns"],
+                                                 key=lambda one: one["ordinal"])])
+
+    def columns_of(written: str) -> list[str] | None:
+        schema_name, _, name = written.rpartition(".")
+        found = columns.get((schema_name, name), [])
+        return found[0] if schema_name and len(found) == 1 else None
+
+    return columns_of
 
 
 def _call_outputs(routines: list[dict[str, Any]]) -> Any:
@@ -2082,11 +2111,14 @@ def _observation(
 
 def _operations(analysed: Any, written: str, kind: str) -> list[str]:
     """Every operation a routine or statement performs on one relation of this
-    kind (#1469); one empty operation where the kind is not an operation (a
-    call, a creation)."""
-    from rey_lib.db.postgres_references import READ_OPERATIONS, WRITE_OPERATIONS
+    kind (#1469) -- creating a table is the derivation_output to it (#1477); one
+    empty operation where the kind is not an operation (a call)."""
+    from rey_lib.db.postgres_references import (
+        CREATE_OPERATIONS, READ_OPERATIONS, WRITE_OPERATIONS,
+    )
 
-    of_kind = {"read": READ_OPERATIONS, "write": WRITE_OPERATIONS}.get(kind, ())
+    of_kind = {"read": READ_OPERATIONS, "write": WRITE_OPERATIONS,
+               "derivation_output": CREATE_OPERATIONS}.get(kind, ())
     return sorted(operation for name, operation in getattr(analysed, "operations", ())
                   if name == written and operation in of_kind) or [""]
 
@@ -2319,6 +2351,14 @@ class _DerivationBinder:
                               derivation), "unknown")
         if kind == "return":
             outputs = [p for p in self._parameters if p["member_mode"] in _OUTPUT_CAPABLE]
+            returned = owner.get("returns") or []
+            if not outputs and derivation.output_position <= len(returned):
+                # The returned row's column at this position (#1481): a RETURN member.
+                found = returned[derivation.output_position - 1]
+                return (self._observe(transform, self._origin,
+                                      ("return", found["member_name"], found["ordinal"]),
+                                      "derivation_output", "exact",
+                                      found["member_name"], derivation), found["data_type"])
             if derivation.output_position <= len(outputs):
                 found = outputs[derivation.output_position - 1]
                 return (self._observe(transform, self._origin,
@@ -2557,8 +2597,38 @@ def _reference_routines(conn: Any, schema: str | None) -> list[dict[str, Any]]:
             "parameters": _routine_parameters(
                 arg_types, arg_names, arg_modes, n_defaults,
             ),
+            "returns": [],
         })
+    _attach_return_columns(conn, routines)
     return routines
+
+
+def _attach_return_columns(conn: Any, routines: list[dict[str, Any]]) -> None:
+    """Each routine's returned columns (#1481): the columns of the row type it
+    returns -- a table's, a view's or a composite type's (a domain over one too) --
+    in their order, where its parameters state no outputs of their own.
+
+    The structure of its result, not its parameter interface: they become RETURN
+    members, never OUT parameters. A routine returning a scalar, void or an
+    anonymous record returns no columns the catalog states.
+    """
+    wanted = {routine["oid"]: routine for routine in routines
+              if routine["return_type_kind"] == "composite"
+              and not any(p["member_mode"] in _OUTPUT_CAPABLE for p in routine["parameters"])}
+    if not wanted:
+        return
+    for oid, name, ordinal, data_type in _reference_rows(conn, """
+        SELECT p.oid, a.attname, a.attnum, format_type(a.atttypid, a.atttypmod)
+        FROM pg_proc p
+        JOIN pg_type rt ON rt.oid = p.prorettype
+        LEFT JOIN pg_type bt ON rt.typtype = 'd' AND bt.oid = rt.typbasetype
+        JOIN pg_attribute a ON a.attrelid = COALESCE(bt.typrelid, rt.typrelid)
+        WHERE p.oid = ANY(%s) AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY p.oid, a.attnum
+    """, [list(wanted)]):
+        returns = wanted[oid]["returns"]
+        returns.append({"member_name": str(name), "ordinal": len(returns) + 1,
+                        "data_type": str(data_type or "")})
 
 
 #: pg_proc.proargmodes letters, as the index states them. A letter never leaves

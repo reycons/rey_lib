@@ -322,8 +322,11 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
         "rey_lib.control.control.Control", "class")
     assert "toggle:symbol:10" in nodes
     assert not any(n.get("parent") == "symbol:10" and n["kind"] == "column" for n in nodes.values())
-    # Collapsed, its lines end at the class.
-    assert edges["bridge:1:2"]["source"] == "symbol:10"
+    # Collapsed, its lines end at the class. Its line to the procedure runs through
+    # that relationship's CALL pill (#1477).
+    assert edges["bridge:1:2:to-pill"]["source"] == "symbol:10"
+    assert (nodes["pill:bridge:1:2"]["label"], nodes["pill:bridge:1:2"]["role"]) == (
+        "CALL", "relationship")
     assert edges["call:1"]["target"] == "symbol:10"
     # The function that belongs to no class: its own panel, no members to open.
     assert nodes["symbol:20"]["expandable"] is True
@@ -341,7 +344,7 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
     assert [(r["id"], r["label"], r["member_kind"]) for r in rows] == [
         ("symbol:11", "ai_instructions", "method"), ("symbol:12", "ai_settings", "method"),
         ("symbol:13", "run_log", "variable")]
-    assert edges["bridge:1:2"]["source"] == "symbol:11"
+    assert edges["bridge:1:2:to-pill"]["source"] == "symbol:11"
     assert edges["call:1"]["target"] == "symbol:12"
 
 
@@ -365,8 +368,11 @@ def test_a_clicked_member_row_lights_its_own_lines_and_what_they_reach(monkeypat
     nodes = {n["id"]: n for n in screen["nodes"]}
     edges = {e["id"]: e for e in screen["edges"]}
     assert screen["selected"] == "symbol:11"
-    # ai_instructions invokes the routine: its line and the routine are its first order.
-    assert edges["bridge:1:2"]["highlight"] == ["first"]
+    # ai_instructions invokes the routine: its line -- through the relationship's
+    # pill (#1477) -- and the routine are its first order.
+    assert edges["bridge:1:2:to-pill"]["highlight"] == ["first"]
+    assert edges["bridge:1:2:from-pill"]["highlight"] == ["first"]
+    assert nodes["pill:bridge:1:2"]["highlight"] == ["first"]
     assert nodes["db:2"]["highlight"] == ["first"]
     # ai_settings' caller is not ai_instructions': its line stays unlit.
     assert edges["call:1"]["highlight"] == []

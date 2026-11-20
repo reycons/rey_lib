@@ -40,7 +40,7 @@ from typing import Any
 __all__ = [
     "RoutineAnalysis", "analyse_routine", "analyse_view", "ANALYZABLE_LANGUAGES",
     "Derivation", "DerivationInput", "derivation_place", "expression_head",
-    "CreatedTable", "ALL_COLUMNS", "READ_OPERATIONS", "WRITE_OPERATIONS",
+    "CreatedTable", "ALL_COLUMNS", "READ_OPERATIONS", "WRITE_OPERATIONS", "CREATE_OPERATIONS",
 ]
 
 #: Languages this module can read. A routine in any other language is
@@ -181,6 +181,7 @@ class RoutineAnalysis:
 
 def analyse_routine(definition: str, language: str,
                     outputs_of: Callable[[str], dict[int, str]] | None = None,
+                    columns_of: Callable[[str], list[str] | None] | None = None,
                     ) -> RoutineAnalysis:
     """Read one routine definition.
 
@@ -197,6 +198,9 @@ def analyse_routine(definition: str, language: str,
         outputs_of: For a procedure as a CALL names it, the positions of the
             arguments it gives back and their modes (``OUT``, ``INOUT``) -- the
             variables a CALL assigns (#1469). ``None``: no CALL assigns.
+        columns_of: For a relation as the body names it, its columns in order, as
+            the caller's index holds them; None where it holds none -- what a
+            ``*`` expands against (#1481). ``None``: no star expands.
 
     Returns:
         What it references, and how far analysis got. **This never raises for a
@@ -214,7 +218,7 @@ def analyse_routine(definition: str, language: str,
         # the routine has no references.
         return RoutineAnalysis(status="unsupported")
 
-    found = _Found()
+    found = _Found(columns_of=columns_of)
     if language == "sql":
         body = _sql_body(definition, parse_sql)
         if body is None:
@@ -365,6 +369,9 @@ class _Found:
     created: dict[str, tuple[str, ...]] = field(default_factory=dict)
     operations: set[tuple[str, str]] = field(default_factory=set)
     declared: list[Variable] = field(default_factory=list)
+    #: A relation, as written, to its columns in order -- the caller's index;
+    #: None where it holds none (#1481). What a star expands against.
+    columns_of: Callable[[str], list[str] | None] | None = None
 
     def as_analysis(self) -> RoutineAnalysis:
         """Settle reads against CTEs, and state the status."""
@@ -506,6 +513,8 @@ def _collect(tree: Any, found: _Found) -> None:
             relation, columns = created
             acted.append(relation)
             found.created.setdefault(_created_name(relation), columns)
+            # Creating a table is an operation on it (#1477).
+            found.operations.add((_created_name(relation), "create"))
         if isinstance(node, A.CommonTableExpr):
             found.ctes.add(node.ctename)
         elif isinstance(node, (A.InsertStmt, A.UpdateStmt, A.DeleteStmt, A.MergeStmt)):
@@ -1181,6 +1190,8 @@ def _dotted(funcname: Any) -> str:
 #: What a statement does to a relation it reads, and to one it writes (#1469).
 READ_OPERATIONS = ("select", "lock")
 WRITE_OPERATIONS = ("insert", "update", "delete", "truncate", "merge", "drop")
+#: What a statement does to the table it creates: the derivation_output to it (#1477).
+CREATE_OPERATIONS = ("create",)
 
 
 def _without_ctes(operations: set[tuple[str, str]], ctes: set[str]) -> set[tuple[str, str]]:
@@ -1367,8 +1378,13 @@ class Derivation:
     routine_statement: int = 0
 
 
-def analyse_view(definition: str) -> RoutineAnalysis:
+def analyse_view(definition: str,
+                 columns_of: Callable[[str], list[str] | None] | None = None,
+                 ) -> RoutineAnalysis:
     """Read one view's definition (``pg_get_viewdef``) into its derivations.
+
+    ``columns_of`` gives a relation's columns, as :func:`analyse_routine`'s does:
+    what a ``*`` expands against (#1481).
 
     A view is a query without procedural flow; its output columns are the
     view's own columns, by position. Its relation references come from the
@@ -1388,7 +1404,7 @@ def analyse_view(definition: str) -> RoutineAnalysis:
         statements = parse_sql(definition)
     except ParseError:
         return RoutineAnalysis(status="unparsed")
-    found = _Found()
+    found = _Found(columns_of=columns_of)
     for ordinal, raw in enumerate(statements, start=1):
         _Deriver(ordinal, found).statement(raw.stmt, SELF)
     return found.as_analysis()
@@ -1503,6 +1519,8 @@ class _Scope:
     functions: dict[str, str] = field(default_factory=dict)
     #: Columns a JOIN ... USING merged: unqualified, each names every side.
     merged: set[str] = field(default_factory=set)
+    #: Its FROM items' aliases in the order written: what a bare * expands (#1481).
+    order: list[str] = field(default_factory=list)
     parent: "_Scope | None" = None
     level: int = 0
 
@@ -1658,16 +1676,51 @@ class _Deriver:
                     else:
                         produced[position - 1][1].append(key)
             return produced
-        for position, one in enumerate(stmt.targetList or (), start=1):
-            name = _output_name(columns, position, one)
-            if name == "*":
-                self._gap(f"SELECT * at {path}: columns not established")
-                produced.append(("", []))
+        position = 0
+        for one in stmt.targetList or ():
+            star = _star_alias(one)
+            if star is not None:
+                # * or alias.* (#1481): each column of what it names, in its order,
+                # derived as that column written out -- where the index holds them.
+                expanded = self._star_columns(star, scope)
+                if expanded is None:
+                    position += 1
+                    self._gap(f"SELECT * at {path}: columns not established")
+                    produced.append(("", []))
+                    continue
+                for alias, column in expanded:
+                    position += 1
+                    name = _output_name(columns, position, None) or column
+                    written = A.ColumnRef(fields=(A.String(sval=alias), A.String(sval=column)))
+                    key = self._value(written, path, position, name, scope, conditions,
+                                      sink, target, name)
+                    produced.append((name, [key]))
                 continue
+            position += 1
+            name = _output_name(columns, position, one)
             key = self._value(one.val, path, position, name, scope, conditions,
                               sink, target, name)
             produced.append((name, [key]))
         return produced
+
+    def _star_columns(self, star: str, scope: _Scope) -> list[tuple[str, str]] | None:
+        """What * (``star`` empty) or alias.* stands for: (alias, column) for each
+        column of each FROM item it names, in order (#1481) -- a relation's as the
+        index holds it, a CTE's or subquery's as its query produced them. None
+        where any of them is not known: the star stays a gap."""
+        aliases = [star] if star else list(scope.order)
+        expanded: list[tuple[str, str]] = []
+        for alias in aliases:
+            if alias in scope.relations and self._found.columns_of is not None:
+                known = self._found.columns_of(scope.relations[alias])
+            elif alias in scope.derived:
+                known = [name for name in scope.derived[alias] if name]
+            else:
+                known = None
+            if not known:
+                return None
+            expanded += [(alias, column) for column in known]
+        return expanded or None
 
     def _from(self, item: Any, path: str, scope: _Scope) -> list[str]:
         """Bring one FROM item into scope; answer the join transforms it makes."""
@@ -1675,6 +1728,7 @@ class _Deriver:
 
         if isinstance(item, A.RangeVar):
             alias = item.alias.aliasname if item.alias else item.relname
+            scope.order.append(alias)
             columns = None if item.schemaname else scope.cte(item.relname)
             if columns is not None:
                 scope.derived[alias] = columns
@@ -1698,12 +1752,14 @@ class _Deriver:
             return made
         if isinstance(item, A.RangeSubselect):
             alias = item.alias.aliasname if item.alias else f"sub{self._next_subquery()}"
+            scope.order.append(alias)
             produced = self._select(item.subquery, f"{path}.sub:{alias}",
                                     INTERMEDIATE, scope, "")
             renamed = [one.sval for one in (item.alias.colnames if item.alias else ()) or ()]
             scope.derived[alias] = _named(produced, renamed)
             return []
         alias = item.alias.aliasname if getattr(item, "alias", None) else type(item).__name__
+        scope.order.append(alias)
         called = _single_function(item)
         if called:
             # A set-returning function: its columns are its output parameters,
@@ -1923,6 +1979,19 @@ def _alias(item: Any) -> str:
     if alias is not None:
         return alias.aliasname
     return getattr(item, "relname", "") or ""
+
+
+def _star_alias(target: Any) -> str | None:
+    """A select-list star (#1481): '' for a bare *, the alias of alias.*; None for
+    any other output."""
+    from pglast import ast as A
+
+    value = getattr(target, "val", None)
+    if not isinstance(value, A.ColumnRef) or not value.fields \
+            or not isinstance(value.fields[-1], A.A_Star):
+        return None
+    head = value.fields[0]
+    return str(head.sval) if len(value.fields) > 1 and isinstance(head, A.String) else ""
 
 
 def _output_name(columns: list[str] | None, position: int, target: Any) -> str:

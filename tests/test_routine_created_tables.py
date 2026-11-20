@@ -125,6 +125,20 @@ def test_the_creating_statement_is_the_workflow_output_to_its_table() -> None:
                        ("4", "pg_temp", "pending", "temp")}
 
 
+def test_creating_a_table_is_its_create_operation(  # #1477
+) -> None:
+    statements = {one.path: one for one in STAGE.statements}
+    assert ("pg_temp.staged", "create") in statements["1"].operations
+    assert ("app.trade_copy", "create") in STAGE.operations
+    in_scope = _scope(_model())
+    _members, observations = _statement_rows(
+        {"definition_hash": "h"}, ("app", "p_stage", "procedure", "bigint"), STAGE, in_scope)
+    creating = {(one["from_member_name"], one["to_object_name"], one["operation"])
+                for one in observations if one["reference_kind"] == "derivation_output"}
+    assert creating == {("1", "staged", "create"), ("3", "trade_copy", "create"),
+                        ("4", "pending", "create")}
+
+
 def test_the_created_columns_are_derived_from_what_the_query_reads() -> None:
     relations = _model()
     binder = _DerivationBinder(_scope(relations), relations)
