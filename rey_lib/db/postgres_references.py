@@ -39,7 +39,7 @@ from typing import Any
 __all__ = [
     "RoutineAnalysis", "analyse_routine", "analyse_view", "ANALYZABLE_LANGUAGES",
     "Derivation", "DerivationInput", "derivation_place", "expression_head",
-    "CreatedTable", "ALL_COLUMNS",
+    "CreatedTable", "ALL_COLUMNS", "READ_OPERATIONS", "WRITE_OPERATIONS",
 ]
 
 #: Languages this module can read. A routine in any other language is
@@ -88,6 +88,9 @@ class Statement:
     gaps: list[str] = field(default_factory=list)
     #: The tables it creates, named as :class:`CreatedTable` names them.
     creates: set[str] = field(default_factory=set)
+    #: (relation as written, operation): every operation it performs on what it
+    #: reads and writes -- ``READ_OPERATIONS``, ``WRITE_OPERATIONS``.
+    operations: set[tuple[str, str]] = field(default_factory=set)
 
 
 #: The one member of a created table whose columns its CREATE statement does not
@@ -146,6 +149,8 @@ class RoutineAnalysis:
     statements: list[Statement] = field(default_factory=list)
     #: The tables the body creates, in the order first written (#1469).
     created: list[CreatedTable] = field(default_factory=list)
+    #: (relation as written, operation): every operation the body performs (#1469).
+    operations: set[tuple[str, str]] = field(default_factory=set)
 
 
 def analyse_routine(definition: str, language: str) -> RoutineAnalysis:
@@ -325,12 +330,15 @@ class _Found:
     statements: list[Statement] = field(default_factory=list)
     #: name -> columns, for each table created, in the order first written.
     created: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    operations: set[tuple[str, str]] = field(default_factory=set)
 
     def as_analysis(self) -> RoutineAnalysis:
-        """Settle reads against writes and CTEs, and state the status."""
-        # A relation written is not also read merely because the statement
-        # named it, and a CTE is a name inside the query rather than an object.
-        reads = self.reads - self.writes - self.ctes
+        """Settle reads against CTEs, and state the status."""
+        # A CTE is a name inside the query rather than an object. A relation a
+        # statement acts on is not collected as read merely because it is named
+        # (_collect), so a relation both read and written is read: its select or
+        # lock is kept beside its write (#1469).
+        reads = self.reads - self.ctes
         return RoutineAnalysis(
             status="partial" if self.gaps else "complete",
             reads=reads,
@@ -343,6 +351,7 @@ class _Found:
             ordering=list(self.ordering),
             statements=list(self.statements),
             created=[CreatedTable(name, columns) for name, columns in self.created.items()],
+            operations=_without_ctes(self.operations, self.ctes),
         )
 
 
@@ -444,26 +453,50 @@ def _fragments(tree: Any, out: list[tuple[str, int]] | None = None) -> list[tupl
 
 
 def _collect(tree: Any, found: _Found) -> None:
-    """Read one parsed statement into reads, writes, calls, CTE names and the
-    tables it creates."""
+    """Read one parsed statement into reads, writes, calls, CTE names, the tables
+    it creates and the operation it performs on each relation it names (#1469).
+
+    Every operation is kept, wherever it is written: a data-modifying WITH
+    states its own INSERT / UPDATE / DELETE, an ON CONFLICT DO UPDATE both its
+    insert and its update, a locking SELECT both its select and its lock.
+    """
     from pglast import ast as A
 
-    # The table a statement creates is its destination, never something it reads.
-    destinations: list[Any] = []
+    # The relations a statement acts on -- creates, writes, locks -- are not
+    # also read merely because the statement names them.
+    acted: list[Any] = []
     for node in _walk(tree):
         created = _created(node)
         if created is not None:
             relation, columns = created
-            destinations.append(relation)
+            acted.append(relation)
             found.created.setdefault(_created_name(relation), columns)
         if isinstance(node, A.CommonTableExpr):
             found.ctes.add(node.ctename)
-        elif isinstance(node, (A.InsertStmt, A.UpdateStmt, A.DeleteStmt)):
+        elif isinstance(node, (A.InsertStmt, A.UpdateStmt, A.DeleteStmt, A.MergeStmt)):
             if node.relation is not None:
-                found.writes.add(_qualified(node.relation))
+                acted.append(node.relation)
+                _operate(found, _qualified(node.relation), _write_operations(node))
+        elif isinstance(node, A.TruncateStmt):
+            acted.extend(node.relations or ())
+            for relation in node.relations or ():
+                _operate(found, _qualified(relation), ("truncate",))
+        elif isinstance(node, A.DropStmt) and node.removeType in _dropped_relations():
+            for written in node.objects or ():
+                _operate(found, ".".join(part.sval for part in written), ("drop",))
+        elif isinstance(node, A.LockStmt):
+            acted.extend(node.relations or ())
+            for relation in node.relations or ():
+                _operate(found, _qualified(relation), ("lock",))
         elif isinstance(node, A.RangeVar):
-            if not any(node is one for one in destinations):
-                found.reads.add(_qualified(node))
+            if not any(node is one for one in acted):
+                _operate(found, _qualified(node), ("select",))
+        if isinstance(node, A.SelectStmt) and node.lockingClause:
+            # FOR UPDATE OF a: `a` names what is locked, not a relation read.
+            acted.extend(relation for clause in node.lockingClause
+                         for relation in clause.lockedRels or ())
+            for name in _locked(node):
+                _operate(found, name, ("lock",))
         elif isinstance(node, A.CallStmt):
             if node.funccall is not None:
                 found.calls.add(_dotted(node.funccall.funcname))
@@ -527,8 +560,9 @@ def _sql_statements(definition: str, body: str, parse_sql: Any) -> list[Statemen
             path=str(ordinal), ordinal=ordinal, operation=_operation_of_sql(raw.stmt),
             expression=text.strip().rstrip(";").strip(),
             line=(definition[:start + location + lead].count("\n") + 1) if start >= 0 else None,
-            reads=found.reads - found.writes - found.ctes, writes=set(found.writes),
-            calls=set(found.calls), creates=set(found.created)))
+            reads=found.reads - found.ctes, writes=set(found.writes),
+            calls=set(found.calls), creates=set(found.created),
+            operations=_without_ctes(found.operations, found.ctes)))
     return statements
 
 
@@ -636,9 +670,10 @@ class _StatementReader:
         for fragment, mode in fragments:
             if not self._read(fragment, mode, found):
                 statement.gaps.append(f"unparseable fragment: {fragment[:120]}")
-        statement.reads = found.reads - found.writes - found.ctes
+        statement.reads = found.reads - found.ctes
         statement.writes, statement.calls = set(found.writes), set(found.calls)
         statement.creates = set(found.created)
+        statement.operations = _without_ctes(found.operations, found.ctes)
         self._statements.append(statement)
         return statement
 
@@ -702,6 +737,74 @@ def _qualified(relation: Any) -> str:
 
 def _dotted(funcname: Any) -> str:
     return ".".join(part.sval for part in funcname)
+
+
+#: What a statement does to a relation it reads, and to one it writes (#1469).
+READ_OPERATIONS = ("select", "lock")
+WRITE_OPERATIONS = ("insert", "update", "delete", "truncate", "merge", "drop")
+
+
+def _without_ctes(operations: set[tuple[str, str]], ctes: set[str]) -> set[tuple[str, str]]:
+    """Operations on objects: a CTE is a name inside the query, not an object."""
+    return {(name, operation) for name, operation in operations if name not in ctes}
+
+
+def _operate(found: _Found, name: str, operations: tuple[str, ...]) -> None:
+    """Record operations on a relation, and the relation as read or written."""
+    for operation in operations:
+        (found.writes if operation in WRITE_OPERATIONS else found.reads).add(name)
+        found.operations.add((name, operation))
+
+
+def _write_operations(node: Any) -> tuple[str, ...]:
+    """What a data-modifying statement does to its target: an INSERT whose
+    conflict updates both inserts and updates."""
+    from pglast import ast as A
+    from pglast.enums import OnConflictAction
+
+    if isinstance(node, A.InsertStmt):
+        conflict = node.onConflictClause
+        updates = conflict is not None and conflict.action == OnConflictAction.ONCONFLICT_UPDATE
+        return ("insert", "update") if updates else ("insert",)
+    if isinstance(node, A.UpdateStmt):
+        return ("update",)
+    if isinstance(node, A.DeleteStmt):
+        return ("delete",)
+    return ("merge",)
+
+
+def _dropped_relations() -> tuple[Any, ...]:
+    """The object types whose DROP drops a relation the index holds."""
+    from pglast.enums import ObjectType
+
+    return (ObjectType.OBJECT_TABLE, ObjectType.OBJECT_VIEW, ObjectType.OBJECT_MATVIEW,
+            ObjectType.OBJECT_FOREIGN_TABLE, ObjectType.OBJECT_SEQUENCE)
+
+
+def _locked(select: Any) -> set[str]:
+    """The relations a locking SELECT locks: those its locking clause names, or
+    every relation in its own FROM when it names none."""
+    from pglast import ast as A
+
+    in_from: dict[str, str] = {}
+
+    def bring(item: Any) -> None:
+        if isinstance(item, A.RangeVar):
+            in_from[_alias(item)] = _qualified(item)
+        elif isinstance(item, A.JoinExpr):
+            bring(item.larg)
+            bring(item.rarg)
+
+    for item in select.fromClause or ():
+        bring(item)
+    locked: set[str] = set()
+    for clause in select.lockingClause:
+        if not clause.lockedRels:
+            locked.update(in_from.values())
+        for relation in clause.lockedRels or ():
+            if relation.relname in in_from:
+                locked.add(in_from[relation.relname])
+    return locked
 
 
 def _created(node: Any) -> tuple[Any, tuple[str, ...]] | None:

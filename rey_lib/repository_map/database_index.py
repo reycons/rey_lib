@@ -71,6 +71,8 @@ _OBSERVATION_COLUMNS = (
     "reference_kind", "observed_target", "resolution",
     "observed_definition_hash", "statement_ordinal", "source_line",
     "source_column", "fact_source", "evidence",
+    # What the observation does to its target (#1469); empty where not an operation.
+    "operation",
 )
 
 #: Emptied before filling, so a previous run that staged and failed to promote
@@ -162,6 +164,7 @@ class DatabaseIndexWriter:
             "db_observation_stage",
             [
                 {
+                    "operation": "",
                     **row,
                     "from_source_key": source_key,
                     "to_source_key": (

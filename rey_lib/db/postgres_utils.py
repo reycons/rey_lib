@@ -1698,11 +1698,14 @@ def inspect_database_references(
                 if target is None:
                     continue
                 typed[(origin[0], origin[1], target["schema"], target["name"])] = kind
-                observations.append(_observation(
-                    origin, target, kind, routine["definition_hash"],
-                    fact_source="parsed", evidence="routine_definition",
-                    observed_target=written,
-                ))
+                # One observation per operation, so the routine's reference keeps
+                # every operation its body performs (#1469).
+                for operation in _operations(analysis, written, kind):
+                    observations.append(_observation(
+                        origin, target, kind, routine["definition_hash"],
+                        fact_source="parsed", evidence="routine_definition",
+                        observed_target=written, operation=operation,
+                    ))
         for gap in analysis.gaps:
             observations.append(_observation(
                 origin, None, "call", routine["definition_hash"],
@@ -1758,13 +1761,14 @@ def _statement_rows(
                             ("call", statement.calls),
                             ("derivation_output", statement.creates)):
             for written in sorted(names):
-                observations.append(_observation(
-                    origin, _target(written, in_scope, kind), kind,
-                    routine["definition_hash"], fact_source="parsed",
-                    evidence="routine_definition", observed_target=written,
-                    statement_ordinal=statement.ordinal, from_member=member,
-                    source_line=statement.line,
-                ))
+                for operation in _operations(statement, written, kind):
+                    observations.append(_observation(
+                        origin, _target(written, in_scope, kind), kind,
+                        routine["definition_hash"], fact_source="parsed",
+                        evidence="routine_definition", observed_target=written,
+                        statement_ordinal=statement.ordinal, from_member=member,
+                        source_line=statement.line, operation=operation,
+                    ))
         for gap in statement.gaps:
             observations.append(_observation(
                 origin, None, "call", routine["definition_hash"], fact_source="parsed",
@@ -1941,11 +1945,14 @@ def _observation(
     statement_ordinal: int = 0,
     from_member: tuple[str, str, int] | None = None,
     source_line: int | None = None,
+    operation: str = "",
 ) -> dict[str, Any]:
     """One staged observation, in the index's own vocabulary.
 
     ``from_member`` is the member of ``origin`` it was observed in -- a statement
-    (#1469) -- as (member_kind, member_name, ordinal); ``source_line`` its line.
+    (#1469) -- as (member_kind, member_name, ordinal); ``source_line`` its line;
+    ``operation`` what it does to its target (``select``, ``insert`` ...), empty
+    where it is not an operation.
     """
     resolved = bool(target and target["resolution"] == "exact")
     member_kind, member_name, member_ordinal = from_member or ("", "", 0)
@@ -1968,7 +1975,19 @@ def _observation(
         "statement_ordinal": statement_ordinal,
         "source_line": source_line or 0, "source_column": 0,
         "fact_source": fact_source, "evidence": evidence,
+        "operation": operation,
     }
+
+
+def _operations(analysed: Any, written: str, kind: str) -> list[str]:
+    """Every operation a routine or statement performs on one relation of this
+    kind (#1469); one empty operation where the kind is not an operation (a
+    call, a creation)."""
+    from rey_lib.db.postgres_references import READ_OPERATIONS, WRITE_OPERATIONS
+
+    of_kind = {"read": READ_OPERATIONS, "write": WRITE_OPERATIONS}.get(kind, ())
+    return sorted(operation for name, operation in getattr(analysed, "operations", ())
+                  if name == written and operation in of_kind) or [""]
 
 
 # -- column derivations (#1425) ------------------------------------------------
