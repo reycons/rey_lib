@@ -936,6 +936,9 @@ class ObjectMap:
                 no owner file.
         """
         node_id = self._header_object(str(node_id or ""))
+        member = self._python_member(node_id)
+        if member is not None:
+            return self._python_opening(member)
         if self.projection_kind in (SCHEMA_PROJECTION, FLOW_PROJECTION) and (
                 node_id in self._lineage_ids
                 or any(edge["id"] == node_id for edge, _ in self._scope()[1])):
@@ -970,8 +973,8 @@ class ObjectMap:
             if not identity:
                 raise AppError("This map node carries no declared opening identity.")
             if identity.get("repository_key") and identity.get("relative_path"):
-                return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
-                                     "relative_path": f"{identity['repository_key']}/{identity['relative_path']}"}}
+                # Application code opens at its definition (#1464), where the read states it.
+                return self._python_opening(identity)
             kind = str(identity.get("object_type") or element["kind"])
             owner = DatabaseObjectListing.object_type(f"{kind}s")
             parent: dict[str, Any] = {}
@@ -1005,6 +1008,35 @@ class ObjectMap:
             raise ConfigError("This claim names no owner file to open.")
         return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
                              "relative_path": relative_path}}
+
+    def _python_member(self, node_id: str) -> dict[str, Any] | None:
+        """A drawn Python member row's identity (#1464), as the read states it: its
+        kind, qualified name and dotted identity, and its class's file with the
+        member's own line (its ordinal, #1461). None when the node is no drawn member row."""
+        if node_id not in self._lineage_ids or self._table_context is None:
+            return None
+        for node in self._table_context["nodes"]:
+            if not _python_object(node):
+                continue
+            member = next((one for one in node.get("members") or [] if one["id"] == node_id), None)
+            if member is None:
+                continue
+            owner = node["identity"]
+            return {"object_type": member["member_kind"], "name": member.get("qualified_name"),
+                    "dotted_identity": member.get("dotted_identity"),
+                    "repository_key": owner["repository_key"],
+                    "relative_path": owner["relative_path"],
+                    "start_line": member.get("ordinal")}
+        return None
+
+    @staticmethod
+    def _python_opening(identity: dict[str, Any]) -> dict[str, Any]:
+        """A Python object's or member's opening (#1464): its file, at its definition
+        line where the read states one."""
+        line = int(identity.get("start_line") or 0)
+        return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
+                             "relative_path": f"{identity['repository_key']}/{identity['relative_path']}"},
+                **({"focus": {"line": line}} if line > 0 else {})}
 
     def double_click(self, node_id: str) -> None:
         """Drill into the selected object's map context, for either projection."""
@@ -1107,13 +1139,18 @@ class ObjectMap:
         """
         elements, relations = self._scope()
         held = [dict(element) for element, _ in elements]
+        # A Python class's drawn member row (#1464) is a selection too: an explain names
+        # it, and the explaining AI reads exactly which member through this read.
+        member = self._python_member(self._selected or "")
         return {
             "subject": dict(self.subject),
             "map": self.projection_kind,
             "focus": dict(self._focus),
             "path": [{"value": step["value"], "label": step["label"]} for step in self._path()],
             "selected": self._selection_in({element["id"] for element in held}
-                                           | {edge["id"] for edge, _ in relations}),
+                                           | {edge["id"] for edge, _ in relations}
+                                           | ({str(self._selected)} if member else set())),
+            **({"selected_member": member} if member else {}),
             "elements": held,
             "relations": [dict(relation) for relation, _ in relations],
         }
@@ -1136,6 +1173,11 @@ class ObjectMap:
         if node_id in self._column_rows:
             self.click(node_id)
             return {"member": node_id, **self._member_identities[node_id]}
+        # A Python class's member row (#1464) is a member too: explained as itself.
+        python_member = self._python_member(node_id)
+        if python_member is not None:
+            self.click(node_id)
+            return {"member": node_id, **python_member}
         screen = self.projection()
         transform = next((node for node in screen["nodes"]
                           if node["id"] == node_id and node.get("kind") == "transform"), None)
@@ -1258,10 +1300,11 @@ class ObjectMap:
                 edge["highlight"] = ["focus", "first"] if edge["id"] == selected else []
             return selected
         # An object panel's genealogy is between objects (#1426): a line ending at
-        # one of a panel's rows ends at that panel, however far it is expanded.
+        # one of a panel's rows ends at that panel, however far it is expanded --
+        # but at a selected row (a Python member, #1464), which is the selection's own.
         panels = {node["id"] for node in nodes if node.get("expandable")}
         owner = {node["id"]: node["parent"] for node in nodes
-                 if node.get("parent") in panels}
+                 if node.get("parent") in panels and node["id"] != selected}
 
         def ends_of(edge: dict[str, Any]) -> set[str]:
             return {owner.get(edge["source"], edge["source"]),

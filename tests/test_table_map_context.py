@@ -285,14 +285,17 @@ def _python_context():
                 "signature": ""}},
             {"id": "symbol:10", "kind": "code", "depth": 2, "label": "rey_lib.control.control.Control",
              "identity": {**python, "object_type": "class", "name": "Control",
-                          "dotted_identity": "rey_lib.control.control.Control"},
+                          "dotted_identity": "rey_lib.control.control.Control", "start_line": 30},
              "members": [
-                 {"id": "symbol:11", "name": "ai_instructions", "member_kind": "method", "ordinal": 40},
-                 {"id": "symbol:12", "name": "ai_settings", "member_kind": "method", "ordinal": 52},
-                 {"id": "symbol:13", "name": "run_log", "member_kind": "variable", "ordinal": 60}]},
+                 {"id": f"symbol:{key}", "name": name, "member_kind": kind, "ordinal": line,
+                  "qualified_name": f"Control.{name}",
+                  "dotted_identity": f"rey_lib.control.control.Control.{name}"}
+                 for key, name, kind, line in ((11, "ai_instructions", "method", 40),
+                                               (12, "ai_settings", "method", 52),
+                                               (13, "run_log", "variable", 60))]},
             {"id": "symbol:20", "kind": "code", "depth": 2, "label": "rey_lib.ai.load.load_instructions",
              "identity": {**python, "object_type": "function", "name": "load_instructions",
-                          "dotted_identity": "rey_lib.ai.load.load_instructions"}},
+                          "dotted_identity": "rey_lib.ai.load.load_instructions", "start_line": 12}},
         ],
         "edges": [
             {"id": "reference:1", "kind": "select", "source": "db:2", "target": "db:1"},
@@ -340,6 +343,79 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
         ("symbol:13", "run_log", "variable")]
     assert edges["bridge:1:2"]["source"] == "symbol:11"
     assert edges["call:1"]["target"] == "symbol:12"
+
+
+def _python_member_map(monkeypatch):
+    """The #1461 map focused on its table, Control expanded to its member rows."""
+    held, _ = _index(monkeypatch, _python_context())
+    held._control.object_map_column_lineage = lambda *_: {
+        "columns": [], "transforms": [], "edges": [], "upstream": [], "downstream": []}
+    held.double_click("table:run")
+    held.focus(table="run", hidden_generations=[])
+    held.projection()
+    held.click("toggle:symbol:10")
+    held.projection()
+    return held
+
+
+def test_a_clicked_member_row_lights_its_own_lines_and_what_they_reach(monkeypatch) -> None:  # #1464
+    held = _python_member_map(monkeypatch)
+    held.click("symbol:11")
+    screen = held.projection()
+    nodes = {n["id"]: n for n in screen["nodes"]}
+    edges = {e["id"]: e for e in screen["edges"]}
+    assert screen["selected"] == "symbol:11"
+    # ai_instructions invokes the routine: its line and the routine are its first order.
+    assert edges["bridge:1:2"]["highlight"] == ["first"]
+    assert nodes["db:2"]["highlight"] == ["first"]
+    # ai_settings' caller is not ai_instructions': its line stays unlit.
+    assert edges["call:1"]["highlight"] == []
+
+
+def test_a_member_row_opens_at_its_definition_and_explains_as_itself(monkeypatch) -> None:  # #1464
+    held = _python_member_map(monkeypatch)
+    opening = {"identity": {"kind": "configured_file", "root": "{apps}",
+                            "relative_path": "rey_lib/rey_lib/control/control.py"},
+               "focus": {"line": 40}}
+    # Right-click: the member's file, at the member's own line, as the read states it.
+    assert held.context_click("symbol:11") == opening
+    assert held.context_click("symbol:12")["focus"] == {"line": 52}
+    # Cmd-click: the member itself, as the read names it, explained from this map.
+    assert held.explain_member("symbol:11") == {
+        "member": "symbol:11", "object_type": "method", "name": "Control.ai_instructions",
+        "dotted_identity": "rey_lib.control.control.Control.ai_instructions",
+        "repository_key": "rey_lib", "relative_path": "rey_lib/control/control.py",
+        "start_line": 40}
+    assert held.projection()["selected"] == "symbol:11"
+
+
+def test_the_maps_own_read_states_the_member_an_explain_selected(monkeypatch) -> None:  # #1464
+    held = _python_member_map(monkeypatch)
+    held.explain_member("symbol:12")
+    # What the explaining AI reads the map through: the member, exactly.
+    inspected = held.inspect()
+    assert inspected["selected"] == "symbol:12"
+    assert inspected["selected_member"] == {
+        "object_type": "method", "name": "Control.ai_settings",
+        "dotted_identity": "rey_lib.control.control.Control.ai_settings",
+        "repository_key": "rey_lib", "relative_path": "rey_lib/control/control.py",
+        "start_line": 52}
+    # An object selected states no member.
+    held.click("symbol:20")
+    assert held.inspect()["selected"] == "symbol:20"
+    assert "selected_member" not in held.inspect()
+
+
+def test_a_python_header_opens_at_its_definition(monkeypatch) -> None:  # #1464
+    held = _python_member_map(monkeypatch)
+    # The class and the standalone function: each its file, at its own definition line.
+    assert held.context_click("header:symbol:10") == {
+        "identity": {"kind": "configured_file", "root": "{apps}",
+                     "relative_path": "rey_lib/rey_lib/control/control.py"},
+        "focus": {"line": 30}}
+    assert held.context_click("symbol:20")["focus"] == {"line": 12}
+    # Cmd-click on a header is no member: it explains what the right-click opens, as before.
+    assert held.explain_member("header:symbol:10") is None
 
 
 def test_a_database_object_expands_beside_python_objects(monkeypatch) -> None:  # #1463
