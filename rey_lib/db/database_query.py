@@ -354,8 +354,10 @@ class DatabaseQuery:
         therefore the document they belong to (#1252; the Console's deleted
         ``lint_sql_text``, now an operation of the live query).
 
-        READ-ONLY: answers and changes nothing. The formatted text reaches this query
-        only through an ordinary ``update``. Nothing in ``execute`` formats or lints.
+        The formatted SQL becomes this object's statement through its own update.
+        Consumers display the ordinary projection; diagnostics describe that text.
+        A statement changed while the engine worked is never replaced by an old
+        answer. Nothing in ``execute`` formats or lints.
 
         Args:
             ctx: The runtime context, whose artifact configuration the engine reads.
@@ -379,6 +381,12 @@ class DatabaseQuery:
         config = artifact_config_from_ctx(ctx)
         formatted_sql = process_artifact(sql, "sql", config)
         findings = lint_artifact(formatted_sql, "sql", config)
+        with self._acting:
+            if self.text() != sql:
+                raise DatabaseError("The SQL changed while linting; lint the current SQL again.")
+            params = self.params
+            self.update(statement=formatted_sql)
+            self.params = params
         return {
             "formattedSql": formatted_sql,
             "diagnostics": [

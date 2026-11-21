@@ -22,6 +22,22 @@ from rey_lib.load import source as source_module
 from rey_lib.load.source import SOURCE_FIELD_METADATA, SOURCE_FIELDS
 
 
+def test_the_statement_has_one_retained_sql_owner_and_no_second_string() -> None:
+    source = Source({"statement": "select 1"}, selected="database")
+    sql = source.sql
+    assert sql.projection()["navigation"]["modified"] is False
+
+    source.update("statement", "select 2")
+
+    assert source.sql is sql
+    assert sql.statement == "select 2"
+    assert source.value("statement") == "select 2"
+    assert "statement" not in source._values
+    assert source.declaration()["values"]["statement"] == "select 2"
+    assert Source.from_declaration(source.declaration()).value("statement") == "select 2"
+    assert Source({"statement": "select 2"}).sql is not sql
+
+
 class CountingReader:
     """The source-context contract, answered from rows, counting calls."""
 

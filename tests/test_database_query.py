@@ -80,7 +80,7 @@ def test_it_offers_the_four_ways_to_run_and_the_live_query_and_holds_no_sql() ->
         "statement", "params", "connection", "pageable", "rows_per_page", "current_page",
         "order_by", "filters", "current_result", "selection",
     } == {"rows", "run", "page", "read", "act", "text", "update", "projection", "execute",
-          # Its statement, linted by the artifact engine; read-only (#1252).
+          # Its statement, linted by the artifact engine (#1252, #1403).
           "lint", "save", "from_saved"}
     for sql in ("SELECT", "INSERT", "UPDATE", "DELETE"):
         assert sql not in code, sql
@@ -627,7 +627,7 @@ class TestTheScript:
 
 
 class TestItsLint:
-    """The query offers a lint of its current statement, delegated to the artifact engine."""
+    """The SQL object lints its own statement through the artifact engine."""
 
     @staticmethod
     def _engine(monkeypatch: pytest.MonkeyPatch, findings: list[dict[str, Any]]) -> list[tuple]:
@@ -663,13 +663,32 @@ class TestItsLint:
             "source": "sqlfluff",
         }]}
 
-    def test_it_changes_nothing_on_the_query(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_it_updates_only_its_own_sql_and_preserves_parameters(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._engine(monkeypatch, [])
-        query = DatabaseQuery("select a from t")
+        params = {"value": 3}
+        query = DatabaseQuery("select a from t", params)
+        other = DatabaseQuery("create table t (a int)")
 
         query.lint(object())
 
-        assert query.statement == "select a from t"
+        assert query.projection()["statement"] == "SELECT A FROM T"
+        assert query.params is params
+        assert other.statement == "create table t (a int)"
+
+    def test_it_does_not_replace_sql_changed_during_lint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import rey_lib.artifacts as artifacts
+
+        self._engine(monkeypatch, [])
+        query = DatabaseQuery("select 1")
+
+        def edit_while_formatting(sql: str, kind: str, config: Any) -> str:
+            query.update(statement="select 2")
+            return "SELECT 1"
+
+        monkeypatch.setattr(artifacts, "process_artifact", edit_while_formatting)
+        with pytest.raises(DatabaseError, match="SQL changed while linting"):
+            query.lint(object())
+        assert query.statement == "select 2"
 
     def test_an_empty_statement_has_nothing_to_lint(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls = self._engine(monkeypatch, [])

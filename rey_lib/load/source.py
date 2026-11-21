@@ -193,6 +193,9 @@ class Source:
                 names no kind.
         """
         self._values: dict[str, Any] = {}
+        # The SQL field has one retained SQL owner, not a second string in
+        # _values. Lint, ordinary edits and projections use the same instance.
+        self._sql: Optional[DatabaseQuery] = None
         self._selected: Optional[str] = None
         # CONTEXT, NOT CONFIGURATION: the governed file this source was hydrated
         # with, once, and keeps for its lifetime. Never in `declaration()`, never
@@ -278,7 +281,10 @@ class Source:
 
         What travels, where anything must: nothing in it is a live object.
         """
-        return {"selected": self._selected, "values": dict(self._values)}
+        values = dict(self._values)
+        if self._sql is not None:
+            values["statement"] = self._sql.statement
+        return {"selected": self._selected, "values": values}
 
     # -- reading -------------------------------------------------------------
 
@@ -299,18 +305,28 @@ class Source:
             return self._selected
         for kind in SOURCE_KINDS:
             own = [name for name in kind.fields if self._shared_by(name) == 1]
-            if any(_held(self._values.get(name)) for name in own):
+            if any(_held(self.value(name)) for name in own):
                 return kind.id
         return SOURCE_KINDS[0].id
 
     def value(self, name: str) -> Any:
         """What has been said for one field, under any kind, or None."""
+        if name == "statement":
+            return self._sql.statement if self._sql is not None else None
         return self._values.get(name)
+
+    @property
+    def sql(self) -> DatabaseQuery:
+        """This Source's retained SQL object; creating an empty working SQL once."""
+        with self._acting:
+            if self._sql is None:
+                self._sql = DatabaseQuery("")
+            return self._sql
 
     def configuration(self) -> dict[str, Any]:
         """The selected kind's fields and their values -- what is in force."""
         kind = _BY_ID[self.selected_kind()]
-        return {name: self._values.get(name) for name in kind.fields}
+        return {name: self.value(name) for name in kind.fields}
 
     def validate(self) -> list[str]:
         """What the selected kind still needs, or nothing where it is complete."""
@@ -392,7 +408,13 @@ class Source:
         # reader's and stays as written. The governed context stays for the
         # object's lifetime.
         with self._acting:
-            self._values[name] = value
+            if name == "statement":
+                if self._sql is None:
+                    self._sql = DatabaseQuery(value)
+                else:
+                    self._sql.update(statement=value)
+            else:
+                self._values[name] = value
             if name == "file-mutation-id":
                 chosen = self._mutation_choice(value)
                 if chosen is not None:
@@ -460,7 +482,7 @@ class Source:
         """
         with self._acting:
             self._query_save_ctx = ctx
-            statement = str(self._values.get("statement") or "")
+            statement = str(self.value("statement") or "")
             if self.selected_kind() != "database" or not statement.strip():
                 self._query_save_error = None
                 return self._saved_query_id
@@ -477,7 +499,7 @@ class Source:
                 self._query_save_error = str(refusal)
                 raise
             self._saved_query_id = int(saved["saved_query_id"])
-            self._values["statement"] = saved["sql_statement"]
+            self.update("statement", saved["sql_statement"])
             self._saved_query_state = (saved["sql_statement"], saved["sql_dialect"])
             self._query_save_error = None
             return self._saved_query_id
@@ -545,7 +567,7 @@ class Source:
         if control is None:
             raise ConfigError("Source: this runtime has no control database to save to.")
         control.update_transform_query_sql(
-            self._governed["transform_query_id"], self._values.get("statement"),
+            self._governed["transform_query_id"], self.value("statement"),
             self._values.get("source-connection") or None,
         )
         # THE HELD READ IS STALE: the persisted query changed (backlog 830).
