@@ -392,23 +392,37 @@ def test_a_destination_that_ends_before_answering_is_answered_as_an_error() -> N
     a.end()
 
 
-def test_an_asker_that_has_ended_is_not_answered() -> None:
+def test_an_asker_that_has_ended_is_not_answered(monkeypatch) -> None:
     def late(command: dict[str, Any]) -> dict[str, Any]:
-        _until(lambda: a.exit_code is not None)
+        # An exit code alone does not mean the transport has drained its pumps.
+        _until(transport_a.ended)
         return _projection_answer(command)
 
-    _, (a, _, transport_a), (b, ref_b, transport_b) = _two(answer_b=late)
+    transports, (a, _, transport_a), (b, ref_b, transport_b) = _two(answer_b=late)
+    forwarded = threading.Event()
+    forward = transports._forward
+
+    def completed(source, message):
+        try:
+            forward(source, message)
+        finally:
+            forwarded.set()
+
+    monkeypatch.setattr(transports, "_forward", completed)
     transport_a.start()
     transport_b.start()
+    try:
+        a.emit({"route": {"destination": ref_b, "payload": {"command": "projection"}},
+                "request_id": "r-5"})
+        _until(lambda: b.sent)
+        a.end()
 
-    a.emit({"route": {"destination": ref_b, "payload": {"command": "projection"}},
-            "request_id": "r-5"})
-    _until(lambda: b.sent)
-    a.end()
-
-    time.sleep(0.5)
-    assert a.sent == []
-    b.end()
+        assert forwarded.wait(WAIT), "the late answer was not processed"
+        assert transport_a.ended()
+        assert b.sent == [{"command": "projection", "request_id": "r-5"}]
+        assert a.sent == []
+    finally:
+        transports.close_all()
 
 
 #: Two real applications in one runtime: B serves its projection; A asks B for it.
