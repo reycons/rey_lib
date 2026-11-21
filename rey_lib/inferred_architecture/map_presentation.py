@@ -5,7 +5,7 @@ and their controls, pills, lineage rows and lines, the legend, the view's action
 and renders the highlighting the reading decided. A reading builds one per
 projection, hands it its facts and screen explicitly, and keeps the
 visual-to-semantic answers it returns (``drawn_ids``, ``stands_for``, ``controls``,
-``pills``, ``pill_lines``, ``column_rows``, ``member_identities``) for the gestures
+``pills``, ``pill_lines``, ``column_rows``, ``lines``, ``flows``) for the gestures
 that follow.
 
 **Identity.** A drawn node that stands for a semantic object carries the reading's
@@ -158,8 +158,11 @@ class MapPresentation:
         self.pill_lines: dict[str, str] = {}
         #: The column rows drawn: a double-click focuses one.
         self.column_rows: set[str] = set()
-        #: Each drawn column row's identity, what an explain gesture names it by.
-        self.member_identities: dict[str, dict[str, str]] = {}
+        #: Each drawn lineage line to the relationship it is (#1551): a derivation step,
+        #: a foreign-key column pair -- by the relationship's identity, never its facts.
+        self.lines: dict[str, tuple[Any, ...]] = {}
+        #: Each drawn column flow to the members it runs through, in order (#1551).
+        self.flows: dict[str, tuple[str, ...]] = {}
 
     # -- display formatting --------------------------------------------------------
 
@@ -283,19 +286,15 @@ class MapPresentation:
 
     # -- panels ----------------------------------------------------------------------
 
-    def _code_object(self, node: dict[str, Any]) -> bool:
-        """Whether a drawn node stands for a held code object: its mapped object's own
-        answer (IS_CODE_OBJECT)."""
-        return (self.map.holds_object(node["id"])
-                and self.map.object_named(node["id"]).IS_CODE_OBJECT)
-
     def er_headers(self, nodes: list[dict[str, Any]], openable: list[dict[str, Any]],
                    expanded: set[str], panels: list[dict[str, Any]],
-                   identities: dict[str, tuple[str, str, str]]) -> None:
+                   identities: dict[str, tuple[str, str, str]],
+                   code_objects: set[str]) -> None:
         """Every table, view and function one panel (#1426): a header row with its type
         and fully qualified name -- its ``identities`` entry, as the reading names it --
         and on it a table's or view's +/-, and every panel's controls that hide or
-        restore its column lines and its header lines, each on its own."""
+        restore its column lines and its header lines, each on its own. ``code_objects``
+        are the drawn objects the reading holds as code objects."""
         boxes = {element["id"] for element in openable}
         code = {element["id"] for element in panels}
         hidden = self.map.flagged("hidden_connections")
@@ -304,7 +303,7 @@ class MapPresentation:
         for node in list(nodes):
             if node["id"] not in boxes | code:
                 continue
-            if self._code_object(node):
+            if node["id"] in code_objects:
                 # A Python class or function (#1461): its dotted identity and its kind.
                 title = str(node.get("label") or "")
                 object_type = str((node.get("identity") or {}).get("object_type") or "")
@@ -670,9 +669,6 @@ class MapPresentation:
                 "label": one["name"], "column": one["name"],
                 "data_type": column["data_type"], "ordinal": one["ordinal"],
                 **self._key_flags(one["name"], column["keys"]), **reach}
-            self.member_identities[one["id"]] = {
-                "schema": one["schema"], "object": one["object"],
-                "object_type": one["object_type"], "column": one["name"]}
         return nodes, columns, transforms
 
     # -- relationship pills (#1477) ----------------------------------------------------
@@ -801,9 +797,6 @@ class MapPresentation:
                 **({"member_kind": _RETURN} if column.get("member_kind") == _RETURN else {}),
                 **self._key_flags(column["column"], known["keys"]),
             }
-            self.member_identities[column["id"]] = {
-                "schema": column["schema"], "object": column["name"],
-                "object_type": column["object_type"], "column": column["column"]}
         groups = self.parameter_groups(columns, routines)
         # Each transform is the retained member the read stated (#1491 Q6): its role is
         # its published mode, its key its name, its expression its own.
@@ -884,8 +877,7 @@ class MapPresentation:
                     one["ordinal"] = ordinal
         return headings
 
-    @staticmethod
-    def derivation_edges(paths: list[tuple[tuple[str, ...], tuple[Derivation, ...]]],
+    def derivation_edges(self, paths: list[tuple[tuple[str, ...], tuple[Derivation, ...]]],
                          display: dict[str, str],
                          shown: set[str]) -> dict[str, dict[str, Any]]:
         """Each derivation path the reading traversed (#1491), drawn: its ends attach to
@@ -894,11 +886,10 @@ class MapPresentation:
         it joins, so edges converging on one collapsed box stay distinct."""
         drawn: dict[str, dict[str, Any]] = {}
         for path, hops in paths:
-            MapPresentation._path_segments(drawn, path, hops, display, shown)
+            self._path_segments(drawn, path, hops, display, shown)
         return drawn
 
-    @staticmethod
-    def _path_segments(drawn: dict[str, dict[str, Any]], path: tuple[str, ...],
+    def _path_segments(self, drawn: dict[str, dict[str, Any]], path: tuple[str, ...],
                        hops: tuple[Derivation, ...], display: dict[str, str],
                        shown: set[str]) -> None:
         """One derivation path's edges: between its two ends and the transforms shown on
@@ -914,6 +905,7 @@ class MapPresentation:
                 continue
             if second == first + 1:
                 hop = hops[first].details()
+                self.lines[hops[first].reference_id] = hops[first].identity
                 drawn.setdefault(hops[first].reference_id, {
                     "id": hops[first].reference_id, "kind": "derivation",
                     "reference_kind": hop["reference_kind"], "evidence": hop["evidence"],
@@ -924,6 +916,9 @@ class MapPresentation:
                                               "source": source, "target": target,
                                               "from": start, "to": end, "via": []})
             flow["via"] = sorted(set(flow["via"]) | set(path[first + 1:second]))
+            known = self.flows.get(edge_id, ())
+            self.flows[edge_id] = known + tuple(one for one in path[first:second + 1]
+                                                if one not in known)
 
     def _foreign_key_edges(self, edges: list[dict[str, Any]], rows: dict[str, Any],
                            identities: dict[str, tuple[str, str, str]], expanded: set[str],
@@ -947,13 +942,15 @@ class MapPresentation:
                     continue
                 replaced |= {(source, target), (target, source)}
                 for pair, relationship in enumerate(ForeignKeyColumn.pairs(key)):
-                    facts = self.map.hold_relationship(relationship).details()
+                    held = self.map.hold_relationship(relationship)
+                    facts = held.details()
                     start = member_of.get((source, facts["columns"][0]), source)
                     end = member_of.get((target, facts["referenced_columns"][0]), target)
                     # The drawn id is how the pair is drawn here, never its identity (#1491 Q3).
                     edge_id = f"{_FK_COLUMN_EDGE}{source}:{key.name}:{index}:{pair}"
                     if edge_id in ends:
                         continue
+                    self.lines[edge_id] = held.identity
                     drawn[edge_id] = {
                         "id": edge_id, "kind": "foreign_key",
                         "source": display.get(start, start), "target": display.get(end, end),

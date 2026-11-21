@@ -41,6 +41,35 @@ def test_no_reading_draws() -> None:
         assert moved not in source, moved
 
 
+def test_presentation_builds_no_semantic_identity_and_readings_no_type_dispatch() -> None:
+    """#1551 S1: members name themselves; code objects are named by the reading; no reading
+    dispatches on a concrete class or rebuilds a canonical object to answer a fact."""
+    presentation, readings = _source("map_presentation.py"), _source("readings.py")
+    assert "member_identities" not in presentation and "member_identities" not in readings
+    assert "_code_object" not in presentation and "IS_CODE_OBJECT" not in presentation
+    assert "isinstance(owner" not in readings and "_object_type_of" not in readings
+    assert "IndexedDatabaseObject(**" not in readings
+
+
+def test_a_drawn_lineage_line_names_its_relationship_and_a_flow_its_members() -> None:
+    """Presentation maps a drawn line to the relationship it is and a column flow to the
+    members it runs through (#1551 #7) -- identities only, never their facts."""
+    from rey_lib.inferred_architecture.map_relationship import Derivation
+
+    steps = (Derivation("reference:1", "db:1", "db:2", "derivation_input"),
+             Derivation("reference:2", "db:2", "db:3", "derivation_output"))
+    presentation = MapPresentation(None, {})
+    drawn = presentation.derivation_edges([(("db:1", "db:2", "db:3"), steps)],
+                                          {"db:1": "db:1", "db:3": "db:3"}, set())
+    assert list(drawn) == ["column_flow:db:1:db:3"]
+    assert presentation.flows == {"column_flow:db:1:db:3": ("db:1", "db:2", "db:3")}
+    shown = MapPresentation(None, {})
+    shown.derivation_edges([(("db:1", "db:2", "db:3"), steps)],
+                           {"db:1": "db:1", "db:3": "db:3"}, {"db:2"})
+    assert shown.lines == {"reference:1": ("derivation", "reference:1"),
+                           "reference:2": ("derivation", "reference:2")}
+
+
 def test_the_map_keeps_no_drawing() -> None:
     """ObjectMap coordinates; drawing, marking and details rows are presentation's."""
     for moved in ("_marked", "_legend", "_view_actions", "_lineage_toggle", "_er_headers",

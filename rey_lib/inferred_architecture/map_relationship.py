@@ -79,6 +79,8 @@ class IndexReference(MapRelationship):
     operations: tuple[str, ...] = ()
     #: The statements responsible for it, as published.
     statements: tuple[dict[str, Any], ...] = ()
+    #: Its evidence, as published (#1489 ruling A).
+    evidence: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def read(cls, edge: dict[str, Any]) -> "IndexReference":
@@ -86,7 +88,8 @@ class IndexReference(MapRelationship):
         return cls(reference_id=str(edge["id"]), from_node=str(edge["source"]),
                    to_node=str(edge["target"]), kind=str(edge["kind"]),
                    operations=tuple(str(one) for one in edge.get("operations") or ()),
-                   statements=tuple(dict(one) for one in edge.get("statements") or ()))
+                   statements=tuple(dict(one) for one in edge.get("statements") or ()),
+                   evidence=tuple(dict(one) for one in edge.get("evidence") or ()))
 
     @property
     def identity(self) -> tuple[Any, ...]:
@@ -109,7 +112,8 @@ class IndexReference(MapRelationship):
     def details(self) -> dict[str, Any]:
         return {"kind": self.kind, "source": self.source, "target": self.target,
                 "operations": list(self.operations),
-                "statements": [dict(one) for one in self.statements]}
+                "statements": [dict(one) for one in self.statements],
+                "evidence": [dict(one) for one in self.evidence]}
 
 
 @dataclass(frozen=True)
