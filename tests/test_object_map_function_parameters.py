@@ -118,14 +118,16 @@ def _hiding(focus: dict[str, Any]) -> list[str]:
     one._objects, one._drawn, one._sequence, one._listings = {}, {}, {}, {}
     one._schema = None
     # The map's schema reading, active (#1490): the hidden lines are its screen's.
-    one._kept, one.projection_kind = {SCHEMA_PROJECTION: SchemaReading(one)}, SCHEMA_PROJECTION
+    one._kept, one.projection_kind = {SCHEMA_PROJECTION: SchemaReading(
+        one, subject={}, control=None, read={}, database=None, index_installation="",
+        database_provider="")}, SCHEMA_PROJECTION
     # Panels a and b are objects the map holds (#1488): its state is theirs. Their
     # schema's live listing holds neither, so each is its indexed reference.
     one._hold_schema(DatabaseSchema(connection="c", catalog="rey", schema="s"))
     for node in nodes[:2]:
-        one._hold_node({"id": node["id"], "identity": {"schema": "s", "name": node["id"],
+        one.hold_node({"id": node["id"], "identity": {"schema": "s", "name": node["id"],
                                                       "object_type": node["kind"]}})
-    one._focus = focus
+    one.hold_lists(focus)
     one._reading._drop_hidden_connections(nodes, edges)
     return [edge["id"] for edge in edges]
 

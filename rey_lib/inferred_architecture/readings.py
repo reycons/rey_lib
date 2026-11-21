@@ -21,12 +21,13 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from rey_lib.db.database_objects import (
-    DatabaseChildIdentity, DatabaseObjectListing, DatabaseTable,
+    DatabaseChildIdentity, DatabaseObjectListing, DatabaseSchema, DatabaseTable,
 )
 from rey_lib.db.postgres_references import (
     VALUE, carries_forward, derivation_place, expression_head,
 )
 from rey_lib.errors.error_utils import AppError, ConfigError
+from rey_lib.repository_map.index_object import IndexClass
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
 if TYPE_CHECKING:
@@ -247,12 +248,25 @@ class ReadingCommon(ABC):
     #: The focus it opens on.
     OPENING: ClassVar[dict[str, Any]]
 
-    def __init__(self, owner: ObjectMap) -> None:
-        """A reading of ``owner``, the map that constructs and holds it."""
-        #: The map this reading reads: its objects, selection, Control and operations.
+    def __init__(self, owner: ObjectMap, *, subject: dict[str, Any], control: Any,
+                 read: dict[str, Any], database: DatabaseSchema | None,
+                 index_installation: str, database_provider: str) -> None:
+        """A reading of ``owner``, the map that constructs and holds it, with the fixed
+        context the map was opened with -- references, never copies (#1482 C3 A)."""
+        #: The map this reading reads, used only for its published capabilities: the
+        #: selection, the objects' state and their retention, click / focus / projection.
         self.map = owner
-        #: Its focus screen's keys; the map's focus is read from the active reading's.
-        self.screen: dict[str, Any] = {}
+        #: The subject the map is of.
+        self.subject = subject
+        #: The shared Control the map reads the index through.
+        self.control = control
+        #: The rows the map read for its subject -- the map's, read-only here: the
+        #: object reading reads its claims, relationships, placements, areas and area
+        #: links from it, the flow reading its flows and their bindings.
+        self.read = read
+        #: Its focus screen, its own; the map's focus is the active reading's screen with
+        #: the objects' state lists the map holds (#1488 D).
+        self.screen: dict[str, Any] = dict(self.OPENING)
         #: The traversed screens after its root, each with the focus it names.
         self.context_path: list[dict[str, Any]] = []
         #: The drawn ids its screen selects but never opens or drills (#1426).
@@ -329,6 +343,10 @@ class ReadingCommon(ABC):
         """The member an explain gesture names on its screen; none here."""
         return None
 
+    def selection_moved(self) -> None:
+        """The map's selection moved: the line it inspected is no longer inspected."""
+        self.edge_inspection = None
+
     def selected_member(self) -> dict[str, Any] | None:
         """The member row the map's selection is, on its screen; none here."""
         return None
@@ -348,11 +366,11 @@ class ObjectReading(ReadingCommon):
 
     def scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """The estate, the focused area or the focused claim, with their relations."""
-        level = self.map._focus.get("level")
+        level = self.screen.get("level")
         if level == "area":
-            return self._area_scope(self.map._focus["area_id"])
+            return self._area_scope(self.screen["area_id"])
         if level == "object":
-            return self._object_scope(self.map._focus["claim_id"])
+            return self._object_scope(self.screen["claim_id"])
         return self._estate_scope()
 
     def path(self) -> list[dict[str, Any]]:
@@ -368,24 +386,24 @@ class ObjectReading(ReadingCommon):
         """
         level = str(focus.get("level") or "")
         if level == "estate":
-            self.map._focus = {"level": "estate"}
+            self.screen = {"level": "estate"}
         elif level == "area" and self._area(focus.get("area_id")) is not None:
-            self.map._focus = {"level": "area", "area_id": int(focus["area_id"])}
+            self.screen = {"level": "area", "area_id": int(focus["area_id"])}
         elif level == "object" and self._claim(focus.get("claim_id")) is not None:
             area_id = focus.get("area_id")
-            self.map._focus = {"level": "object", "claim_id": int(focus["claim_id"]),
+            self.screen = {"level": "object", "claim_id": int(focus["claim_id"]),
                                "area_id": int(area_id) if area_id is not None else None}
         else:
             raise ConfigError(f"The map has no screen {focus!r}.")
         if level == "estate":
             self.context_path = []
         elif level == "area":
-            area = self._area(self.map._focus["area_id"]) or {}
-            self.context_path = [{"value": f"area:{self.map._focus['area_id']}",
+            area = self._area(self.screen["area_id"]) or {}
+            self.context_path = [{"value": f"area:{self.screen['area_id']}",
                                   "label": area.get("area_label", ""),
-                                  "focus": dict(self.map._focus)}]
+                                  "focus": dict(self.screen)}]
         else:
-            area_id = self.map._focus.get("area_id")
+            area_id = self.screen.get("area_id")
             area_value = f"area:{area_id}"
             if area_id is not None and not any(s["value"] == area_value for s in self.context_path):
                 area = self._area(area_id) or {}
@@ -394,13 +412,13 @@ class ObjectReading(ReadingCommon):
             elif area_id is None and any(s["focus"].get("level") == "area"
                                          for s in self.context_path):
                 self.context_path = []
-            claim = self._claim(self.map._focus["claim_id"]) or {}
-            value = f"object:{self.map._focus['claim_id']}"
+            claim = self._claim(self.screen["claim_id"]) or {}
+            value = f"object:{self.screen['claim_id']}"
             at = next((i for i, s in enumerate(self.context_path) if s["value"] == value),
                       len(self.context_path))
             self.context_path = self.context_path[:at] + [{
                 "value": value, "label": claim.get("owner_qualified_name") or claim.get("object_key", ""),
-                "focus": dict(self.map._focus)}]
+                "focus": dict(self.screen)}]
         self.edge_inspection = None
 
     def open(self, node_id: str) -> dict[str, Any] | None:
@@ -415,7 +433,7 @@ class ObjectReading(ReadingCommon):
         if edge is not None:
             rows = (self.edge_inspection["evidence"] if self.edge_inspection is not None
                     and self.edge_inspection["id"] == node_id
-                    else self.map._read_edge_evidence(edge[1]))
+                    else self._read_edge_evidence(edge[1]))
             files = {(r["repository_key"], r["relative_path"]) for r in rows
                      if r.get("repository_key") and r.get("relative_path")}
             if not files:
@@ -444,14 +462,31 @@ class ObjectReading(ReadingCommon):
         if edge is None:
             super().double_click(node_id)
             return
-        evidence = self.map._read_edge_evidence(edge[1])
+        evidence = self._read_edge_evidence(edge[1])
         self.map.click(node_id)
         self.edge_inspection = {"id": node_id, "evidence": evidence}
+
+    def _read_edge_evidence(self, row: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Read supporting call sites through the existing canonical-region view --
+        evidence for this reading's lines, from its placements (#1482 C3)."""
+        if row is None or self.control is None:
+            raise AppError("This map has no configured index connection for relationship evidence.")
+        if "canonical_object_id" in row:
+            sources = [row["canonical_object_id"]]
+            targets = [row["linked_canonical_object_id"]]
+        else:
+            sources = sorted({p["canonical_object_id"] for p in self.read.get("placements", [])
+                              if p["inferred_architecture_area_id"] == row["from_area_id"]})
+            targets = sorted({p["canonical_object_id"] for p in self.read.get("placements", [])
+                              if p["inferred_architecture_area_id"] == row["to_area_id"]})
+        if not sources or not targets:
+            return []
+        return [dict(r) for r in self.control.object_map_edge_evidence(sources, targets)]
 
     def _claim(self, claim_id: Any) -> dict[str, Any] | None:
         if claim_id is None:
             return None
-        return next((c for c in self.map._read.get("claims", [])
+        return next((c for c in self.read.get("claims", [])
                      if c.get("canonical_object_id") == int(claim_id)), None)
 
     def _claim_keyed(self, key: str) -> dict[str, Any] | None:
@@ -469,7 +504,7 @@ class ObjectReading(ReadingCommon):
     def _area(self, area_id: Any) -> dict[str, Any] | None:
         if area_id is None:
             return None
-        return next((a for a in self.map._read.get("areas", [])
+        return next((a for a in self.read.get("areas", [])
                      if a.get("inferred_architecture_area_id") == int(area_id)), None)
 
     def drill(self, node_id: str) -> None:
@@ -479,11 +514,11 @@ class ObjectReading(ReadingCommon):
         # Into the claim; the object screen remembers the area it was reached
         # from. Drilling into the focused claim keeps it in focus.
         self.map.focus(level="object", claim_id=int(node_id[len(_CLAIM):]),
-                       area_id=self.map._focus.get("area_id"))
+                       area_id=self.screen.get("area_id"))
 
     def project(self) -> dict[str, Any]:
         """The focused screen: the scope, with what each element and relation draws."""
-        level = self.map._focus.get("level")
+        level = self.screen.get("level")
         elements, relations = self.scope()
         if level in ("area", "object"):
             nodes = [element if row is None or element["kind"] != "claim" else
@@ -508,11 +543,11 @@ class ObjectReading(ReadingCommon):
             "id": f"{_AREA}{area['inferred_architecture_area_id']}", "kind": "area",
             "area_id": area["inferred_architecture_area_id"], "label": area["area_label"],
             "role": "" if area["claim_count"] else "empty",
-        }, area) for area in self.map._read.get("areas", [])]
+        }, area) for area in self.read.get("areas", [])]
         relations: list[_Mapped] = [({
             "id": f"link:{link['from_area_id']}:{link['to_area_id']}", "kind": "link",
             "source": f"{_AREA}{link['from_area_id']}", "target": f"{_AREA}{link['to_area_id']}",
-        }, link) for link in self.map._read.get("area_links", [])]
+        }, link) for link in self.read.get("area_links", [])]
         return elements, relations
 
     @staticmethod
@@ -537,13 +572,13 @@ class ObjectReading(ReadingCommon):
         is drawn to each area the other claim is placed in, as that area's node;
         a claim placed nowhere is drawn as itself.
         """
-        claims = {c["canonical_object_id"]: c for c in self.map._read.get("claims", [])}
+        claims = {c["canonical_object_id"]: c for c in self.read.get("claims", [])}
         areas_of: dict[int, set[int]] = {}
-        for placement in self.map._read.get("placements", []):
+        for placement in self.read.get("placements", []):
             areas_of.setdefault(placement["canonical_object_id"], set()).add(
                 placement["inferred_architecture_area_id"])
         labels = {a["inferred_architecture_area_id"]: a["area_label"]
-                  for a in self.map._read.get("areas", [])}
+                  for a in self.read.get("areas", [])}
         inside = {claim_id for claim_id, areas in areas_of.items() if area_id in areas}
 
         elements: dict[str, _Mapped] = {}
@@ -565,7 +600,7 @@ class ObjectReading(ReadingCommon):
             return [f"{_AREA}{other}" for other in elsewhere]
 
         relations: list[_Mapped] = []
-        for row in self.map._read.get("relationships", []):
+        for row in self.read.get("relationships", []):
             source_id, target_id = row["canonical_object_id"], row["linked_canonical_object_id"]
             relation_id = f"relationship:{source_id}:{target_id}"
             if source_id in inside and target_id in inside:
@@ -583,12 +618,12 @@ class ObjectReading(ReadingCommon):
 
     def _object_scope(self, claim_id: int) -> tuple[list[_Mapped], list[_Mapped]]:
         """One claim and the claims it is directly linked with, in both directions."""
-        claims = {c["canonical_object_id"]: c for c in self.map._read.get("claims", [])}
+        claims = {c["canonical_object_id"]: c for c in self.read.get("claims", [])}
         elements: dict[str, _Mapped] = {}
         if claim_id in claims:
             elements[f"{_CLAIM}{claim_id}"] = self._claim_element(claims[claim_id], "focus")
         relations: list[_Mapped] = []
-        for row in self.map._read.get("relationships", []):
+        for row in self.read.get("relationships", []):
             ends = (row["canonical_object_id"], row["linked_canonical_object_id"])
             if claim_id not in ends:
                 continue
@@ -602,7 +637,7 @@ class ObjectReading(ReadingCommon):
 
     def _details(self) -> dict[str, Any] | None:
         """The focused claim's details, as its own row states them."""
-        edge = self.map._mapped_edge(self.map._selected or "")
+        edge = self.map._mapped_edge(self.map.selected or "")
         if edge is not None:
             element, row = edge
             names = {n["id"]: n.get("label", n["id"]) for n, _ in self.scope()[0]}
@@ -622,9 +657,9 @@ class ObjectReading(ReadingCommon):
                 details.append([f"Evidence {index}",
                                 f"{site['edge_kind']}: {site['source_identity']} → {site['target_identity']}\n{location}"])
             return {"rows": details}
-        if self.map._focus.get("level") != "object":
+        if self.screen.get("level") != "object":
             return None
-        claim = self._claim(self.map._focus["claim_id"])
+        claim = self._claim(self.screen["claim_id"])
         if claim is None:
             return None
         return {"rows": [
@@ -648,6 +683,17 @@ class FlowReading(ReadingCommon):
     KIND: ClassVar[str] = FLOW_PROJECTION
     OPENING: ClassVar[dict[str, Any]] = {"flow": None}
 
+    def __init__(self, owner: ObjectMap, *, subject: dict[str, Any], control: Any,
+                 read: dict[str, Any], database: DatabaseSchema | None,
+                 index_installation: str, database_provider: str) -> None:
+        """A flow reading of ``owner``, with the flow steps it reads on demand."""
+        super().__init__(owner, subject=subject, control=control, read=read,
+                         database=database, index_installation=index_installation,
+                         database_provider=database_provider)
+        #: The control-flow steps it has read through Control for the flows it showed:
+        #: its own, never part of the map's read.
+        self.flow_steps: list[dict[str, Any]] = []
+
     def scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """The flows, a flow's declarations, or its control-flow steps."""
         return self._flow_scope()
@@ -655,7 +701,7 @@ class FlowReading(ReadingCommon):
     def path(self) -> list[dict[str, Any]]:
         """Applications first -- unless the map is one application's -- then the
         traversed flows."""
-        if self.map.subject.get("kind") == "application":
+        if self.subject.get("kind") == "application":
             return list(self.context_path)
         return [{"value": "flows", "label": "Applications", "focus": {"flow": None}},
                 *self.context_path]
@@ -664,8 +710,8 @@ class FlowReading(ReadingCommon):
         """Why its screen is empty, or that its route is static and where its
         coverage is partial."""
         if not screen["nodes"]:
-            return (_NO_FLOW_STEPS if self.map._focus.get("flow")
-                    else _NO_FLOW_INPUTS if self.map._focus.get("application")
+            return (_NO_FLOW_STEPS if self.screen.get("flow")
+                    else _NO_FLOW_INPUTS if self.screen.get("application")
                     else _NO_FLOW_ENTRIES)
         partial = screen.get("coverage_status") == "partial"
         return " · ".join(
@@ -691,7 +737,7 @@ class FlowReading(ReadingCommon):
         """Application declarations, proved operation branches, or exact function flow."""
         key = focus.get("flow")
         application = focus.get("application")
-        owned_application = self.map.subject.get("application") if self.map.subject.get("kind") == "application" else None
+        owned_application = self.subject.get("application") if self.subject.get("kind") == "application" else None
         if owned_application:
             if application and application != owned_application:
                 raise AppError("This map belongs to another application.")
@@ -699,12 +745,12 @@ class FlowReading(ReadingCommon):
         if not key:
             if application and not owned_application and not any(
                     f["entry_repository_key"] == application
-                    for f in self.map._read.get("flows", [])):
+                    for f in self.read.get("flows", [])):
                 raise AppError(f"This map holds no application {application!r}.")
-            self.map._focus = {"flow": None,
+            self.screen = {"flow": None,
                                **({"application": application} if application else {})}
             self.context_path = ([{"value": f"{_APPLICATION}{application}", "label": application,
-                                   "focus": dict(self.map._focus)}] if application else [])
+                                   "focus": dict(self.screen)}] if application else [])
         else:
             flow = self._flow(str(key))
             if flow is None:
@@ -715,13 +761,13 @@ class FlowReading(ReadingCommon):
             request_id = focus.get("request_id")
             if sum(v is not None for v in (command_id, operation_id, request_id)) > 1:
                 raise AppError("Choose one CLI command, request, or operation.")
-            bindings = [r for r in self.map._read.get("flow_commands", [])
+            bindings = [r for r in self.read.get("flow_commands", [])
                         if r["application_name"] == application
                         and r["application_command_id"] == command_id] if command_id is not None else []
-            operations = [r for r in self.map._read.get("flow_operations", [])
+            operations = [r for r in self.read.get("flow_operations", [])
                           if r["application_name"] == application
                           and r["application_operation_id"] == operation_id] if operation_id is not None else []
-            requests = [r for r in self.map._read.get("flow_requests", [])
+            requests = [r for r in self.read.get("flow_requests", [])
                         if r["application_name"] == application
                         and r["application_request_id"] == request_id] if request_id is not None else []
             if request_id is not None and not requests:
@@ -757,16 +803,16 @@ class FlowReading(ReadingCommon):
                     raise AppError("This flow does not hold that call-site context.")
             # Read each proved implementation through the shared Control (#1360).
             # A leaf row still carries its indexed source metadata.
-            if self.map._control is not None and source_ids:
+            if self.control is not None and source_ids:
                 steps = []
                 for current_id in source_ids:
                     rows = [dict(row) for row
-                            in self.map._control.object_map_flow_steps(current_id)]
+                            in self.control.object_map_flow_steps(current_id)]
                     if not rows:
                         raise AppError(f"The index no longer holds symbol {current_id!r}.")
                     steps.extend(rows)
-                self.map._read["flow_steps"] = steps
-            self.map._focus = {"flow": flow["flow_key"],
+                self.flow_steps = steps
+            self.screen = {"flow": flow["flow_key"],
                                **({"command_id": command_id} if command_id is not None else {}),
                                **({"operation_id": operation_id}
                                   if operation_id is not None else {}),
@@ -781,23 +827,23 @@ class FlowReading(ReadingCommon):
             if command_id is not None or operation_id is not None or request_id is not None:
                 base = base[:1]  # A declared operation does not require visiting main first.
                 declaration = (bindings or operations or requests)[0]
-                declaration_focus = {k: v for k, v in self.map._focus.items()
+                declaration_focus = {k: v for k, v in self.screen.items()
                                      if k not in ("symbol", "call_site", "detail")}
                 base.append({"value": f"declaration:{command_id}:{operation_id}:{request_id}",
                              "label": declaration.get("command_name") or declaration.get("operation_name") or declaration["request_name"],
                              "focus": declaration_focus})
             if symbol_id is None:
                 self.context_path = base
-                if self.map._focus.get("detail"):
+                if self.screen.get("detail"):
                     self.context_path.append({
                         "value": f"detail:{key}:{command_id}:{operation_id}:{request_id}",
-                        "label": "Function detail", "focus": dict(self.map._focus)})
+                        "label": "Function detail", "focus": dict(self.screen)})
             else:
-                source = next((r for r in self.map._read.get("flow_steps", [])
+                source = next((r for r in self.flow_steps
                                if r.get("code_symbol_id") == symbol_id), {})
                 value = (f"{_SYMBOL}{symbol_id}:{call_site['caller_symbol_id']}:{call_site['node_key']}"
                          if call_site else f"{_SYMBOL}{symbol_id}")
-                if self.map._focus.get("detail"):
+                if self.screen.get("detail"):
                     value += ":detail"
                 path = self.context_path if any(
                     step["focus"].get("flow") == key
@@ -808,12 +854,12 @@ class FlowReading(ReadingCommon):
                 at = next((i for i, step in enumerate(path) if step["value"] == value), len(path))
                 self.context_path = path[:at] + [{"value": value,
                                                   "label": source.get("dotted_identity") or value,
-                                                  "focus": dict(self.map._focus)}]
+                                                  "focus": dict(self.screen)}]
         self.edge_inspection = None
 
     def _flow(self, key: str) -> dict[str, Any] | None:
         """The discovered application entry ``key`` names, or None."""
-        return next((f for f in self.map._read.get("flows", []) if f.get("flow_key") == key), None)
+        return next((f for f in self.read.get("flows", []) if f.get("flow_key") == key), None)
 
     def holds(self, node_id: str) -> bool:
         """Whether the flows screen or the focused flow's chart holds the node."""
@@ -830,16 +876,16 @@ class FlowReading(ReadingCommon):
         elif node_id.startswith(_FLOW):
             self.map.focus(flow=node_id[len(_FLOW):])
         else:
-            context = {k: v for k, v in self.map._focus.items()
+            context = {k: v for k, v in self.screen.items()
                        if k in ("flow", "command_id", "operation_id", "request_id", "detail")}
             if element.get("expand_symbol_id") is not None:
                 # Detail of an input's root keeps its input constraint. Passing
                 # that dispatcher as a callee would reopen the entire app.
-                input_root = (self.map._focus.get("symbol") is None and
-                              any(k in self.map._focus for k in ("command_id", "request_id")))
+                input_root = (self.screen.get("symbol") is None and
+                              any(k in self.screen for k in ("command_id", "request_id")))
                 self.map.focus(**{k: v for k, v in context.items() if k != "detail"},
                                **({} if input_root else {"symbol": element["expand_symbol_id"]}), detail=True,
-                               **({"call_site": self.map._focus["call_site"]} if self.map._focus.get("call_site") else {}))
+                               **({"call_site": self.screen["call_site"]} if self.screen.get("call_site") else {}))
             elif element.get("target_symbol_id") is not None:
                 self.map.focus(**context, symbol=element["target_symbol_id"],
                                call_site=self._flow_call_site(node_id))
@@ -885,10 +931,10 @@ class FlowReading(ReadingCommon):
 
     def _flow_scope_raw(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """Declarations or indexed control-flow nodes/transitions beside their evidence."""
-        key = self.map._focus.get("flow")
+        key = self.screen.get("flow")
         if not key:
-            flows = self.map._read.get("flows", [])
-            application = self.map._focus.get("application")
+            flows = self.read.get("flows", [])
+            application = self.screen.get("application")
             if not application:
                 applications = sorted({f["entry_repository_key"] for f in flows})
                 return [({"id": f"{_APPLICATION}{name}", "kind": "flow", "label": name,
@@ -902,7 +948,7 @@ class FlowReading(ReadingCommon):
                     ("command", "flow_commands", "application_command_id", "command_name"),
                     ("request", "flow_requests", "application_request_id", "request_name"),
                     ("operation", "flow_operations", "application_operation_id", "operation_name")):
-                for row in self.map._read.get(read, []):
+                for row in self.read.get(read, []):
                     if row["application_name"] != application:
                         continue
                     identity = f"{kind}:{row[id_key]}"
@@ -918,21 +964,21 @@ class FlowReading(ReadingCommon):
                       "label": "No indexed CLI commands or requests", "role": "boundary"},
                      {"resolution": "input_bindings_not_published"})], []
         operation_symbol = None
-        if (self.map._focus.get("operation_id") is not None
-                and self.map._focus.get("symbol") is None):
-            implementations = {r.get("code_symbol_id") for r in self.map._read.get("flow_operations", [])
-                               if r["application_operation_id"] == self.map._focus["operation_id"]
+        if (self.screen.get("operation_id") is not None
+                and self.screen.get("symbol") is None):
+            implementations = {r.get("code_symbol_id") for r in self.read.get("flow_operations", [])
+                               if r["application_operation_id"] == self.screen["operation_id"]
                                and r.get("code_symbol_id") is not None}
             if len(implementations) == 1:
                 operation_symbol = next(iter(implementations))
             else:
-                return [({"id": f"boundary:operation:{self.map._focus['operation_id']}", "kind": "boundary",
+                return [({"id": f"boundary:operation:{self.screen['operation_id']}", "kind": "boundary",
                           "label": "No indexed declaration-to-implementation binding", "role": "boundary"},
                          {"resolution": "dynamic_operation_binding_unproved"})], []
-        if (self.map._focus.get("command_id") is not None or self.map._focus.get("request_id") is not None) and self.map._focus.get("symbol") is None:
+        if (self.screen.get("command_id") is not None or self.screen.get("request_id") is not None) and self.screen.get("symbol") is None:
             return self._command_flow_scope()
         flow = self._flow(str(key)) or {}
-        symbol_id = self.map._focus.get(
+        symbol_id = self.screen.get(
             "symbol", operation_symbol or flow.get("entry_code_symbol_id"))
         if symbol_id is None:
             return [({"id": f"{_BOUNDARY}{key}:entry", "kind": "boundary",
@@ -940,7 +986,7 @@ class FlowReading(ReadingCommon):
                      {"resolution": "declared_entry_not_indexed"})], []
         nodes: dict[str, _Mapped] = {}
         edges: dict[str, _Mapped] = {}
-        for row in self.map._read.get("flow_steps", []):
+        for row in self.flow_steps:
             if row.get("code_symbol_id") != symbol_id:
                 continue
             if row.get("node_key") is None:
@@ -966,14 +1012,14 @@ class FlowReading(ReadingCommon):
 
     def _command_flow_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """Each proved guard's true branch, never a guessed command-handler call."""
-        request = self.map._focus.get("request_id") is not None
-        command_id = self.map._focus["request_id" if request else "command_id"]
-        bindings = [r for r in self.map._read.get(
+        request = self.screen.get("request_id") is not None
+        command_id = self.screen["request_id" if request else "command_id"]
+        bindings = [r for r in self.read.get(
                         "flow_requests" if request else "flow_commands", [])
                     if r["application_request_id" if request else "application_command_id"] == command_id]
         nodes: dict[str, _Mapped] = {}
         edges: dict[str, _Mapped] = {}
-        rows = self.map._read.get("flow_steps", [])
+        rows = self.flow_steps
         for binding in bindings:
             symbol_id = binding.get("code_symbol_id")
             if symbol_id is None:
@@ -1045,17 +1091,17 @@ class FlowReading(ReadingCommon):
 
     def _flow_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         nodes, edges = self._flow_scope_raw()
-        if not self.map._focus.get("flow") or self.map._focus.get("detail"):
+        if not self.screen.get("flow") or self.screen.get("detail"):
             return nodes, edges
-        bindings = [r for r in self.map._read.get("flow_commands", [])
-                    if r["application_command_id"] == self.map._focus.get("command_id")]
-        bindings += [r for r in self.map._read.get("flow_operations", [])
-                     if r["application_operation_id"] == self.map._focus.get("operation_id")]
-        bindings += [r for r in self.map._read.get("flow_requests", [])
-                     if r["application_request_id"] == self.map._focus.get("request_id")]
-        title = bindings[0].get("description") if bindings and self.map._focus.get("symbol") is None else None
+        bindings = [r for r in self.read.get("flow_commands", [])
+                    if r["application_command_id"] == self.screen.get("command_id")]
+        bindings += [r for r in self.read.get("flow_operations", [])
+                     if r["application_operation_id"] == self.screen.get("operation_id")]
+        bindings += [r for r in self.read.get("flow_requests", [])
+                     if r["application_request_id"] == self.screen.get("request_id")]
+        title = bindings[0].get("description") if bindings and self.screen.get("symbol") is None else None
         return self._flow_activities(nodes, edges, title=title,
-                                     completion_label="Await next request" if self.map._focus.get("request_id") is not None else None)
+                                     completion_label="Await next request" if self.screen.get("request_id") is not None else None)
 
     @staticmethod
     def _flow_activities(nodes: list[_Mapped], edges: list[_Mapped], *,
@@ -1414,17 +1460,17 @@ class FlowReading(ReadingCommon):
                  for relation, row in relations]
         coverage = [row for _, row in elements if row and row.get("coverage_status")]
         partial = [row for row in coverage if row["coverage_status"] == "partial"]
-        process = self._process_reading(elements, relations) if self.map._focus.get("flow") and not self.map._focus.get("detail") else None
+        process = self._process_reading(elements, relations) if self.screen.get("flow") and not self.screen.get("detail") else None
         nodes = _flow_chart_nodes(nodes, process)
         path = self.path()
-        scope_key = lambda focus: json.dumps([self.map.subject, focus], sort_keys=True, separators=(",", ":"))
-        current = scope_key(self.map._focus)
+        scope_key = lambda focus: json.dumps([self.subject, focus], sort_keys=True, separators=(",", ":"))
+        current = scope_key(self.screen)
         ancestors = [{"key": scope_key(step["focus"]), "value": step["value"], "label": step["label"]}
                      for step in path if step["focus"].get("flow") and scope_key(step["focus"]) != current]
         return {"nodes": nodes, "edges": edges, "path": path,
                 "process": process,
                 "view": {"key": current, "label": path[-1]["label"] if path else "Process",
-                         "ancestors": ancestors if self.map._focus.get("symbol") is not None or self.map._focus.get("detail") else []},
+                         "ancestors": ancestors if self.screen.get("symbol") is not None or self.screen.get("detail") else []},
                 "details": self._flow_details(), "legend": self.map._legend(),
                 "coverage_status": "partial" if partial else "complete" if coverage else None,
                 "coverage_reason": "; ".join(sorted({str(row["coverage_reason"]) for row in partial
@@ -1433,10 +1479,10 @@ class FlowReading(ReadingCommon):
     def _flow_details(self) -> dict[str, Any] | None:
         """Source evidence for the selected step/transition; no behavioral inference."""
         elements, relations = self._flow_scope()
-        selected = self.map._selection_in({e["id"] for e, _ in elements}
+        selected = self.map.selection_in({e["id"] for e, _ in elements}
                                           | {r["id"] for r, _ in relations})
         if selected is None:
-            site = self.map._focus.get("call_site")
+            site = self.screen.get("call_site")
             return {"rows": [["Caller", site["caller_symbol_id"]],
                              ["Call site", f"{site['repository_key']}/{site['relative_path']}:{site['source_line']}"],
                              ["Continuations", site["continuations"]]]} if site else None
@@ -1493,11 +1539,24 @@ class SchemaReading(ReadingCommon):
     lineage -- screens of this one reading, never further readings."""
 
     KIND: ClassVar[str] = SCHEMA_PROJECTION
-    OPENING: ClassVar[dict[str, Any]] = {"opened": []}
+    #: Its screen opens on no object; nothing is open -- the opened list the map holds.
+    OPENING: ClassVar[dict[str, Any]] = {}
 
-    def __init__(self, owner: ObjectMap) -> None:
-        """A schema reading of ``owner``, with its focused-context and lineage state."""
-        super().__init__(owner)
+    def __init__(self, owner: ObjectMap, *, subject: dict[str, Any], control: Any,
+                 read: dict[str, Any], database: DatabaseSchema | None,
+                 index_installation: str, database_provider: str) -> None:
+        """A schema reading of ``owner``, with the schema it reads and the index
+        context its table-context read names, its focused-context and lineage state."""
+        super().__init__(owner, subject=subject, control=control, read=read,
+                         database=database, index_installation=index_installation,
+                         database_provider=database_provider)
+        #: The schema the map reads -- the map's own DatabaseSchema, read-only here.
+        self.database = database
+        #: The installation and provider the map was opened with: its context read's.
+        self.index_installation = index_installation
+        self.database_provider = database_provider
+        # It opens with nothing open: the map holds that, as every opened list (#1488 D).
+        owner.hold_lists({"opened": []})
         #: The focused object's indexed neighbourhood (#1426), as its read answered.
         self.table_context: dict[str, Any] | None = None
         #: A focused column's lineage (#1426), as its read answered; the screen it draws.
@@ -1512,8 +1571,8 @@ class SchemaReading(ReadingCommon):
 
     def path(self) -> list[dict[str, Any]]:
         """The schema first, then the traversed objects; each step keeps what is open."""
-        opened = list(self.map._focus.get("opened") or [])
-        steps = [{"value": "schema", "label": self.map.subject["schema"],
+        opened = list(self.map.listed("opened"))
+        steps = [{"value": "schema", "label": self.subject["schema"],
                   "focus": {"opened": opened}}]
         steps.extend({**step, "focus": {**step["focus"], "opened": list(opened)}}
                      for step in self.context_path)
@@ -1531,7 +1590,7 @@ class SchemaReading(ReadingCommon):
         # Opened: a table by name, or a table or view on the focused screen
         # by its node (#1426). Checked once the screen is known, below.
         opened = [str(name) for name in focus.get("opened") or []]
-        lineage = str(focus.get("lineage") or self.map._focus.get("lineage") or _COLUMN_FLOW)
+        lineage = str(focus.get("lineage") or self.screen.get("lineage") or _COLUMN_FLOW)
         if lineage not in _LINEAGE_LEVELS:
             raise ConfigError(f"The map has no lineage level {lineage!r}.")
         table = str(focus.get("table") or "")
@@ -1553,9 +1612,9 @@ class SchemaReading(ReadingCommon):
         # The same object focused again -- a display option changed -- keeps the
         # context this map already read for it.
         same_object = (not column and self.table_context is not None
-                       and table == str(self.map._focus.get("table") or "")
-                       and node == str(self.map._focus.get("node") or "")
-                       and object_focus == self.map._focus.get("object"))
+                       and table == str(self.screen.get("table") or "")
+                       and node == str(self.screen.get("node") or "")
+                       and object_focus == self.screen.get("object"))
         # A map about a new object shows its first order (#1462): its second order
         # starts hidden, there to be shown by its toggle, unless the focus says
         # otherwise. A display option changed on the same object never re-hides it.
@@ -1571,7 +1630,7 @@ class SchemaReading(ReadingCommon):
             if not isinstance(object_focus, dict):
                 raise ConfigError("A database-object focus must be an identity.")
             kind = object_focus["object_type"]
-            held = self.map._database
+            held = self.database
             entries = {"view": held.views, "function": held.functions,
                        "procedure": held.procedures}.get(kind, ())
             matches = [entry for entry in entries
@@ -1598,7 +1657,7 @@ class SchemaReading(ReadingCommon):
             if same_object:
                 context = self.table_context
             elif node.startswith(_EXTERNAL):
-                target = next((key for t in self.map._database.tables for key in t.foreign_keys
+                target = next((key for t in self.database.tables for key in t.foreign_keys
                                if f"{_EXTERNAL}{key.referenced_schema}.{key.referenced_table}" == node),
                               None)
                 if target is None:
@@ -1635,19 +1694,20 @@ class SchemaReading(ReadingCommon):
             if column:
                 self.column_focus = context
                 for box in self._focus_boxes():
-                    self.map._hold_node(box)
+                    self.map.hold_node(box)
             else:
                 self.table_context = context
         else:
             self.context_path = []
-        self.map._focus = {"opened": opened, **({"table": table} if table else {}),
-                           **({"node": node} if node else {}),
-                           **({"column": column} if column else {}),
-                           **({"object": object_focus} if object_focus is not None else {}),
-                           **({"lineage": lineage} if lineage != _COLUMN_FLOW else {}),
-                           **({"hidden_generations": hidden_generations} if hidden_generations else {}),
-                           **({"hidden_object_types": hidden_types} if hidden_types else {}),
-                           **hidden_lines}
+        self.screen = {**({"table": table} if table else {}),
+                       **({"node": node} if node else {}),
+                       **({"column": column} if column else {}),
+                       **({"object": object_focus} if object_focus is not None else {}),
+                       **({"lineage": lineage} if lineage != _COLUMN_FLOW else {}),
+                       **({"hidden_generations": hidden_generations} if hidden_generations else {}),
+                       **({"hidden_object_types": hidden_types} if hidden_types else {})}
+        # What is open and what is hidden is the objects' state, in the Map's order (#1488 D).
+        self.map.hold_lists({"opened": opened, **hidden_lines})
         self.edge_inspection = None
 
     def open(self, node_id: str) -> dict[str, Any] | None:
@@ -1659,9 +1719,9 @@ class SchemaReading(ReadingCommon):
             AppError: When the node carries no opening identity, or a child object
                 has no unambiguous parent table.
         """
-        member = self.map._python_member(node_id)
+        member = self._python_member(node_id)
         if member is not None:
-            return self.map._python_opening(member)
+            return self._python_opening(member)
         if self._selects_only(node_id):
             # A column, transform or derivation (#1426) opens nothing: it is selected.
             self.map.click(node_id)
@@ -1671,7 +1731,7 @@ class SchemaReading(ReadingCommon):
         element, entry = next((n, row) for n, row in self._schema_scope()[0] if n["id"] == node_id)
         identity = dict(element.get("identity") or (entry.identity.to_dict() if entry else {}))
         if element["kind"] == "external":
-            key = next(k for t in self.map._database.tables for k in t.foreign_keys
+            key = next(k for t in self.database.tables for k in t.foreign_keys
                        if f"{_EXTERNAL}{k.referenced_schema}.{k.referenced_table}" == node_id)
             identity = {"schema": key.referenced_schema, "name": key.referenced_table,
                         "object_type": "table"}
@@ -1680,13 +1740,13 @@ class SchemaReading(ReadingCommon):
         if _python_object(element):
             # Application code opens at its definition (#1464): its canonical
             # location (#1489).
-            location = self.map._objects[self.map._named(node_id)].location
-            return self.map._python_opening({"repository_key": location.repository_key,
+            location = self.map.object_named(node_id).location
+            return self._python_opening({"repository_key": location.repository_key,
                                              "relative_path": location.relative_path,
                                              "start_line": location.start_line})
         if identity.get("repository_key") and identity.get("relative_path"):
             # A source file the read names (no subject) opens as itself.
-            return self.map._python_opening(identity)
+            return self._python_opening(identity)
         kind = str(identity.get("object_type") or element["kind"])
         owner = DatabaseObjectListing.object_type(f"{kind}s")
         parent: dict[str, Any] = {}
@@ -1707,7 +1767,7 @@ class SchemaReading(ReadingCommon):
             if not parent:
                 raise AppError("This map object has no unambiguous declared parent table.")
         return {"identity": {"kind": "database_object", "subject_kind": owner.KIND,
-                             "connection": self.map.subject["connection"], "catalog": self.map.subject["catalog"],
+                             "connection": self.subject["connection"], "catalog": self.subject["catalog"],
                              "schema": identity["schema"], "name": identity["name"],
                              **parent,
                              **({"signature": identity.get("signature", "")}
@@ -1720,7 +1780,7 @@ class SchemaReading(ReadingCommon):
             # A column row (#1426): the map focuses on that column's lineage.
             names = set(self._table_names())
             self.map.focus(column=node_id, opened=[
-                one for one in self.map._focus.get("opened", []) if one in names])
+                one for one in self.map.listed("opened") if one in names])
             # A drill clears the selection, as an object's does (#1466): the new screen
             # is marked only once something on it is selected.
             self.map.click(None)
@@ -1737,7 +1797,7 @@ class SchemaReading(ReadingCommon):
             self.map.click(node_id)
             return {"member": node_id, **self.member_identities[node_id]}
         # A Python class's member row (#1464) is a member too: explained as itself.
-        python_member = self.map._python_member(node_id)
+        python_member = self._python_member(node_id)
         if python_member is not None:
             self.map.click(node_id)
             return {"member": node_id, **python_member}
@@ -1758,23 +1818,64 @@ class SchemaReading(ReadingCommon):
 
     def selected_member(self) -> dict[str, Any] | None:
         """The Python member row the map's selection is (#1464), as an explain names it."""
-        return self.map._python_member(self.map._selected or "")
+        return self._python_member(self.map.selected or "")
+
+    def _python_member(self, node_id: str) -> dict[str, Any] | None:
+        """A drawn Python member row's identity (#1464, #1489): the row the context read
+        chose to draw, resolved to its class's retained object and that object's
+        canonical owned member -- its kind, qualified name and dotted identity, and its
+        class's file with the member's own line. None when the node is no drawn member row.
+
+        Raises:
+            AppError: When the drawn row's class is no published class owning it.
+        """
+        if node_id not in self.lineage_ids or self.table_context is None:
+            return None
+        holder, drawn = next(((node, one) for node in self.table_context["nodes"]
+                              if _python_object(node) for one in node.get("members") or []
+                              if one["id"] == node_id), (None, None))
+        if holder is None:
+            return None
+        owner = self.map.object_named(holder["id"])
+        # The member's id as the context read publishes it (#1482 C1), never read out
+        # of the drawn row's id.
+        if drawn.get("code_symbol_id") is None:
+            raise AppError(f"The context read states no code_symbol_id for member {node_id!r}.")
+        symbol = int(drawn["code_symbol_id"])
+        member = next((one for one in getattr(owner, "members", ())
+                       if one.code_symbol_id == symbol), None)
+        if not isinstance(owner, IndexClass) or member is None:
+            raise AppError(f"The index publishes no class owning member {node_id!r}.")
+        return {"object_type": member.symbol_kind, "name": member.qualified_name,
+                "dotted_identity": owner.member_dotted_identity(member),
+                "repository_key": owner.location.repository_key,
+                "relative_path": owner.location.relative_path,
+                "start_line": member.start_line}
+
+    @staticmethod
+    def _python_opening(identity: dict[str, Any]) -> dict[str, Any]:
+        """A Python object's or member's opening (#1464): its file, at its definition
+        line where the read states one."""
+        line = int(identity.get("start_line") or 0)
+        return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
+                             "relative_path": f"{identity['repository_key']}/{identity['relative_path']}"},
+                **({"focus": {"line": line}} if line > 0 else {})}
 
     def _table_names(self) -> list[str]:
-        return [table.identity.name for table in self.map._database.tables]
+        return [table.identity.name for table in self.database.tables]
 
     def holds(self, node_id: str) -> bool:
         """Whether this schema holds the table, or references the external table, a node names."""
-        if self.map._focus.get("column") and self.column_focus:
+        if self.screen.get("column") and self.column_focus:
             return any(box["id"] == node_id for box in self._focus_boxes())
-        if any(self.map._focus.get(key) for key in ("table", "node", "object")) \
+        if any(self.screen.get(key) for key in ("table", "node", "object")) \
                 and self.table_context:
             return any(node["id"] == node_id for node in self.table_context["nodes"])
         if node_id.startswith(_TABLE):
             return node_id[len(_TABLE):] in self._table_names()
         if node_id.startswith(_EXTERNAL):
             return any(f"{_EXTERNAL}{key.referenced_schema}.{key.referenced_table}" == node_id
-                       for table in self.map._database.tables for key in table.foreign_keys)
+                       for table in self.database.tables for key in table.foreign_keys)
         return False
 
     def drill(self, node_id: str) -> None:
@@ -1783,19 +1884,19 @@ class SchemaReading(ReadingCommon):
         # Tables stay open by name; a node opened on the screen left behind does not
         # follow to the next one (#1426).
         names = set(self._table_names())
-        self.map.focus(**target, opened=[one for one in self.map._focus.get("opened", [])
+        self.map.focus(**target, opened=[one for one in self.map.listed("opened")
                                          if one in names])
 
     def _read_table_context(self, table: str | None = None, *, node: str | None = None,
                             schema: str | None = None, alias: str | None = None,
                             object_type: str = "table", signature: str = "") -> dict[str, Any]:
         """The existing index's bounded graph, on the host's shared index connection."""
-        if self.map._control is None or not self.map._index_installation:
+        if self.control is None or not self.index_installation:
             raise AppError("This map has no configured index connection/installation for table context.")
-        rows = list(self.map._control.object_map_table_context(
-            self.map.subject["catalog"], self.map._database_provider,
-            schema or self.map.subject["schema"],
-            table, node, self.map._index_installation, object_type, signature))
+        rows = list(self.control.object_map_table_context(
+            self.subject["catalog"], self.database_provider,
+            schema or self.subject["schema"],
+            table, node, self.index_installation, object_type, signature))
         if len(rows) != 1 or rows[0]["root_count"] != 1:
             raise AppError("The index does not identify exactly one table/object for this context.")
         read = dict(rows[0])
@@ -1816,7 +1917,7 @@ class SchemaReading(ReadingCommon):
                 if table is not None and alias is None and object_type == "table":
                     node["table"] = table
             # Every drawn object is a mapped object (#1488); the root keeps its read id too.
-            self.map._hold_node(node, *((root,) if node["id"] == root_id else ()))
+            self.map.hold_node(node, *((root,) if node["id"] == root_id else ()))
         edges = [{**edge,
                   "source": root_id if edge["source"] == root else edge["source"],
                   "target": root_id if edge["target"] == root else edge["target"]}
@@ -1830,15 +1931,15 @@ class SchemaReading(ReadingCommon):
         an external element. Each table and key is beside the row it maps.
         On a column's focused lineage (#1426) the elements are its objects' boxes.
         """
-        if self.map._focus.get("column") and self.column_focus:
+        if self.screen.get("column") and self.column_focus:
             return [(box, None) for box in self._focus_boxes()], []
-        held = self.map._database
-        if any(self.map._focus.get(key) for key in ("table", "node", "object")) \
+        held = self.database
+        if any(self.screen.get(key) for key in ("table", "node", "object")) \
                 and self.table_context:
             return ([(dict(n), held.table(str(n.get("table", ""))))
                      for n in self.table_context["nodes"]],
                     [(dict(e), None) for e in self.table_context["edges"]])
-        schema = self.map.subject["schema"]
+        schema = self.subject["schema"]
         here = set(self._table_names())
         elements: dict[str, _Mapped] = {}
         for table in held.tables:
@@ -1870,20 +1971,20 @@ class SchemaReading(ReadingCommon):
         """
         self.column_rows = set()
         self.member_identities = {}
-        if self.map._focus.get("column") and self.column_focus:
+        if self.screen.get("column") and self.column_focus:
             return self._column_focus_projection()
-        opened = self.map._flagged("opened")
+        opened = self.map.flagged("opened")
         elements, relations = self._schema_scope()
         # Where the index can be read (#1426), every table and view is an ER box
         # with a +/- header; an expanded one shows its columns as rows, and
         # #1425's derivations attach to rows or boxes as each end is expanded.
         openable = ([element for element, _ in elements if self.map._opens(element)]
-                    if self.map._control is not None else [])
+                    if self.control is not None else [])
         # Functions and procedures are the same panel (#1426 design): each opens
         # like a view, to its parameters -- IN, OUT and INOUT (#1440).
         panels = ([element for element, _ in elements
                    if self.map._is_code_object(element) and not self.map._opens(element)]
-                  if self.map._control is not None else [])
+                  if self.control is not None else [])
         # The column lineage is the database objects' (#1461): a Python class's rows
         # are its members, as the context read lists them.
         with_lineage = any(not _python_object(element) for element in openable)
@@ -1926,7 +2027,7 @@ class SchemaReading(ReadingCommon):
         self.map._relationship_pills(nodes, edges)
         details = self.map._pill_details(nodes)
         selected_edge = next(((edge, key) for edge, key in relations
-                              if edge["id"] == self.map._selected), None)
+                              if edge["id"] == self.map.selected), None)
         if selected_edge is not None:
             edge, key = selected_edge
             names = {node["id"]: node.get("label", node["id"]) for node in nodes}
@@ -1953,8 +2054,8 @@ class SchemaReading(ReadingCommon):
     def _subject_id(self) -> str | None:
         """The drawn id of the object a map focused on one object is about (#1457):
         its table context's root -- generation 0 -- or None (an overview, a column)."""
-        focused = (not self.map._focus.get("column") and self.table_context is not None
-                   and any(self.map._focus.get(key) for key in ("table", "node", "object")))
+        focused = (not self.screen.get("column") and self.table_context is not None
+                   and any(self.screen.get(key) for key in ("table", "node", "object")))
         return self.table_context["root_id"] if focused else None
 
     def _drop_hidden_objects(self, nodes: list[dict[str, Any]],
@@ -1965,10 +2066,10 @@ class SchemaReading(ReadingCommon):
         among them, and every transform that lost a line. Filters what this map
         holds; reads nothing. Returns the ids of the objects still shown."""
         objects = [node for node in nodes if not node.get("parent") and node.get("kind") != "transform"]
-        generations = set(self.map._focus.get("hidden_generations") or [])
-        types = set(self.map._focus.get("hidden_object_types") or [])
+        generations = set(self.screen.get("hidden_generations") or [])
+        types = set(self.screen.get("hidden_object_types") or [])
         root = self._subject_id()
-        neighbours = self.map._flagged("shown_neighbours")
+        neighbours = self.map.flagged("shown_neighbours")
         shown = set(neighbours)
         if neighbours:
             for edge, _ in self._schema_scope()[1]:
@@ -1976,7 +2077,7 @@ class SchemaReading(ReadingCommon):
                     shown.add(edge["target"])
                 if edge["target"] in neighbours:
                     shown.add(edge["source"])
-        hidden = set() if self.map._focus.get("column") else {
+        hidden = set() if self.screen.get("column") else {
             node["id"] for node in objects if node["id"] != root and (
                 (root is not None and node.get("depth") in generations and node["id"] not in shown)
                 or _object_type_of(node) in types)}
@@ -2005,8 +2106,8 @@ class SchemaReading(ReadingCommon):
         (object to object) of an object whose relationships are hidden, and a
         column line (with a row or transform at an end) of an object whose
         connections are hidden. The objects, their rows and every other line stay."""
-        hidden = self.map._flagged("hidden_connections")
-        unrelated = self.map._flagged("hidden_relationships")
+        hidden = self.map.flagged("hidden_connections")
+        unrelated = self.map.flagged("hidden_relationships")
         if not hidden and not unrelated:
             return
         owner = {node["id"]: node.get("parent") or node["id"] for node in nodes}
@@ -2115,10 +2216,10 @@ class SchemaReading(ReadingCommon):
         held = self.lineage_ids | {box["id"] for box in boxes}
         # Marked only as explicitly selected (#1466), as on every map screen; the
         # details describe the focused column until something is.
-        selected = self.map._selected if self.map._selected in held else None
+        selected = self.map.selected if self.map.selected in held else None
         self.map._focus_marks(nodes, edges, selected)
         return {"nodes": nodes, "edges": edges, "path": self.path(),
-                "details": self.map._focus_details(selected or self.map._focus["column"], columns,
+                "details": self.map._focus_details(selected or self.screen["column"], columns,
                                                    transforms, edges),
                 "marked": True, "selected": selected,
                 "direction": _COLUMN_FOCUS_DIRECTION, "legend": _COLUMN_FOCUS_LEGEND}

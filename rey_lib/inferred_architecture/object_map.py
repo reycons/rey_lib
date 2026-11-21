@@ -49,12 +49,12 @@ from rey_lib.inferred_architecture.map_objects import (
 )
 from rey_lib.inferred_architecture.readings import (
     FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, ReadingCommon,
-    _CLAIM_FILE_KIND, _CLAIM_FILE_ROOT, _COLUMN_FLOW, _DERIVATION_DETAIL, _EXTERNAL,
+    _COLUMN_FLOW, _DERIVATION_DETAIL, _EXTERNAL,
     _HEADER, _HIDDEN_LINES, _LINKS, _Mapped, _NO_COLUMN_KEYS, _RELATIONS, _TABLE,
     _column_type, _python_object, _transform_label, _transforms_anything,
 )
 from rey_lib.repository_map.index_object import (
-    CODE_SYMBOL, IndexClass, IndexIdentity, IndexObject,
+    CODE_SYMBOL, IndexIdentity, IndexObject,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
@@ -253,7 +253,6 @@ class ObjectMap:
         #: The readings this map has opened (#1490), by kind: each owns its own screen
         #: state and keeps it while inactive; the active one is ``projection_kind``.
         self._kept: dict[str, Any] = {}
-        self._open_reading(projection_kind)
 
     @property
     def _database(self) -> DatabaseSchema:
@@ -270,40 +269,56 @@ class ObjectMap:
 
     @property
     def _reading(self) -> Any:
-        """The active reading: the one ``projection_kind`` names, opened by this map."""
+        """The active reading: the one ``projection_kind`` names, opened by this map the
+        first time it is used -- once the map's context (its Control, its index
+        installation and provider) is complete."""
+        if self.projection_kind not in self._kept:
+            self._open_reading(self.projection_kind)
         return self._kept[self.projection_kind]
 
     def _open_reading(self, kind: str) -> None:
-        """Open the reading of ``kind`` on this map, active, at its own opening focus.
-
-        """
-        self._kept[kind] = ReadingCommon.of(kind)(self)
+        """Open the reading of ``kind`` on this map, active, handing it the map's fixed
+        context by reference (#1482 C3 A); it opens on its own opening screen."""
+        self._kept[kind] = ReadingCommon.of(kind)(
+            self, subject=self.subject, control=self._control, read=self._read,
+            database=self._schema, index_installation=self._index_installation,
+            database_provider=self._database_provider)
         self.projection_kind = kind
-        self._focus = dict(self._kept[kind].OPENING)
 
     # -- the mapped objects this map retains (#1488) -----------------------------
 
     @property
     def _focus(self) -> dict[str, Any]:
-        """The focus as every caller reads it: the active reading's screen, and each
-        _OBJECT_STATE list rebuilt from the Map's sequence -- its order and its
-        names exactly as given, so commands and saved-layout keys are unchanged."""
-        return {key: ([name for _, name in self._sequence.get(key, [])]
-                      if key in _OBJECT_STATE else value)
-                for key, value in self._reading.screen.items()}
+        """The focus as every caller reads it: the active reading's own screen, and each
+        _OBJECT_STATE list the map holds -- its order and its names exactly as given, so
+        commands and saved-layout keys are unchanged. Read only: a reading sets its
+        screen, the lists are set through hold_lists."""
+        return {**self._reading.screen,
+                **{key: [name for _, name in entries] for key, entries in self._sequence.items()}}
 
-    @_focus.setter
-    def _focus(self, focus: dict[str, Any]) -> None:
-        """Hold a focus: its _OBJECT_STATE lists as the Map's sequence of the objects
-        they name, each object's state set from them; its other keys as the screen.
+    @property
+    def selected(self) -> str | None:
+        """The one selection (#1099): what a click selected; None for nothing."""
+        return self._selected
+
+    def listed(self, key: str) -> list[Any]:
+        """The names of the objects an _OBJECT_STATE list names, in the order given."""
+        return [name for _, name in self._sequence.get(key, [])]
+
+    def hold_lists(self, lists: dict[str, list[Any]]) -> None:
+        """Hold the _OBJECT_STATE lists a focus names: the map's sequence of the objects
+        they name, in the order and by the names given, and each object's state set
+        from them; a list not given is not held.
 
         Raises:
-            ConfigError: When a list names no object this map holds.
+            ConfigError: When a key is no object-state list, or a list names no object
+                this map holds -- nothing changes then.
         """
-        sequence = {key: [(self._named(name), name) for name in focus.get(key) or []]
-                    for key in _OBJECT_STATE if key in focus}
-        self._reading.screen = {key: (None if key in _OBJECT_STATE else value)
-                                for key, value in focus.items()}
+        unknown = sorted(set(lists) - set(_OBJECT_STATE))
+        if unknown:
+            raise ConfigError(f"The map holds no object-state list {unknown}.")
+        sequence = {key: [(self._named(name), name) for name in names or []]
+                    for key, names in lists.items()}
         self._sequence = sequence
         for held in self._objects.values():
             for flag in _OBJECT_STATE.values():
@@ -311,6 +326,14 @@ class ObjectMap:
         for key, entries in sequence.items():
             for named, _ in entries:
                 setattr(self._objects[named].map_state, _OBJECT_STATE[key], True)
+
+    def object_named(self, name: Any) -> BaseMapObject:
+        """The retained object a drawn node or a focus list names -- the map's own.
+
+        Raises:
+            ConfigError: When the name is no object this map holds.
+        """
+        return self._objects[self._named(name)]
 
     def _named(self, name: Any) -> Any:
         """The key of the object a focus list or a drawn node names.
@@ -322,7 +345,7 @@ class ObjectMap:
             raise ConfigError(f"This map holds no object {name!r}.")
         return self._drawn[str(name)]
 
-    def _flagged(self, key: str) -> set[str]:
+    def flagged(self, key: str) -> set[str]:
         """Every name of every object whose state ``key`` names (ruling F: one
         object's state applies wherever it is drawn)."""
         flag = _OBJECT_STATE[key]
@@ -335,12 +358,11 @@ class ObjectMap:
         held = self._named(element_id)
         entries = self._sequence.get(key, [])
         kept = [entry for entry in entries if entry[0] != held]
-        listed = [one for _, one in (kept if len(kept) != len(entries)
-                                     else entries + [(held, name)])]
-        focus = {one: value for one, value in self._focus.items() if one != key}
-        if listed or key == "opened":
-            focus[key] = listed
-        self._focus = focus
+        entries = kept if len(kept) != len(entries) else entries + [(held, name)]
+        lists = {one: self.listed(one) for one in self._sequence if one != key}
+        if entries or key == "opened":
+            lists[key] = [one for _, one in entries]
+        self.hold_lists(lists)
 
     def _register(self, requested: Any, canonical: Any) -> BaseMapObject:
         """The one mapped object of ``requested``'s identity: the one held, or the
@@ -388,7 +410,7 @@ class ObjectMap:
                                                   self.subject["catalog"], schema))
         return self._listings[schema]
 
-    def _hold_node(self, node: dict[str, Any], *also: str) -> None:
+    def hold_node(self, node: dict[str, Any], *also: str) -> None:
         """The mapped object a drawn node names, held and named by the node's id
         (and ``also``): a Python object through IndexObject.read; a database object
         from its schema's live listing where its type is a live one and the listing
@@ -396,12 +418,16 @@ class ObjectMap:
         file) names no subject.
 
         Raises:
-            AppError: When a symbol is not published, or a listing holds more than one
-                object of the identity.
+            AppError: When a symbol is not published, the read states no symbol id for a
+                Python node, or a listing holds more than one object of the identity.
         """
         identity = node.get("identity") or {}
         if _python_object(node):
-            symbol = int(str(node["id"]).split(":", 1)[1])
+            # The symbol's id as the context read publishes it (#1482 C1), never read
+            # out of the drawn id.
+            if identity.get("code_symbol_id") is None:
+                raise AppError(f"The context read states no code_symbol_id for {node['id']!r}.")
+            symbol = int(identity["code_symbol_id"])
             requested: Any = IndexIdentity(CODE_SYMBOL, symbol)
             if requested not in self._objects:
                 read = IndexObject.read(self._control, symbol)
@@ -620,7 +646,7 @@ class ObjectMap:
         else:
             self._open_reading(reading)
         self._selected = None
-        self._reading.edge_inspection = None
+        self._reading.selection_moved()
 
     def click(self, node_id: str | None) -> None:
         """Select (#1099): the node becomes the selection; the projection
@@ -634,7 +660,7 @@ class ObjectMap:
         """
         if not node_id:
             self._selected = None
-            self._reading.edge_inspection = None
+            self._reading.selection_moved()
             return
         node_id = str(node_id)
         if node_id.startswith(_TOGGLE) and node_id in self._reading.lineage_ids:
@@ -658,7 +684,7 @@ class ObjectMap:
                 and not any(e["id"] == node_id for e, _ in self._reading.scope()[1]):
             raise ConfigError(f"The map has no node {node_id!r}.")
         self._selected = node_id
-        self._reading.edge_inspection = None
+        self._reading.selection_moved()
 
     def context_click(self, node_id: str) -> dict[str, Any] | None:
         """Open (#1099, #1218): a right-click on a claim opens the subject it represents.
@@ -680,42 +706,6 @@ class ObjectMap:
         """
         return self._reading.open(self._header_object(str(node_id or "")))
 
-    def _python_member(self, node_id: str) -> dict[str, Any] | None:
-        """A drawn Python member row's identity (#1464, #1489): the row the context read
-        chose to draw, resolved to its class's retained object and that object's
-        canonical owned member -- its kind, qualified name and dotted identity, and its
-        class's file with the member's own line. None when the node is no drawn member row.
-
-        Raises:
-            AppError: When the drawn row's class is no published class owning it.
-        """
-        if node_id not in self._reading.lineage_ids or self._reading.table_context is None:
-            return None
-        holder = next((node for node in self._reading.table_context["nodes"] if _python_object(node)
-                       and any(one["id"] == node_id for one in node.get("members") or [])), None)
-        if holder is None:
-            return None
-        owner = self._objects[self._named(holder["id"])]
-        symbol = int(node_id.split(":", 1)[1])
-        member = next((one for one in getattr(owner, "members", ())
-                       if one.code_symbol_id == symbol), None)
-        if not isinstance(owner, IndexClass) or member is None:
-            raise AppError(f"The index publishes no class owning member {node_id!r}.")
-        return {"object_type": member.symbol_kind, "name": member.qualified_name,
-                "dotted_identity": owner.member_dotted_identity(member),
-                "repository_key": owner.location.repository_key,
-                "relative_path": owner.location.relative_path,
-                "start_line": member.start_line}
-
-    @staticmethod
-    def _python_opening(identity: dict[str, Any]) -> dict[str, Any]:
-        """A Python object's or member's opening (#1464): its file, at its definition
-        line where the read states one."""
-        line = int(identity.get("start_line") or 0)
-        return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
-                             "relative_path": f"{identity['repository_key']}/{identity['relative_path']}"},
-                **({"focus": {"line": line}} if line > 0 else {})}
-
     def double_click(self, node_id: str) -> None:
         """Drill into the node's map context: the active reading's double-click."""
         self._reading.double_click(self._header_object(str(node_id or "")))
@@ -725,22 +715,6 @@ class ObjectMap:
         if self.projection_kind != OBJECT_PROJECTION:
             return None
         return next((pair for pair in self._reading.scope()[1] if pair[0]["id"] == edge_id), None)
-
-    def _read_edge_evidence(self, row: dict[str, Any] | None) -> list[dict[str, Any]]:
-        """Read supporting call sites through the existing canonical-region view."""
-        if row is None or self._control is None:
-            raise AppError("This map has no configured index connection for relationship evidence.")
-        if "canonical_object_id" in row:
-            sources = [row["canonical_object_id"]]
-            targets = [row["linked_canonical_object_id"]]
-        else:
-            sources = sorted({p["canonical_object_id"] for p in self._read.get("placements", [])
-                              if p["inferred_architecture_area_id"] == row["from_area_id"]})
-            targets = sorted({p["canonical_object_id"] for p in self._read.get("placements", [])
-                              if p["inferred_architecture_area_id"] == row["to_area_id"]})
-        if not sources or not targets:
-            return []
-        return [dict(r) for r in self._control.object_map_edge_evidence(sources, targets)]
 
     def projection(self) -> dict[str, Any]:
         """The focused screen: nodes, edges, the path back, the details, and the
@@ -788,7 +762,7 @@ class ObjectMap:
             "focus": dict(self._focus),
             "path": [{"value": step["value"], "label": step["label"]}
                      for step in self._reading.path()],
-            "selected": self._selection_in({element["id"] for element in held}
+            "selected": self.selection_in({element["id"] for element in held}
                                            | {edge["id"] for edge, _ in relations}
                                            | ({str(self._selected)} if member else set())),
             **({"selected_member": member} if member else {}),
@@ -895,7 +869,7 @@ class ObjectMap:
                 "columns": bounded(columns), "transforms": bounded(transforms),
                 "steps": bounded(steps)}
 
-    def _selection_in(self, ids: set[str]) -> str | None:
+    def selection_in(self, ids: set[str]) -> str | None:
         """The selection, where it is one of ``ids`` -- the scope it belongs to -- else None."""
         return self._selected if self._selected in ids else None
 
@@ -907,7 +881,8 @@ class ObjectMap:
         ``second`` what those link to next -- empty when nothing on this screen
         is selected.
         """
-        selected = self._selection_in({node["id"] for node in nodes} | {edge["id"] for edge in edges})
+        selected = self.selection_in({node["id"] for node in nodes}
+                                     | {edge["id"] for edge in edges})
         chosen_edge = next((edge for edge in edges if edge["id"] == selected), None)
         if chosen_edge is not None:
             endpoints = {chosen_edge["source"], chosen_edge["target"]}
@@ -1113,7 +1088,7 @@ class ObjectMap:
                                 **focus, **({key: sorted(values)} if values else {})}}})
         if openable:
             every = [str(element.get("table") or element["id"]) for element in openable]
-            opened = self._flagged("opened")
+            opened = self.flagged("opened")
             closed = any(element["id"] not in opened and element.get("table") not in opened
                          for element in openable)
             # A hidden object stays as open or closed as it was.
@@ -1148,9 +1123,9 @@ class ObjectMap:
         and its header lines, each on its own."""
         boxes = {element["id"] for element in openable}
         code = {element["id"] for element in panels}
-        hidden = self._flagged("hidden_connections")
-        unrelated = self._flagged("hidden_relationships")
-        neighbours = self._flagged("shown_neighbours")
+        hidden = self.flagged("hidden_connections")
+        unrelated = self.flagged("hidden_relationships")
+        neighbours = self.flagged("shown_neighbours")
         for node in list(nodes):
             if node["id"] not in boxes | code:
                 continue

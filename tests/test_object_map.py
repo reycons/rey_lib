@@ -389,7 +389,7 @@ def test_trigger_opening_keeps_the_parent_from_its_indexed_relation() -> None:
     from rey_lib.db.database_objects import DatabaseObjectListing
 
     held = _schema()
-    held._focus = {"node": "db:trigger"}
+    held._reading.screen = {"node": "db:trigger"}
     held._reading.table_context = {"nodes": [
         {"id": "db:trigger", "kind": "code", "identity": {
             "schema": "code", "name": "refuse_change", "object_type": "trigger", "signature": ""}},
@@ -561,13 +561,24 @@ def _flow_rows(symbol_id=100):
     ]
 
 
+def _flow_reading(held: ObjectMap) -> FlowReading:
+    """The map's flow reading, opened through the map with the active reading kept: its
+    flow steps are its own (#1482 C3), which a test supplies instead of a Control."""
+    if FLOW_PROJECTION not in held._kept:
+        active = held.projection_kind
+        held.focus(reading=FLOW_PROJECTION)
+        held.focus(reading=active)
+    return held._kept[FLOW_PROJECTION]
+
+
 def _with_flows():
     read={**READ,"flows":[{"flow_key":"example","label":"main","entry_repository_key":"example",
                           "entry_code_symbol_id":100,"entry_identity":"example.main.run"},
                          {"flow_key":"missing","label":"main.py","entry_repository_key":"missing",
-                          "entry_code_symbol_id":None,"entry_identity":"main.py"}],
-          "flow_steps":_flow_rows()}
-    return ObjectMap({"kind":"inferred_architecture","installation":"admin"},OBJECT_PROJECTION,read)
+                          "entry_code_symbol_id":None,"entry_identity":"main.py"}]}
+    held = ObjectMap({"kind":"inferred_architecture","installation":"admin"},OBJECT_PROJECTION,read)
+    _flow_reading(held).flow_steps = _flow_rows()
+    return held
 
 
 def test_application_without_input_evidence_never_falls_back_to_whole_main():
@@ -608,7 +619,7 @@ def test_cli_dictionary_binding_enters_handler_without_a_true_guard():
 def test_one_request_stops_at_next_receive_and_excludes_sibling_dispatch():
     held = _with_flows()
     base = _flow_rows()[0]
-    held._read["flow_steps"] = [
+    _flow_reading(held).flow_steps = [
         {**base,"node_key":"loop","kind":"loop","source_line":1,"end_line":30,"to_key":"test","transition_kind":"body"},
         {**base,"node_key":"test","kind":"condition","text":"name == 'run'","to_key":"run","transition_kind":"true"},
         {**base,"node_key":"test","kind":"condition","text":"name == 'run'","to_key":"other","transition_kind":"false"},
@@ -650,7 +661,7 @@ def test_drill_enters_exact_resolved_callee_and_breadcrumb_returns(monkeypatch):
         def object_map_flow_steps(self,symbol_id):
             calls.append(symbol_id)
             return _flow_rows(symbol_id)
-    held._control=Control()
+    _flow_reading(held).control = Control()
     held.focus(reading="flow",flow="example")
     held.double_click("control:100:call")
     focus = held.projection()["focus"]
@@ -664,7 +675,7 @@ def test_drill_enters_exact_resolved_callee_and_breadcrumb_returns(monkeypatch):
 
 
 def test_missing_evidence_is_a_boundary_not_a_fallback_call_graph():
-    held=_with_flows();held._read["flow_steps"]=[]
+    held=_with_flows();_flow_reading(held).flow_steps=[]
     held.focus(reading="flow",flow="example")
     assert held.projection()["nodes"][0]["kind"]=="boundary"
     assert held.projection()["edges"]==[]
@@ -674,7 +685,7 @@ def test_missing_evidence_is_a_boundary_not_a_fallback_call_graph():
 
 def test_unknown_call_refuses_drilling_but_keeps_source_inspectable():
     held=_with_flows()
-    held._read["flow_steps"][3]["target_code_symbol_id"]=None
+    _flow_reading(held).flow_steps[3]["target_code_symbol_id"]=None
     held.focus(reading="flow",flow="example")
     with pytest.raises(module.AppError,match="does not resolve"):
         held.double_click("control:100:call")
@@ -695,7 +706,7 @@ def test_failed_flow_read_keeps_previous_focus(monkeypatch):
     held._index_connection=SimpleNamespace(handle=lambda:"handle")
     class Control:
         def object_map_flow_steps(self,symbol_id): raise module.AppError("read refused")
-    held._control=Control()
+    _flow_reading(held).control = Control()
     with pytest.raises(module.AppError,match="read refused"):
         held.double_click("control:100:call")
     assert held.projection()["focus"]==before["focus"]
@@ -731,11 +742,11 @@ def test_call_sites_to_same_callee_remain_distinct_with_their_return_paths(monke
     first.update(node_key="first",to_key="second")
     second = {**first,"node_key":"second","to_key":"exit","code_edge_id":43,"source_line":11,"end_line":11}
     caller = [_flow_rows()[0] | {"to_key":"first"},first,second,_flow_rows()[-1]]
-    held._read["flow_steps"] = caller
+    _flow_reading(held).flow_steps = caller
     class Control:
         def object_map_flow_steps(self, symbol_id):
             return caller if symbol_id == 100 else _flow_rows(200)
-    held._control = Control()
+    _flow_reading(held).control = Control()
     held._index_connection = SimpleNamespace(handle=lambda:"index")
     held.focus(reading="flow",flow="example")
     held.double_click("control:100:first")
@@ -760,7 +771,7 @@ def test_object_interactions_are_the_overview_and_cfg_is_explicit_detail():
             "target_owner_name":owner,"target_label":owner+".resolve", "target_code_symbol_id":200+index,
             "to_key":after,"transition_kind":"next"})
     rows.append({**base,"node_key":"exit","kind":"exit","to_key":None,"transition_kind":None})
-    held._read["flow_steps"] = rows
+    _flow_reading(held).flow_steps = rows
     held.focus(reading="flow",flow="example")
     projection=held.projection()
     # On the process route (#1453) each step carries its input's label and stands
@@ -778,7 +789,7 @@ def test_object_interactions_are_the_overview_and_cfg_is_explicit_detail():
 def test_activity_overview_does_not_show_unreachable_code_or_exception_spaghetti():
     held=_with_flows()
     base=_flow_rows()[0]
-    held._read["flow_steps"]=_flow_rows()+[
+    _flow_reading(held).flow_steps=_flow_rows()+[
         {**base,"node_key":"dead","kind":"call","text":"never_reached()","to_key":"exit","transition_kind":"next","target_code_symbol_id":999},
         {**base,"node_key":"call","kind":"call","text":"next_task(arg)","to_key":"error","transition_kind":"exception","target_code_symbol_id":200},
         {**base,"node_key":"error","kind":"exception_exit","to_key":None,"transition_kind":None}]
@@ -794,11 +805,12 @@ def test_activity_overview_does_not_show_unreachable_code_or_exception_spaghetti
 def test_activity_arrows_keep_actual_condition_witnesses_and_partial_boundaries():
     held=_with_flows()
     base=_flow_rows()[0]
-    held._read["flow_steps"]=_flow_rows()+[
+    _flow_reading(held).flow_steps=_flow_rows()+[
         {**base,"node_key":"entry","kind":"entry","to_key":"gap","transition_kind":"next"},
         {**base,"node_key":"gap","kind":"boundary","text":"unsupported comprehension","source_column":0,"end_column":1,"to_key":"test","transition_kind":"unknown"}]
     # Replace the old entry edge: no alternative bypass is fabricated.
-    held._read["flow_steps"]=[r for r in held._read["flow_steps"] if not(r["node_key"]=="entry" and r["to_key"]=="test")]
+    _flow_reading(held).flow_steps=[r for r in _flow_reading(held).flow_steps
+                                    if not(r["node_key"]=="entry" and r["to_key"]=="test")]
     held.focus(reading="flow",flow="example")
     projection=held.projection()
     assert not any(n["kind"] in ("boundary","code_section") for n in projection["nodes"])
@@ -815,7 +827,7 @@ def test_activity_arrows_keep_actual_condition_witnesses_and_partial_boundaries(
 
 def test_missing_function_coverage_remains_an_explicit_boundary_in_the_overview():
     held=_with_flows()
-    held._read["flow_steps"]=[{**_flow_rows()[0],"node_key":None,"kind":None,
+    _flow_reading(held).flow_steps=[{**_flow_rows()[0],"node_key":None,"kind":None,
                               "to_key":None,"coverage_status":None}]
     held.focus(reading="flow",flow="example")
     assert held.projection()["nodes"][0]["kind"]=="boundary"
@@ -832,7 +844,7 @@ def test_operation_uses_registered_index_binding_and_reads_exact_callable(monkey
         def object_map_flow_steps(self, symbol_id):
             reads.append({"symbol_id": symbol_id})
             return _flow_rows(200)
-    held._control = Control()
+    _flow_reading(held).control = Control()
     held._index_connection = SimpleNamespace(handle=lambda: "handle")
     held.focus(reading="flow", application="example")
     held.double_click("operation:8")
@@ -846,7 +858,7 @@ def test_operation_uses_registered_index_binding_and_reads_exact_callable(monkey
 def test_overview_retains_construction_decision_and_explicit_refusal():
     held = _with_flows()
     base = _flow_rows()[0]
-    held._read["flow_steps"] = [
+    _flow_reading(held).flow_steps = [
         {**base,"node_key":"entry","kind":"entry","text":"Export","to_key":"create","transition_kind":"next"},
         {**base,"node_key":"create","kind":"call","text":"Request()","callee_reference":"Request", "source_line":9,"end_line":9,
          "target_symbol_kind":"class","target_symbol_name":"Request","target_identity":"domain.Request",
@@ -886,7 +898,7 @@ def test_request_root_detail_keeps_the_selected_request_instead_of_full_dispatch
 def test_request_overview_keeps_activities_that_return_to_the_command_loop():
     held = _with_flows()
     base = _flow_rows()[0]
-    held._read['flow_steps'] = [
+    _flow_reading(held).flow_steps = [
         {**base, 'node_key':'receive', 'kind':'loop', 'source_line':1, 'end_line':30,
          'to_key':'test', 'transition_kind':'body'},
         {**base, 'node_key':'test', 'kind':'condition', 'text':"name == 'execute'",
@@ -916,7 +928,7 @@ def test_request_overview_keeps_activities_that_return_to_the_command_loop():
 
 def test_flow_right_click_opens_resolved_function_definition_in_its_own_file():
     held = _with_flows()
-    held._read['flow_steps'] = [
+    _flow_reading(held).flow_steps = [
         {**row, **({'target_source_repository':'other', 'target_relative_path':'other/worker.py',
                    'target_start_line':72} if row['node_key']=='call' else {})}
         for row in _flow_rows()]
@@ -991,9 +1003,9 @@ def test_each_flow_screen_states_its_notice() -> None:  # #1438
         ' · Partial coverage: context-manager exit/suppression')
     # Nothing to draw: why, by what the screen is focused on.
     empty = {'nodes': [], 'edges': []}
-    held._focus = {'flow': 'example', 'request_id': 'execute'}
+    held._reading.screen = {'flow': 'example', 'request_id': 'execute'}
     assert held._reading.notice(empty) == 'No flow steps are available for this input.'
-    held._focus = {'flow': None, 'application': 'example'}
+    held._reading.screen = {'flow': None, 'application': 'example'}
     assert held._reading.notice(empty) == 'No indexed inputs are available for this application.'
     held._read['flows'] = []
     held.focus(reading='flow', flow=None)
@@ -1005,7 +1017,10 @@ def test_an_empty_object_screen_says_nothing_is_published_and_a_drawn_one_nothin
     held = _with_flows()
     assert held.projection()['notice'] == ('' if held.projection()['nodes']
                                            else 'No inferred-architecture areas are published.')
-    held._read = {key: [] if isinstance(value, list) else value for key, value in held._read.items()}
+    # The read is fixed when the map is opened (#1482 C3): a map of nothing read.
+    held = ObjectMap(dict(held.subject), OBJECT_PROJECTION,
+                     {key: [] if isinstance(value, list) else value
+                      for key, value in held._read.items()})
     held.focus(level='estate')
     assert held.projection()['nodes'] == []
     assert held.projection()['notice'] == 'No inferred-architecture areas are published.'
@@ -1042,7 +1057,7 @@ def test_the_flow_chart_states_its_labels_callees_and_details(  # #1453
 def test_failure_paths_are_revealable_without_changing_the_successful_route():
     held = _with_flows()
     base = _flow_rows()[0]
-    held._read['flow_steps'] = _flow_rows() + [
+    _flow_reading(held).flow_steps = _flow_rows() + [
         {**base, 'node_key':'call', 'kind':'call', 'text':'next_task(arg)',
          'to_key':'failed', 'transition_kind':'exception', 'target_code_symbol_id':200},
         {**base, 'node_key':'failed', 'kind':'exception_exit', 'to_key':None, 'transition_kind':None}]
@@ -1086,7 +1101,7 @@ def test_backbone_does_not_prefer_a_branch_for_repeated_accessors_on_the_same_ow
 def test_negative_request_guard_follows_its_false_branch_and_preserves_request_context():
     held = _with_flows()
     base = _flow_rows()[0]
-    held._read['flow_steps'] = [
+    _flow_reading(held).flow_steps = [
         {**base, 'node_key':'guard', 'kind':'condition', 'text':"name != 'task'",
          'commands':['request-false:task'], 'to_key':'reject', 'transition_kind':'true'},
         {**base, 'node_key':'guard', 'kind':'condition', 'text':"name != 'task'",

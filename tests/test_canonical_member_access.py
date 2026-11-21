@@ -34,7 +34,7 @@ def _member_map(monkeypatch: pytest.MonkeyPatch,
 def _drawn_symbols() -> dict[int, dict[str, Any]]:
     """Each drawn Python node's published symbol, exactly as the drawing names it."""
     nodes = _python_context()[0]["nodes"]
-    return {int(node["id"].split(":", 1)[1]): _published(node) for node in nodes
+    return {node["identity"]["code_symbol_id"]: _published(node) for node in nodes
             if node["id"].startswith("symbol:")}
 
 
@@ -57,6 +57,16 @@ def test_a_drawn_member_its_class_does_not_own_is_refused(monkeypatch) -> None:
     held = _member_map(monkeypatch, published)
     with pytest.raises(AppError):
         held.explain_member("symbol:12")
+
+
+def test_a_member_row_names_its_member_by_the_published_id(monkeypatch) -> None:
+    """The row's code_symbol_id names the member (#1482 C1); a row stating none is refused."""
+    held = _member_map(monkeypatch, _drawn_symbols())
+    node = next(n for n in held._reading.table_context["nodes"] if n["id"] == "symbol:10")
+    row = next(one for one in node["members"] if one["id"] == "symbol:11")
+    del row["code_symbol_id"]
+    with pytest.raises(AppError, match="code_symbol_id"):
+        held.explain_member("symbol:11")
 
 
 def test_a_python_object_opens_at_its_canonical_location(monkeypatch) -> None:

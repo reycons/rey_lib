@@ -40,7 +40,8 @@ def _db(node_id: str, schema: str, name: str, object_type: str, *, kind: str = "
 def _symbol(symbol_id: int, kind: str) -> dict[str, Any]:
     """A Python node as the table-context read draws it."""
     return {"id": f"symbol:{symbol_id}", "kind": "code", "label": f"pkg.n{symbol_id}",
-            "depth": 1, "identity": {"object_type": kind, "name": f"mod.n{symbol_id}",
+            "depth": 1, "identity": {"code_symbol_id": symbol_id, "object_type": kind,
+                                     "name": f"mod.n{symbol_id}",
                                      "dotted_identity": f"pkg.mod.n{symbol_id}",
                                      "repository_key": "rey", "relative_path": "pkg/mod.py",
                                      "start_line": 1}}
@@ -51,7 +52,7 @@ def _mapped(*nodes: dict[str, Any], published: dict[int, Any] | None = None) -> 
     rows = [{"root_count": 1, "root_id": "db:1",
              "nodes": [_db("db:1", "control", "run", "table", depth=0), *nodes], "edges": []}]
     symbols = published if published is not None else {
-        int(node["id"].split(":", 1)[1]): _published(node) for node in nodes
+        node["identity"]["code_symbol_id"]: _published(node) for node in nodes
         if node["id"].startswith("symbol:")}
 
     class Control:
@@ -184,6 +185,23 @@ def test_python_objects_are_their_published_index_objects() -> None:
     assert held._drawn["symbol:11"] == IndexIdentity(CODE_SYMBOL, 11)
 
 
+def test_a_python_objects_identity_is_the_published_symbol_id_never_its_drawn_id() -> None:
+    """The read's code_symbol_id names the symbol (#1482 C1); the drawn id is never parsed."""
+    node = {**_symbol(11, "class"), "id": "symbol:999"}
+    held = _mapped(node, published={11: _published(_symbol(11, "class"))})
+    held.focus(table="run")
+    assert held._drawn["symbol:999"] == IndexIdentity(CODE_SYMBOL, 11)
+
+
+def test_a_python_node_the_read_states_no_symbol_id_for_is_refused() -> None:
+    """No published code_symbol_id: refused, never recovered from the drawn id."""
+    node = _symbol(11, "class")
+    del node["identity"]["code_symbol_id"]
+    held = _mapped(node, published={11: _published(_symbol(11, "class"))})
+    with pytest.raises(AppError, match="code_symbol_id"):
+        held.focus(table="run")
+
+
 def test_an_unpublished_symbol_is_refused() -> None:
     """A drawn symbol the index does not publish is an error, never an empty object."""
     held = _mapped(_symbol(11, "class"), published={})
@@ -226,7 +244,7 @@ def test_one_objects_state_applies_wherever_it_is_drawn() -> None:
     held.focus(table="run")
     held._toggle_open("db:2")
     assert _held(held, "run_log").map_state.expanded
-    assert {"db:2", "run_log", "table:run_log"} <= held._flagged("opened")
+    assert {"db:2", "run_log", "table:run_log"} <= held.flagged("opened")
     assert held._focus["opened"] == ["db:2"]
 
 

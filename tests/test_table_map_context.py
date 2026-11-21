@@ -36,7 +36,7 @@ def _holding(schema, kind, signatures, name="named_object"):
 def _published(node):
     """A drawn Python node's published symbol, as code.f_index_object answers it (#1488)."""
     identity = node["identity"]
-    return {"code_symbol_id": int(node["id"].split(":", 1)[1]),
+    return {"code_symbol_id": identity["code_symbol_id"],
             "symbol_kind": identity["object_type"], "name": identity["name"].rsplit(".", 1)[-1],
             "qualified_name": identity["name"], "dotted_identity": identity["dotted_identity"],
             "is_public": True, "repository_key": identity.get("repository_key", ""),
@@ -47,7 +47,7 @@ def _published(node):
             "is_generator": False, "code_file_id": 1, "repository_id": 1,
             "owner_code_symbol_id": None, "owner_symbol_kind": None,
             # Its owned members (#1489): every member the drawing lists is one of them.
-            "members": [{"code_symbol_id": int(one["id"].split(":", 1)[1]),
+            "members": [{"code_symbol_id": one["code_symbol_id"],
                          "symbol_kind": one["member_kind"], "name": one["name"],
                          "qualified_name": one["qualified_name"], "start_line": one["ordinal"]}
                         for one in node.get("members") or []],
@@ -63,7 +63,7 @@ def _index(monkeypatch, rows):
     """
     calls = []
     nodes = [node for row in rows for node in row.get("nodes") or []]
-    symbols = {int(node["id"].split(":", 1)[1]): _published(node) for node in nodes
+    symbols = {node["identity"]["code_symbol_id"]: _published(node) for node in nodes
                if (node.get("identity") or {}).get("dotted_identity")}
 
     class Control:
@@ -322,17 +322,20 @@ def _python_context():
                 "schema": "ai", "name": "f_ai_instruction_get", "object_type": "function",
                 "signature": ""}},
             {"id": "symbol:10", "kind": "code", "depth": 2, "label": "rey_lib.control.control.Control",
-             "identity": {**python, "object_type": "class", "name": "Control",
+             "identity": {**python, "code_symbol_id": 10, "object_type": "class",
+                          "name": "Control",
                           "dotted_identity": "rey_lib.control.control.Control", "start_line": 30},
              "members": [
-                 {"id": f"symbol:{key}", "name": name, "member_kind": kind, "ordinal": line,
+                 {"id": f"symbol:{key}", "code_symbol_id": key, "name": name,
+                  "member_kind": kind, "ordinal": line,
                   "qualified_name": f"Control.{name}",
                   "dotted_identity": f"rey_lib.control.control.Control.{name}"}
                  for key, name, kind, line in ((11, "ai_instructions", "method", 40),
                                                (12, "ai_settings", "method", 52),
                                                (13, "run_log", "variable", 60))]},
             {"id": "symbol:20", "kind": "code", "depth": 2, "label": "rey_lib.ai.load.load_instructions",
-             "identity": {**python, "object_type": "function", "name": "load_instructions",
+             "identity": {**python, "code_symbol_id": 20, "object_type": "function",
+                          "name": "load_instructions",
                           "dotted_identity": "rey_lib.ai.load.load_instructions", "start_line": 12}},
         ],
         "edges": [

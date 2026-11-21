@@ -11,7 +11,7 @@ import pytest
 
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.inferred_architecture.object_map import (
-    FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION,
+    FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, ObjectMap,
 )
 from rey_lib.inferred_architecture.readings import (
     FlowReading, ObjectReading, ReadingCommon, SchemaReading,
@@ -61,7 +61,10 @@ def test_a_reading_keeps_its_own_screen_while_another_is_active() -> None:
 
 def test_a_reading_opens_only_when_first_shown() -> None:
     """The flow reading is opened by the map the first time it is active, at its opening."""
-    held = _with_flows()
+    held = ObjectMap({"kind": "inferred_architecture", "installation": "admin"},
+                     OBJECT_PROJECTION, {"flows": []})
+    assert held._kept == {}
+    assert held._focus == ObjectReading.OPENING
     assert set(held._kept) == {OBJECT_PROJECTION}
     held.focus(reading=FLOW_PROJECTION)
     assert set(held._kept) == {OBJECT_PROJECTION, FLOW_PROJECTION}
@@ -72,10 +75,75 @@ def test_the_schema_readings_screen_state_is_its_own() -> None:
     """Opened and focused state stays the map's and its objects'; the screen the reading's."""
     held = _schema()
     held.focus(opened=["run"])
-    assert held._reading.screen == {"opened": None}
+    assert held._reading.screen == {}
     assert held._focus == {"opened": ["run"]}
     assert held._objects[held._drawn["run"]].map_state.expanded
     assert held._reading.table_context is None and held._reading.column_focus is None
+
+
+#: The ObjectMap methods a reading may still call by their private names: those of the
+#: slices that move them (#1482 C3 D) -- #1491, #1493, #1494. Nothing else of the map's.
+_LATER_SLICES = {"_relationship_pills", "_pill_details", "_column_lineage", "_read_column_focus",
+                 "_derivation_edges", "_focus_marks", "_focus_details", "_mapped_edge",
+                 "_legend", "_view_actions", "_lineage_toggle", "_er_headers",
+                 "_opens", "_is_code_object", "_schema_row"}
+
+
+def _source(name: str) -> str:
+    """One inferred-architecture module's source text."""
+    from pathlib import Path
+
+    import rey_lib.inferred_architecture as package
+    return (Path(package.__file__).parent / name).read_text()
+
+
+def test_a_reading_uses_only_the_maps_published_capabilities() -> None:
+    """No reading reaches the map's internals (#1482 C3) -- only later slices' methods remain."""
+    import re
+
+    reached = set(re.findall(r"self\.map\.(_\w+)", _source("readings.py")))
+    assert reached <= _LATER_SLICES, sorted(reached - _LATER_SLICES)
+
+
+def test_the_map_writes_no_readings_state_outside_the_later_slices() -> None:
+    """The map changes no reading's screen or interaction state (#1482 C3); the drawn-id
+    registries the later slices' methods still fill are the only exception (D)."""
+    import ast
+
+    tree = ast.parse(_source("object_map.py"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ObjectMap")
+    writers = set()
+    for method in [n for n in cls.body if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(method):
+            targets = (node.targets if isinstance(node, ast.Assign) else
+                       [node.target] if isinstance(node, ast.AugAssign) else [])
+            calls = ([node.func] if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Attribute)
+                     and node.func.attr in ("add", "update", "clear") else [])
+            for target in targets + [call.value for call in calls]:
+                if ast.unparse(target).startswith("self._reading."):
+                    writers.add(method.name)
+    assert writers <= {"_relationship_pills", "_column_lineage", "_er_headers"}, sorted(writers)
+
+
+def test_a_readings_fixed_context_is_the_maps_by_reference() -> None:
+    """Subject, Control, read and schema are handed over when the reading opens, never copied."""
+    held = _schema()
+    held._control = object()
+    reading = held._reading
+    assert reading.subject is held.subject and reading.control is held._control
+    assert reading.read is held._read and reading.database is held._database
+    flows = _with_flows()
+    flow = flows._kept[FLOW_PROJECTION]
+    assert flow.read is flows._read and "flow_steps" not in flows._read
+
+
+def test_a_moved_selection_is_the_readings_to_answer() -> None:
+    """The map asks the reading to answer a moved selection; the reading clears its inspection."""
+    held = _with_flows()
+    held._reading.edge_inspection = {"id": "x", "evidence": []}
+    held.click(None)
+    assert held._reading.edge_inspection is None
 
 
 def test_the_maps_gestures_are_the_active_readings() -> None:
