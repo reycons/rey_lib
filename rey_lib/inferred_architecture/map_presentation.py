@@ -150,7 +150,8 @@ class MapPresentation:
         #: Each drawn part standing for an object -- a header row, a control, a
         #: group heading or display row -- to that object.
         self.stands_for: dict[str, str] = {}
-        #: Each drawn control to what pressing it changes: (object-state key, object).
+        #: Each drawn control to what it is and the object it is on: (control kind, object)
+        #: -- what pressing it means is the reading's (#1552).
         self.controls: dict[str, tuple[str, str]] = {}
         #: Each pill (#1477) to the line it draws and the relationship it is.
         self.pills: dict[str, dict[str, Any]] = {}
@@ -209,6 +210,22 @@ class MapPresentation:
     # -- highlighting, as the reading decided it -----------------------------------
 
     @staticmethod
+    def graph(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+        """What it drew, as a reading decides highlighting by it (#1552) -- never what a
+        mark means: the panels, each panel row's panel, each drawn part's parent, the
+        nodes drawn between objects (transforms, pills), a box's own parts, the display
+        rows standing for a member, and the column rows."""
+        panels = {node["id"] for node in nodes if node.get("expandable")}
+        return {"panels": panels,
+                "holders": {node["id"]: node["parent"] for node in nodes
+                            if node.get("parent") in panels},
+                "parents": {node["id"]: node["parent"] for node in nodes if node.get("parent")},
+                "between": {node["id"] for node in nodes if node.get("kind") == "transform"},
+                "parts": {node["id"] for node in nodes if node["kind"] in _BOX_PARTS},
+                "stands": {node["id"]: node["member"] for node in nodes if node.get("member")},
+                "columns": {node["id"] for node in nodes if node.get("kind") == "column"}}
+
+    @staticmethod
     def render_marks(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
                      node_marks: dict[str, list[str]], edge_marks: dict[str, list[str]]) -> None:
         """Draw the highlighting the reading decided: each node's and edge's marks, or
@@ -221,32 +238,36 @@ class MapPresentation:
     # -- the legend and the view's actions -----------------------------------------
 
     @staticmethod
-    def legend(kind: str, focus: dict[str, Any]) -> list[dict[str, str]]:
-        """The shape / colour key of a ``kind`` reading's screen on ``focus``."""
-        if kind == "flow":
-            if focus.get("flow") and not focus.get("detail"):
-                return [dict(one) for one in _FLOW_CHART_LEGEND]
-            detail = bool(focus.get("detail"))
-            return [
-                {"label": "Application / entry point", "shape": "ellipse", "color": "#4a6fa5"},
-                {"label": "Entry symbol", "shape": "round-rectangle", "color": "#3f9b5f"},
-                {"label": "Statement / call" if detail else "Operation / object interaction",
-                 "shape": "round-rectangle", "color": "#7a8794"},
-                {"label": "Indexing boundary", "shape": "round-rectangle", "color": "#c79a2b"},
-                {"label": "Control transition" if detail else "Indexed normal path",
-                 "shape": "line", "color": "var(--muted)"},
-                {"label": "Partial indexed path", "shape": "line", "color": "#c79a2b"},
-                {"label": "Selected / adjacent steps", "shape": "line",
-                 "color": "var(--selected-edge, var(--accent))"},
-            ]
+    def object_legend() -> list[dict[str, str]]:
+        """The shape / colour key of the architecture's screens."""
         return [dict(one) for one in _OBJECT_LEGEND]
 
+    @staticmethod
+    def flow_legend(focus: dict[str, Any]) -> list[dict[str, str]]:
+        """The shape / colour key of a flow screen on ``focus``."""
+        if focus.get("flow") and not focus.get("detail"):
+            return [dict(one) for one in _FLOW_CHART_LEGEND]
+        detail = bool(focus.get("detail"))
+        return [
+            {"label": "Application / entry point", "shape": "ellipse", "color": "#4a6fa5"},
+            {"label": "Entry symbol", "shape": "round-rectangle", "color": "#3f9b5f"},
+            {"label": "Statement / call" if detail else "Operation / object interaction",
+             "shape": "round-rectangle", "color": "#7a8794"},
+            {"label": "Indexing boundary", "shape": "round-rectangle", "color": "#c79a2b"},
+            {"label": "Control transition" if detail else "Indexed normal path",
+             "shape": "line", "color": "var(--muted)"},
+            {"label": "Partial indexed path", "shape": "line", "color": "#c79a2b"},
+            {"label": "Selected / adjacent steps", "shape": "line",
+             "color": "var(--selected-edge, var(--accent))"},
+        ]
+
     def view_actions(self, openable: list[dict[str, Any]], panels: list[dict[str, Any]],
-                     focused: bool) -> dict[str, Any]:
+                     focused: bool, listed: dict[str, str]) -> dict[str, Any]:
         """The whole view's controls (#1426), as declared actions (#1151): each its role
         and the complete command that takes it -- the generation toggles where the map
         is ``focused`` on one object, the object-type toggles, the +/- that applies
-        now, and hiding or showing every shown object's lines."""
+        now, and hiding or showing every shown object's lines. ``listed`` names each
+        openable object as the reading lists it in the opened list."""
         actions: list[dict[str, Any]] = []
         for on, key, value in (_GENERATION_TOGGLES if focused else ()) + _TYPE_TOGGLES:
             hidden_values = list(self.focus.get(key) or [])
@@ -258,9 +279,9 @@ class MapPresentation:
                             "command": {"command": "focus", "focus": {
                                 **focus, **({key: sorted(values)} if values else {})}}})
         if openable:
-            every = [str(element.get("table") or element["id"]) for element in openable]
+            every = [listed[element["id"]] for element in openable]
             opened = self.map.flagged("opened")
-            closed = any(element["id"] not in opened and element.get("table") not in opened
+            closed = any(element["id"] not in opened and listed[element["id"]] not in opened
                          for element in openable)
             # A hidden object stays as open or closed as it was.
             kept = [one for one in self.focus.get("opened") or []
@@ -289,17 +310,16 @@ class MapPresentation:
     def er_headers(self, nodes: list[dict[str, Any]], openable: list[dict[str, Any]],
                    expanded: set[str], panels: list[dict[str, Any]],
                    identities: dict[str, tuple[str, str, str]],
-                   code_objects: set[str]) -> None:
+                   code_objects: set[str], states: dict[str, set[str]]) -> None:
         """Every table, view and function one panel (#1426): a header row with its type
         and fully qualified name -- its ``identities`` entry, as the reading names it --
         and on it a table's or view's +/-, and every panel's controls that hide or
         restore its column lines and its header lines, each on its own. ``code_objects``
-        are the drawn objects the reading holds as code objects."""
+        are the drawn objects the reading holds as code objects; ``states`` the objects
+        each kind of control is pressed for, as the reading states them."""
         boxes = {element["id"] for element in openable}
         code = {element["id"] for element in panels}
-        hidden = self.map.flagged("hidden_connections")
-        unrelated = self.map.flagged("hidden_relationships")
-        neighbours = self.map.flagged("shown_neighbours")
+        hidden, unrelated, neighbours = states["links"], states["relations"], states["neighbours"]
         for node in list(nodes):
             if node["id"] not in boxes | code:
                 continue
@@ -326,33 +346,32 @@ class MapPresentation:
                               "expanded": node["id"] in expanded,
                               "pressed": node["id"] in expanded,
                               "action_id": "toggle_object_columns", "ordinal": 0})
-                self._stands(toggle, node["id"], "opened")
+                self._stands(toggle, node["id"], "toggle")
             links = f"{_LINKS}{node['id']}"
             nodes.append({"id": links, "kind": "links", "parent": node["id"],
                           "beside": header, "label": "",
                           "hidden": node["id"] in hidden, "pressed": node["id"] not in hidden,
                           "action_id": "hide_connections", "ordinal": 1})
-            self._stands(links, node["id"], "hidden_connections")
+            self._stands(links, node["id"], "links")
             relations = f"{_RELATIONS}{node['id']}"
             nodes.append({"id": relations, "kind": "relations", "parent": node["id"],
                           "beside": header, "label": "",
                           "hidden": node["id"] in unrelated,
                           "pressed": node["id"] not in unrelated,
                           "action_id": "hide_relationships", "ordinal": 2})
-            self._stands(relations, node["id"], "hidden_relationships")
+            self._stands(relations, node["id"], "relations")
             shown = f"{_NEIGHBOURS}{node['id']}"
             nodes.append({"id": shown, "kind": "neighbours", "parent": node["id"],
                           "beside": header, "label": "", "ordinal": 3,
                           "pressed": node["id"] in neighbours,
                           "action_id": "toggle_immediate_relations"})
-            self._stands(shown, node["id"], "shown_neighbours")
+            self._stands(shown, node["id"], "neighbours")
             # The pill the header's controls sit in, one outline around them all.
             nodes.append({"id": f"{_CONTROLS}{node['id']}", "kind": "controls",
                           "parent": node["id"], "wraps": header, "label": ""})
 
     def _stands(self, drawn: str, element: str, control: str = "") -> None:
-        """Record a drawn part standing for ``element``; a control also what pressing it
-        changes."""
+        """Record a drawn part standing for ``element``; a control also which control it is."""
         self.drawn_ids.add(drawn)
         self.stands_for[drawn] = element
         if control:
@@ -411,8 +430,8 @@ class MapPresentation:
     # -- the flow charts (#1304, #1453) --------------------------------------------------
 
     @staticmethod
-    def flow_chart(nodes: list[dict[str, Any]],
-                   process: dict[str, Any] | None) -> list[dict[str, Any]]:
+    def flow_chart(nodes: list[dict[str, Any]], process: dict[str, Any] | None,
+                   awaiting: set[str]) -> list[dict[str, Any]]:
         """A flow screen's nodes as the chart reads them (#1453).
 
         Every screen: the entry is the start, an exit a failure, a wait for the next
@@ -433,7 +452,7 @@ class MapPresentation:
                 label = _FLOW_START
             elif node["kind"] == "activity_exit":
                 label = (_FLOW_FAILED if roles.get(node["id"]) == "failure"
-                         else label if label == _FLOW_AWAIT else _FLOW_COMPLETE)
+                         else _FLOW_AWAIT if node["id"] in awaiting else _FLOW_COMPLETE)
             elif process is not None and node["kind"] == "raise":
                 label = _FLOW_REFUSED
             elif process is not None and node.get("parent"):

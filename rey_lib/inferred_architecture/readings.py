@@ -26,7 +26,7 @@ from rey_lib.db.database_objects import (
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import MapFile
 from rey_lib.inferred_architecture.map_presentation import (
-    _BOX_PARTS, _HEADER, _HIDDEN_LINES, MapPresentation,
+    _FLOW_AWAIT, _HEADER, _HIDDEN_LINES, MapPresentation,
 )
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKey, IndexReference,
@@ -223,10 +223,22 @@ class ReadingCommon(ABC):
         group heading its object, as the last projection drew it; any other node itself."""
         return self.stands_for.get(node_id, node_id)
 
+    #: What pressing each kind of drawn control changes (#1552): the object-state list
+    #: of the object it is on -- its rows shown, its column lines or its header lines
+    #: hidden, its neighbours shown.
+    CONTROL_STATES: ClassVar[dict[str, str]] = {
+        "toggle": "opened", "links": "hidden_connections",
+        "relations": "hidden_relationships", "neighbours": "shown_neighbours"}
+
     def control_for(self, node_id: str) -> tuple[str, str] | None:
-        """What pressing a drawn control changes -- (object-state key, object) -- as the
-        last projection drew it; None for no control."""
-        return self.controls.get(node_id)
+        """What pressing a drawn control changes -- (object-state key, object) -- for the
+        control the last projection drew there; None for no control."""
+        drawn = self.controls.get(node_id)
+        return (self.CONTROL_STATES[drawn[0]], drawn[1]) if drawn is not None else None
+
+    def opened_name(self, element_id: str) -> str:
+        """The name an element is listed by in the opened list: its own id here."""
+        return element_id
 
     def _retain(self, presentation: MapPresentation) -> None:
         """Keep what its presentation drew for the gestures that follow (#1545)."""
@@ -239,11 +251,13 @@ class ReadingCommon(ABC):
         self.flows = dict(presentation.flows)
 
     def highlights(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                   graph: dict[str, Any],
                    ) -> tuple[str | None, dict[str, list[str]], dict[str, list[str]]]:
         """What the map's selection highlights on this screen (#1099): the selection
         shown, and each node's and edge's marks -- ``focus`` the selected node,
         ``first`` it and what it links to directly (and the links among those),
-        ``second`` what those link to next; none when nothing here is selected."""
+        ``second`` what those link to next; none when nothing here is selected. ``graph``
+        is what presentation drew (MapPresentation.graph)."""
         selected = self.map.selection_in({node["id"] for node in nodes}
                                          | {edge["id"] for edge in edges})
         chosen_edge = next((edge for edge in edges if edge["id"] == selected), None)
@@ -254,9 +268,7 @@ class ReadingCommon(ABC):
         # An object panel's genealogy is between objects (#1426): a line ending at one
         # of a panel's rows ends at that panel, however far it is expanded -- but at a
         # selected row (a Python member, #1464), which is the selection's own.
-        panels = {node["id"] for node in nodes if node.get("expandable")}
-        owner = {node["id"]: node["parent"] for node in nodes
-                 if node.get("parent") in panels and node["id"] != selected}
+        owner = {row: panel for row, panel in graph["holders"].items() if row != selected}
 
         def ends_of(edge: dict[str, Any]) -> set[str]:
             return {owner.get(edge["source"], edge["source"]),
@@ -270,7 +282,7 @@ class ReadingCommon(ABC):
             near.setdefault(target, set()).add(source)
         # A transform is between the objects it joins, never a generation of its own:
         # the objects beyond it are as near as it is, and it is marked with them.
-        between = {node["id"] for node in nodes if node.get("kind") == "transform"}
+        between = graph["between"]
 
         def reached(start: str) -> tuple[set[str], set[str]]:
             found: set[str] = set()
@@ -311,7 +323,8 @@ class ReadingCommon(ABC):
                      edges: list[dict[str, Any]]) -> str | None:
         """Decide this screen's highlighting and have presentation draw it; the
         selection shown."""
-        selected, node_marks, edge_marks = self.highlights(nodes, edges)
+        selected, node_marks, edge_marks = self.highlights(nodes, edges,
+                                                           presentation.graph(nodes))
         presentation.render_marks(nodes, edges, node_marks, edge_marks)
         return selected
 
@@ -493,7 +506,7 @@ class ObjectReading(ReadingCommon):
         nodes, edges = presentation.architecture(self.screen.get("level"), elements, relations)
         details = self._details(presentation)
         return {"nodes": nodes, "edges": edges, "path": self.path(), "details": details,
-                "legend": presentation.legend(self.KIND, self.map.current_focus),
+                "legend": presentation.object_legend(),
                 "selected": self._highlighted(presentation, nodes, edges)}
 
     def _estate_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
@@ -1039,7 +1052,7 @@ class FlowReading(ReadingCommon):
                      if r["application_request_id"] == self.screen.get("request_id")]
         title = bindings[0].get("description") if bindings and self.screen.get("symbol") is None else None
         return self._flow_activities(nodes, edges, title=title,
-                                     completion_label="Await next request" if self.screen.get("request_id") is not None else None)
+                                     completion_label=_FLOW_AWAIT if self.screen.get("request_id") is not None else None)
 
     @staticmethod
     def _flow_activities(nodes: list[_Mapped], edges: list[_Mapped], *,
@@ -1400,7 +1413,11 @@ class FlowReading(ReadingCommon):
         partial = [row for row in coverage if row["coverage_status"] == "partial"]
         process = self._process_reading(elements, relations) if self.screen.get("flow") and not self.screen.get("detail") else None
         presentation = MapPresentation(self.map, self.map.current_focus)
-        nodes = presentation.flow_chart(nodes, process)
+        # A request's returns await its next request (#1552): the reading's state.
+        awaiting = ({element["id"] for element, row in elements
+                     if (row or {}).get("kind") == "request_return"}
+                    if self.screen.get("request_id") is not None else set())
+        nodes = presentation.flow_chart(nodes, process, awaiting)
         path = self.path()
         scope_key = lambda focus: json.dumps([self.subject, focus], sort_keys=True, separators=(",", ":"))
         current = scope_key(self.screen)
@@ -1413,7 +1430,7 @@ class FlowReading(ReadingCommon):
                 "view": {"key": current, "label": path[-1]["label"] if path else "Process",
                          "ancestors": ancestors if self.screen.get("symbol") is not None or self.screen.get("detail") else []},
                 "details": details,
-                "legend": presentation.legend(self.KIND, self.map.current_focus),
+                "legend": presentation.flow_legend(self.map.current_focus),
                 "coverage_status": "partial" if partial else "complete" if coverage else None,
                 "coverage_reason": "; ".join(sorted({str(row["coverage_reason"]) for row in partial
                                                      if row.get("coverage_reason")})) or None}
@@ -1915,7 +1932,8 @@ class SchemaReading(ReadingCommon):
         presentation.er_headers(nodes, openable, expanded, panels,
                                 {element["id"]: self._lineage_identity(element)
                                  for element in openable + panels if element["id"] not in code},
-                                code)
+                                code, {kind: self.map.flagged(state)
+                                       for kind, state in self.CONTROL_STATES.items()})
         presentation.member_rows(nodes, edges, expanded, code)
         database = [element for element in openable if not self._is_code(element)]
         expanded_database = expanded & {element["id"] for element in database}
@@ -1937,7 +1955,8 @@ class SchemaReading(ReadingCommon):
                     return {"nodes": nodes, "edges": edges, "path": self.path(),
                             **self._center(), **toggles, **presentation.view_actions(
                                 [one for one in openable if one["id"] in shown],
-                                [one for one in panels if one["id"] in shown], focused),
+                                [one for one in panels if one["id"] in shown], focused,
+                                self._listed(openable)),
                             **lineage}
         presentation.relationship_pills(nodes, edges)
         self._retain(presentation)
@@ -1952,12 +1971,26 @@ class SchemaReading(ReadingCommon):
         shown = self._shown_objects(presentation, nodes, edges)
         actions = presentation.view_actions([one for one in openable if one["id"] in shown],
                                             [one for one in panels if one["id"] in shown],
-                                            focused)
+                                            focused, self._listed(openable))
         return {"nodes": nodes, "edges": edges, "path": self.path(), "details": details,
                 **self._center(), **toggles, **actions,
                 "selected": self._highlighted(presentation, nodes, edges)}
 
     # -- what the schema reading presents, and how its lineage is read ---------------
+
+    def opened_name(self, element_id: str) -> str:
+        """The name an element is listed by in the opened list (#1552)."""
+        return self._listed_name(next(n for n, _ in self.scope()[0] if n["id"] == element_id))
+
+    @staticmethod
+    def _listed_name(element: dict[str, Any]) -> str:
+        """An element's opened-list name: a table of the schema by its name, any other
+        object by its drawn id."""
+        return str(element.get("table") or element["id"])
+
+    def _listed(self, openable: list[dict[str, Any]]) -> dict[str, str]:
+        """Each openable object's opened-list name."""
+        return {element["id"]: self._listed_name(element) for element in openable}
 
     def _is_code(self, node: dict[str, Any]) -> bool:
         """Whether a drawn node stands for a code object (#1461): its held mapped
@@ -2033,12 +2066,12 @@ class SchemaReading(ReadingCommon):
         upstream = {one["id"] for one in read.get("upstream") or []}
         downstream = {one["id"] for one in read.get("downstream") or []}
         presentation.render_marks(nodes, edges, *self._lineage_marks(
-            nodes, edges, upstream, downstream, drawn["display"]))
+            nodes, edges, upstream, downstream, drawn["display"], presentation.graph(nodes)))
         return {"details": presentation.lineage_details(read, drawn),
                 "marked": True, "selected": selected}
 
     @staticmethod
-    def _line_columns(nodes: list[dict[str, Any]], edge: dict[str, Any] | None,
+    def _line_columns(columns: set[str], edge: dict[str, Any] | None,
                       display: dict[str, str]) -> set[str]:
         """The drawn column rows a selected line joins (#1426): they read as selected
         columns. An end in a collapsed object, or a line naming no column, gives none."""
@@ -2046,10 +2079,11 @@ class SchemaReading(ReadingCommon):
             return set()
         ends = {display.get(one, one) for one in (edge.get("from", edge["source"]),
                                                   edge.get("to", edge["target"]))}
-        return {node["id"] for node in nodes if node["id"] in ends and node.get("kind") == "column"}
+        return ends & columns
 
     def _lineage_marks(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
                        upstream: set[str], downstream: set[str], display: dict[str, str],
+                       graph: dict[str, Any],
                        ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         """What a lineage selection highlights: its upstream and downstream, everything
         else subdued (#1426). A collapsed box is marked for the columns it holds; an
@@ -2066,28 +2100,28 @@ class SchemaReading(ReadingCommon):
         shown_up = {display.get(one, one) for one in upstream}
         shown_down = {display.get(one, one) for one in downstream}
         # A selected line's columns read as selected columns (#1426).
-        joined = self._line_columns(nodes, chosen_edge, display)
+        joined = self._line_columns(graph["columns"], chosen_edge, display)
         marks: dict[str, list[str]] = {}
         lit: set[str] = set()
         for node in nodes:
-            if node["kind"] in _BOX_PARTS:
+            if node["id"] in graph["parts"]:
                 continue
             # A display row is marked as the parameter it stands for (#1451).
-            own = node.get("member", node["id"])
+            own = graph["stands"].get(node["id"], node["id"])
             mark = (["focus"] if own == selected or own in joined else
                     ["upstream"] if own in shown_up else
                     ["downstream"] if own in shown_down else [])
             if mark:
                 marks[node["id"]] = mark
-                if node.get("parent"):
-                    lit.add(node["parent"])
-        holder = next((node.get("parent") for node in nodes if node["id"] == selected), None)
+                if node["id"] in graph["parents"]:
+                    lit.add(graph["parents"][node["id"]])
+        holder = graph["parents"].get(selected)
         for node in nodes:
             if node["id"] in lit and not marks.get(node["id"]):
                 marks[node["id"]] = ["focus"] if node["id"] == holder else ["first"]
         for node in nodes:
             # An object holding a lit column is not subdued: its rows would be too.
-            if (not marks.get(node["id"]) and node["kind"] not in _BOX_PARTS
+            if (not marks.get(node["id"]) and node["id"] not in graph["parts"]
                     and node["id"] not in lit):
                 marks[node["id"]] = ["subdued"]
         edge_marks = {}
@@ -2101,12 +2135,13 @@ class SchemaReading(ReadingCommon):
         return marks, edge_marks
 
     def _focus_marks(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
-                     selected: str | None) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+                     selected: str | None, graph: dict[str, Any],
+                     ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         """What the focused lineage highlights, as every map screen decides it (#1466):
         nothing unless selected; a selected column, transform or line its upstream and
         downstream over the lines drawn; a selected object its genealogy."""
         if selected is None or selected not in self.lineage_ids:
-            _, node_marks, edge_marks = self.highlights(nodes, edges)
+            _, node_marks, edge_marks = self.highlights(nodes, edges, graph)
             return node_marks, edge_marks
         feeds: dict[str, set[str]] = {}
         fed: dict[str, set[str]] = {}
@@ -2127,7 +2162,7 @@ class SchemaReading(ReadingCommon):
         line = next((edge for edge in edges if edge["id"] == selected), None)
         upstream = reached(line["source"] if line else selected, fed)
         downstream = reached(line["target"] if line else selected, feeds)
-        return self._lineage_marks(nodes, edges, upstream, downstream, {})
+        return self._lineage_marks(nodes, edges, upstream, downstream, {}, graph)
 
     def _center(self) -> dict[str, str]:
         """The map's centre (#1457): the object a focused map is about, where there is one."""
@@ -2148,7 +2183,9 @@ class SchemaReading(ReadingCommon):
         itself, never an immediate neighbour shown. Presentation takes them out with
         their rows and lines, and every hidden line. Reads nothing. Returns the ids of
         the objects still shown."""
-        objects = [node for node in nodes if not node.get("parent") and node.get("kind") != "transform"]
+        graph = presentation.graph(nodes)
+        objects = [node for node in nodes
+                   if node["id"] not in graph["parents"] and node["id"] not in graph["between"]]
         generations = set(self.screen.get("hidden_generations") or [])
         types = set(self.screen.get("hidden_object_types") or [])
         root = self._subject_id()
@@ -2434,7 +2471,8 @@ class SchemaReading(ReadingCommon):
         # Marked only as explicitly selected (#1466), as on every map screen; the
         # details describe the focused column until something is.
         selected = self.map.selected if self.map.selected in held else None
-        presentation.render_marks(nodes, edges, *self._focus_marks(nodes, edges, selected))
+        presentation.render_marks(nodes, edges, *self._focus_marks(
+            nodes, edges, selected, presentation.graph(nodes)))
         return {"nodes": nodes, "edges": edges, "path": self.path(),
                 "details": presentation.focus_details(selected or self.screen["column"],
                                                       columns, transforms, edges, boxes),

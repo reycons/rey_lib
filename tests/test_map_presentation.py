@@ -70,6 +70,21 @@ def test_a_drawn_lineage_line_names_its_relationship_and_a_flow_its_members() ->
                            "reference:2": ("derivation", "reference:2")}
 
 
+def test_the_readings_decide_from_what_presentation_says_it_drew() -> None:
+    """#1552 S2: no reading reads presentation's node fields or vocabulary to decide;
+    presentation identifies a control, never what it means; one owner per text."""
+    readings, presentation = _source("readings.py"), _source("map_presentation.py")
+    for drawn_field in ('node.get("expandable")', 'node.get("member"', '_BOX_PARTS',
+                        '"Await next request"', 'element.get("table") or element_id'):
+        assert drawn_field not in readings, drawn_field
+    headers = presentation.split("    def er_headers")[1].split("\n    def ")[0]
+    for meaning in ('"hidden_connections"', '"hidden_relationships"', '"shown_neighbours"',
+                    '"opened"'):
+        assert meaning not in headers, meaning
+    assert 'kind == "flow"' not in presentation and "label == _FLOW_AWAIT" not in presentation
+    assert 'element.get("table")' not in _source("object_map.py")
+
+
 def test_the_map_keeps_no_drawing() -> None:
     """ObjectMap coordinates; drawing, marking and details rows are presentation's."""
     for moved in ("_marked", "_legend", "_view_actions", "_lineage_toggle", "_er_headers",

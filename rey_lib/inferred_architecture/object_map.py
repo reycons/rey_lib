@@ -700,5 +700,4 @@ class ObjectMap:
 
     def _toggle_open(self, element_id: str) -> None:
         """Show or hide a drawn table's or view's columns: tables by name, others by node."""
-        element = next(n for n, _ in self._reading.scope()[0] if n["id"] == element_id)
-        self._toggle_state("opened", element_id, str(element.get("table") or element_id))
+        self._toggle_state("opened", element_id, self._reading.opened_name(element_id))
