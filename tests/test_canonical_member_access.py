@@ -83,7 +83,12 @@ def test_a_python_object_opens_at_its_canonical_location(monkeypatch) -> None:
 def test_a_relationship_end_is_a_routine_by_its_mapped_object(monkeypatch) -> None:
     """A function end is a routine; a table, a Python class and an unheld end are not."""
     held = _member_map(monkeypatch, _drawn_symbols())
-    assert held._routine_end("db:2")
-    assert not held._routine_end("table:run")
-    assert not held._routine_end("symbol:10")
-    assert not held._routine_end("external:code.installation")
+
+    def routine(end: str) -> bool:
+        """The held end's own answer (#1545): a node naming no held object is none."""
+        return held.holds_object(end) and held.object_named(end).is_routine
+
+    assert routine("db:2")
+    assert not routine("table:run")
+    assert not routine("symbol:10")
+    assert not routine("external:code.installation")
