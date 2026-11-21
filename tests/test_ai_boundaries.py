@@ -40,12 +40,13 @@ def test_the_subsystem_does_not_depend_on_the_old_one() -> None:
 
 
 def test_nothing_here_is_presentation_aware() -> None:
-    """No viewer, panel, region or browser concept exists in the domain."""
+    """UI dependencies are forbidden; slide-artifact text is domain content."""
     forbidden = (
-        "viewer", "panel", "region", "workspace", "presentation", "console",
+        "viewer", "panel", "region", "workspace", "console",
         "browser", "window", "render", "widget", "tab",
     )
     for path in sources():
+        assert _presentation_dependencies(path.read_text(encoding="utf-8")) == [], path.name
         code = code_of(path).lower()
         for word in forbidden:
             assert not re.search(rf"\b{word}\b", code), f"{path.name} names {word}"
@@ -279,6 +280,12 @@ def _presentation_dependencies(source: str) -> list[str]:
         if isinstance(node, ast.Call):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else (
                 node.func.id if isinstance(node.func, ast.Name) else "")
+            if name in {"__import__", "import_module"} and node.args:
+                module = node.args[0]
+                if isinstance(module, ast.Constant) and isinstance(module.value, str):
+                    if any(module.value == root or module.value.startswith(root + ".")
+                           for root in forbidden):
+                        found.append(module.value)
             if name in {"mount", "render", "present", "presentViewerRequest", "open_panel"}:
                 found.append(name)
     return found
@@ -292,11 +299,27 @@ def test_task_selection_does_not_depend_on_ui_or_present_objects():
 @pytest.mark.parametrize("source", [
     "from rey_console.ai_task_workbench import AITaskWorkbenchPanel",
     "from rey_lib.presentation import Projection",
+    'module = __import__("rey_lib.presentation")',
     "presenter.present(request)",
     "workbench.mount(host)",
 ])
-def test_task_selection_guard_rejects_presentation_dependencies(source):
+def test_task_selection_guard_rejects_presentation_dependencies(source, tmp_path, monkeypatch):
     assert _presentation_dependencies(source)
+    (tmp_path / "task.py").write_text(source, encoding="utf-8")
+    monkeypatch.setitem(globals(), "AI", tmp_path)
+    with pytest.raises(AssertionError):
+        test_nothing_here_is_presentation_aware()
+
+
+@pytest.mark.parametrize("source", [
+    'content = Content(name="Presentation", text=answer, language="markdown")',
+    'raise AppError("The presentation could not be saved.")',
+    'transport.launch("ai_app", "serve")',
+])
+def test_presentation_guard_accepts_artifact_text_and_transport_metadata(source, tmp_path, monkeypatch):
+    (tmp_path / "task.py").write_text(source, encoding="utf-8")
+    monkeypatch.setitem(globals(), "AI", tmp_path)
+    test_nothing_here_is_presentation_aware()
 
 
 def test_task_selection_guard_accepts_domain_task_retention():
