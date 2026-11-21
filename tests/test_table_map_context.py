@@ -45,7 +45,12 @@ def _published(node):
             "start_line": identity.get("start_line", 1), "start_column": 0, "end_line": 1,
             "end_column": 0, "name_line": 1, "name_column": 0, "returns_annotation": None,
             "is_generator": False, "code_file_id": 1, "repository_id": 1,
-            "owner_code_symbol_id": None, "owner_symbol_kind": None, "members": [],
+            "owner_code_symbol_id": None, "owner_symbol_kind": None,
+            # Its owned members (#1489): every member the drawing lists is one of them.
+            "members": [{"code_symbol_id": int(one["id"].split(":", 1)[1]),
+                         "symbol_kind": one["member_kind"], "name": one["name"],
+                         "qualified_name": one["qualified_name"], "start_line": one["ordinal"]}
+                        for one in node.get("members") or []],
             "outgoing": [], "incoming": [], "class_attributes": []}
 
 

@@ -212,3 +212,23 @@ def test_controls_read_is_the_governed_binding() -> None:
         calls.append((name, variables)) or [])
     assert control.index_object(2) is None
     assert calls == [("get_index_object", {"code_symbol_id": 2})]
+
+
+def test_a_class_states_its_members_dotted_identity_from_ownership_and_qualified_names() -> None:
+    """Its module (its own dotted identity less its qualified name) and the member's
+    qualified name (#1489): exactly the published dotted identity, never guessed."""
+    control_class = _read(1)
+    assert [control_class.member_dotted_identity(one) for one in control_class.members] == [
+        "rey_lib.control.control.Control.index_object", "rey_lib.control.control.Control.timeout"]
+
+
+def test_a_dotted_identity_is_refused_for_a_member_of_another_class() -> None:
+    with pytest.raises(ValueError):
+        _read(8).member_dotted_identity(_read(1).members[0])
+
+
+def test_a_dotted_identity_is_refused_where_the_module_is_not_established() -> None:
+    """A class whose dotted identity does not end with its qualified name names no module."""
+    unplaced = IndexClass._from_row({**ROWS[1], "dotted_identity": "rey_lib.control.Elsewhere"})
+    with pytest.raises(ValueError):
+        unplaced.member_dotted_identity(unplaced.members[0])

@@ -50,7 +50,9 @@ from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import (
     BaseMapObject, MapFunction, MapIndexedDatabaseObject, MapProcedure, MapTable, MapViewObject,
 )
-from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity, IndexObject
+from rey_lib.repository_map.index_object import (
+    CODE_SYMBOL, IndexClass, IndexIdentity, IndexObject,
+)
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
 __all__ = ["CLAIM_NODE_TYPE", "FLOW_PROJECTION", "OBJECT_PROJECTION", "SCHEMA_PROJECTION",
@@ -1210,8 +1212,15 @@ class ObjectMap:
                             "object_type": "table"}
             if not identity:
                 raise AppError("This map node carries no declared opening identity.")
+            if _python_object(element):
+                # Application code opens at its definition (#1464): its canonical
+                # location (#1489).
+                location = self._objects[self._named(node_id)].location
+                return self._python_opening({"repository_key": location.repository_key,
+                                             "relative_path": location.relative_path,
+                                             "start_line": location.start_line})
             if identity.get("repository_key") and identity.get("relative_path"):
-                # Application code opens at its definition (#1464), where the read states it.
+                # A source file the read names (no subject) opens as itself.
                 return self._python_opening(identity)
             kind = str(identity.get("object_type") or element["kind"])
             owner = DatabaseObjectListing.object_type(f"{kind}s")
@@ -1248,24 +1257,31 @@ class ObjectMap:
                              "relative_path": relative_path}}
 
     def _python_member(self, node_id: str) -> dict[str, Any] | None:
-        """A drawn Python member row's identity (#1464), as the read states it: its
-        kind, qualified name and dotted identity, and its class's file with the
-        member's own line (its ordinal, #1461). None when the node is no drawn member row."""
+        """A drawn Python member row's identity (#1464, #1489): the row the context read
+        chose to draw, resolved to its class's retained object and that object's
+        canonical owned member -- its kind, qualified name and dotted identity, and its
+        class's file with the member's own line. None when the node is no drawn member row.
+
+        Raises:
+            AppError: When the drawn row's class is no published class owning it.
+        """
         if node_id not in self._lineage_ids or self._table_context is None:
             return None
-        for node in self._table_context["nodes"]:
-            if not _python_object(node):
-                continue
-            member = next((one for one in node.get("members") or [] if one["id"] == node_id), None)
-            if member is None:
-                continue
-            owner = node["identity"]
-            return {"object_type": member["member_kind"], "name": member.get("qualified_name"),
-                    "dotted_identity": member.get("dotted_identity"),
-                    "repository_key": owner["repository_key"],
-                    "relative_path": owner["relative_path"],
-                    "start_line": member.get("ordinal")}
-        return None
+        holder = next((node for node in self._table_context["nodes"] if _python_object(node)
+                       and any(one["id"] == node_id for one in node.get("members") or [])), None)
+        if holder is None:
+            return None
+        owner = self._objects[self._named(holder["id"])]
+        symbol = int(node_id.split(":", 1)[1])
+        member = next((one for one in getattr(owner, "members", ())
+                       if one.code_symbol_id == symbol), None)
+        if not isinstance(owner, IndexClass) or member is None:
+            raise AppError(f"The index publishes no class owning member {node_id!r}.")
+        return {"object_type": member.symbol_kind, "name": member.qualified_name,
+                "dotted_identity": owner.member_dotted_identity(member),
+                "repository_key": owner.location.repository_key,
+                "relative_path": owner.location.relative_path,
+                "start_line": member.start_line}
 
     @staticmethod
     def _python_opening(identity: dict[str, Any]) -> dict[str, Any]:
@@ -2753,7 +2769,7 @@ class ObjectMap:
                     drawn.get(holder.get(edge["target"], edge["target"])))
             # Column lines (a derivation, a key between columns) are never a relationship's.
             if (edge.get("kind") in _COLUMN_LINE_KINDS or None in ends
-                    or not any(self._is_routine(one) for one in ends)):
+                    or not any(self._routine_end(one["id"]) for one in ends)):
                 kept.append(edge)
                 continue
             operations = [str(one) for one in edge.get("operations") or []]
@@ -2774,12 +2790,12 @@ class ObjectMap:
             self._lineage_ids |= {pill, *(half["id"] for half in halves)}
         edges[:] = kept
 
-    @staticmethod
-    def _is_routine(node: dict[str, Any]) -> bool:
-        """A drawn procedure or function: a database object whose members are its
-        parameters (DatabaseObject.MEMBERS) -- never a Python function or class."""
-        return (not _python_object(node)
-                and _members_of((node.get("identity") or {}).get("object_type")) == "parameters")
+    def _routine_end(self, node_id: str) -> bool:
+        """Whether a relationship's drawn end is a routine (#1489): the end resolved to
+        its retained mapped object, which states it; an end naming no object (an
+        external table) is none."""
+        held = self._drawn.get(node_id)
+        return held is not None and self._objects[held].is_routine
 
     def _pill_details(self, nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
         """A selected pill's relationship and the statements responsible for it (#1477),
