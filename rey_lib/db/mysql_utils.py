@@ -16,9 +16,9 @@ from typing import Any, Optional
 import mysql.connector
 from mysql.connector import Error as MySQLError
 
-from rey_lib.config.env_reference import resolve_env_reference
 from rey_lib.errors.error_utils import AppError, DatabaseError
 from rey_lib.logs import AppLogger
+from rey_lib.secrets import SecretResolver
 from rey_lib.errors.error_utils import ConfigError, StateError, UnsupportedDatabaseCapabilityError
 
 __all__ = [
@@ -624,9 +624,13 @@ def _connect_with_retry(db_cfg: Any, timeout: int, *, ctx: Any = None) -> Any:
 				port=int(getattr(db_cfg, "port", 3306)),
 				database=str(db_cfg.database),
 				username=str(getattr(db_cfg, "user", "")),
-				# Resolved as the connection is opened; a retry reads the
-				# environment again rather than reusing what it read.
-				password=str(resolve_env_reference(ctx, getattr(db_cfg, "password", ""))),
+				# Resolved as the connection is opened; a retry resolves it
+				# again rather than reusing what it read. A secret field: empty
+				# means none, anything else is a secret reference (#1532).
+				password=SecretResolver.for_context(ctx).resolve_optional(
+					getattr(db_cfg, "password", None),
+					owner=f"connection '{getattr(db_cfg, 'name', '<unnamed>')}' password",
+				) or "",
 				connect_args={
 					"connection_timeout": timeout,
 					"autocommit": False,

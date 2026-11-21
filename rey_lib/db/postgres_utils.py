@@ -37,11 +37,11 @@ import re
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
-from rey_lib.config.env_reference import resolve_env_reference
 from rey_lib.db.routine_call import InvocationShape, RoutineCall
 from rey_lib.encryption import sha256_text
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.logs import AppLogger
+from rey_lib.secrets import SecretResolver
 
 __all__ = [
     "get_connection",
@@ -111,9 +111,9 @@ def get_connection(db_cfg: Any, *, ctx: Any = None) -> Any:
         Connection config Namespace. Required fields: host, database, username.
         Optional fields: port (default 5432), password.
     ctx : Any
-        Application context, needed only to read a password that names an
-        environment variable. A configuration holding its password literally
-        connects without one.
+        Application context, for the env declarations a password reference may
+        name. The password is a secret field: empty means none, anything else is
+        a secret reference resolved by the shared SecretResolver (#1532).
 
     Returns
     -------
@@ -134,10 +134,10 @@ def get_connection(db_cfg: Any, *, ctx: Any = None) -> Any:
     port     = getattr(db_cfg, "port",     5432)
     database = getattr(db_cfg, "database", None)
     username = getattr(db_cfg, "username", None)
-    password = getattr(db_cfg, "password", None) or ""
+    password = getattr(db_cfg, "password", None)
+    name     = getattr(db_cfg, "name", "<unnamed>")
 
     if not host or not database or not username:
-        name = getattr(db_cfg, "name", "<unnamed>")
         raise ConfigError(
             f"postgres_utils: connection '{name}' is missing required fields "
             "(host, database, username)."
@@ -157,7 +157,8 @@ def get_connection(db_cfg: Any, *, ctx: Any = None) -> Any:
             username=str(username),
             # Resolved as the connection is opened, and held no longer than
             # the call that uses it.
-            password=str(resolve_env_reference(ctx, password)),
+            password=SecretResolver.for_context(ctx).resolve_optional(
+                password, owner=f"connection '{name}' password") or "",
             # The contract, applied before any statement: these connections are
             # shared, and an implicit transaction left open by one failure made
             # every later consumer fail whatever its own SQL said.

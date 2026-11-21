@@ -72,6 +72,7 @@ from rey_lib.files.file_utils import (
 )
 from rey_lib.data.column_transform import ColumnTransform
 from rey_lib.data.errors import TransformError
+from rey_lib.secrets import SecretReference, SecretResolver
 from rey_lib.files.transformer import (
     keyed_record,
     match_header,
@@ -1528,17 +1529,19 @@ def _normalized_columns(columns_cfg: Any) -> list[dict[str, Any]]:
 
 def build_secrets(cfg_dict: dict[str, Any]) -> dict[str, str]:
     """
-    Resolve env-var values for all encrypt transforms in this declaration.
+    Resolve the encryption keys every encrypt transform in this declaration names.
 
     **PUBLIC, because it is the trusted half of applying an `encrypt` rule.**
-    A declaration NAMES an environment variable; this reads it. Any caller
-    building a transform object has to resolve secrets the same way, or an
-    ad-hoc load would silently have none -- so there is one resolver rather
-    than one per construction site.
+    A declaration NAMES its key; this resolves it, through the shared
+    ``SecretResolver`` (#1532) -- the one place a secret becomes a value. Any
+    caller building a transform object gets its keys here, so there is one
+    resolution rather than one per construction site.
 
-    Scans the columns list for entries with ``transform.type: encrypt`` and
-    resolves their ``key_env`` names from the current environment. Each
-    unique env-var name is resolved once per file.
+    Each encrypt transform's ``key_env`` is read into a ``SecretReference`` as
+    the env source, located by that variable -- the existing declaration,
+    unchanged. A key that does not resolve stops the load with a controlled
+    error naming the column and the variable, never a value. **The variable's
+    name is never used as its value**: an unset key is not an encryption key.
 
     Parameters
     ----------
@@ -1548,11 +1551,15 @@ def build_secrets(cfg_dict: dict[str, Any]) -> dict[str, str]:
     Returns
     -------
     dict[str, str]
-        Mapping of env-var name → key value for every encrypt transform found.
-        Empty dict when no encrypt transforms are configured.
-    """
-    import os  # stdlib — imported here to keep the top-level import section clean
+        Mapping of ``key_env`` name → key for every encrypt transform found, as
+        the transform object is given them. Empty when none is configured.
 
+    Raises
+    ------
+    ConfigError
+        When an encrypt transform's key does not resolve.
+    """
+    resolver = SecretResolver()
     secrets: dict[str, str] = {}
 
     for col_cfg in cfg_dict.get("columns") or []:
@@ -1563,7 +1570,8 @@ def build_secrets(cfg_dict: dict[str, Any]) -> dict[str, str]:
             continue
         key_env = tfm.get("key_env", "")
         if key_env and key_env not in secrets:
-            value = os.environ.get(key_env, "")
-            secrets[key_env] = value if value else key_env
+            secrets[key_env] = resolver.resolve(SecretReference.from_declaration(
+                tfm, owner=f"encrypt transform on column '{col_cfg.get('name', '?')}'",
+            ))
 
     return secrets

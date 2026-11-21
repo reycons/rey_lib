@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from rey_lib.ai.content import AIContentKind
 from rey_lib.ai.conversation import AIConversation
-from rey_lib.ai.credentials import CredentialResolver
 from rey_lib.ai.errors import (
     AICancelled,
     AIConfigurationError,
@@ -33,6 +32,8 @@ from rey_lib.ai.errors import (
     AISelectionError,
 )
 from rey_lib.ai.output import OutputParser
+from rey_lib.errors.error_utils import ConfigError
+from rey_lib.secrets import SecretResolver
 from rey_lib.ai.requests import AIOutputKind
 from rey_lib.ai.results import (
     AIAttempt,
@@ -96,8 +97,9 @@ class AI:
     """The live AI of the application that hosts it.
 
     Args:
-        credentials: How a configured credential reference becomes its value at
-            the moment a model is built. Holds no secret and no context.
+        credentials: The shared SecretResolver (#1532) an engine's credential
+            reference is resolved through at the moment a model is built. Holds
+            no secret and no context.
         connections: The names of the connections a task here may query
             through -- each connection's own declaration, resolved by whatever
             composed this AI. Nothing here opens or holds a connection.
@@ -111,12 +113,12 @@ class AI:
     def __init__(
         self,
         *,
-        credentials: CredentialResolver | None = None,
+        credentials: SecretResolver | None = None,
         connections: Iterable[str] = (),
         connection_operations: Mapping[str, Mapping[str, Operation]] | None = None,
         parser: OutputParser | None = None,
     ) -> None:
-        self._credentials = credentials or CredentialResolver()
+        self._credentials = credentials or SecretResolver()
         self._connection_operations = {
             str(name): dict(operations)
             for name, operations in (connection_operations or {}).items()
@@ -1511,7 +1513,15 @@ class AI:
         from pydantic_ai.models import infer_model
         from pydantic_ai.providers import infer_provider_class
 
-        api_key = self._credentials(credential_ref) or None
+        # A secret field: empty means the engine takes no credential; anything
+        # else is a declared secret reference, resolved now and handed straight
+        # to the provider. A literal key in governed configuration is refused.
+        try:
+            api_key = self._credentials.resolve_optional(
+                credential_ref, owner=f"AI engine '{model_identifier}' credential",
+            )
+        except ConfigError as error:
+            raise AIConfigurationError(str(error)) from error
 
         def reached(provider_name: str) -> Any:
             """The provider Pydantic AI named, reached at this engine's base URL."""

@@ -15,6 +15,7 @@ construction with one answered by ``httpx.MockTransport``.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -24,10 +25,11 @@ from corehttp.exceptions import ServiceRequestError, ServiceResponseError
 from corehttp.rest import HttpRequest as CoreHttpRequest
 from corehttp.rest import HttpResponse as CoreHttpResponse
 from corehttp.runtime import PipelineClient
-from corehttp.runtime.policies import HeadersPolicy, ServiceKeyCredentialPolicy
+from corehttp.runtime.policies import HeadersPolicy
 from corehttp.transport.httpx import HttpXTransport
 
 import rey_lib.web_utils as web_utils
+from rey_lib.config.config_paths import PathResolver
 from rey_lib.db.connection import Connection, ConnectionOwner, shared_connection
 from rey_lib.errors.error_utils import ConfigError, HttpTransportError
 from rey_lib.web_utils import HttpConnection, HttpRequest, HttpResponse
@@ -60,6 +62,13 @@ def _ctx(*records: Any, config_path: str = "/installations/test/http.yaml") -> S
         connections=list(records),
         env=[SimpleNamespace(name="example_api_key", env_var="EXAMPLE_API_KEY")],
     )
+
+
+def _trusted_ctx(root: Any) -> SimpleNamespace:
+    """A context whose installation PathResolver allows ``root`` (#1527)."""
+    ctx = _ctx()
+    ctx.paths = PathResolver({"trust": Path(root).resolve()}, ["trust"])
+    return ctx
 
 
 def _echo(seen: list[httpx.Request]) -> Handler:
@@ -181,7 +190,8 @@ class TestTheRecordContract:
 
     def test_a_missing_ca_bundle_is_refused(self, tmp_path: Any) -> None:
         with pytest.raises(ConfigError, match="CA bundle"):
-            HttpConnection(_record(verify=str(tmp_path / "absent.pem")))
+            HttpConnection(_record(verify=str(tmp_path / "absent.pem")),
+                           ctx=_trusted_ctx(tmp_path))
 
     def test_a_present_ca_bundle_reaches_the_client(
         self, tmp_path: Any, wire: dict[str, Any],
@@ -189,10 +199,44 @@ class TestTheRecordContract:
         bundle = tmp_path / "ca.pem"
         bundle.write_text("synthetic")
 
-        connection = HttpConnection(_record(verify=str(bundle)), ctx=_ctx())
+        connection = HttpConnection(_record(verify=str(bundle)), ctx=_trusted_ctx(tmp_path))
         connection.format_url("x")
 
-        assert wire["clients"][0][0]["verify"] == str(bundle)
+        assert wire["clients"][0][0]["verify"] == str(bundle.resolve())
+
+    def test_a_ca_bundle_outside_the_allowed_roots_is_refused(self, tmp_path: Any) -> None:
+        allowed, elsewhere = tmp_path / "trust", tmp_path / "elsewhere"
+        allowed.mkdir()
+        elsewhere.mkdir()
+        bundle = elsewhere / "ca.pem"
+        bundle.write_text("synthetic")
+
+        with pytest.raises(ConfigError, match="does not authorize"):
+            HttpConnection(_record(verify=str(bundle)), ctx=_trusted_ctx(allowed))
+
+    def test_a_ca_bundle_reached_through_a_traversal_is_refused(self, tmp_path: Any) -> None:
+        allowed = tmp_path / "trust"
+        allowed.mkdir()
+        (tmp_path / "ca.pem").write_text("synthetic")
+
+        with pytest.raises(ConfigError, match="does not authorize"):
+            HttpConnection(_record(verify=str(allowed / ".." / "ca.pem")),
+                           ctx=_trusted_ctx(allowed))
+
+    def test_a_ca_bundle_needs_an_installation_path_authority(self, tmp_path: Any) -> None:
+        bundle = tmp_path / "ca.pem"
+        bundle.write_text("synthetic")
+
+        with pytest.raises(ConfigError, match="PathResolver"):
+            HttpConnection(_record(verify=str(bundle)), ctx=_ctx())
+
+    @pytest.mark.parametrize("verify", [True, False])
+    def test_a_boolean_verify_needs_no_path_authority(
+        self, verify: bool, wire: dict[str, Any],
+    ) -> None:
+        HttpConnection(_record(verify=verify), ctx=_ctx()).format_url("x")
+
+        assert wire["clients"][0][0]["verify"] is verify
 
     @pytest.mark.parametrize("verify", [1, "  "])
     def test_a_malformed_verify_is_refused(self, verify: Any) -> None:
@@ -391,7 +435,35 @@ class TestPolicies:
     def test_exactly_headers_and_credential(self, app: Any) -> None:
         _seen, connect = app
 
-        assert self._policies(connect()) == [HeadersPolicy, ServiceKeyCredentialPolicy]
+        assert self._policies(connect()) == [HeadersPolicy, module._CredentialHeaderPolicy]
+
+    def test_a_literal_credential_is_refused_as_the_connection_is_configured(self) -> None:
+        """A credential is a declared secret reference, never a value (#1532)."""
+        auth = SimpleNamespace(header="X-API-KEY", value="literal-api-key")
+
+        with pytest.raises(ConfigError) as raised:
+            HttpConnection(_record(auth=auth), ctx=_ctx())
+
+        assert "literal-api-key" not in str(raised.value)
+
+    def test_a_credential_store_reference_is_resolved_from_the_store(
+        self, app: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """No HttpConnection code knows which source a credential comes from."""
+        from rey_lib.secrets import CredentialStore, credential_store as runtime_store
+        from tests.secrets.test_secrets import MemoryBackend
+
+        store = CredentialStore(MemoryBackend())
+        store.set("rey-test", "example", "from-the-store")
+        monkeypatch.setattr("rey_lib.secrets.secret_resolver.credential_store", lambda: store)
+        seen, connect = app
+        auth = SimpleNamespace(header="X-API-KEY", value=SimpleNamespace(
+            source="credential_store", service="rey-test", account="example"))
+
+        _get(connect(auth=auth), "x")
+
+        assert seen[0].headers["X-API-KEY"] == "from-the-store"
+        assert runtime_store() is not store
 
     def test_only_headers_when_no_auth_is_declared(self, app: Any) -> None:
         _seen, connect = app
@@ -576,9 +648,11 @@ class TestTheSecret:
         options, client = wire["clients"][0]
         assert _SECRET not in repr(options)
         assert _SECRET not in repr(dict(client.headers))
-        credential = module._EnvKeyCredential(_ctx(), "env.example_api_key")
-        assert _SECRET not in repr(credential)
-        assert _SECRET not in repr(vars(credential))
+        policy = next(
+            getattr(node, "_policy", node) for node in connection._open().pipeline._impl_policies
+            if type(getattr(node, "_policy", node)).__name__ == "_CredentialHeaderPolicy")
+        assert _SECRET not in repr(policy)
+        assert _SECRET not in repr(vars(policy))
 
 
 class TestTheCredentialStaysInItsOrigin:

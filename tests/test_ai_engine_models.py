@@ -16,8 +16,8 @@ import pytest
 from pydantic_ai.models import Model
 
 from rey_lib.ai.ai import AI
-from rey_lib.ai.credentials import CredentialResolver
 from rey_lib.ai.errors import AIConfigurationError
+from rey_lib.secrets import SecretResolver
 
 #: The test's own environment variable, declared to the resolver as TEST_KEY.
 KEY_VARIABLE = "REY_AI_ENGINE_MODELS_TEST_KEY"
@@ -39,10 +39,10 @@ ENGINES = [
 
 @pytest.fixture
 def ai(monkeypatch: pytest.MonkeyPatch) -> AI:
-    """An AI holding the credential resolver construction would hand it."""
+    """An AI holding the shared secret resolver construction would hand it."""
     monkeypatch.setenv(KEY_VARIABLE, "test-key-not-a-secret")
     return AI(
-        credentials=CredentialResolver({"TEST_KEY": KEY_VARIABLE}),
+        credentials=SecretResolver({"TEST_KEY": KEY_VARIABLE}),
     )
 
 
@@ -77,3 +77,18 @@ def test_an_unset_credential_is_reported_where_the_model_is_built(
 
     with pytest.raises(AIConfigurationError, match="not set"):
         ai._model("anthropic:claude-sonnet-4-6", credential_ref=KEY_REFERENCE)
+
+
+def test_a_literal_key_in_governed_configuration_is_refused_and_never_repeated(
+    ai: AI,
+) -> None:
+    """An engine credential is a declared secret reference or nothing (#1532)."""
+    with pytest.raises(AIConfigurationError) as raised:
+        ai._model("anthropic:claude-sonnet-4-6", credential_ref="sk-literal-key")
+
+    assert "sk-literal-key" not in str(raised.value)
+
+
+def test_an_undeclared_reference_is_a_configuration_error(ai: AI) -> None:
+    with pytest.raises(AIConfigurationError, match="not declared"):
+        ai._model("anthropic:claude-sonnet-4-6", credential_ref="env.NOBODY_DECLARED")

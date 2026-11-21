@@ -29,9 +29,11 @@ dependencies = [
     "pyyaml>=6.0.2",
     "python-dotenv>=1.0.1",
     "sqlalchemy>=2.0.0,<3.0.0",
+    "keyring==25.7.0",
 ]
 
 [project.optional-dependencies]
+auth = ["authlib==1.9.10", "joserfc>=1.8.0"]
 ftp = []          # ftp_client and state_manager use stdlib only; SFTP requires [sftp]
 sftp = [
     "paramiko>=3.0.0",

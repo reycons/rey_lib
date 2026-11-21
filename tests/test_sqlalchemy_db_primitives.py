@@ -290,10 +290,14 @@ def test_postgres_get_connection_preserves_config_mapping(
         port="5544",
         database="rey_control",
         username="rey",
-        password="secret",
+        # A password is a declared secret reference (#1532), resolved at open.
+        password="env.control_password",
     )
+    monkeypatch.setenv("REY_TEST_CONTROL_PASSWORD", "secret")
+    ctx = SimpleNamespace(env=[SimpleNamespace(name="control_password",
+                                               env_var="REY_TEST_CONTROL_PASSWORD")])
 
-    assert postgres_utils.get_connection(cfg) is expected
+    assert postgres_utils.get_connection(cfg, ctx=ctx) is expected
     assert captured == {
         "args": ("postgres", "postgresql+psycopg"),
         "kwargs": {
@@ -378,12 +382,16 @@ def test_mysql_get_connection_preserves_driver_and_connect_args(
         port="3307",
         database="warehouse",
         user="loader",
-        password="secret",
+        # A password is a declared secret reference (#1532), resolved at open.
+        password="env.warehouse_password",
         timeout=12,
         allow_local_infile=True,
     )
+    monkeypatch.setenv("REY_TEST_WAREHOUSE_PASSWORD", "secret")
+    ctx = SimpleNamespace(env=[SimpleNamespace(name="warehouse_password",
+                                               env_var="REY_TEST_WAREHOUSE_PASSWORD")])
 
-    assert mysql_utils.get_connection(cfg) is expected
+    assert mysql_utils.get_connection(cfg, ctx=ctx) is expected
     assert captured == {
         "args": ("mysql", "mysql+mysqlconnector"),
         "kwargs": {

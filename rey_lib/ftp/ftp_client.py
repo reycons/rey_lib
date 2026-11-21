@@ -28,9 +28,9 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Generator
 
-from rey_lib.config.env_reference import resolve_env_reference
 from rey_lib.errors.error_utils import FtpConnectionError, FtpDownloadError
 from rey_lib.logs import AppLogger
+from rey_lib.secrets import SecretResolver
 
 __all__ = ["ftp_session", "list_remote_files", "list_remote_dirs", "download_file"]
 
@@ -211,6 +211,24 @@ def download_file(
         ) from exc
 
 
+# ── Login credentials ─────────────────────────────────────────────────────────
+
+def _login(ftp_cfg: Any, ctx: Any) -> tuple[str, str]:
+    """The user and password one login is made with, resolved now (#1532).
+
+    The user may be an ordinary value or a secret reference; the password is a
+    secret field (empty means none). Resolution is the shared SecretResolver's;
+    the values go straight into the login call that asked for them.
+    """
+    secrets = SecretResolver.for_context(ctx)
+    where = f"ftp '{ftp_cfg.host}'"
+    user = secrets.resolve_literal_or_reference(
+        getattr(ftp_cfg, "user", "") or "", owner=f"{where} user")
+    password = secrets.resolve_optional(
+        getattr(ftp_cfg, "password", None), owner=f"{where} password") or ""
+    return str(user), password
+
+
 # ── FTP session ───────────────────────────────────────────────────────────────
 
 @contextmanager
@@ -221,10 +239,8 @@ def _ftp_session(ftp_cfg: Any, *, ctx: Any = None) -> Generator[Session, None, N
         ftp = ftplib.FTP()
         ftp.connect(host=ftp_cfg.host, port=int(ftp_cfg.port), timeout=_FTP_TIMEOUT_SECONDS)
         # Read at the login call, straight into it.
-        ftp.login(
-            user=resolve_env_reference(ctx, ftp_cfg.user),
-            passwd=resolve_env_reference(ctx, ftp_cfg.password),
-        )
+        user, password = _login(ftp_cfg, ctx)
+        ftp.login(user=user, passwd=password)
         # Logged as configured, so a log carries the reference and not the user.
         log.info("FTP connected: %s@%s", ftp_cfg.user, ftp_cfg.host)
         yield Session(protocol="ftp", conn=ftp)
@@ -247,10 +263,8 @@ def _ftps_session(ftp_cfg: Any, *, ctx: Any = None) -> Generator[Session, None, 
     try:
         ftp = ftplib.FTP_TLS()
         ftp.connect(host=ftp_cfg.host, port=int(ftp_cfg.port), timeout=_FTP_TIMEOUT_SECONDS)
-        ftp.login(
-            user=resolve_env_reference(ctx, ftp_cfg.user),
-            passwd=resolve_env_reference(ctx, ftp_cfg.password),
-        )
+        user, password = _login(ftp_cfg, ctx)
+        ftp.login(user=user, passwd=password)
         # Switch data channel to TLS as well.
         ftp.prot_p()
         log.info("FTPS connected: %s@%s", ftp_cfg.user, ftp_cfg.host)
@@ -283,11 +297,12 @@ def _sftp_session(ftp_cfg: Any, *, ctx: Any = None) -> Generator[Session, None, 
         ssh = paramiko.SSHClient()
         # Accept host keys automatically — for stricter security, load known_hosts.
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        user, password = _login(ftp_cfg, ctx)
         ssh.connect(
             hostname=ftp_cfg.host,
             port=int(ftp_cfg.port),
-            username=resolve_env_reference(ctx, ftp_cfg.user),
-            password=resolve_env_reference(ctx, ftp_cfg.password),
+            username=user,
+            password=password,
             timeout=_FTP_TIMEOUT_SECONDS,
             look_for_keys=False,   # skip local SSH key search — use password only
             allow_agent=False,     # skip SSH agent — use password only

@@ -341,6 +341,16 @@ class HttpTransportError(AppError):
     """
 
 
+class AuthenticationError(AppError):
+    """Raised when an identity provider's answer does not authenticate (#1527).
+
+    A discovery document whose issuer is not the provider's, an endpoint outside
+    the provider's connection, a token response without an ID token, or an ID
+    token that fails signature, issuer, audience, expiry or nonce validation.
+    Never carries a token, a code or a secret in its message.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Input validation helpers
 # ---------------------------------------------------------------------------

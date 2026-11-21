@@ -1,0 +1,232 @@
+"""A client registered with an identity provider (#1527).
+
+An ``IdentityProviderClient`` owns one registration: its ``client_id``, its
+credential (a :class:`SecretReference`), its exact ``redirect_uri``, and the
+provider and policy it is held to. It owns the two protocol steps a relying
+party performs:
+
+    authorization_request()   nonce, state and PKCE verifier generated here;
+                              the request URL built for the provider's
+                              authorization endpoint
+    exchange_code(request, code)
+                              the code exchanged at the token endpoint with
+                              client authentication and the request's PKCE
+                              verifier; the ID token validated by the provider
+                              against the request's nonce
+
+It owns no browser interaction and no transaction storage. Whoever drives the
+browser (the BFF) holds the returned :class:`AuthorizationRequest` until the
+callback arrives, correlates them by ``state``, and hands both back here.
+
+There is no provider-specific branch: Rey Auth and every external provider are
+reached through the same methods.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from authlib.common.security import generate_token
+from authlib.oauth2.auth import ClientAuth
+from authlib.oauth2.rfc6749.parameters import prepare_grant_uri, prepare_token_request
+
+from rey_lib.auth.authentication_policy import AuthenticationPolicy
+from rey_lib.auth.identity_provider import IdentityProvider
+from rey_lib.errors.error_utils import AuthenticationError, ConfigError
+from rey_lib.secrets import SecretReference, SecretResolver
+
+__all__ = ["AuthorizationRequest", "IdentityProviderClient"]
+
+#: The scope OpenID Connect requires on every authentication request.
+_OPENID_SCOPE = "openid"
+
+#: Lengths of the generated values. RFC 7636 requires a 43-128 character
+#: verifier; state and nonce are unguessable correlation values.
+_VERIFIER_LENGTH = 64
+_CORRELATION_LENGTH = 32
+
+
+@dataclass(frozen=True)
+class AuthorizationRequest:
+    """One authorization request, as the browser driver must hold it until the callback.
+
+    ``url`` is where the browser is sent; it carries the nonce and the PKCE
+    challenge, as the protocol requires. ``state`` correlates the callback with
+    this request. ``code_verifier`` is this request's secret and never leaves the
+    server; it and the nonce are handed back to :meth:`exchange_code`. Only
+    ``state`` appears in the repr, so logging the request exposes neither.
+    """
+
+    url: str = field(repr=False)
+    state: str
+    nonce: str = field(repr=False)
+    code_verifier: str = field(repr=False)
+
+
+class IdentityProviderClient:
+    """One client registration with an identity provider.
+
+    Args:
+        name: The client declaration's identity.
+        client_id: The client identifier registered with the provider.
+        client_secret: The client's credential, by reference.
+        secrets: The shared resolver the reference is resolved through, at the
+            moment the code is exchanged and not before.
+        provider: The provider this client is registered with.
+        policy: The authentication requirements this client is held to.
+        redirect_uri: The exact registered callback URI, or None until one is
+            registered. No wildcard is accepted.
+
+    Raises:
+        ConfigError: When the name or client_id is blank, or the redirect URI is
+            a pattern rather than one exact URI.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        client_id: str,
+        client_secret: SecretReference,
+        secrets: SecretResolver,
+        provider: IdentityProvider,
+        policy: AuthenticationPolicy,
+        redirect_uri: str | None = None,
+    ) -> None:
+        self._name = str(name or "").strip()
+        if not self._name:
+            raise ConfigError("An identity provider client is declared without a name.")
+        self._client_id = str(client_id or "").strip()
+        if not self._client_id:
+            raise ConfigError(f"identity provider client '{self._name}': client_id is blank.")
+        uri = str(redirect_uri or "").strip() or None
+        if uri is not None and "*" in uri:
+            raise ConfigError(
+                f"identity provider client '{self._name}': redirect_uri must be one exact "
+                "URI, never a pattern."
+            )
+        secrets.require_declared(client_secret)
+        self._secret = client_secret
+        self._secrets = secrets
+        self._provider = provider
+        self._policy = policy
+        self._redirect_uri = uri
+
+    def __repr__(self) -> str:
+        return (f"<IdentityProviderClient {self._name} client_id={self._client_id}"
+                f" provider={self._provider.name} policy={self._policy.name}>")
+
+    # -- identity and relationships -----------------------------------------
+
+    @property
+    def name(self) -> str:
+        """The client declaration's identity."""
+        return self._name
+
+    @property
+    def client_id(self) -> str:
+        """The client identifier registered with the provider."""
+        return self._client_id
+
+    @property
+    def client_secret(self) -> SecretReference:
+        """The client's credential, by reference. Never its value."""
+        return self._secret
+
+    @property
+    def provider(self) -> IdentityProvider:
+        """The provider this client is registered with."""
+        return self._provider
+
+    @property
+    def policy(self) -> AuthenticationPolicy:
+        """The authentication requirements this client is held to."""
+        return self._policy
+
+    @property
+    def redirect_uri(self) -> str | None:
+        """The exact registered callback URI; None until one is registered."""
+        return self._redirect_uri
+
+    # -- protocol -----------------------------------------------------------
+
+    def authorization_request(self) -> AuthorizationRequest:
+        """A new authorization request: nonce, state and PKCE verifier generated here.
+
+        Raises:
+            ConfigError: When no redirect URI is registered yet.
+            AuthenticationError: When the provider does not support the policy's
+                PKCE method.
+        """
+        redirect_uri = self._require_redirect_uri()
+        if not self._provider.supports_pkce(self._policy.pkce_method):
+            raise AuthenticationError(
+                f"identity provider client '{self._name}': provider "
+                f"'{self._provider.name}' does not declare PKCE {self._policy.pkce_method}."
+            )
+        verifier = generate_token(_VERIFIER_LENGTH)
+        state = generate_token(_CORRELATION_LENGTH)
+        nonce = generate_token(_CORRELATION_LENGTH)
+        url = prepare_grant_uri(
+            self._provider.endpoint("authorization_endpoint"),
+            self._client_id,
+            "code",
+            redirect_uri=redirect_uri,
+            scope=_OPENID_SCOPE,
+            state=state,
+            nonce=nonce,
+            code_challenge=self._policy.pkce_challenge(verifier),
+            code_challenge_method=self._policy.pkce_method,
+        )
+        return AuthorizationRequest(url=url, state=state, nonce=nonce, code_verifier=verifier)
+
+    def exchange_code(self, request: AuthorizationRequest, code: str) -> dict[str, object]:
+        """Exchange a callback's code for the validated ID-token claims.
+
+        The caller has already matched the callback to ``request`` by ``state``.
+        The code is exchanged with this client's credential and ``request``'s
+        PKCE verifier; the provider validates the ID token against ``request``'s
+        nonce.
+
+        Raises:
+            ConfigError: When no redirect URI is registered, or the credential's
+                variable is unset.
+            AuthenticationError: When the code is blank, the exchange is refused,
+                the answer carries no ID token, or the ID token fails validation.
+        """
+        redirect_uri = self._require_redirect_uri()
+        if not str(code or "").strip():
+            raise AuthenticationError(
+                f"identity provider client '{self._name}': the callback carried no code."
+            )
+        body = prepare_token_request(
+            "authorization_code", code=code, redirect_uri=redirect_uri,
+            code_verifier=request.code_verifier,
+        )
+        token_endpoint = self._provider.endpoint("token_endpoint")
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        }
+        _uri, headers, body = ClientAuth(
+            self._client_id, self._secrets.resolve(self._secret), "client_secret_basic",
+        ).prepare("POST", token_endpoint, headers, body)
+        tokens = self._provider.request_tokens(headers, body)
+        id_token = str(tokens.get("id_token") or "")
+        if not id_token:
+            raise AuthenticationError(
+                f"identity provider client '{self._name}': the token response carried no "
+                "ID token."
+            )
+        return self._provider.validate_id_token(
+            id_token, client_id=self._client_id, nonce=request.nonce,
+        )
+
+    def _require_redirect_uri(self) -> str:
+        """The registered redirect URI, or a refusal naming that none is registered."""
+        if self._redirect_uri is None:
+            raise ConfigError(
+                f"identity provider client '{self._name}': no redirect_uri is registered; "
+                "the exact callback URI must be registered before authenticating."
+            )
+        return self._redirect_uri

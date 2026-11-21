@@ -44,14 +44,14 @@ import httpx
 from corehttp.exceptions import ServiceRequestError, ServiceResponseError
 from corehttp.rest import HttpRequest, HttpResponse
 from corehttp.runtime import PipelineClient
-from corehttp.runtime.policies import HeadersPolicy, ServiceKeyCredentialPolicy
+from corehttp.runtime.policies import HeadersPolicy, SansIOHTTPPolicy
 from corehttp.transport import HttpTransport
 from corehttp.transport.httpx import HttpXTransport
 
-from rey_lib.config.env_reference import is_declared, resolve_env_reference
 from rey_lib.errors.error_utils import ConfigError, HttpTransportError
 from rey_lib.logs import AppLogger
 from rey_lib.logs.app_logger import redacted_url
+from rey_lib.secrets import SecretReference, SecretResolver
 
 __all__ = ["HttpConnection"]
 
@@ -86,6 +86,42 @@ def _origin(url: Any) -> tuple[str, str, Optional[int]]:
     except ValueError:
         port = None
     return scheme, (parts.hostname or "").lower(), port or _DEFAULT_PORTS.get(scheme)
+
+
+def _authorized_ca_bundle(name: str, verify: str, ctx: Any) -> Path:
+    """The CA bundle a connection's ``verify`` names, authorized by the installation (#1527).
+
+    A CA-bundle path is a file the installation lets this runtime read, so the
+    installation's one path authority -- ``ctx.paths``, the PathResolver --
+    decides it, exactly as it decides every other configured file. There is no
+    second path check here: a connection whose context carries no installation
+    paths cannot name a CA bundle at all.
+
+    Raises:
+        ConfigError: When ``verify`` is blank, the context has no PathResolver,
+            the PathResolver refuses the location, or what it names is not a
+            file -- each naming the connection and the CA bundle.
+    """
+    if not verify.strip():
+        raise ConfigError(f"connection '{name}': verify names a CA bundle path that is blank.")
+    paths = getattr(ctx, "paths", None)
+    if paths is None or not callable(getattr(paths, "authorize", None)):
+        raise ConfigError(
+            f"connection '{name}': verify names a CA bundle ({verify}), which only an "
+            "installation's PathResolver may authorize; this connection's context has none."
+        )
+    try:
+        bundle = paths.authorize(verify)
+    except ConfigError as exc:
+        raise ConfigError(
+            f"connection '{name}': verify names a CA bundle the installation does not "
+            f"authorize: {exc}"
+        ) from exc
+    if not Path(bundle).is_file():
+        raise ConfigError(
+            f"connection '{name}': verify names a CA bundle that does not exist: {bundle}"
+        )
+    return Path(bundle)
 
 
 def _refusing_jar() -> http.cookiejar.CookieJar:
@@ -133,82 +169,64 @@ def _new_transport(*, timeout_seconds: float, verify: Any) -> HttpXTransport:
     )
 
 
-class _EnvKeyCredential:
-    """An API key read from its secret reference each time it is asked for.
+class _CredentialHeaderPolicy(SansIOHTTPPolicy):
+    """The connection's credential header, its value resolved at each request (#1532).
 
-    ``ServiceKeyCredentialPolicy`` reads ``key`` on every request, so the value
-    is resolved at the moment of use and held by nothing between requests. The
-    policy's own construction checks ``hasattr(credential, "key")``, which reads
-    it once more as the client is built; that value is discarded.
-
-    Whether the credential is REQUIRED is the connection's to say (``auth.required``,
-    default true). ``resolve_env_reference`` stays the only place the value is
-    read; this decides only what an unset variable means. A reference the env
-    block declares can fail to resolve for one reason alone -- its variable is
-    unset or empty -- so that is the condition caught, and only for a declared
-    reference. Anything else the resolver refuses is raised as it stands.
+    The value is the shared SecretResolver's to produce, from the connection's
+    declared SecretReference; this policy only places it in the header, so it is
+    held by nothing between requests and a rotated credential is sent from the
+    next one. Whether the credential is REQUIRED is the connection's to say
+    (``auth.required``, default true): a required credential that does not
+    resolve stops the request before it is sent; an optional one is simply not
+    sent while it does not resolve. An undeclared reference is a configuration
+    mistake and is refused either way.
     """
 
     def __init__(
-        self, ctx: Any, reference: Any, *, connection_name: str = "", required: bool = True,
+        self, secrets: SecretResolver, credential: SecretReference, header: str, *,
+        prefix: Optional[str], required: bool, connection_name: str, configured: str,
     ) -> None:
-        self._ctx = ctx
-        self._reference = reference
-        self._connection_name = connection_name
+        super().__init__()
+        self._secrets = secrets
+        self._credential = credential
+        self._header = header
+        self._header_prefix = f"{prefix} " if prefix else ""
         self._required = required
+        self._connection_name = connection_name
+        self._configured = configured
 
     def __repr__(self) -> str:
-        return f"<_EnvKeyCredential {self._reference}>"
+        return f"<_CredentialHeaderPolicy {self._header} {self._credential.describe()}>"
 
-    @property
-    def key(self) -> Optional[str]:
-        """The resolved key; None when an optional credential's variable is unset.
+    def _value(self) -> Optional[str]:
+        """The credential now; None when an optional one does not resolve.
 
         Raises:
-            ConfigError: A required credential whose variable is unset or empty,
-                naming the connection and the reference -- never a value -- or
-                whatever else the resolver refuses.
+            ConfigError: For an undeclared reference, or a required credential that
+                does not resolve -- naming the connection and the reference, never
+                a value.
         """
-        if not is_declared(self._ctx, self._reference):
-            return str(resolve_env_reference(self._ctx, self._reference))
+        self._secrets.require_declared(self._credential)
         try:
-            return str(resolve_env_reference(self._ctx, self._reference))
+            return self._secrets.resolve(self._credential)
         except ConfigError as exc:
             if not self._required:
                 return None
             # Located, never replayed: the connection and the reference name.
             _logger.debug(
-                "http connection %s: required credential %s is unset",
-                self._connection_name, self._reference,
+                "http connection %s: required credential %s did not resolve",
+                self._connection_name, self._configured,
             )
             raise ConfigError(
                 f"Connection '{self._connection_name}' requires credential "
-                f"{self._reference}, but the environment variable is unset or empty."
+                f"{self._configured}, but it is unset or empty."
             ) from exc
 
-
-class _OptionalKeyCredentialPolicy(ServiceKeyCredentialPolicy):
-    """The key header when the optional credential has a value; none when it has not.
-
-    Decided at each request, as the key is read: a variable set later is sent
-    from the next request, and one removed stops being sent, with no restart.
-    It keeps its own credential, header and prefix rather than reading
-    corehttp's private attributes, which are not corehttp's contract.
-    """
-
-    def __init__(
-        self, credential: _EnvKeyCredential, name: str, *, prefix: Optional[str] = None,
-    ) -> None:
-        super().__init__(credential, name, prefix=prefix)
-        self._optional_credential = credential
-        self._header = name
-        self._header_prefix = f"{prefix} " if prefix else ""
-
     def on_request(self, request: Any) -> None:
-        """Add the header only when the credential resolves to a value."""
-        key = self._optional_credential.key
-        if key is not None:
-            request.http_request.headers[self._header] = f"{self._header_prefix}{key}"
+        """Add the header when the credential resolves to a value."""
+        value = self._value()
+        if value is not None:
+            request.http_request.headers[self._header] = f"{self._header_prefix}{value}"
 
 
 class HttpConnection:
@@ -261,11 +279,7 @@ class HttpConnection:
         if verify is None:
             verify = True
         elif isinstance(verify, str):
-            if not verify.strip() or not Path(verify).exists():
-                raise ConfigError(
-                    f"connection '{name}': verify names a CA bundle that does not "
-                    f"exist: {verify}"
-                )
+            verify = str(_authorized_ca_bundle(name, verify, ctx))
         elif not isinstance(verify, bool):
             raise ConfigError(
                 f"connection '{name}': verify must be true, false or a CA-bundle path."
@@ -285,6 +299,9 @@ class HttpConnection:
                 raise ConfigError(
                     f"connection '{name}': auth.required, when given, must be true or false."
                 )
+            # A credential is a declared secret reference, never a value: refused
+            # here, as the connection is configured, rather than at first send.
+            SecretReference.from_declaration(auth.get("value"), owner=f"connection '{name}' auth")
             if _origin(base_url)[0] != "https":
                 raise ConfigError(
                     f"connection '{name}': auth is sent only over https; base_url "
@@ -354,19 +371,15 @@ class HttpConnection:
             policies: list[Any] = [HeadersPolicy(base_headers=headers)]
             if self._auth:
                 prefix = self._auth.get("prefix")
-                # An optional credential omits its header while its variable is
-                # unset; a required one keeps corehttp's policy unchanged.
-                required = self._auth.get("required", True)
-                policy = (
-                    ServiceKeyCredentialPolicy if required else _OptionalKeyCredentialPolicy
-                )
-                policies.append(policy(
-                    _EnvKeyCredential(
-                        self._ctx, self._auth["value"],
-                        connection_name=self._name, required=required,
-                    ),
+                policies.append(_CredentialHeaderPolicy(
+                    SecretResolver.for_context(self._ctx),
+                    SecretReference.from_declaration(
+                        self._auth["value"], owner=f"connection '{self._name}' auth"),
                     str(self._auth["header"]).strip(),
                     prefix=str(prefix).strip() if prefix is not None else None,
+                    required=self._auth.get("required", True),
+                    connection_name=self._name,
+                    configured=str(self._auth["value"]),
                 ))
             self._client = PipelineClient(
                 self._base_url,

@@ -57,9 +57,9 @@ from typing import Any, Optional
 
 import pyodbc
 
-from rey_lib.config.env_reference import resolve_env_reference
 from rey_lib.errors.error_utils import AppError, DatabaseError, ConfigError
 from rey_lib.logs import AppLogger
+from rey_lib.secrets import SecretResolver
 from rey_lib.errors.error_utils import StateError
 
 __all__ = [
@@ -1440,8 +1440,8 @@ def _build_connection_string(db_cfg: Any, *, ctx: Any = None) -> str:
     db_cfg : Any
         Single connection Namespace from the configured connections.
     ctx : Any
-        Application context, for reading credentials that name environment
-        variables.
+        Application context, for the env declarations a credential reference
+        may name; resolution is the shared SecretResolver's (#1532).
 
     Returns
     -------
@@ -1475,10 +1475,17 @@ def _build_connection_string(db_cfg: Any, *, ctx: Any = None) -> str:
         return base + "Trusted_Connection=yes;"
 
     if auth_type == "sql_server":
-        # Credentials name environment variables in YAML — never hardcoded.
-        # Read here, into the string that opens the connection and nowhere else.
-        user     = str(resolve_env_reference(ctx, getattr(db_cfg, "user",     ""))).strip()
-        password = str(resolve_env_reference(ctx, getattr(db_cfg, "password", ""))).strip()
+        # Resolved here, into the string that opens the connection and nowhere
+        # else (#1532). The user may be an ordinary value or a reference; the
+        # password is a secret field -- empty means none, anything else is a
+        # secret reference.
+        name     = getattr(db_cfg, "name", "?")
+        secrets  = SecretResolver.for_context(ctx)
+        user     = str(secrets.resolve_literal_or_reference(
+            getattr(db_cfg, "user", "") or "", owner=f"connection '{name}' user")).strip()
+        password = (secrets.resolve_optional(
+            getattr(db_cfg, "password", None), owner=f"connection '{name}' password")
+            or "").strip()
         return base + f"UID={user};PWD={password};"
 
     raise ConfigError(
