@@ -30,18 +30,20 @@ object combining both, never a contained second subject.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
 from rey_lib.db.database_objects import (
     DatabaseFunction, DatabaseProcedure, DatabaseTable, DatabaseView,
 )
+from rey_lib.files.file import File
 from rey_lib.repository_map.index_object import (
     IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject, IndexProperty,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
 __all__ = [
-    "BaseMapObject", "MapClass", "MapCodeFunction", "MapFunction", "MapIndexObject",
+    "BaseMapObject", "MapClass", "MapCodeFunction", "MapFile", "MapFunction", "MapIndexObject",
     "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapProcedure", "MapProperty",
     "MapTable", "MapViewObject",
 ]
@@ -369,3 +371,44 @@ class MapIndexObject(IndexObject, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexObject
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+
+
+# -- the mapped file --------------------------------------------------------------
+
+
+class MapFile(File):
+    """A file on a map (#1493): the canonical File of an indexed source file, a File
+    subclass as its formats are -- built by File's own construction, never through
+    BaseMapObject.mapped, and registered as no format, so File.for_path never answers one.
+
+    It is named by its configured identity -- beneath the root the index's repositories
+    are configured under, ``<repository>/<path>`` as the index states it -- and never
+    resolved or authorized here: its host does that when it is opened.
+    """
+
+    #: The identity kind its host opens a configured file by.
+    KIND: ClassVar[str] = "configured_file"
+    #: The configured root the index's repositories sit beneath.
+    ROOT: ClassVar[str] = "{apps}"
+
+    def __init__(self, relative_path: str) -> None:
+        """The file at ``relative_path`` beneath ``ROOT``: its configured location, never
+        a resolved physical path."""
+        super().__init__(Path(self.ROOT) / relative_path)
+        #: Where it is beneath ``ROOT``, as the index states it.
+        self.relative_path = relative_path
+
+    @property
+    def map_identity(self) -> tuple[str, str]:
+        """How a map holds it: its configured identity."""
+        return self.ROOT, self.relative_path
+
+    def opening(self, line: int | None = None) -> dict[str, Any]:
+        """Its opening through its host: its configured identity, and the line it is to
+        show -- its own focus -- where one is given."""
+        shown = int(line) if line and int(line) > 0 else None
+        if shown is not None:
+            self.focus(line=shown)
+        return {"identity": {"kind": self.KIND, "root": self.ROOT,
+                             "relative_path": self.relative_path},
+                **({"focus": {"line": shown}} if shown is not None else {})}

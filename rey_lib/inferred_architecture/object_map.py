@@ -43,7 +43,7 @@ from rey_lib.db.database_objects import (
 )
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import (
-    BaseMapObject, MapFunction, MapProcedure, MapTable, MapViewObject,
+    BaseMapObject, MapFile, MapFunction, MapProcedure, MapTable, MapViewObject,
 )
 from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import (
@@ -233,6 +233,8 @@ class ObjectMap:
         self._relationships: dict[tuple[Any, ...], MapRelationship] = {}
         #: The indexed members this map retains (#1491 Q6): one per published node.
         self._members: dict[str, IndexedDatabaseMember] = {}
+        #: The files this map retains (#1493): one per configured identity.
+        self._files: dict[tuple[str, str], MapFile] = {}
         #: Each name the map draws or a focus names an object by -- a schema table's
         #: name, a drawn node id -- to that object's key: one object, many names.
         self._drawn: dict[str, Any] = {}
@@ -364,6 +366,11 @@ class ObjectMap:
     def member(self, node: str) -> IndexedDatabaseMember | None:
         """The indexed member this map holds by its node; None when it holds none."""
         return self._members.get(node)
+
+    def hold_file(self, file: MapFile) -> MapFile:
+        """The one file of ``file``'s configured identity: the one held, or this one,
+        now held (#1493)."""
+        return self._files.setdefault(file.map_identity, file)
 
     def object_named(self, name: Any) -> BaseMapObject:
         """The retained object a drawn node or a focus list names -- the map's own.

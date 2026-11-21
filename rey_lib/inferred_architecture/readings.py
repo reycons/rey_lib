@@ -27,6 +27,7 @@ from rey_lib.db.postgres_references import (
     VALUE, carries_forward, derivation_place, expression_head,
 )
 from rey_lib.errors.error_utils import AppError, ConfigError
+from rey_lib.inferred_architecture.map_objects import MapFile
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKey, IndexReference,
 )
@@ -110,8 +111,6 @@ def _column_type(table: DatabaseTable | None, column: str, indexed: str) -> str:
 
 #: A claim's owner file is a configured file beneath the apps root: its
 #: ``owner_subject_id`` is the path relative to it (#1218).
-_CLAIM_FILE_KIND: Final = "configured_file"
-_CLAIM_FILE_ROOT: Final = "{apps}"
 
 
 #: A flow's entry and exits as the flow chart names them (#1453).
@@ -444,8 +443,7 @@ class ObjectReading(ReadingCommon):
                 raise AppError(f"This relationship has {len(files)} source files; "
                                "inspect its indexed evidence.")
             repository, path = next(iter(files))
-            return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
-                                 "relative_path": f"{repository}/{path}"}}
+            return self.map.hold_file(MapFile(f"{repository}/{path}")).opening()
         if not self.holds(node_id):
             raise ConfigError(f"The map has no node {node_id!r}.")
         claim = self._claim_keyed(node_id)
@@ -454,8 +452,7 @@ class ObjectReading(ReadingCommon):
         relative_path = str(claim.get("owner_subject_id") or "")
         if not relative_path:
             raise ConfigError("This claim names no owner file to open.")
-        return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
-                             "relative_path": relative_path}}
+        return self.map.hold_file(MapFile(relative_path)).opening()
 
     def double_click(self, node_id: str) -> None:
         """A relationship is selected and inspected with its indexed evidence; any
@@ -931,9 +928,7 @@ class FlowReading(ReadingCommon):
         path = evidence.get("target_relative_path") if target else element.get("relative_path") or evidence.get("relative_path")
         line = evidence.get("target_start_line") if target else evidence.get("source_line")
         if path and repository:
-            return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
-                                 "relative_path": f"{repository}/{path}"},
-                    **({"focus": {"line": int(line)}} if line and int(line) > 0 else {})}
+            return self.map.hold_file(MapFile(f"{repository}/{path}")).opening(line)
         if element["kind"] == "boundary":
             raise AppError("This boundary is where the index stops: it names no source file.")
         return None
@@ -1865,14 +1860,12 @@ class SchemaReading(ReadingCommon):
                 "relative_path": owner.location.relative_path,
                 "start_line": member.start_line}
 
-    @staticmethod
-    def _python_opening(identity: dict[str, Any]) -> dict[str, Any]:
+    def _python_opening(self, identity: dict[str, Any]) -> dict[str, Any]:
         """A Python object's or member's opening (#1464): its file, at its definition
-        line where the read states one."""
-        line = int(identity.get("start_line") or 0)
-        return {"identity": {"kind": _CLAIM_FILE_KIND, "root": _CLAIM_FILE_ROOT,
-                             "relative_path": f"{identity['repository_key']}/{identity['relative_path']}"},
-                **({"focus": {"line": line}} if line > 0 else {})}
+        line where the read states one -- the map's file's own opening (#1493)."""
+        held = self.map.hold_file(
+            MapFile(f"{identity['repository_key']}/{identity['relative_path']}"))
+        return held.opening(identity.get("start_line"))
 
     def _table_names(self) -> list[str]:
         return [table.identity.name for table in self.database.tables]
