@@ -1,0 +1,707 @@
+"""The presentation of one Map's projection (#1544, #1482 D1): what is drawn and how.
+
+MapPresentation constructs the drawn parts of a reading's screen -- panel headers
+and their controls, pills, lineage rows and lines, the legend, the view's actions --
+and renders the highlighting the reading decided. A reading builds one per
+projection, hands it its facts and screen explicitly, and keeps the
+visual-to-semantic answers it returns (``drawn_ids``, ``stands_for``, ``controls``,
+``pills``, ``pill_lines``, ``column_rows``, ``member_identities``) for the gestures
+that follow.
+
+**Identity.** A drawn node that stands for a semantic object carries the reading's
+semantic id unchanged; only the parts with no identity of their own -- a header
+row, a control, a pill, a group heading, a column flow, a foreign-key column line --
+get a presentation id, built here.
+
+**Not here.** Canonical facts, semantic identity and scope, which highlighting a
+selection means, and what a gesture does are the readings' and the Map's; the Map's
+objects and relationships answer through their published operations only.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any, Final
+
+from rey_lib.db.database_objects import data_type_category, parameter_role
+from rey_lib.db.postgres_references import (
+    CREATE_OPERATIONS, VALUE, carries_forward, derivation_place, expression_head,
+)
+from rey_lib.inferred_architecture.map_relationship import (
+    Derivation, ForeignKeyColumn, IndexReference,
+)
+
+__all__ = ["MapPresentation"]
+
+#: A table's or view's header row (#1426): it names the object; a click selects it.
+_HEADER: Final = "header:"
+#: The +/- on a header row (#1426): a click shows or hides the object's columns.
+_TOGGLE: Final = "toggle:"
+#: The connections control on a header row (#1426): a click hides or restores
+#: every line into or out of the object, nothing else.
+_LINKS: Final = "links:"
+#: The relationships control on a header row (#1426): a click hides or restores
+#: the object's header-to-header lines only; its column lines stay.
+_RELATIONS: Final = "relations:"
+#: The per-object visibility toggle for its immediate relations in this map.
+_NEIGHBOURS: Final = "neighbours:"
+#: The pill a header's controls sit in (#1426): drawn only, never pressed.
+_CONTROLS: Final = "controls:"
+#: Each header control that hides a kind of line (#1426), and the focus key that
+#: holds the objects whose lines of that kind are hidden: the connections control
+#: the column-to-column lines, the relationships control the header-to-header ones.
+_HIDDEN_LINES: Final = ((_LINKS, "hidden_connections"), (_RELATIONS, "hidden_relationships"))
+#: An ER box's own parts, never marked for a selection: its header and its controls.
+_BOX_PARTS: Final = frozenset({"header", "toggle", "links", "relations", "neighbours",
+                               "controls", "group"})
+#: A level-1 column flow (#1426): input column -> output column, its transforms hidden.
+_COLUMN_FLOW_EDGE: Final = "column_flow:"
+#: One column pair of a foreign key drawn between rows or boxes (#1426).
+_FK_COLUMN_EDGE: Final = "fk_column:"
+#: The toolbar toggle that shows derivation detail (#1426, the user's ruling).
+_DERIVATION_DETAIL_LABEL: Final = "Transforms"
+#: A relationship line's pill (#1477): its id is the line's, prefixed; its two
+#: halves are the line's id with these suffixes.
+_PILL: Final = "pill:"
+_FROM_PILL: Final = ":to-pill"
+_TO_PILL: Final = ":from-pill"
+#: The role of a pill that is a relationship (a call, a read, a reference): drawn
+#: without the transform's icon. A pill whose operations change data has none.
+_RELATIONSHIP_PILL: Final = "relationship"
+#: The operation a line with none published reads as: Python code invoking a
+#: routine calls it; a routine's read selects.
+_PILL_KIND_LABELS: Final = {"invoke": "call", "read": "select"}
+#: The lines that are a column's, never an object's relationship (#1477).
+_COLUMN_LINE_KINDS: Final = frozenset({"derivation", "foreign_key"})
+#: The map's visibility toggles (#1426 Map Options), in the pill's order: what a
+#: toggle is ``on``, the focus key holding what is hidden, and the value it hides.
+_GENERATION_TOGGLES: Final = (("first_order", "hidden_generations", 1),
+                              ("second_order", "hidden_generations", 2))
+_TYPE_TOGGLES: Final = (("tables", "hidden_object_types", "table"),
+                        ("views", "hidden_object_types", "view"),
+                        ("functions", "hidden_object_types", "function"),
+                        ("procedures", "hidden_object_types", "procedure"))
+#: The acts of the whole view's declared actions (#1426, #1151): on its opened
+#: panels, and on its hidden connections.
+_EXPAND: Final = "expand"
+_COLLAPSE: Final = "collapse"
+_HIDE: Final = "hide"
+_SHOW: Final = "show"
+#: A function's parameter groups (#1426), in panel order: each group's heading
+#: and the parameter roles it holds (``parameter_role`` of the member's mode).
+#: An INOUT parameter (``input_output``) is in both groups (#1451).
+_PARAMETER_GROUPS: Final = (("inputs:", "Inputs", frozenset({"input", "input_output"})),
+                            ("outputs:", "Outputs", frozenset({"output", "input_output"})))
+#: A function's return member (#1481): a column of its returned result, shown
+#: among its Outputs -- the output role -- yet never a parameter.
+_RETURN: Final = "return"
+_OUTPUT_ROLE: Final = "output"
+#: The node kinds drawn as a table's or view's box (decision (d)).
+_OPENABLE: Final = frozenset({"table", "view"})
+#: The shape / colour key of each reading's screen.
+_FLOW_CHART_LEGEND: Final = (
+    {"label": "Start / return", "shape": "ellipse", "color": "var(--good)"},
+    {"label": "Activity / subprocess", "shape": "round-rectangle", "color": "#7a8794"},
+    {"label": "Decision / loop", "shape": "diamond", "color": "#c79a2b"},
+    {"label": "Static primary route", "shape": "line", "color": "var(--accent)"},
+    {"label": "Alternative route", "shape": "line", "color": "var(--muted)"},
+    {"label": "Failure / refusal", "shape": "line", "color": "var(--bad)"},
+)
+_OBJECT_LEGEND: Final = (
+    {"label": "Architecture area", "shape": "ellipse", "color": "#4a6fa5"},
+    {"label": "Object — unevaluated", "shape": "round-rectangle", "color": "#7a8794"},
+    {"label": "Object — supported", "shape": "round-rectangle", "color": "#3f9b5f"},
+    {"label": "Object — unprovable", "shape": "round-rectangle", "color": "#c79a2b"},
+    {"label": "Object — contradicted", "shape": "round-rectangle", "color": "#c0453b"},
+    {"label": "Selected / first-order links", "shape": "line",
+     "color": "var(--selected-edge, var(--accent))"},
+    {"label": "Second-order links", "shape": "line",
+     "color": "var(--progress-fill, var(--accent))"},
+)
+
+
+class MapPresentation:
+    """The drawn parts of one projection of one Map, and the answers gestures on them
+    need -- built per projection by the reading that projects, never kept."""
+
+    def __init__(self, owner: Any, focus: dict[str, Any]) -> None:
+        """A projection of the Map ``owner`` -- used through its published operations
+        only -- on its current ``focus``."""
+        self.map = owner
+        self.focus = focus
+        #: The drawn ids its screen selects but never opens or drills (#1426).
+        self.drawn_ids: set[str] = set()
+        #: Each drawn part standing for an object -- a header row, a control, a
+        #: group heading or display row -- to that object.
+        self.stands_for: dict[str, str] = {}
+        #: Each drawn control to what pressing it changes: (object-state key, object).
+        self.controls: dict[str, tuple[str, str]] = {}
+        #: Each pill (#1477) to the line it draws and the relationship it is.
+        self.pills: dict[str, dict[str, Any]] = {}
+        #: Each half line of a pill to the pill it is.
+        self.pill_lines: dict[str, str] = {}
+        #: The column rows drawn: a double-click focuses one.
+        self.column_rows: set[str] = set()
+        #: Each drawn column row's identity, what an explain gesture names it by.
+        self.member_identities: dict[str, dict[str, str]] = {}
+
+    # -- display formatting --------------------------------------------------------
+
+    @staticmethod
+    def transform_label(role: str, expression: str | None, key: str) -> str:
+        """A transform's short label (#1426): where it sits, what it produces and from
+        what. A value transform reads ``definition.ai ← jsonb_build_object``; a join,
+        filter or group is its role. Both readings are #1425's analyser's own
+        (``derivation_place``, ``expression_head``)."""
+        if role != VALUE:
+            return role
+        place, name = derivation_place(key, role)
+        applies = expression_head(expression or "") or role
+        if not name:
+            return f"{role} → {applies}"
+        return f"{place + '.' if place else ''}{name} ← {applies}"
+
+    @staticmethod
+    def transforms_anything(role: str, expression: str | None) -> bool:
+        """Whether a transform is drawn (#1426): every one but a value that only
+        carries a column forward -- its line runs column to column instead."""
+        return not (role == VALUE and carries_forward(expression or ""))
+
+    @staticmethod
+    def _operation_label(operation: str, created: str = "") -> str:
+        """An operation as its pill shows it, upper-cased; one that creates also names
+        the panel kind it creates."""
+        word = operation.replace("_", " ").upper()
+        return f"{word} {created.upper()}" if operation in CREATE_OPERATIONS and created else word
+
+    @staticmethod
+    def _evidence_rows(edge: dict[str, Any]) -> list[list[Any]]:
+        """A derivation's evidence, one details row each."""
+        return [["Evidence", f"{evidence['fact_source']} · {evidence['resolution']}"
+                             f" · {evidence['evidence']}"]
+                for evidence in edge.get("evidence") or []]
+
+    # -- highlighting, as the reading decided it -----------------------------------
+
+    @staticmethod
+    def render_marks(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                     node_marks: dict[str, list[str]], edge_marks: dict[str, list[str]]) -> None:
+        """Draw the highlighting the reading decided: each node's and edge's marks, or
+        none."""
+        for node in nodes:
+            node["highlight"] = list(node_marks.get(node["id"], []))
+        for edge in edges:
+            edge["highlight"] = list(edge_marks.get(edge["id"], []))
+
+    # -- the legend and the view's actions -----------------------------------------
+
+    @staticmethod
+    def legend(kind: str, focus: dict[str, Any]) -> list[dict[str, str]]:
+        """The shape / colour key of a ``kind`` reading's screen on ``focus``."""
+        if kind == "flow":
+            if focus.get("flow") and not focus.get("detail"):
+                return [dict(one) for one in _FLOW_CHART_LEGEND]
+            detail = bool(focus.get("detail"))
+            return [
+                {"label": "Application / entry point", "shape": "ellipse", "color": "#4a6fa5"},
+                {"label": "Entry symbol", "shape": "round-rectangle", "color": "#3f9b5f"},
+                {"label": "Statement / call" if detail else "Operation / object interaction",
+                 "shape": "round-rectangle", "color": "#7a8794"},
+                {"label": "Indexing boundary", "shape": "round-rectangle", "color": "#c79a2b"},
+                {"label": "Control transition" if detail else "Indexed normal path",
+                 "shape": "line", "color": "var(--muted)"},
+                {"label": "Partial indexed path", "shape": "line", "color": "#c79a2b"},
+                {"label": "Selected / adjacent steps", "shape": "line",
+                 "color": "var(--selected-edge, var(--accent))"},
+            ]
+        return [dict(one) for one in _OBJECT_LEGEND]
+
+    def view_actions(self, openable: list[dict[str, Any]], panels: list[dict[str, Any]],
+                     focused: bool) -> dict[str, Any]:
+        """The whole view's controls (#1426), as declared actions (#1151): each its role
+        and the complete command that takes it -- the generation toggles where the map
+        is ``focused`` on one object, the object-type toggles, the +/- that applies
+        now, and hiding or showing every shown object's lines."""
+        actions: list[dict[str, Any]] = []
+        for on, key, value in (_GENERATION_TOGGLES if focused else ()) + _TYPE_TOGGLES:
+            hidden_values = list(self.focus.get(key) or [])
+            hidden = value in hidden_values
+            values = ([one for one in hidden_values if one != value] if hidden
+                      else hidden_values + [value])
+            focus = {name: held for name, held in self.focus.items() if name != key}
+            actions.append({"role": {"act": _SHOW if hidden else _HIDE, "on": on},
+                            "command": {"command": "focus", "focus": {
+                                **focus, **({key: sorted(values)} if values else {})}}})
+        if openable:
+            every = [str(element.get("table") or element["id"]) for element in openable]
+            opened = self.map.flagged("opened")
+            closed = any(element["id"] not in opened and element.get("table") not in opened
+                         for element in openable)
+            # A hidden object stays as open or closed as it was.
+            kept = [one for one in self.focus.get("opened") or []
+                    if one not in every and not any(one == element["id"] for element in openable)]
+            actions.append({"role": {"act": _EXPAND if closed else _COLLAPSE, "on": "opened"},
+                            "command": {"command": "focus", "focus": {
+                                **self.focus, "opened": (every if closed else []) + kept}}})
+        objects = [element["id"] for element in openable + panels]
+        # Column lines and header lines each hide on their own (#1426).
+        for _, on in _HIDDEN_LINES if objects else ():
+            hidden = bool(self.focus.get(on))
+            focus = {key: value for key, value in self.focus.items() if key != on}
+            actions.append({"role": {"act": _SHOW if hidden else _HIDE, "on": on},
+                            "command": {"command": "focus", "focus": {
+                                **focus, **({} if hidden else {on: objects})}}})
+        return {"actions": actions} if actions else {}
+
+    @staticmethod
+    def lineage_toggle(pressed: bool, press: dict[str, Any]) -> dict[str, Any]:
+        """The toolbar's Transforms toggle: whether it is on, and the focus a press sends."""
+        return {"id": "lineage", "label": _DERIVATION_DETAIL_LABEL, "pressed": pressed,
+                "focus": dict(press)}
+
+    # -- panels ----------------------------------------------------------------------
+
+    def _code_object(self, node: dict[str, Any]) -> bool:
+        """Whether a drawn node stands for a held code object: its mapped object's own
+        answer (IS_CODE_OBJECT)."""
+        return (self.map.holds_object(node["id"])
+                and self.map.object_named(node["id"]).IS_CODE_OBJECT)
+
+    def er_headers(self, nodes: list[dict[str, Any]], openable: list[dict[str, Any]],
+                   expanded: set[str], panels: list[dict[str, Any]],
+                   identities: dict[str, tuple[str, str, str]]) -> None:
+        """Every table, view and function one panel (#1426): a header row with its type
+        and fully qualified name -- its ``identities`` entry, as the reading names it --
+        and on it a table's or view's +/-, and every panel's controls that hide or
+        restore its column lines and its header lines, each on its own."""
+        boxes = {element["id"] for element in openable}
+        code = {element["id"] for element in panels}
+        hidden = self.map.flagged("hidden_connections")
+        unrelated = self.map.flagged("hidden_relationships")
+        neighbours = self.map.flagged("shown_neighbours")
+        for node in list(nodes):
+            if node["id"] not in boxes | code:
+                continue
+            if self._code_object(node):
+                # A Python class or function (#1461): its dotted identity and its kind.
+                title = str(node.get("label") or "")
+                object_type = str((node.get("identity") or {}).get("object_type") or "")
+            else:
+                schema, name, object_type = identities[node["id"]]
+                title = f"{schema}.{name}"
+                # A table or view panel heads as its panel (#1476): a temporary table
+                # as a table; its identity keeps its own type.
+                object_type = node["kind"] if node.get("kind") in _OPENABLE else object_type
+            node["expandable"] = True
+            node["expanded"] = node["id"] in expanded
+            header = f"{_HEADER}{node['id']}"
+            nodes.append({"id": header, "kind": "header", "parent": node["id"],
+                          "label": title, "object_type": object_type, "ordinal": 0})
+            self._stands(header, node["id"])
+            if node["id"] in boxes:
+                toggle = f"{_TOGGLE}{node['id']}"
+                nodes.append({"id": toggle, "kind": "toggle", "parent": node["id"],
+                              "beside": header, "label": "",
+                              "expanded": node["id"] in expanded,
+                              "pressed": node["id"] in expanded,
+                              "action_id": "toggle_object_columns", "ordinal": 0})
+                self._stands(toggle, node["id"], "opened")
+            links = f"{_LINKS}{node['id']}"
+            nodes.append({"id": links, "kind": "links", "parent": node["id"],
+                          "beside": header, "label": "",
+                          "hidden": node["id"] in hidden, "pressed": node["id"] not in hidden,
+                          "action_id": "hide_connections", "ordinal": 1})
+            self._stands(links, node["id"], "hidden_connections")
+            relations = f"{_RELATIONS}{node['id']}"
+            nodes.append({"id": relations, "kind": "relations", "parent": node["id"],
+                          "beside": header, "label": "",
+                          "hidden": node["id"] in unrelated,
+                          "pressed": node["id"] not in unrelated,
+                          "action_id": "hide_relationships", "ordinal": 2})
+            self._stands(relations, node["id"], "hidden_relationships")
+            shown = f"{_NEIGHBOURS}{node['id']}"
+            nodes.append({"id": shown, "kind": "neighbours", "parent": node["id"],
+                          "beside": header, "label": "", "ordinal": 3,
+                          "pressed": node["id"] in neighbours,
+                          "action_id": "toggle_immediate_relations"})
+            self._stands(shown, node["id"], "shown_neighbours")
+            # The pill the header's controls sit in, one outline around them all.
+            nodes.append({"id": f"{_CONTROLS}{node['id']}", "kind": "controls",
+                          "parent": node["id"], "wraps": header, "label": ""})
+
+    def _stands(self, drawn: str, element: str, control: str = "") -> None:
+        """Record a drawn part standing for ``element``; a control also what pressing it
+        changes."""
+        self.drawn_ids.add(drawn)
+        self.stands_for[drawn] = element
+        if control:
+            self.controls[drawn] = (control, element)
+
+    # -- relationship pills (#1477) ----------------------------------------------------
+
+    def relationship_pills(self, nodes: list[dict[str, Any]],
+                           edges: list[dict[str, Any]]) -> None:
+        """Draw each relationship line of a procedure or function through a pill (#1477):
+        the transform node, inline between its two objects, labelled with what the
+        relationship does -- its own operations (#1491). The line is replaced by its
+        two halves through the pill. Only object-to-object lines between drawn
+        database or code objects: column lines are untouched."""
+        self.pills = {}
+        self.pill_lines = {}
+        drawn = {node["id"]: node for node in nodes if not node.get("parent")
+                 and node.get("kind") != "transform"}
+        # A line may end at a panel's row -- a Python member's (#1461): its object is
+        # the panel holding it.
+        holder = {node["id"]: node["parent"] for node in nodes if node.get("parent") in drawn}
+        kept: list[dict[str, Any]] = []
+        for edge in edges:
+            edge.pop("statements", None)
+            ends = (drawn.get(holder.get(edge["source"], edge["source"])),
+                    drawn.get(holder.get(edge["target"], edge["target"])))
+            held = self.map.relationship((IndexReference.KIND, str(edge["id"])))
+            # Column lines (a derivation, a key between columns) are never a relationship's.
+            if (held is None or edge.get("kind") in _COLUMN_LINE_KINDS or None in ends
+                    or not any(self._routine(one["id"]) for one in ends)):
+                kept.append(edge)
+                continue
+            pill = f"{_PILL}{edge['id']}"
+            created = str(ends[1].get("kind") or "")
+            nodes.append({"id": pill, "kind": "transform", "relationship": edge["id"],
+                          "label": " · ".join(self._operation_label(one, created)
+                                              for one in held.operations)
+                          or self._operation_label(_PILL_KIND_LABELS.get(edge["kind"],
+                                                                         edge["kind"])),
+                          **({"role": _RELATIONSHIP_PILL} if not held.changes_data else {})})
+            halves = [{**edge, "id": f"{edge['id']}{_FROM_PILL}", "target": pill},
+                      {**edge, "id": f"{edge['id']}{_TO_PILL}", "source": pill}]
+            for half in halves:
+                half.pop("operations", None)
+                self.pill_lines[half["id"]] = pill
+            kept.extend(halves)
+            self.pills[pill] = {"edge": edge, "relationship": held.identity}
+            self.drawn_ids |= {pill, *(half["id"] for half in halves)}
+        edges[:] = kept
+
+    def _routine(self, node_id: str) -> bool:
+        """Whether a relationship's drawn end is a routine (#1489): its held mapped
+        object's own answer; an end naming no held object (an external table) is none."""
+        return self.map.holds_object(node_id) and self.map.object_named(node_id).is_routine
+
+    def pill_details(self, nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """A selected pill's relationship and the statements responsible for it (#1477),
+        as the relationship states them; None when no pill is selected."""
+        selected = self.map.selected or ""
+        held = self.pills.get(selected)
+        if held is None:
+            return None
+        edge = held["edge"]
+        statements = self.map.relationship(held["relationship"]).details()["statements"]
+        names = {node["id"]: node.get("label", node["id"]) for node in nodes}
+        label = next((node["label"] for node in nodes if node["id"] == selected), "")
+        rows = [["Relationship", label],
+                ["Source", names.get(edge["source"], edge["source"])],
+                ["Target", names.get(edge["target"], edge["target"])]]
+        created = next((str(node.get("kind") or "") for node in nodes
+                        if node["id"] == edge["target"]), "")
+        for one in statements:
+            rows.append([f"Statement {one['path']} · line {one.get('line') or '?'}",
+                         f"{self._operation_label(one.get('operation') or one['statement'],
+                                                  created)}: "
+                         f"{one.get('text') or ''}"])
+        if not statements:
+            rows.append(["Statements", "none published for this relationship"])
+        return {"rows": rows}
+
+    # -- column lineage on the schema projection (#1426) -------------------------------
+
+    def column_lineage(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                       expanded: set[str], identities: dict[str, tuple[str, str, str]],
+                       read: dict[str, Any], columns_known: dict[str, dict[str, Any]],
+                       detail: bool, owners: dict[tuple[str, str, str], str],
+                       routines: set[str], external: dict[tuple[str, str], str],
+                       traverse: Callable[..., list[tuple[tuple[str, ...],
+                                                          tuple[Derivation, ...]]]],
+                       rows: dict[str, Any]) -> dict[str, Any]:
+        """Draw the expanded tables' and views' column rows, and the lines that reach
+        them, from the reading's lineage ``read`` and the facts it resolved: each
+        column's type and keys through their owners (``columns_known``), the drawn
+        object of each database identity (``owners``), the opened objects whose
+        members are parameters (``routines``), and the drawn element of each table
+        outside the schema (``external``). Returns what was drawn: ``columns``,
+        ``transforms``, ``lines``, ``display`` (each column to where it is drawn),
+        ``used`` and ``names``.
+
+        Each #1425 derivation path the reading's ``traverse`` finds is drawn when either
+        end is expanded; each end attaches to its row, or to its object's box when that
+        object is collapsed. Level 1 (column flow) hides the transforms between, level 2
+        (``detail``) draws them, and a transform inside a collapsed object stays hidden.
+        Foreign keys are drawn per column pair the same way.
+        """
+        owner_of = {identity: element_id for element_id, identity in identities.items()}
+        columns: dict[str, dict[str, Any]] = {}
+        display: dict[str, str] = {}
+        member_of: dict[tuple[str, str], str] = {}
+        names: dict[str, str] = {}
+        for column in read.get("columns") or []:
+            owner = owner_of.get((column["schema"], column["name"], column["object_type"]))
+            if owner is None:
+                continue
+            member_of[(owner, column["column"])] = column["id"]
+            names[column["id"]] = f"{column['schema']}.{column['name']}.{column['column']}"
+            display[column["id"]] = column["id"] if owner in expanded else owner
+            if owner not in expanded:
+                continue
+            known = columns_known[column["id"]]
+            columns[column["id"]] = {
+                "id": column["id"], "kind": "column", "parent": owner,
+                "label": column["column"],
+                "column": column["column"], "data_type": known["data_type"],
+                "type_category": data_type_category(known["data_type"]),
+                "ordinal": column["ordinal"],
+                **({"mode": column["mode"]} if column.get("mode") else {}),
+                # A column of a function's returned result (#1481): no parameter.
+                **({"member_kind": _RETURN} if column.get("member_kind") == _RETURN else {}),
+                **{key: column["column"] in held for key, held in known["keys"].items()},
+            }
+            self.member_identities[column["id"]] = {
+                "schema": column["schema"], "object": column["name"],
+                "object_type": column["object_type"], "column": column["column"]}
+        groups = self.parameter_groups(columns, routines)
+        # Each transform is the retained member the read stated (#1491 Q6): its role is
+        # its published mode, its key its name, its expression its own.
+        members = {one["id"]: self.map.member(one["id"]) for one in read.get("transforms") or []}
+        transforms = {
+            node: {
+                "id": node, "kind": "transform", "role": member.mode,
+                "label": self.transform_label(member.mode, member.expression, member.name),
+                "expression": member.expression, "key": member.name,
+                "owner": member.owner.label,
+                "within": owners.get((member.owner.schema, member.owner.name,
+                                      member.owner.object_type)),
+            } for node, member in members.items()
+        }
+        shown = {key for key, one in transforms.items()
+                 if detail and (one["within"] is None or one["within"] in expanded)
+                 and self.transforms_anything(members[key].mode, members[key].expression)}
+        lines = self.derivation_edges(traverse(read, display, columns, transforms),
+                                      display, shown)
+        lines.update(self._foreign_key_edges(edges, rows, identities, expanded, display,
+                                             member_of, external))
+        used = {end for edge in lines.values() for end in (edge["from"], edge["to"])}
+        drawn_transforms = [{k: v for k, v in one.items() if k != "within"}
+                            for key, one in transforms.items() if key in shown and key in used]
+        nodes.extend(groups)
+        nodes.extend(columns.values())
+        nodes.extend(drawn_transforms)
+        edges.extend(lines.values())
+        names.update({one["id"]: one["expression"] for one in drawn_transforms})
+        self.drawn_ids |= (set(columns) | {one["id"] for one in drawn_transforms}
+                           | set(lines) | {one["id"] for one in groups})
+        self.column_rows = set(columns)
+        return {"columns": columns, "transforms": transforms, "lines": lines,
+                "display": display, "used": used, "names": names}
+
+    def parameter_groups(self, columns: dict[str, dict[str, Any]],
+                         routines: set[str]) -> list[dict[str, Any]]:
+        """An opened function's rows in their groups (#1426): its inputs under an Inputs
+        heading at the top, then its outputs under an Outputs heading.
+
+        The group is the parameter's mode (``parameter_role``), never its name or type.
+        Each function's rows are numbered in that order, in their call order within a
+        group; a group with no parameters has no heading. Returns the heading rows; the
+        parameter rows are renumbered in place.
+
+        An INOUT parameter is in both groups (#1451): its own row under Inputs keeps its
+        identity and its lines; under Outputs it is a display row (``outputs:<member>``)
+        standing for that parameter -- a presentation identifier, never a second
+        parameter. A heading stands for its function. ``routines`` are the opened
+        objects whose members are parameters, as the reading knows them.
+        """
+        headings: list[dict[str, Any]] = []
+        for owner in sorted(routines):
+            held = sorted((one for one in columns.values() if one["parent"] == owner),
+                          key=lambda one: one["ordinal"])
+            ordinal = 0
+            placed: set[str] = set()
+            for prefix, label, roles in _PARAMETER_GROUPS:
+                # A return member is a column of the function's result (#1481): an
+                # output, never a parameter with a mode.
+                members = [one for one in held
+                           if (_OUTPUT_ROLE if one.get("member_kind") == _RETURN
+                               else parameter_role(one.get("mode"))) in roles]
+                if not members:
+                    continue
+                ordinal += 1
+                headings.append({"id": f"{prefix}{owner}", "kind": "group", "parent": owner,
+                                 "label": label, "ordinal": ordinal})
+                self.stands_for[f"{prefix}{owner}"] = owner
+                for one in members:
+                    ordinal += 1
+                    if one["id"] in placed:
+                        headings.append({**one, "id": f"{prefix}{one['id']}",
+                                         "member": one["id"], "ordinal": ordinal})
+                        self.stands_for[f"{prefix}{one['id']}"] = one["id"]
+                        continue
+                    placed.add(one["id"])
+                    one["ordinal"] = ordinal
+        return headings
+
+    @staticmethod
+    def derivation_edges(paths: list[tuple[tuple[str, ...], tuple[Derivation, ...]]],
+                         display: dict[str, str],
+                         shown: set[str]) -> dict[str, dict[str, Any]]:
+        """Each derivation path the reading traversed (#1491), drawn: its ends attach to
+        their rows or their objects' boxes, its shown transforms stay, and the hidden
+        ones are kept as what it runs through. An edge is named by the underlying pair
+        it joins, so edges converging on one collapsed box stay distinct."""
+        drawn: dict[str, dict[str, Any]] = {}
+        for path, hops in paths:
+            MapPresentation._path_segments(drawn, path, hops, display, shown)
+        return drawn
+
+    @staticmethod
+    def _path_segments(drawn: dict[str, dict[str, Any]], path: tuple[str, ...],
+                       hops: tuple[Derivation, ...], display: dict[str, str],
+                       shown: set[str]) -> None:
+        """One derivation path's edges: between its two ends and the transforms shown on
+        it. Two neighbours on the path keep their own derivation (and its evidence); a
+        gap over hidden transforms is a column flow through them -- a drawn summary,
+        never a relationship (#1491 Q2)."""
+        kept = [at for at, node in enumerate(path)
+                if at in (0, len(path) - 1) or node in shown]
+        for first, second in zip(kept, kept[1:]):
+            start, end = path[first], path[second]
+            source, target = display.get(start, start), display.get(end, end)
+            if source == target:
+                continue
+            if second == first + 1:
+                hop = hops[first].details()
+                drawn.setdefault(hops[first].reference_id, {
+                    "id": hops[first].reference_id, "kind": "derivation",
+                    "reference_kind": hop["reference_kind"], "evidence": hop["evidence"],
+                    "source": source, "target": target, "from": start, "to": end})
+                continue
+            edge_id = f"{_COLUMN_FLOW_EDGE}{start}:{end}"
+            flow = drawn.setdefault(edge_id, {"id": edge_id, "kind": "derivation",
+                                              "source": source, "target": target,
+                                              "from": start, "to": end, "via": []})
+            flow["via"] = sorted(set(flow["via"]) | set(path[first + 1:second]))
+
+    def _foreign_key_edges(self, edges: list[dict[str, Any]], rows: dict[str, Any],
+                           identities: dict[str, tuple[str, str, str]], expanded: set[str],
+                           display: dict[str, str], member_of: dict[tuple[str, str], str],
+                           external: dict[tuple[str, str], str]) -> dict[str, dict[str, Any]]:
+        """A foreign key with an expanded end, drawn per column pair instead of per object
+        (#1426): each pair the map's relationship (#1491), each end at its row or at its
+        object's box when collapsed; both ends collapsed, the object-level key stays.
+        ``external`` names the drawn element of each table outside the map's schema."""
+        by_identity = {identity: element_id for element_id, identity in identities.items()}
+        ends = {edge["id"] for edge in edges}
+        drawn: dict[str, dict[str, Any]] = {}
+        replaced: set[tuple[str, str]] = set()
+        for source, row in rows.items():
+            if row is None or source not in identities:
+                continue
+            for index, key in enumerate(row.foreign_keys):
+                target = (by_identity.get((key.referenced_schema, key.referenced_table, "table"))
+                          or external.get((key.referenced_schema, key.referenced_table)))
+                if target is None or (source not in expanded and target not in expanded):
+                    continue
+                replaced |= {(source, target), (target, source)}
+                for pair, relationship in enumerate(ForeignKeyColumn.pairs(key)):
+                    facts = self.map.hold_relationship(relationship).details()
+                    start = member_of.get((source, facts["columns"][0]), source)
+                    end = member_of.get((target, facts["referenced_columns"][0]), target)
+                    # The drawn id is how the pair is drawn here, never its identity (#1491 Q3).
+                    edge_id = f"{_FK_COLUMN_EDGE}{source}:{key.name}:{index}:{pair}"
+                    if edge_id in ends:
+                        continue
+                    drawn[edge_id] = {
+                        "id": edge_id, "kind": "foreign_key",
+                        "source": display.get(start, start), "target": display.get(end, end),
+                        "from": start, "to": end, **facts}
+        edges[:] = [edge for edge in edges if not (
+            edge["kind"] == "foreign_key" and (edge["source"], edge["target"]) in replaced)]
+        return drawn
+
+    # -- details, as rows ----------------------------------------------------------------
+
+    def lineage_details(self, read: dict[str, Any], drawn: dict[str, Any]) -> dict[str, Any]:
+        """What is selected, as rows -- a column's and a transform's facts their members',
+        a line's its own -- and how much of its lineage lies beyond the map
+        (decision (e))."""
+        selected = self.map.selected
+        held = self.map.member(selected) if selected else None
+        member = held.details() if held is not None else {}
+        columns, transforms = drawn["columns"], drawn["transforms"]
+        if selected in columns:
+            column = columns[selected]
+            rows: list[list[Any]] = [["Column", member["name"]], ["Type", column["data_type"]]]
+            keys = [key.replace("_", " ") for key in ("primary_key", "foreign_key", "unique")
+                    if column.get(key)]
+            if keys:
+                rows.append(["Keys", ", ".join(keys)])
+        elif selected in transforms:
+            rows = [["Transform", member["name"]], ["Role", member["mode"]],
+                    ["Expression", member["expression"]], ["Object", member["object"]]]
+        else:
+            edge = drawn["lines"][selected]
+            names = drawn["names"]
+            relationship = (edge["kind"] if edge["kind"] == "foreign_key"
+                            else edge.get("reference_kind") or "column flow")
+            rows = [["Relationship", relationship],
+                    ["Source", names.get(edge["from"], edge["from"])],
+                    ["Target", names.get(edge["to"], edge["to"])]]
+            if edge["kind"] == "foreign_key":
+                rows.append(["Constraint", edge["constraint"]])
+                return {"rows": rows}
+            if edge.get("via"):
+                rows.append(["Through", "; ".join(transforms[one]["expression"]
+                                                  for one in edge["via"] if one in transforms)])
+            rows.extend(self._evidence_rows(edge))
+        reached_on_map = set(drawn["display"]) | drawn["used"]
+        for direction in ("upstream", "downstream"):
+            reached = read.get(direction) or []
+            beyond = [one for one in reached
+                      if one["member_kind"] == "column" and one["id"] not in reached_on_map]
+            objects = {(one["schema"], one["name"]) for one in beyond}
+            rows.append([direction.capitalize(),
+                         f"{sum(1 for one in reached if one['id'] in reached_on_map)} on the map; "
+                         f"{len(beyond)} columns in {len(objects)} objects beyond it"])
+        return {"rows": rows}
+
+    def focus_details(self, selected: str, columns: dict[str, dict[str, Any]],
+                      transforms: dict[str, dict[str, Any]], edges: list[dict[str, Any]],
+                      boxes: list[dict[str, Any]]) -> dict[str, Any]:
+        """What is selected on the focused lineage, as rows: a transform or line states
+        its full expression and evidence."""
+        names = {**{key: f"{one['owner']}.{one['column']}" for key, one in columns.items()},
+                 **{key: one["label"] for key, one in transforms.items()}}
+        edge = next((e for e in edges if e["id"] == selected), None)
+        held = self.map.member(selected)
+        member = held.details() if held is not None else {}
+        if selected in columns:
+            column = columns[selected]
+            rows: list[list[Any]] = [["Column", member["name"]], ["Type", column["data_type"]],
+                                     ["Object", member["object"]], ["Depth", column["depth"]]]
+        elif selected in transforms:
+            one = transforms[selected]
+            rows = [["Transform", one["label"]], ["Expression", member["expression"]],
+                    ["Object", member["object"]], ["Depth", one["depth"]]]
+            for line in edges:
+                if selected in (line["source"], line["target"]):
+                    rows.extend(self._evidence_rows(line))
+        elif edge is not None:
+            rows = [["Relationship", edge.get("reference_kind") or edge["kind"]],
+                    ["Source", names.get(edge["source"], edge["source"])],
+                    ["Target", names.get(edge["target"], edge["target"])]]
+            rows.extend(["Expression", transforms[end]["expression"]]
+                        for end in (edge["source"], edge["target"]) if end in transforms)
+            rows.extend(self._evidence_rows(edge))
+        else:
+            box = next((b for b in boxes if b["id"] == selected), {})
+            rows = [["Object", box.get("label", selected)]]
+        rows.append(["Lineage", f"{sum(1 for c in columns.values() if c['upstream'])} upstream, "
+                                f"{sum(1 for c in columns.values() if c['downstream'])} downstream "
+                                "columns in its lineage"])
+        return {"rows": rows}

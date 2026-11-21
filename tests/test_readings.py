@@ -83,10 +83,7 @@ def test_the_schema_readings_screen_state_is_its_own() -> None:
 
 #: The ObjectMap methods a reading may still call by their private names: those of the
 #: slices that move them (#1482 C3 D) -- #1491, #1493, #1494. Nothing else of the map's.
-_LATER_SLICES = {"_relationship_pills", "_pill_details", "_column_lineage",
-                 "_derivation_edges", "_focus_marks", "_focus_details",
-                 "_legend", "_view_actions", "_lineage_toggle", "_er_headers",
-                 "_opens", "_is_code_object", "_schema_row"}
+_LATER_SLICES: set[str] = set()
 
 
 def test_the_lineage_reads_and_traversal_are_the_schema_readings() -> None:
@@ -132,7 +129,7 @@ def test_the_map_writes_no_readings_state_outside_the_later_slices() -> None:
             for target in targets + [call.value for call in calls]:
                 if ast.unparse(target).startswith("self._reading."):
                     writers.add(method.name)
-    assert writers <= {"_relationship_pills", "_column_lineage", "_er_headers"}, sorted(writers)
+    assert not writers, sorted(writers)
 
 
 def test_a_readings_fixed_context_is_the_maps_by_reference() -> None:

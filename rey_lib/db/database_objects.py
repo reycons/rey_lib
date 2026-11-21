@@ -1766,6 +1766,10 @@ class DatabaseTable(DatabaseObject):
             "unique": frozenset(unique),
         }
 
+    def column(self, name: str) -> DatabaseColumn | None:
+        """Its column of that name (#1545); None where it has none."""
+        return next((one for one in self.columns if one.name == name), None)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "identity": self.identity.to_dict(),

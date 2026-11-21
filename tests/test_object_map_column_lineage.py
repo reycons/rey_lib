@@ -722,9 +722,9 @@ def test_a_transform_label_names_what_its_expression_applies(expression: str, he
 def test_a_transform_is_labelled_by_where_it_sits_and_what_it_produces(
     key: str, role: str, expression: str, label: str,
 ) -> None:
-    from rey_lib.inferred_architecture.object_map import _transform_label
+    from rey_lib.inferred_architecture.map_presentation import MapPresentation
 
-    assert _transform_label(role, expression, key) == label
+    assert MapPresentation.transform_label(role, expression, key) == label
 
 
 def test_an_explained_row_is_a_member_named_and_selected_on_either_screen() -> None:

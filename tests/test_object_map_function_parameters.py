@@ -11,9 +11,8 @@ from rey_lib.db.database_objects import (
     DatabaseParameter, DatabaseSchema, data_type_category, parameter_role,
 )
 from rey_lib.db.postgres_references import VALUE, carries_forward
-from rey_lib.inferred_architecture.object_map import (
-    SCHEMA_PROJECTION, ObjectMap, _transforms_anything,
-)
+from rey_lib.inferred_architecture.map_presentation import MapPresentation
+from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
 from rey_lib.inferred_architecture.readings import SchemaReading
 
 
@@ -55,9 +54,8 @@ def test_a_functions_inputs_are_grouped_at_the_top_and_its_outputs_below() -> No
             _row("f", "o_name", 4, "OUT"), _row("f", "p_names", 2, "VARIADIC"),
             _row("t", "c", 1, None)]
     columns = {row["id"]: row for row in rows}
-    identities = {"f": ("s", "f", "function"), "t": ("s", "t", "table")}
-
-    headings = ObjectMap._parameter_groups(columns, identities)
+    # The reading knows which opened objects' members are parameters (#1545).
+    headings = MapPresentation(None, {}).parameter_groups(columns, {"f"})
 
     assert [(one["id"], one["kind"], one["parent"], one["label"], one["ordinal"])
             for one in headings] == [("inputs:f", "group", "f", "Inputs", 1),
@@ -74,7 +72,7 @@ def test_a_group_with_no_parameters_has_no_heading() -> None:
     """A function that takes nothing shows its outputs alone."""
     columns = {"db:f.o": _row("f", "o", 1, "TABLE")}
 
-    headings = ObjectMap._parameter_groups(columns, {"f": ("s", "f", "function")})
+    headings = MapPresentation(None, {}).parameter_groups(columns, {"f"})
 
     assert [one["id"] for one in headings] == ["outputs:f"]
     assert columns["db:f.o"]["ordinal"] == 2
@@ -93,10 +91,10 @@ def test_a_transform_that_only_carries_a_column_forward_is_known(expression: str
 
 def test_the_map_draws_no_transform_for_a_carried_forward_column() -> None:
     """Carried forward: no transform drawn. A real transform, and any non-value role: drawn."""
-    assert not _transforms_anything(VALUE, "a.c")
-    assert _transforms_anything(VALUE, "lower(a.c)")
-    assert _transforms_anything("join", "a.c")
-    assert _transforms_anything(VALUE, None)
+    assert not MapPresentation.transforms_anything(VALUE, "a.c")
+    assert MapPresentation.transforms_anything(VALUE, "lower(a.c)")
+    assert MapPresentation.transforms_anything("join", "a.c")
+    assert MapPresentation.transforms_anything(VALUE, None)
 
 
 def _hiding(focus: dict[str, Any]) -> list[str]:

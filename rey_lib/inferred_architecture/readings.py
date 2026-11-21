@@ -23,11 +23,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from rey_lib.db.database_objects import (
     DatabaseChildIdentity, DatabaseObjectListing, DatabaseSchema, DatabaseTable,
 )
-from rey_lib.db.postgres_references import (
-    VALUE, carries_forward, derivation_place, expression_head,
-)
-from rey_lib.errors.error_utils import AppError, ConfigError
+from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import MapFile
+from rey_lib.inferred_architecture.map_presentation import (
+    _BOX_PARTS, _HEADER, _HIDDEN_LINES, _OPENABLE, MapPresentation,
+)
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKey, IndexReference,
 )
@@ -46,18 +46,6 @@ _Mapped = tuple[dict[str, Any], "dict[str, Any] | None"]
 
 _TABLE: Final = "table:"
 _EXTERNAL: Final = "external:"
-#: A table's or view's header row (#1426): it names the object; a click selects it.
-_HEADER: Final = "header:"
-#: The connections control on a header row (#1426): a click hides or restores
-#: every line into or out of the object, nothing else.
-_LINKS: Final = "links:"
-#: The relationships control on a header row (#1426): a click hides or restores
-#: the object's header-to-header lines only; its column lines stay.
-_RELATIONS: Final = "relations:"
-#: Each header control that hides a kind of line (#1426), and the focus key that
-#: holds the objects whose lines of that kind are hidden: the connections control
-#: the column-to-column lines, the relationships control the header-to-header ones.
-_HIDDEN_LINES: Final = ((_LINKS, "hidden_connections"), (_RELATIONS, "hidden_relationships"))
 #: The column keys of an object the map holds no catalog read of (#1441): none known --
 #: the same three DatabaseTable.column_keys answers, each empty.
 _NO_COLUMN_KEYS: Final = {"primary_key": frozenset(), "foreign_key": frozenset(),
@@ -70,43 +58,11 @@ _COLUMN_FLOW: Final = "columns"
 _DERIVATION_DETAIL: Final = "transforms"
 
 
-def _transform_label(role: str, expression: str | None, key: str) -> str:
-    """A transform's short label (#1426): where it sits, what it produces and from what.
-
-    A value transform reads ``definition.ai ← jsonb_build_object``: the CTE or
-    subquery it is in (none for the statement's own query), the name it
-    produces, and what its expression applies -- or its role, where nothing
-    short names that. A join, filter or group is its role. Both readings are
-    #1425's analyser's own (``derivation_place``, ``expression_head``).
-    """
-    if role != VALUE:
-        return role
-    place, name = derivation_place(key, role)
-    applies = expression_head(expression or "") or role
-    if not name:
-        return f"{role} → {applies}"
-    return f"{place + '.' if place else ''}{name} ← {applies}"
-
-
-def _transforms_anything(role: str, expression: str | None) -> bool:
-    """Whether a transform is drawn on the map (#1426): every one but a value that
-    only carries a column forward -- its line runs column to column instead."""
-    return not (role == VALUE and carries_forward(expression or ""))
-
-
 def _python_object(node: dict[str, Any]) -> bool:
     """Whether a drawn node is an application code object (#1461) -- a Python class
     or a function belonging to no class -- as the index read names it: by its
     dotted identity, where a database object is named by schema and name."""
     return bool((node.get("identity") or {}).get("dotted_identity"))
-
-
-def _column_type(table: DatabaseTable | None, column: str, indexed: str) -> str:
-    """A drawn column's type (#1454): its catalog column's (``DatabaseColumn.type``)
-    where the map holds its table, otherwise the index's. Only the type: the row's
-    ordinal stays the index's attribute number, which its lineage is ordered by."""
-    held = next((one for one in table.columns if one.name == column), None) if table else None
-    return held.type if held is not None else indexed
 
 
 #: A claim's owner file is a configured file beneath the apps root: its
@@ -215,6 +171,17 @@ def _python_member_rows(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
                 edge[end] = edge[member]
 
 
+def _members_of(object_type: str | None) -> str | None:
+    """What a database object of this type contains -- ``columns`` or ``parameters`` --
+    as its type declares it (DatabaseObject.MEMBERS, #1442); None for a type that
+    contains none, and for a word that names no database object type (an external
+    table)."""
+    try:
+        return DatabaseObjectListing.object_type(f"{object_type or ''}s").MEMBERS
+    except DatabaseError:
+        return None
+
+
 def _object_type_of(node: dict[str, Any]) -> str | None:
     """A drawn object's database type (#1426 Map Options): a table or view panel's
     -- an external table and a temporary one (#1476) are tables -- else its
@@ -275,6 +242,11 @@ class ReadingCommon(ABC):
         self.member_identities: dict[str, dict[str, str]] = {}
         #: Each half line of a relationship pill (#1477), to the pill it is.
         self.pill_lines: dict[str, str] = {}
+        #: Each drawn part its last projection drew for an object -- a header row, a
+        #: control, a group heading -- to that object, as presentation returned it.
+        self.stands_for: dict[str, str] = {}
+        #: Each drawn control to what pressing it changes: (object-state key, object).
+        self.controls: dict[str, tuple[str, str]] = {}
         #: The line its screen inspects, with its indexed evidence; None for none.
         self.edge_inspection: dict[str, Any] | None = None
 
@@ -348,6 +320,102 @@ class ReadingCommon(ABC):
     def selected_member(self) -> dict[str, Any] | None:
         """The member row the map's selection is, on its screen; none here."""
         return None
+
+    def object_for(self, node_id: str) -> str:
+        """The object a drawn node stands for (#1545): a header row, its controls or a
+        group heading its object, as the last projection drew it; any other node itself."""
+        return self.stands_for.get(node_id, node_id)
+
+    def control_for(self, node_id: str) -> tuple[str, str] | None:
+        """What pressing a drawn control changes -- (object-state key, object) -- as the
+        last projection drew it; None for no control."""
+        return self.controls.get(node_id)
+
+    def _retain(self, presentation: MapPresentation) -> None:
+        """Keep what its presentation drew for the gestures that follow (#1545)."""
+        self.lineage_ids |= presentation.drawn_ids
+        self.pill_lines = dict(presentation.pill_lines)
+        self.stands_for = dict(presentation.stands_for)
+        self.controls = dict(presentation.controls)
+        self.column_rows = set(presentation.column_rows)
+        self.member_identities = dict(presentation.member_identities)
+
+    def highlights(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                   ) -> tuple[str | None, dict[str, list[str]], dict[str, list[str]]]:
+        """What the map's selection highlights on this screen (#1099): the selection
+        shown, and each node's and edge's marks -- ``focus`` the selected node,
+        ``first`` it and what it links to directly (and the links among those),
+        ``second`` what those link to next; none when nothing here is selected."""
+        selected = self.map.selection_in({node["id"] for node in nodes}
+                                         | {edge["id"] for edge in edges})
+        chosen_edge = next((edge for edge in edges if edge["id"] == selected), None)
+        if chosen_edge is not None:
+            endpoints = {chosen_edge["source"], chosen_edge["target"]}
+            return (selected, {node["id"]: ["first"] for node in nodes if node["id"] in endpoints},
+                    {str(selected): ["focus", "first"]})
+        # An object panel's genealogy is between objects (#1426): a line ending at one
+        # of a panel's rows ends at that panel, however far it is expanded -- but at a
+        # selected row (a Python member, #1464), which is the selection's own.
+        panels = {node["id"] for node in nodes if node.get("expandable")}
+        owner = {node["id"]: node["parent"] for node in nodes
+                 if node.get("parent") in panels and node["id"] != selected}
+
+        def ends_of(edge: dict[str, Any]) -> set[str]:
+            return {owner.get(edge["source"], edge["source"]),
+                    owner.get(edge["target"], edge["target"])}
+
+        near: dict[str, set[str]] = {}
+        for edge in edges:
+            source, target = (owner.get(edge["source"], edge["source"]),
+                              owner.get(edge["target"], edge["target"]))
+            near.setdefault(source, set()).add(target)
+            near.setdefault(target, set()).add(source)
+        # A transform is between the objects it joins, never a generation of its own:
+        # the objects beyond it are as near as it is, and it is marked with them.
+        between = {node["id"] for node in nodes if node.get("kind") == "transform"}
+
+        def reached(start: str) -> tuple[set[str], set[str]]:
+            found: set[str] = set()
+            passed: set[str] = set()
+            pending = list(near.get(start, set()))
+            while pending:
+                one = pending.pop()
+                if one == start or one in found or one in passed:
+                    continue
+                if one in between:
+                    passed.add(one)
+                    pending.extend(near.get(one, set()))
+                else:
+                    found.add(one)
+            return found, passed
+
+        first: set[str] = set()
+        second: set[str] = set()
+        if selected:
+            objects, passed = reached(selected)
+            first = objects | passed
+            for one in objects:
+                further, through = reached(one)
+                second |= further | through
+            second -= first | {selected}
+        node_marks = {node["id"]: (["focus", "first"] if node["id"] == selected else
+                                   ["first"] if node["id"] in first else
+                                   ["second"] if node["id"] in second else [])
+                      for node in nodes}
+        edge_marks = {}
+        for edge in edges:
+            ends = ends_of(edge)
+            edge_marks[edge["id"]] = (["first"] if selected in ends or ends <= first else
+                                      ["second"] if ends & first and ends & second else [])
+        return selected, node_marks, edge_marks
+
+    def _highlighted(self, presentation: MapPresentation, nodes: list[dict[str, Any]],
+                     edges: list[dict[str, Any]]) -> str | None:
+        """Decide this screen's highlighting and have presentation draw it; the
+        selection shown."""
+        selected, node_marks, edge_marks = self.highlights(nodes, edges)
+        presentation.render_marks(nodes, edges, node_marks, edge_marks)
+        return selected
 
     def _selects_only(self, node_id: str) -> bool:
         """Whether the node is one its screen selects and never opens or drills: a
@@ -538,8 +606,11 @@ class ObjectReading(ReadingCommon):
             edges = [{**relation, "weight": row["relationship_count"],
                       "direct": bool(row["direct_relationship_count"])}
                      for relation, row in relations]
-        return {"nodes": nodes, "edges": edges, "path": self.path(),
-                "details": self._details(), "legend": self.map._legend()}
+        presentation = MapPresentation(self.map, self.map.current_focus)
+        details = self._details()
+        return {"nodes": nodes, "edges": edges, "path": self.path(), "details": details,
+                "legend": presentation.legend(self.KIND, self.map.current_focus),
+                "selected": self._highlighted(presentation, nodes, edges)}
 
     def _estate_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """Every area, and every area-to-area link -- each beside the row it maps."""
@@ -1471,11 +1542,15 @@ class FlowReading(ReadingCommon):
         current = scope_key(self.screen)
         ancestors = [{"key": scope_key(step["focus"]), "value": step["value"], "label": step["label"]}
                      for step in path if step["focus"].get("flow") and scope_key(step["focus"]) != current]
+        presentation = MapPresentation(self.map, self.map.current_focus)
+        details = self._flow_details()
+        selected = self._highlighted(presentation, nodes, edges)
         return {"nodes": nodes, "edges": edges, "path": path,
-                "process": process,
+                "process": process, "selected": selected,
                 "view": {"key": current, "label": path[-1]["label"] if path else "Process",
                          "ancestors": ancestors if self.screen.get("symbol") is not None or self.screen.get("detail") else []},
-                "details": self._flow_details(), "legend": self.map._legend(),
+                "details": details,
+                "legend": presentation.legend(self.KIND, self.map.current_focus),
                 "coverage_status": "partial" if partial else "complete" if coverage else None,
                 "coverage_reason": "; ".join(sorted({str(row["coverage_reason"]) for row in partial
                                                      if row.get("coverage_reason")})) or None}
@@ -1681,7 +1756,7 @@ class SchemaReading(ReadingCommon):
         names = self._table_names()
         openable = set(names) | {f"{_TABLE}{name}" for name in names}
         if step is not None and not column:
-            openable |= {n["id"] for n in context["nodes"] if self.map._opens(n)}
+            openable |= {n["id"] for n in context["nodes"] if self._opens(n)}
         unknown = sorted(set(opened) - openable)
         if unknown:
             raise ConfigError(f"This schema holds no table or view {unknown}.")
@@ -1986,12 +2061,12 @@ class SchemaReading(ReadingCommon):
         # Where the index can be read (#1426), every table and view is an ER box
         # with a +/- header; an expanded one shows its columns as rows, and
         # #1425's derivations attach to rows or boxes as each end is expanded.
-        openable = ([element for element, _ in elements if self.map._opens(element)]
+        openable = ([element for element, _ in elements if self._opens(element)]
                     if self.control is not None else [])
         # Functions and procedures are the same panel (#1426 design): each opens
         # like a view, to its parameters -- IN, OUT and INOUT (#1440).
         panels = ([element for element, _ in elements
-                   if self.map._is_code_object(element) and not self.map._opens(element)]
+                   if self._is_code_object(element) and not self._opens(element)]
                   if self.control is not None else [])
         # The column lineage is the database objects' (#1461): a Python class's rows
         # are its members, as the context read lists them.
@@ -2012,29 +2087,42 @@ class SchemaReading(ReadingCommon):
                                   if name != "constraint"} if key else {})}
                  for relation, key in relations]
         self.lineage_ids = set()
+        presentation = MapPresentation(self.map, self.map.current_focus)
         toggles: dict[str, Any] = {}
         expanded = {element["id"] for element in openable
                     if element["id"] in opened or element.get("table") in opened}
-        self.map._er_headers(nodes, openable, expanded, panels)
+        presentation.er_headers(nodes, openable, expanded, panels,
+                                {element["id"]: self.opened_identity(element)
+                                 for element in openable + panels if not _python_object(element)})
         _python_member_rows(nodes, edges, expanded, self.lineage_ids)
         database = [element for element in openable if not _python_object(element)]
         expanded_database = expanded & {element["id"] for element in database}
+        # Whether the map is focused on one object: its generations can then be hidden.
+        focused = (not self.screen.get("column") and self.table_context is not None
+                   and any(self.screen.get(key) for key in ("table", "node", "object")))
         if with_lineage:
-            toggles = {"toggles": [self.map._lineage_toggle()]}
+            detail = self.screen.get("lineage") == _DERIVATION_DETAIL
+            toggles = {"toggles": [presentation.lineage_toggle(detail, {
+                **self.map.current_focus,
+                "lineage": _COLUMN_FLOW if detail else _DERIVATION_DETAIL})]}
             if expanded_database:
-                rows = {element["id"]: self.map._schema_row(element, row)
+                rows = {element["id"]: self._schema_row(element, row)
                         for element, row in elements}
-                lineage = self.map._column_lineage(nodes, edges, database, expanded_database, rows)
+                lineage = self._column_lineage(presentation, nodes, edges, database,
+                                               expanded_database, rows, detail)
                 if lineage is not None:
-                    self.map._relationship_pills(nodes, edges)
+                    presentation.relationship_pills(nodes, edges)
+                    self._retain(presentation)
                     shown = self._drop_hidden_objects(nodes, edges)
                     self._drop_hidden_connections(nodes, edges)
                     return {"nodes": nodes, "edges": edges, "path": self.path(),
-                            **self._center(), **toggles, **self.map._view_actions(
+                            **self._center(), **toggles, **presentation.view_actions(
                                 [one for one in openable if one["id"] in shown],
-                                [one for one in panels if one["id"] in shown]), **lineage}
-        self.map._relationship_pills(nodes, edges)
-        details = self.map._pill_details(nodes)
+                                [one for one in panels if one["id"] in shown], focused),
+                            **lineage}
+        presentation.relationship_pills(nodes, edges)
+        self._retain(presentation)
+        details = presentation.pill_details(nodes)
         selected_edge = next(((edge, key) for edge, key in relations
                               if edge["id"] == self.map.selected), None)
         if selected_edge is not None:
@@ -2051,10 +2139,196 @@ class SchemaReading(ReadingCommon):
             details = {"rows": rows}
         shown = self._drop_hidden_objects(nodes, edges)
         self._drop_hidden_connections(nodes, edges)
+        actions = presentation.view_actions([one for one in openable if one["id"] in shown],
+                                            [one for one in panels if one["id"] in shown],
+                                            focused)
         return {"nodes": nodes, "edges": edges, "path": self.path(), "details": details,
-                **self._center(), **toggles,
-                **self.map._view_actions([one for one in openable if one["id"] in shown],
-                                     [one for one in panels if one["id"] in shown])}
+                **self._center(), **toggles, **actions,
+                "selected": self._highlighted(presentation, nodes, edges)}
+
+    # -- what the schema reading presents, and how its lineage is read ---------------
+
+    @staticmethod
+    def _is_code_object(element: dict[str, Any]) -> bool:
+        """A database object on the screen that is no table or view (a function, a
+        procedure): it has an indexed object type."""
+        identity = element.get("identity") or {}
+        return element.get("kind") not in _OPENABLE and bool(identity.get("object_type"))
+
+    @classmethod
+    def _opens(cls, element: dict[str, Any]) -> bool:
+        """Whether a drawn object opens to show its rows (#1426): its type contains
+        members (#1442) -- a table's or view's columns, a routine's parameters, a
+        Python class's members as the read lists them (#1461)."""
+        if _python_object(element):
+            return bool(element.get("members"))
+        if element.get("kind") in _OPENABLE:
+            return _members_of(element["kind"]) is not None
+        return cls._is_code_object(element) and _members_of(
+            (element.get("identity") or {}).get("object_type")) is not None
+
+    def opened_identity(self, element: dict[str, Any]) -> tuple[str, str, str]:
+        """(schema, name, object_type) of a drawn table or view, as the index names it."""
+        identity = element.get("identity") or {}
+        if identity:
+            return (str(identity["schema"]), str(identity["name"]), str(identity["object_type"]))
+        return (self.subject["schema"], str(element.get("table") or element["label"]),
+                str(element["kind"]))
+
+    def _schema_row(self, element: dict[str, Any], row: Any) -> DatabaseTable | None:
+        """The schema read's table for a table in the map's schema: its keys are known there.
+
+        A table outside the map's schema, and every view, has none here.
+        """
+        if row is not None:
+            return row
+        identity = element.get("identity") or {}
+        if (identity.get("schema") != self.subject["schema"]
+                or identity.get("object_type") != "table"):
+            return None
+        return self.database.table(str(identity.get("name")))
+
+    def _known_column(self, table: DatabaseTable | None, node: str, name: str,
+                      ) -> dict[str, Any]:
+        """A drawn column's type and keys, each from its owner (#1545): its catalog
+        column's type (DatabaseTable.column) and its table's keys where the map holds
+        the table; otherwise the index's published member's type, and no keys known."""
+        catalog = table.column(name) if table is not None else None
+        member = self.map.member(node)
+        return {"data_type": (catalog.type if catalog is not None
+                              else member.data_type if member is not None else ""),
+                "keys": table.column_keys() if table is not None else _NO_COLUMN_KEYS}
+
+    def _column_lineage(self, presentation: MapPresentation, nodes: list[dict[str, Any]],
+                        edges: list[dict[str, Any]], openable: list[dict[str, Any]],
+                        expanded: set[str], rows: dict[str, Any],
+                        detail: bool) -> dict[str, Any] | None:
+        """The opened objects' column lineage (#1426): read once per projection through
+        the governed read, each column resolved through its owners, drawn by
+        presentation; where the selection is one of its rows, transforms or lines, its
+        upstream and downstream marked and described. None otherwise."""
+        identities = {element["id"]: self.opened_identity(element) for element in openable}
+        read = self.read_column_lineage(list(identities.values()))
+        owner_of = {identity: element_id for element_id, identity in identities.items()}
+        known = {column["id"]: self._known_column(rows.get(owner), column["id"], column["column"])
+                 for column in read.get("columns") or []
+                 if (owner := owner_of.get((column["schema"], column["name"],
+                                            column["object_type"]))) is not None}
+        # Database objects only: a Python class or function (#1461) has no schema identity.
+        owners = {self.opened_identity(node): node["id"] for node in nodes
+                  if (node.get("identity") or {}).get("object_type") and not _python_object(node)}
+        routines = {owner for owner, (_, _, kind) in identities.items()
+                    if _members_of(kind) == "parameters"}
+        external = {(key.referenced_schema, key.referenced_table): drawn
+                    for row in rows.values() if row is not None for key in row.foreign_keys
+                    if any(edge["target"] == (drawn := f"{_EXTERNAL}{key.referenced_schema}."
+                                                       f"{key.referenced_table}")
+                           for edge in edges)}
+        drawn = presentation.column_lineage(nodes, edges, expanded, identities, read, known,
+                                            detail, owners, routines, external,
+                                            self.derivation_paths, rows)
+        self._retain(presentation)
+        selected = self.map.selected
+        if selected not in self.lineage_ids:
+            return None
+        upstream = {one["id"] for one in read.get("upstream") or []}
+        downstream = {one["id"] for one in read.get("downstream") or []}
+        presentation.render_marks(nodes, edges, *self._lineage_marks(
+            nodes, edges, upstream, downstream, drawn["display"]))
+        return {"details": presentation.lineage_details(read, drawn),
+                "marked": True, "selected": selected}
+
+    @staticmethod
+    def _line_columns(nodes: list[dict[str, Any]], edge: dict[str, Any] | None,
+                      display: dict[str, str]) -> set[str]:
+        """The drawn column rows a selected line joins (#1426): they read as selected
+        columns. An end in a collapsed object, or a line naming no column, gives none."""
+        if edge is None:
+            return set()
+        ends = {display.get(one, one) for one in (edge.get("from", edge["source"]),
+                                                  edge.get("to", edge["target"]))}
+        return {node["id"] for node in nodes if node["id"] in ends and node.get("kind") == "column"}
+
+    def _lineage_marks(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                       upstream: set[str], downstream: set[str], display: dict[str, str],
+                       ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        """What a lineage selection highlights: its upstream and downstream, everything
+        else subdued (#1426). A collapsed box is marked for the columns it holds; an
+        edge by the underlying pair it joins; the object holding the selected column
+        is ``focus``, every other object holding a marked column ``first``."""
+        selected = self.map.selected
+        chosen_edge = next((edge for edge in edges if edge["id"] == selected), None)
+        if chosen_edge is not None:
+            # An edge selected: what its source derives from, and what its target feeds.
+            upstream = upstream | {chosen_edge.get("from", chosen_edge["source"])}
+            downstream = downstream | {chosen_edge.get("to", chosen_edge["target"])}
+        before = upstream | {selected}
+        after = downstream | {selected}
+        shown_up = {display.get(one, one) for one in upstream}
+        shown_down = {display.get(one, one) for one in downstream}
+        # A selected line's columns read as selected columns (#1426).
+        joined = self._line_columns(nodes, chosen_edge, display)
+        marks: dict[str, list[str]] = {}
+        lit: set[str] = set()
+        for node in nodes:
+            if node["kind"] in _BOX_PARTS:
+                continue
+            # A display row is marked as the parameter it stands for (#1451).
+            own = node.get("member", node["id"])
+            mark = (["focus"] if own == selected or own in joined else
+                    ["upstream"] if own in shown_up else
+                    ["downstream"] if own in shown_down else [])
+            if mark:
+                marks[node["id"]] = mark
+                if node.get("parent"):
+                    lit.add(node["parent"])
+        holder = next((node.get("parent") for node in nodes if node["id"] == selected), None)
+        for node in nodes:
+            if node["id"] in lit and not marks.get(node["id"]):
+                marks[node["id"]] = ["focus"] if node["id"] == holder else ["first"]
+        for node in nodes:
+            # An object holding a lit column is not subdued: its rows would be too.
+            if (not marks.get(node["id"]) and node["kind"] not in _BOX_PARTS
+                    and node["id"] not in lit):
+                marks[node["id"]] = ["subdued"]
+        edge_marks = {}
+        for edge in edges:
+            start = edge.get("from", edge["source"])
+            end = edge.get("to", edge["target"])
+            edge_marks[edge["id"]] = (["focus"] if edge["id"] == selected else
+                                      ["upstream"] if start in upstream and end in before else
+                                      ["downstream"] if start in after and end in downstream
+                                      else ["subdued"])
+        return marks, edge_marks
+
+    def _focus_marks(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                     selected: str | None) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        """What the focused lineage highlights, as every map screen decides it (#1466):
+        nothing unless selected; a selected column, transform or line its upstream and
+        downstream over the lines drawn; a selected object its genealogy."""
+        if selected is None or selected not in self.lineage_ids:
+            _, node_marks, edge_marks = self.highlights(nodes, edges)
+            return node_marks, edge_marks
+        feeds: dict[str, set[str]] = {}
+        fed: dict[str, set[str]] = {}
+        for edge in edges:
+            feeds.setdefault(edge["source"], set()).add(edge["target"])
+            fed.setdefault(edge["target"], set()).add(edge["source"])
+
+        def reached(start: str, step: dict[str, set[str]]) -> set[str]:
+            found: set[str] = set()
+            pending = list(step.get(start, set()))
+            while pending:
+                one = pending.pop()
+                if one not in found:
+                    found.add(one)
+                    pending.extend(step.get(one, set()))
+            return found
+
+        line = next((edge for edge in edges if edge["id"] == selected), None)
+        upstream = reached(line["source"] if line else selected, fed)
+        downstream = reached(line["target"] if line else selected, feeds)
+        return self._lineage_marks(nodes, edges, upstream, downstream, {})
 
     def _center(self) -> dict[str, str]:
         """The map's centre (#1457): the object a focused map is about, where there is one."""
@@ -2298,7 +2572,7 @@ class SchemaReading(ReadingCommon):
                     **{key: one[key] for key in reach}}
                    for one in nodes if one["member_kind"] == "column"]
         transforms = [{"id": one["id"],
-                       "label": _transform_label(held[one["id"]].mode,
+                       "label": MapPresentation.transform_label(held[one["id"]].mode,
                                                  held[one["id"]].expression,
                                                  held[one["id"]].name),
                        "role": held[one["id"]].mode, "expression": held[one["id"]].expression,
@@ -2346,6 +2620,8 @@ class SchemaReading(ReadingCommon):
         """
         read = self.column_focus or {}
         boxes = self.focus_boxes()
+        presentation = MapPresentation(self.map, self.map.current_focus)
+        self._retain(presentation)
         nodes: list[dict[str, Any]] = []
         for box in boxes:
             nodes.append({**box, "expandable": True})
@@ -2363,44 +2639,47 @@ class SchemaReading(ReadingCommon):
                 member = self.map.member(one["id"])
                 transforms[one["id"]] = {
                     "id": one["id"], "kind": "transform", "role": member.mode,
-                    "label": _transform_label(member.mode, member.expression, member.name),
+                    "label": MapPresentation.transform_label(member.mode, member.expression,
+                                                             member.name),
                     "expression": member.expression, **reach}
                 continue
             box = next(b for b in boxes if b["id"] == one["object_id"])
-            table = self.map._schema_row(box, None)
-            keys = table.column_keys() if table is not None else _NO_COLUMN_KEYS
+            known = self._known_column(self._schema_row(box, None), one["id"], one["name"])
             columns[one["id"]] = {
                 "id": one["id"], "kind": "column", "parent": one["object_id"],
                 "label": one["name"], "column": one["name"],
-                "data_type": _column_type(table, one["name"], one["data_type"]),
+                "data_type": known["data_type"],
                 "ordinal": one["ordinal"],
-                **{key: one["name"] in held for key, held in keys.items()}, **reach}
+                **{key: one["name"] in held for key, held in known["keys"].items()}, **reach}
             self.member_identities[one["id"]] = {
                 "schema": one["schema"], "object": one["object"],
                 "object_type": one["object_type"], "column": one["name"]}
         # Every path between two drawn columns, its transforms shown -- but for one
         # that only carries a column forward: there the line runs column to column.
         ends = {key: key for key in columns}
-        drawn = self.map._derivation_edges(
+        drawn = presentation.derivation_edges(
             self.derivation_paths(read, ends, columns, transforms), ends,
             {key for key in transforms
-             if _transforms_anything(self.map.member(key).mode, self.map.member(key).expression)})
+             if MapPresentation.transforms_anything(self.map.member(key).mode,
+                                                    self.map.member(key).expression)})
         edges = [{key: value for key, value in edge.items() if key not in ("from", "to")}
                  for edge in drawn.values()]
         used = {end for edge in edges for end in (edge["source"], edge["target"])}
         nodes.extend(columns.values())
         nodes.extend(one for key, one in transforms.items() if key in used)
-        self.column_rows = set(columns)
         self.lineage_ids = ({f"{_HEADER}{box['id']}" for box in boxes} | set(columns)
                             | (set(transforms) & used) | {edge["id"] for edge in edges})
+        self.column_rows = set(columns)
+        # Each box's header stands for its box, as every header does.
+        self.stands_for = {f"{_HEADER}{box['id']}": box["id"] for box in boxes}
         held = self.lineage_ids | {box["id"] for box in boxes}
         # Marked only as explicitly selected (#1466), as on every map screen; the
         # details describe the focused column until something is.
         selected = self.map.selected if self.map.selected in held else None
-        self.map._focus_marks(nodes, edges, selected)
+        presentation.render_marks(nodes, edges, *self._focus_marks(nodes, edges, selected))
         return {"nodes": nodes, "edges": edges, "path": self.path(),
-                "details": self.map._focus_details(selected or self.screen["column"], columns,
-                                                   transforms, edges),
+                "details": presentation.focus_details(selected or self.screen["column"],
+                                                      columns, transforms, edges, boxes),
                 "marked": True, "selected": selected,
                 "direction": _COLUMN_FOCUS_DIRECTION, "legend": _COLUMN_FOCUS_LEGEND}
 
