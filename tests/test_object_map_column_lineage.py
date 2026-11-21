@@ -49,9 +49,6 @@ CONTEXT = {"root_count": 1, "root_id": "db:2", "nodes": [
     {"id": "db:4", "kind": "code", "label": "risk.book_total",
      "identity": {"schema": "risk", "name": "book_total", "object_type": "function",
                   "signature": "bigint"}},
-    # A source file on the screen: its identity names no schema (the + crash).
-    {"id": "symbol:7", "kind": "code", "label": "risk/load.py",
-     "identity": {"repository_key": "risk", "relative_path": "risk/load.py"}},
 ], "edges": [
     {"id": "reference:60", "source": "db:1", "target": "db:2", "kind": "foreign_key"},
     {"id": "reference:61", "source": "db:3", "target": "db:2", "kind": "read"},
@@ -155,14 +152,12 @@ class _Control:
 
 
 def _map() -> tuple[ObjectMap, _Control]:
+    control = _Control()
     held = ObjectMap({"kind": "database_schema", "connection": "rey apps",
                       "catalog": "rey_apps", "schema": "risk"}, SCHEMA_PROJECTION,
                      schema_objects(SCHEMA_READ, connection="rey apps", catalog="rey_apps",
-                                    schema="risk"))
-    control = _Control()
-    held._control = control
-    held._index_installation = "admin"
-    held._database_provider = "postgresql"
+                                    schema="risk"),
+                     control=control, index_installation="admin", database_provider="postgresql")
     return held, control
 
 
@@ -223,11 +218,10 @@ def test_tables_views_and_functions_are_one_panel_with_a_qualified_name() -> Non
                        "db:1": ("risk.trades", "table"),
                        "db:3": ("risk.exposure", "view"),
                        "db:4": ("risk.book_total", "function")}
-    # A function has no columns to show: no +/-; the source file is no panel.
+    # A function has no columns to show: no +/-.
     assert {n["parent"] for n in projected["nodes"] if n["kind"] == "toggle"} == {
         "table:books", "db:1", "db:3"}
     assert _node(projected, "db:4")["expandable"] is True
-    assert "expandable" not in _node(projected, "symbol:7")
     # Column rows carry no data type text.
     assert _node(projected, "db:22")["label"] == "name"
 

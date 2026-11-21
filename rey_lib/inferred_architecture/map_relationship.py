@@ -1,0 +1,215 @@
+"""The relationships of one Map (#1491, #1482 D3): each the meaning of one relationship
+the governed reads state, never how it is drawn.
+
+    MapRelationship                 the common contract: identity, ends, kind, details
+      IndexReference                (a) a relationship the index's traversal read states
+      ForeignKey                    (b) a foreign key the schema read states
+      ForeignKeyColumn              (c) one column pair of such a foreign key
+      Derivation                    (d) one derivation step the lineage reads state
+
+**Identity.** Deterministic and canonical: the index's own id for what the index
+states, the foreign key's own identity and its columns' for a key -- never a drawn
+node id. The Map retains each by it (#1491 Q4): met again, it is the same object.
+
+**Ends.** The canonical identities of what it joins: the index's node ids for what
+the index states; (schema, table) and (schema, table, column) for a key.
+
+**Not here.** How a relationship is drawn -- its pill, its halves, its marks, its
+rows and its drawn id -- is the presentation's (#1493); a column flow is a drawn
+summary of derivations, never a relationship (#1491 Q2).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from rey_lib.db.postgres_references import CREATE_OPERATIONS, WRITE_OPERATIONS
+
+if TYPE_CHECKING:
+    from rey_lib.db.database_objects import DatabaseForeignKey
+
+__all__ = ["Derivation", "ForeignKey", "ForeignKeyColumn", "IndexReference", "MapRelationship"]
+
+
+@dataclass(frozen=True)
+class MapRelationship:
+    """What every relationship on a map is: its identity, its two ends, its kind and
+    its details -- facts, never display rows."""
+
+    #: Its kind of relationship, the first part of its identity.
+    KIND: ClassVar[str]
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        """Its canonical identity: its kind, then what distinguishes it within it."""
+        raise NotImplementedError
+
+    @property
+    def source(self) -> Any:
+        """The canonical identity of the end it starts at."""
+        raise NotImplementedError
+
+    @property
+    def target(self) -> Any:
+        """The canonical identity of the end it reaches."""
+        raise NotImplementedError
+
+    def details(self) -> dict[str, Any]:
+        """What it states about itself, as facts."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class IndexReference(MapRelationship):
+    """(a) One relationship the index's bounded traversal read states
+    (``code.f_object_map_table_context``, #1489 ruling A): its kind, the published
+    operations it performs and the statements responsible for them."""
+
+    KIND: ClassVar[str] = "index_reference"
+
+    #: The read's own id for it.
+    reference_id: str
+    #: The index's node ids of its ends, as the read states them.
+    from_node: str
+    to_node: str
+    #: Its relationship kind, as published.
+    kind: str
+    #: The published operations it performs, in the read's order.
+    operations: tuple[str, ...] = ()
+    #: The statements responsible for it, as published.
+    statements: tuple[dict[str, Any], ...] = ()
+
+    @classmethod
+    def read(cls, edge: dict[str, Any]) -> "IndexReference":
+        """The relationship one traversal-read edge states, by its own ids."""
+        return cls(reference_id=str(edge["id"]), from_node=str(edge["source"]),
+                   to_node=str(edge["target"]), kind=str(edge["kind"]),
+                   operations=tuple(str(one) for one in edge.get("operations") or ()),
+                   statements=tuple(dict(one) for one in edge.get("statements") or ()))
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return self.KIND, self.reference_id
+
+    @property
+    def source(self) -> str:
+        return self.from_node
+
+    @property
+    def target(self) -> str:
+        return self.to_node
+
+    @property
+    def changes_data(self) -> bool:
+        """Whether one of its published operations changes data: creates its target or
+        writes to it (#1477). A call, a read or a reference does not."""
+        return bool(set(self.operations) & (set(WRITE_OPERATIONS) | set(CREATE_OPERATIONS)))
+
+    def details(self) -> dict[str, Any]:
+        return {"kind": self.kind, "source": self.source, "target": self.target,
+                "operations": list(self.operations),
+                "statements": [dict(one) for one in self.statements]}
+
+
+@dataclass(frozen=True)
+class ForeignKey(MapRelationship):
+    """(b) One foreign key the schema read states, between its table and the table it
+    references: the canonical ``DatabaseForeignKey`` itself, never a copy of it."""
+
+    KIND: ClassVar[str] = "foreign_key"
+
+    key: DatabaseForeignKey
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return self.KIND, self.key.table.schema, self.key.table.name, self.key.name
+
+    @property
+    def source(self) -> tuple[str, str]:
+        return self.key.table.schema, self.key.table.name
+
+    @property
+    def target(self) -> tuple[str, str]:
+        return self.key.referenced_schema, self.key.referenced_table
+
+    def details(self) -> dict[str, Any]:
+        return {"constraint": self.key.name, "columns": list(self.key.columns),
+                "referenced_columns": list(self.key.referenced_columns)}
+
+
+@dataclass(frozen=True)
+class ForeignKeyColumn(MapRelationship):
+    """(c) One column pair of a foreign key: its column and the column it references
+    (#1491 Q3) -- identified by the key's identity and the two columns', never a
+    drawn id; a key never pairs the same two columns twice."""
+
+    KIND: ClassVar[str] = "foreign_key_column"
+
+    key: DatabaseForeignKey
+    column: str
+    referenced_column: str
+
+    @classmethod
+    def pairs(cls, key: DatabaseForeignKey) -> tuple["ForeignKeyColumn", ...]:
+        """Each column pair of ``key``, in its order."""
+        return tuple(cls(key, column, referenced)
+                     for column, referenced in zip(key.columns, key.referenced_columns))
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return (self.KIND, self.key.table.schema, self.key.table.name, self.key.name,
+                self.column, self.referenced_column)
+
+    @property
+    def source(self) -> tuple[str, str, str]:
+        return self.key.table.schema, self.key.table.name, self.column
+
+    @property
+    def target(self) -> tuple[str, str, str]:
+        return self.key.referenced_schema, self.key.referenced_table, self.referenced_column
+
+    def details(self) -> dict[str, Any]:
+        return {"constraint": self.key.name, "columns": [self.column],
+                "referenced_columns": [self.referenced_column]}
+
+
+@dataclass(frozen=True)
+class Derivation(MapRelationship):
+    """(d) One derivation step the lineage reads state (``code.f_object_map_column_lineage``,
+    ``_column_focus``): from one indexed member to the next, with its evidence."""
+
+    KIND: ClassVar[str] = "derivation"
+
+    #: The index's own id for the step.
+    reference_id: str
+    #: The index's node ids of the members it joins.
+    from_node: str
+    to_node: str
+    #: Its reference kind, as published (an input to a transform, an output of one).
+    reference_kind: str
+    #: Its evidence, as published.
+    evidence: tuple[dict[str, Any], ...] = ()
+
+    @classmethod
+    def read(cls, edge: dict[str, Any]) -> "Derivation":
+        """The derivation one lineage-read edge states, by its own ids."""
+        return cls(reference_id=str(edge["id"]), from_node=str(edge["source"]),
+                   to_node=str(edge["target"]), reference_kind=str(edge["kind"]),
+                   evidence=tuple(dict(one) for one in edge.get("evidence") or ()))
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return self.KIND, self.reference_id
+
+    @property
+    def source(self) -> str:
+        return self.from_node
+
+    @property
+    def target(self) -> str:
+        return self.to_node
+
+    def details(self) -> dict[str, Any]:
+        return {"reference_kind": self.reference_kind, "source": self.source,
+                "target": self.target, "evidence": [dict(one) for one in self.evidence]}

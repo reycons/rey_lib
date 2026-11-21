@@ -47,16 +47,22 @@ from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import (
     BaseMapObject, MapFunction, MapProcedure, MapTable, MapViewObject,
 )
+from rey_lib.inferred_architecture.map_relationship import (
+    Derivation, ForeignKeyColumn, IndexReference, MapRelationship,
+)
 from rey_lib.inferred_architecture.readings import (
-    FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, ReadingCommon,
+    FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, FlowReading, ObjectReading,
+    ReadingCommon,
     _COLUMN_FLOW, _DERIVATION_DETAIL, _EXTERNAL,
-    _HEADER, _HIDDEN_LINES, _LINKS, _Mapped, _NO_COLUMN_KEYS, _RELATIONS, _TABLE,
+    _HEADER, _HIDDEN_LINES, _LINKS, _NO_COLUMN_KEYS, _RELATIONS, _TABLE,
     _column_type, _python_object, _transform_label, _transforms_anything,
 )
 from rey_lib.repository_map.index_object import (
     CODE_SYMBOL, IndexIdentity, IndexObject,
 )
-from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
+from rey_lib.repository_map.indexed_database_object import (
+    IndexedDatabaseMember, IndexedDatabaseObject,
+)
 
 __all__ = ["CLAIM_NODE_TYPE", "FLOW_PROJECTION", "OBJECT_PROJECTION", "SCHEMA_PROJECTION",
            "ObjectMap"]
@@ -64,10 +70,6 @@ __all__ = ["CLAIM_NODE_TYPE", "FLOW_PROJECTION", "OBJECT_PROJECTION", "SCHEMA_PR
 #: The node type a claim is governed as -- the record ``record`` answers.
 CLAIM_NODE_TYPE: Final = "canonical_object"
 
-#: The five reads the object projection is built from, in the order they are held.
-_OBJECT_READS: Final = ("claims", "relationships", "placements", "areas", "area_links")
-#: Governed application/command/operation inventory; CFG evidence is read on navigation.
-_FLOW_READS: Final = ("flows", "flow_commands", "flow_operations", "flow_requests")
 
 #: What each reading reads as where a map offers several (#1304, #1438): its tab.
 _READING_LABELS: Final = {OBJECT_PROJECTION: "Object Map", FLOW_PROJECTION: "Flow Charts"}
@@ -77,12 +79,17 @@ _COLUMN_FLOW_EDGE: Final = "column_flow:"
 _TOGGLE: Final = "toggle:"
 #: The per-object visibility toggle for its immediate relations in this map.
 _NEIGHBOURS: Final = "neighbours:"
-#: Each focus list naming objects by their per-object state (#1488), and the
-#: ``MapObjectState`` field an object it names holds: the focus keeps the list's
-#: order and its names exactly as given; the object holds the state.
-_OBJECT_STATE: Final = {"opened": "expanded", "hidden_connections": "connections_hidden",
-                        "hidden_relationships": "relationships_hidden",
-                        "shown_neighbours": "neighbours_shown"}
+#: Each focus list naming objects by their per-object state (#1488), and the published
+#: operations of an object it names that read and set that state (#1482 D5). The focus
+#: keeps the list's order and its names exactly as given; the object holds the state.
+_OBJECT_STATE: Final = {
+    "opened": (lambda held: held.is_open, BaseMapObject.set_open),
+    "hidden_connections": (lambda held: held.are_column_connections_hidden,
+                           BaseMapObject.set_column_connections_hidden),
+    "hidden_relationships": (lambda held: held.are_relationship_connections_hidden,
+                             BaseMapObject.set_relationship_connections_hidden),
+    "shown_neighbours": (lambda held: held.are_neighbours_shown,
+                         BaseMapObject.set_neighbours_shown)}
 #: The live database extensions: an object of one of their index types is read
 #: from its schema's live listing (#1488 C); every other indexed type is held as
 #: its indexed reference.
@@ -109,12 +116,6 @@ _BOX_PARTS: Final = frozenset({"header", "toggle", "links", "relations", "neighb
 _FK_COLUMN_EDGE: Final = "fk_column:"
 #: The toolbar toggle that shows derivation detail (#1426, the user's ruling).
 _DERIVATION_DETAIL_LABEL: Final = "Transforms"
-#: How far a double-clicked column's lineage reaches (#1426): all of it -- no
-#: depth (the user's ruling, 2026-11-18, replacing 3 graph edges).
-_COLUMN_FOCUS_DEPTH: Final[int | None] = None
-#: The members whose full lineage the AI may read from the map (#1429): what
-#: #1425's derivation graph holds -- a column, a transform, a routine's parameter.
-_LINEAGE_MEMBERS: Final = ("column", "transform", "parameter")
 
 #: A relationship line's pill (#1477): its id is the line's, prefixed; its two
 #: halves are the line's id with these suffixes.
@@ -204,12 +205,20 @@ class ObjectMap:
     """
 
     def __init__(self, subject: dict[str, Any], projection_kind: str,
-                 read: dict[str, Any] | DatabaseSchema) -> None:
+                 read: dict[str, Any] | DatabaseSchema, *, control: Any = None,
+                 index_installation: str = "", database_provider: str = "",
+                 index_connection: Any = None, connection: Any = None) -> None:
         """Hold what was read. Use ``for_architecture`` or ``for_schema``.
 
         A schema map's read is the ``DatabaseSchema`` itself (#1441): its tables,
         views and routines as the database domain's own objects, never their
         serialization. Every other reading's read is its governed reads' rows.
+
+        The fixed context -- the Control, the index installation, the database
+        provider and the two connections -- is given here and never assigned later
+        (#1482 D7): each reading receives its part when it opens; a different context
+        is a new map. The factories give a map all it reads by; a map constructed
+        without them reads nothing through them.
         """
         self.subject = dict(subject)
         self.projection_kind = projection_kind
@@ -217,6 +226,11 @@ class ObjectMap:
         #: a database object's whole identity, its signature included; a code
         #: object's published identity -- each holding its own mapping state.
         self._objects: dict[Any, BaseMapObject] = {}
+        #: The relationships this map retains (#1491 Q4): one per canonical identity,
+        #: for as long as the map exists. Never a read's result: those are read again.
+        self._relationships: dict[tuple[Any, ...], MapRelationship] = {}
+        #: The indexed members this map retains (#1491 Q6): one per published node.
+        self._members: dict[str, IndexedDatabaseMember] = {}
         #: Each name the map draws or a focus names an object by -- a schema table's
         #: name, a drawn node id -- to that object's key: one object, many names.
         self._drawn: dict[str, Any] = {}
@@ -226,7 +240,7 @@ class ObjectMap:
         #: Each schema's live listing this map has read, its own schema's first.
         self._listings: dict[str, DatabaseSchema] = {}
         #: The live connection a schema map lists another schema through (#1488 C).
-        self._connection: Any = None
+        self._connection: Any = connection
         self._schema: DatabaseSchema | None = (
             read if projection_kind == SCHEMA_PROJECTION and isinstance(read, DatabaseSchema) else None)
         if projection_kind == SCHEMA_PROJECTION and self._schema is None:
@@ -243,11 +257,11 @@ class ObjectMap:
         #: The selected node (#1099), which a click sets and the projection
         #: highlights. None when nothing is selected.
         self._selected: str | None = None
-        self._index_connection: Any = None
+        self._index_connection: Any = index_connection
         #: The runtime's shared Control: every index read is its governed read (#1360).
-        self._control: Any = None
-        self._index_installation = ""
-        self._database_provider = ""
+        self._control: Any = control
+        self._index_installation = index_installation
+        self._database_provider = database_provider
         self._layout_control: Any = None
         self._layouts: dict[str, dict[str, Any]] = {}
         #: The readings this map has opened (#1490), by kind: each owns its own screen
@@ -280,7 +294,9 @@ class ObjectMap:
         """Open the reading of ``kind`` on this map, active, handing it the map's fixed
         context by reference (#1482 C3 A); it opens on its own opening screen."""
         self._kept[kind] = ReadingCommon.of(kind)(
-            self, subject=self.subject, control=self._control, read=self._read,
+            self, subject=self.subject, control=self._control,
+            read={name: self._read[name] for name in ReadingCommon.of(kind).READS
+                  if name in self._read},
             database=self._schema, index_installation=self._index_installation,
             database_provider=self._database_provider)
         self.projection_kind = kind
@@ -321,11 +337,29 @@ class ObjectMap:
                     for key, names in lists.items()}
         self._sequence = sequence
         for held in self._objects.values():
-            for flag in _OBJECT_STATE.values():
-                setattr(held.map_state, flag, False)
+            for _, setter in _OBJECT_STATE.values():
+                setter(held, False)
         for key, entries in sequence.items():
             for named, _ in entries:
-                setattr(self._objects[named].map_state, _OBJECT_STATE[key], True)
+                _OBJECT_STATE[key][1](self._objects[named], True)
+
+    def hold_relationship(self, relationship: MapRelationship) -> MapRelationship:
+        """The one relationship of ``relationship``'s identity: the one held, or this
+        one, now held (#1491 Q4)."""
+        return self._relationships.setdefault(relationship.identity, relationship)
+
+    def relationship(self, identity: tuple[Any, ...]) -> MapRelationship | None:
+        """The relationship this map holds by ``identity``; None when it holds none."""
+        return self._relationships.get(identity)
+
+    def hold_member(self, member: IndexedDatabaseMember) -> IndexedDatabaseMember:
+        """The one indexed member of ``member``'s identity: the one held, or this one,
+        now held (#1491 Q6)."""
+        return self._members.setdefault(member.identity, member)
+
+    def member(self, node: str) -> IndexedDatabaseMember | None:
+        """The indexed member this map holds by its node; None when it holds none."""
+        return self._members.get(node)
 
     def object_named(self, name: Any) -> BaseMapObject:
         """The retained object a drawn node or a focus list names -- the map's own.
@@ -348,9 +382,8 @@ class ObjectMap:
     def flagged(self, key: str) -> set[str]:
         """Every name of every object whose state ``key`` names (ruling F: one
         object's state applies wherever it is drawn)."""
-        flag = _OBJECT_STATE[key]
-        return {name for name, held in self._drawn.items()
-                if getattr(self._objects[held].map_state, flag)}
+        state = _OBJECT_STATE[key][0]
+        return {name for name, held in self._drawn.items() if state(self._objects[held])}
 
     def _toggle_state(self, key: str, element_id: str, name: str) -> None:
         """Turn one drawn object's ``key`` state off where it is on -- every entry
@@ -377,7 +410,7 @@ class ObjectMap:
         if held is not None:
             return held
         mapped = BaseMapObject.of(canonical)
-        key = mapped.identity if mapped.IS_CODE_OBJECT else mapped._identity()
+        key = mapped.map_identity
         if key != requested:
             raise AppError(f"The object read is {key!r}, not the {requested!r} requested.")
         self._objects[key] = mapped
@@ -414,12 +447,12 @@ class ObjectMap:
         """The mapped object a drawn node names, held and named by the node's id
         (and ``also``): a Python object through IndexObject.read; a database object
         from its schema's live listing where its type is a live one and the listing
-        holds it, else as its indexed reference. A node naming neither (a source
-        file) names no subject.
+        holds it, else as its indexed reference.
 
         Raises:
             AppError: When a symbol is not published, the read states no symbol id for a
-                Python node, or a listing holds more than one object of the identity.
+                Python node, a node names neither a symbol nor a database object, or a
+                listing holds more than one object of the identity.
         """
         identity = node.get("identity") or {}
         if _python_object(node):
@@ -440,7 +473,9 @@ class ObjectMap:
             if requested not in self._objects:
                 self._register(requested, self._database_object(*requested))
         else:
-            return
+            # The governed read names every node by a symbol or a database object; a node
+            # naming neither has no subject to hold (#1482 V7) -- refused, never skipped.
+            raise AppError(f"The context read names no subject for node {node['id']!r}.")
         for name in (str(node["id"]), *also):
             self._drawn[name] = requested
 
@@ -561,11 +596,9 @@ class ObjectMap:
             "areas": control.object_map_areas,
             "area_links": control.object_map_area_links,
         }
-        read = {name: [dict(row) for row in readers[name]()] for name in _OBJECT_READS}
+        read = {name: [dict(row) for row in readers[name]()] for name in ObjectReading.READS}
         held = cls({"kind": "inferred_architecture", "installation": installation},
-                   OBJECT_PROJECTION, read)
-        held._index_connection = connection
-        held._control = control
+                   OBJECT_PROJECTION, read, control=control, index_connection=connection)
         return held
 
     @classmethod
@@ -580,20 +613,18 @@ class ObjectMap:
             "flow_operations": control.object_map_flow_operations,
             "flow_requests": control.object_map_flow_requests,
         }
-        read = {name: [dict(row) for row in readers[name]()] for name in _FLOW_READS}
+        read = {name: [dict(row) for row in readers[name]()] for name in FlowReading.READS}
         read["flows"] = [row for row in read["flows"] if row["entry_repository_key"] == application]
         for name in ("flow_commands", "flow_operations", "flow_requests"):
             read[name] = [row for row in read[name] if row["application_name"] == application]
-        held = cls({"kind": "application", "application": application}, FLOW_PROJECTION, read)
-        held._index_connection = connection
-        held._control = control
+        held = cls({"kind": "application", "application": application}, FLOW_PROJECTION, read,
+                   control=control, index_connection=connection)
         held.focus(application=application)
         return held
 
     @classmethod
     def for_schema(cls, connection: Any, catalog: str, schema: str, *,
-                   index_connection: Any = None, installation: str = "",
-                   control: Any = None) -> "ObjectMap":
+                   index_connection: Any, installation: str, control: Any) -> "ObjectMap":
         """One database schema's map, from the canonical database read.
 
         The schema and its tables are read as the database domain's own objects
@@ -607,12 +638,10 @@ class ObjectMap:
         """
         read = DatabaseSchema.read(connection.handle(), connection.name, catalog, schema)
         held = cls({"kind": "database_schema", "connection": connection.name,
-                    "catalog": catalog, "schema": schema}, SCHEMA_PROJECTION, read)
-        held._index_connection = index_connection
-        held._index_installation = installation
-        held._database_provider = str(getattr(connection, "provider", "") or "")
-        held._control = control
-        held._connection = connection
+                    "catalog": catalog, "schema": schema}, SCHEMA_PROJECTION, read,
+                   control=control, index_installation=installation,
+                   database_provider=str(getattr(connection, "provider", "") or ""),
+                   index_connection=index_connection, connection=connection)
         return held
 
     # -- behaviour ---------------------------------------------------------------
@@ -710,12 +739,6 @@ class ObjectMap:
         """Drill into the node's map context: the active reading's double-click."""
         self._reading.double_click(self._header_object(str(node_id or "")))
 
-    def _mapped_edge(self, edge_id: str) -> _Mapped | None:
-        """A visible code-map relationship and its existing index row."""
-        if self.projection_kind != OBJECT_PROJECTION:
-            return None
-        return next((pair for pair in self._reading.scope()[1] if pair[0]["id"] == edge_id), None)
-
     def projection(self) -> dict[str, Any]:
         """The focused screen: nodes, edges, the path back, the details, and the
         selected node with the connections it highlights -- beside its subject
@@ -804,70 +827,7 @@ class ObjectMap:
             AppError: When no column, transform or line of this map is selected, or
                 the read refuses.
         """
-        selected = str(self._selected or "")
-        if selected.startswith("db:") and (selected in self._reading.member_identities
-                                           or selected in self._reading.lineage_ids):
-            return self._member_lineage(selected, limit)
-        screen = self.projection() if selected else {"nodes": [], "edges": []}
-        line = next((edge for edge in screen["edges"] if edge["id"] == selected), None)
-        if line is None:
-            raise AppError("The map has no selected column, transform or line to read the "
-                           "lineage of.")
-        names = {node["id"]: node.get("label") or node["id"] for node in screen["nodes"]}
-        ends = [one for one in (line.get("from", line["source"]), line.get("to", line["target"]))
-                if one in self._reading.member_identities]
-        return {"line": {
-                    "id": line["id"], "relationship": line["kind"],
-                    "reference_kind": line.get("reference_kind"),
-                    "source": names.get(line["source"], line["source"]),
-                    "target": names.get(line["target"], line["target"]),
-                    "constraint": line.get("constraint"),
-                    "columns": line.get("columns"),
-                    "referenced_columns": line.get("referenced_columns"),
-                    "through": line.get("via"),
-                    "evidence": line.get("evidence") or []},
-                "ends": [self._member_lineage(one, limit) for one in ends]}
-
-    def _member_lineage(self, member: str, limit: int | None) -> dict[str, Any]:
-        """One column's or transform's full lineage, bounded by ``limit`` (#1429)."""
-        read = self._read_column_focus(member, None, _LINEAGE_MEMBERS)
-        reach = ("depth", "upstream", "downstream")
-        nodes = sorted(read["nodes"], key=lambda one: (one["depth"], one["schema"],
-                                                        one["object"], one["ordinal"] or 0))
-        columns = [{"id": one["id"], "schema": one["schema"], "object": one["object"],
-                    "object_type": one["object_type"], "column": one["name"],
-                    "data_type": one["data_type"], **{key: one[key] for key in reach}}
-                   for one in nodes if one["member_kind"] == "column"]
-        transforms = [{"id": one["id"],
-                       "label": _transform_label(one["role"], one["expression"], one["name"]),
-                       "role": one["role"], "expression": one["expression"],
-                       "schema": one["schema"], "object": one["object"],
-                       "object_type": one["object_type"], **{key: one[key] for key in reach}}
-                      for one in nodes if one["member_kind"] != "column"]
-        steps = [{"source": edge["source"], "target": edge["target"],
-                  "kind": edge["kind"], "evidence": edge.get("evidence") or []}
-                 for edge in read.get("edges") or []]
-        start = next(one for one in read["nodes"] if one["id"] == member)
-
-        def bounded(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return items if limit is None else items[:limit]
-
-        # A column keeps the identity it is answered by (#1426); any other member
-        # says what it is.
-        named = ({"column": {"id": member, **self._reading.member_identities[member]}}
-                 if member in self._reading.member_identities else
-                 {"member": {"id": member, "member_kind": start["member_kind"],
-                             "schema": start["schema"], "object": start["object"],
-                             "object_type": start["object_type"], "name": start["name"]}})
-        return {**named, "depth": _COLUMN_FOCUS_DEPTH,
-                "max_depth": max((one["depth"] for one in nodes), default=0),
-                "totals": {"columns": len(columns), "transforms": len(transforms),
-                           "steps": len(steps)},
-                "limit": limit,
-                "truncated": limit is not None and any(
-                    len(items) > limit for items in (columns, transforms, steps)),
-                "columns": bounded(columns), "transforms": bounded(transforms),
-                "steps": bounded(steps)}
+        return self._reading.column_lineage(limit)
 
     def selection_in(self, ids: set[str]) -> str | None:
         """The selection, where it is one of ``ids`` -- the scope it belongs to -- else None."""
@@ -993,10 +953,10 @@ class ObjectMap:
         a read, a reference) is a relationship, its pill without it. The line is
         replaced by its two halves through the pill -- one node, two lines, never
         a second connection for the same operation. Only object-to-object lines
-        between drawn database or code objects: column lines are untouched.
+        between drawn database or code objects: column lines are untouched. What the
+        relationship does -- its operations, whether they change data -- is the
+        relationship's own (#1491); the pill is how it is drawn.
         """
-        from rey_lib.db.postgres_references import CREATE_OPERATIONS, WRITE_OPERATIONS
-
         self._reading.pills = {}
         self._reading.pill_lines = {}
         drawn = {node["id"]: node for node in nodes if not node.get("parent")
@@ -1004,20 +964,20 @@ class ObjectMap:
         # A line may end at a panel's row -- a Python member's (#1461): its object
         # is the panel holding it.
         holder = {node["id"]: node["parent"] for node in nodes if node.get("parent") in drawn}
-        changing = set(WRITE_OPERATIONS) | set(CREATE_OPERATIONS)
         kept: list[dict[str, Any]] = []
         for edge in edges:
-            statements = edge.pop("statements", None) or []
+            edge.pop("statements", None)
             ends = (drawn.get(holder.get(edge["source"], edge["source"])),
                     drawn.get(holder.get(edge["target"], edge["target"])))
+            held = self.relationship((IndexReference.KIND, str(edge["id"])))
             # Column lines (a derivation, a key between columns) are never a relationship's.
-            if (edge.get("kind") in _COLUMN_LINE_KINDS or None in ends
+            if (held is None or edge.get("kind") in _COLUMN_LINE_KINDS or None in ends
                     or not any(self._routine_end(one["id"]) for one in ends)):
                 kept.append(edge)
                 continue
-            operations = [str(one) for one in edge.get("operations") or []]
+            operations = list(held.operations)
             pill = f"{_PILL}{edge['id']}"
-            relationship = not changing & set(operations)
+            relationship = not held.changes_data
             created = str(ends[1].get("kind") or "")
             nodes.append({"id": pill, "kind": "transform", "relationship": edge["id"],
                           "label": " · ".join(_operation_label(one, created) for one in operations)
@@ -1029,7 +989,7 @@ class ObjectMap:
                 half.pop("operations", None)
                 self._reading.pill_lines[half["id"]] = pill
             kept.extend(halves)
-            self._reading.pills[pill] = {"edge": edge, "statements": statements}
+            self._reading.pills[pill] = {"edge": edge, "relationship": held.identity}
             self._reading.lineage_ids |= {pill, *(half["id"] for half in halves)}
         edges[:] = kept
 
@@ -1047,6 +1007,7 @@ class ObjectMap:
         if held is None:
             return None
         edge = held["edge"]
+        statements = self._relationships[held["relationship"]].details()["statements"]
         names = {node["id"]: node.get("label", node["id"]) for node in nodes}
         label = next((node["label"] for node in nodes if node["id"] == self._selected), "")
         rows = [["Relationship", label],
@@ -1054,11 +1015,11 @@ class ObjectMap:
                 ["Target", names.get(edge["target"], edge["target"])]]
         created = next((str(node.get("kind") or "") for node in nodes
                         if node["id"] == edge["target"]), "")
-        for one in held["statements"]:
+        for one in statements:
             rows.append([f"Statement {one['path']} · line {one.get('line') or '?'}",
                          f"{_operation_label(one.get('operation') or one['statement'], created)}: "
                          f"{one.get('text') or ''}"])
-        if not held["statements"]:
+        if not statements:
             rows.append(["Statements", "none published for this relationship"])
         return {"rows": rows}
 
@@ -1208,7 +1169,7 @@ class ObjectMap:
 
     def _toggle_open(self, element_id: str) -> None:
         """Show or hide a drawn table's or view's columns: tables by name, others by node."""
-        element = next(n for n, _ in self._reading._schema_scope()[0] if n["id"] == element_id)
+        element = next(n for n, _ in self._reading.scope()[0] if n["id"] == element_id)
         self._toggle_state("opened", element_id, str(element.get("table") or element_id))
 
     def _schema_row(self, element: dict[str, Any], row: Any) -> DatabaseTable | None:
@@ -1241,12 +1202,7 @@ class ObjectMap:
         details; the answer is None when the selection is none of these.
         """
         identities = {element["id"]: self._opened_identity(element) for element in openable}
-        selected_member = (int(self._selected[3:]) if self._selected
-                           and self._selected.startswith("db:")
-                           and self._selected[3:].isdigit() else None)
-        read = self._control.object_map_column_lineage(
-            self.subject["catalog"], self._database_provider,
-            list(identities.values()), selected_member)
+        read = self._reading.read_column_lineage(list(identities.values()))
         owner_of = {identity: element_id for element_id, identity in identities.items()}
         # Database objects only: a Python class or function (#1461) has no schema identity.
         drawn_owner = {self._opened_identity(n): n["id"] for n in nodes
@@ -1285,20 +1241,24 @@ class ObjectMap:
                 "object_type": column["object_type"], "column": column["column"]}
         groups = self._parameter_groups(columns, identities)
         detail = self._focus.get("lineage") == _DERIVATION_DETAIL
+        # Each transform is the retained member the read stated (#1491 Q6): its role is
+        # its published mode, its key its name, its expression its own.
+        members = {one["id"]: self._members[one["id"]] for one in read.get("transforms") or []}
         transforms = {
-            one["id"]: {
-                "id": one["id"], "kind": "transform", "role": one["role"],
-                "label": _transform_label(one["role"], one["expression"], one["key"]),
-                "expression": one["expression"], "key": one["key"],
-                "owner": f"{one['schema']}.{one['name']}",
-                "within": drawn_owner.get((one["schema"], one["name"], one["object_type"])),
-            } for one in read.get("transforms") or []
+            node: {
+                "id": node, "kind": "transform", "role": member.mode,
+                "label": _transform_label(member.mode, member.expression, member.name),
+                "expression": member.expression, "key": member.name,
+                "owner": member.owner.label,
+                "within": drawn_owner.get((member.owner.schema, member.owner.name,
+                                           member.owner.object_type)),
+            } for node, member in members.items()
         }
         shown = {key for key, one in transforms.items()
                  if detail and (one["within"] is None or one["within"] in expanded)
-                 and _transforms_anything(one["role"], one["expression"])}
-        drawn_edges = self._derivation_edges(read.get("edges") or [], display, columns,
-                                             transforms, shown)
+                 and _transforms_anything(members[key].mode, members[key].expression)}
+        drawn_edges = self._derivation_edges(
+            self._reading.derivation_paths(read, display, columns, transforms), display, shown)
         drawn_edges.update(self._foreign_key_edges(edges, rows, identities, expanded,
                                                    display, member_of))
         used = {end for edge in drawn_edges.values() for end in (edge["from"], edge["to"])}
@@ -1369,27 +1329,6 @@ class ObjectMap:
                     one["ordinal"] = ordinal
         return headings
 
-    # -- a column's focused lineage (#1426) ------------------------------------
-
-    def _read_column_focus(self, column: str, depth: int | None = _COLUMN_FOCUS_DEPTH,
-                           kinds: tuple[str, ...] = ("column",)) -> dict[str, Any]:
-        """A member's lineage to ``depth`` -- the map's depth unless given, all of it
-        for None (#1429) -- by the governed read; with its label.
-
-        Raises:
-            AppError: When the map cannot read the index, or the node is no
-                indexed member of ``kinds``.
-        """
-        member = column[len("db:"):] if column.startswith("db:") else ""
-        if self._control is None or not member.isdigit():
-            raise AppError("This map can focus only an indexed column's lineage.")
-        read = dict(self._control.object_map_column_focus(int(member), depth))
-        start = next((one for one in read.get("nodes") or [] if one["id"] == column), None)
-        if start is None or start["member_kind"] not in kinds:
-            raise AppError("The index holds no column for this node.")
-        read["label"] = f"{start['schema']}.{start['object']}.{start['name']}"
-        return read
-
     def _focus_marks(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
                      selected: str | None) -> None:
         """The focused lineage marked as every map screen marks (#1466): nothing
@@ -1428,14 +1367,15 @@ class ObjectMap:
         names = {**{key: f"{one['owner']}.{one['column']}" for key, one in columns.items()},
                  **{key: one["label"] for key, one in transforms.items()}}
         edge = next((e for e in edges if e["id"] == selected), None)
+        member = self._members[selected].details() if selected in self._members else {}
         if selected in columns:
             column = columns[selected]
-            rows: list[list[Any]] = [["Column", column["column"]], ["Type", column["data_type"]],
-                                     ["Object", column["owner"]], ["Depth", column["depth"]]]
+            rows: list[list[Any]] = [["Column", member["name"]], ["Type", column["data_type"]],
+                                     ["Object", member["object"]], ["Depth", column["depth"]]]
         elif selected in transforms:
             one = transforms[selected]
-            rows = [["Transform", one["label"]], ["Expression", one["expression"]],
-                    ["Object", one["owner"]], ["Depth", one["depth"]]]
+            rows = [["Transform", one["label"]], ["Expression", member["expression"]],
+                    ["Object", member["object"]], ["Depth", one["depth"]]]
             for line in edges:
                 if selected in (line["source"], line["target"]):
                     rows.extend(_evidence_rows(line))
@@ -1447,7 +1387,7 @@ class ObjectMap:
                         for end in (edge["source"], edge["target"]) if end in transforms)
             rows.extend(_evidence_rows(edge))
         else:
-            box = next((b for b in self._reading._focus_boxes() if b["id"] == selected), {})
+            box = next((b for b in self._reading.focus_boxes() if b["id"] == selected), {})
             rows = [["Object", box.get("label", selected)]]
         rows.append(["Lineage", f"{sum(1 for c in columns.values() if c['upstream'])} upstream, "
                                 f"{sum(1 for c in columns.values() if c['downstream'])} downstream "
@@ -1463,40 +1403,23 @@ class ObjectMap:
                 str(element["kind"]))
 
     @staticmethod
-    def _derivation_edges(raw: list[dict[str, Any]], display: dict[str, str],
-                          columns: dict[str, Any], transforms: dict[str, Any],
+    def _derivation_edges(paths: list[tuple[tuple[str, ...], tuple[Derivation, ...]]],
+                          display: dict[str, str],
                           shown: set[str]) -> dict[str, dict[str, Any]]:
-        """Each derivation path between two columns, its ends where they are drawn.
-
-        Computed from the read, never stored: from every column follow
-        derivations through transforms to the first column reached. A path is
-        drawn when either end column is a row; its ends attach to their rows or
-        their objects' boxes, its shown transforms stay, and the hidden ones are
-        kept as what it runs through. An edge is named by the underlying pair it
-        joins, so edges converging on one collapsed box stay distinct.
+        """Each derivation path the reading traversed (#1491), drawn: its ends attach
+        to their rows or their objects' boxes, its shown transforms stay, and the
+        hidden ones are kept as what it runs through. An edge is named by the
+        underlying pair it joins, so edges converging on one collapsed box stay
+        distinct. Computed per projection, never stored.
         """
-        onward: dict[str, list[dict[str, Any]]] = {}
-        for edge in raw:
-            onward.setdefault(edge["source"], []).append(edge)
         drawn: dict[str, dict[str, Any]] = {}
-        for start in display:
-            stack: list[tuple[str, tuple[str, ...], tuple[dict[str, Any], ...]]] = [
-                (start, (start,), ())]
-            while stack:
-                node, path, hops = stack.pop()
-                for edge in onward.get(node, ()):
-                    target = edge["target"]
-                    if target in display:
-                        if start in columns or target in columns:
-                            ObjectMap._path_segments(drawn, path + (target,), hops + (edge,),
-                                                     display, shown)
-                    elif target in transforms and target not in path:
-                        stack.append((target, path + (target,), hops + (edge,)))
+        for path, hops in paths:
+            ObjectMap._path_segments(drawn, path, hops, display, shown)
         return drawn
 
     @staticmethod
     def _path_segments(drawn: dict[str, dict[str, Any]], path: tuple[str, ...],
-                       hops: tuple[dict[str, Any], ...], display: dict[str, str],
+                       hops: tuple[Derivation, ...], display: dict[str, str],
                        shown: set[str]) -> None:
         """One derivation path's edges: between its two ends and the transforms shown on it.
 
@@ -1511,10 +1434,11 @@ class ObjectMap:
             if source == target:
                 continue
             if second == first + 1:
-                hop = hops[first]
-                drawn.setdefault(hop["id"], {**hop, "kind": "derivation",
-                                             "reference_kind": hop["kind"], "source": source,
-                                             "target": target, "from": start, "to": end})
+                hop = hops[first].details()
+                drawn.setdefault(hops[first].reference_id, {
+                    "id": hops[first].reference_id, "kind": "derivation",
+                    "reference_kind": hop["reference_kind"], "evidence": hop["evidence"],
+                    "source": source, "target": target, "from": start, "to": end})
                 continue
             edge_id = f"{_COLUMN_FLOW_EDGE}{start}:{end}"
             flow = drawn.setdefault(edge_id, {"id": edge_id, "kind": "derivation",
@@ -1522,8 +1446,7 @@ class ObjectMap:
                                               "from": start, "to": end, "via": []})
             flow["via"] = sorted(set(flow["via"]) | set(path[first + 1:second]))
 
-    @staticmethod
-    def _foreign_key_edges(edges: list[dict[str, Any]], rows: dict[str, Any],
+    def _foreign_key_edges(self, edges: list[dict[str, Any]], rows: dict[str, Any],
                            identities: dict[str, tuple[str, str, str]], expanded: set[str],
                            display: dict[str, str],
                            member_of: dict[tuple[str, str], str]) -> dict[str, dict[str, Any]]:
@@ -1548,17 +1471,19 @@ class ObjectMap:
                 if target is None or (source not in expanded and target not in expanded):
                     continue
                 replaced |= {(source, target), (target, source)}
-                for pair, (column, referenced) in enumerate(zip(key.columns, key.referenced_columns)):
-                    start = member_of.get((source, column), source)
-                    end = member_of.get((target, referenced), target)
+                for pair, relationship in enumerate(ForeignKeyColumn.pairs(key)):
+                    held = self.hold_relationship(relationship)
+                    facts = held.details()
+                    start = member_of.get((source, facts["columns"][0]), source)
+                    end = member_of.get((target, facts["referenced_columns"][0]), target)
+                    # The drawn id is how the pair is drawn here, never its identity (#1491 Q3).
                     edge_id = f"{_FK_COLUMN_EDGE}{source}:{key.name}:{index}:{pair}"
                     if edge_id in ends:
                         continue
                     drawn[edge_id] = {
                         "id": edge_id, "kind": "foreign_key",
                         "source": display.get(start, start), "target": display.get(end, end),
-                        "from": start, "to": end, "constraint": key.name,
-                        "columns": [column], "referenced_columns": [referenced]}
+                        "from": start, "to": end, **facts}
         edges[:] = [edge for edge in edges if not (
             edge["kind"] == "foreign_key" and (edge["source"], edge["target"]) in replaced)]
         return drawn
@@ -1613,17 +1538,17 @@ class ObjectMap:
                          drawn: set[str], names: dict[str, str]) -> dict[str, Any]:
         """What is selected, and how much of its lineage lies beyond the map (decision (e))."""
         selected = self._selected
+        member = self._members[selected].details() if selected in self._members else {}
         if selected in columns:
             column = columns[selected]
-            rows: list[list[Any]] = [["Column", column["column"]], ["Type", column["data_type"]]]
+            rows: list[list[Any]] = [["Column", member["name"]], ["Type", column["data_type"]]]
             keys = [key.replace("_", " ") for key in ("primary_key", "foreign_key", "unique")
                     if column.get(key)]
             if keys:
                 rows.append(["Keys", ", ".join(keys)])
         elif selected in transforms:
-            one = transforms[selected]
-            rows = [["Transform", one["key"]], ["Role", one["role"]],
-                    ["Expression", one["expression"]], ["Object", one["owner"]]]
+            rows = [["Transform", member["name"]], ["Role", member["mode"]],
+                    ["Expression", member["expression"]], ["Object", member["object"]]]
         else:
             edge = drawn_edges[selected]
             relationship = (edge["kind"] if edge["kind"] == "foreign_key"

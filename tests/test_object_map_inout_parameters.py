@@ -43,10 +43,8 @@ def inout_map() -> ObjectMap:
     held = ObjectMap({"kind": "database_schema", "connection": "rey apps",
                       "catalog": "rey_apps", "schema": "risk"}, SCHEMA_PROJECTION,
                      schema_objects(lineage.SCHEMA_READ, connection="rey apps", catalog="rey_apps",
-                                    schema="risk"))
-    held._control = _Control()
-    held._index_installation = "admin"
-    held._database_provider = "postgresql"
+                                    schema="risk"),
+                     control=_Control(), index_installation="admin", database_provider="postgresql")
     held.focus(table="books", opened=["books", "db:4"])
     # Projected once, as serve does before any gesture: the drawn rows are what a
     # gesture is checked against.

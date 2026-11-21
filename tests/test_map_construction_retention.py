@@ -66,10 +66,8 @@ def _mapped(*nodes: dict[str, Any], published: dict[int, Any] | None = None) -> 
             """code.f_index_object: the published symbol, or none."""
             return symbols.get(code_symbol_id)
 
-    held = _schema()
-    held._control = Control()
-    held._index_installation = "admin"
-    held._database_provider = "postgres"
+    held = _schema(control=Control(), index_installation="admin", database_provider="postgres",
+                   connection=SimpleNamespace(handle=lambda: "live", name="rey apps"))
     return held
 
 
@@ -84,7 +82,6 @@ def _listed(monkeypatch: pytest.MonkeyPatch, held: ObjectMap,
         return schemas[schema]
 
     monkeypatch.setattr(module.DatabaseSchema, "read", listing)
-    held._connection = SimpleNamespace(handle=lambda: "live", name="rey apps")
     return read
 
 
@@ -169,7 +166,6 @@ def test_a_failed_listing_is_a_failure_never_absence(monkeypatch) -> None:
         raise DatabaseError("connection lost")
 
     monkeypatch.setattr(module.DatabaseSchema, "read", failing)
-    held._connection = SimpleNamespace(handle=lambda: "live", name="rey apps")
     with pytest.raises(DatabaseError):
         held.focus(table="run")
     assert ("code", "installation", "table", "") not in held._objects

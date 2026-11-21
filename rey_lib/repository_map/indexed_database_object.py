@@ -22,7 +22,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["IndexedCodeReach", "IndexedDatabaseObject", "IndexedRelation"]
+__all__ = ["IndexedCodeReach", "IndexedDatabaseMember", "IndexedDatabaseObject",
+           "IndexedRelation"]
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,14 @@ class IndexedDatabaseObject:
         """Its qualified display name, independent of its overload signature."""
         return f"{self.schema}.{self.name}"
 
+    def member(self, node: str, member_kind: str, name: str, *, data_type: str = "",
+               ordinal: int | None = None, mode: str = "",
+               expression: str = "") -> IndexedDatabaseMember:
+        """One of its members as the index publishes it (#1491 Q6), owned by it."""
+        return IndexedDatabaseMember(owner=self, node=node, member_kind=member_kind,
+                                     name=name, data_type=data_type, ordinal=ordinal,
+                                     mode=mode, expression=expression)
+
     def is_indexed(self, control: Any) -> bool:
         """Whether the index has ever seen this object.
 
@@ -112,6 +121,47 @@ class IndexedDatabaseObject:
     def _identity(self) -> tuple[str, str, str, str]:
         """Its whole natural identity, as every read is asked by it: the signature too."""
         return self.schema, self.name, self.object_type, self.signature or ""
+
+
+@dataclass(frozen=True)
+class IndexedDatabaseMember:
+    """One member of an indexed database object as the index publishes it (#1491 Q6):
+    a column, a parameter, a function's return member, a transform.
+
+    Its identity is its published database node, as every index read names it
+    (``db:N``); its facts are the published ones. It is not the live catalog's
+    structure -- ``DatabaseColumn`` and ``DatabaseParameter`` say that, and a caller
+    wanting both associates them through their object and the member's name. How a
+    member takes part in one lineage step (a transform's role) is that step's, never
+    the member's.
+    """
+
+    #: The indexed object it belongs to.
+    owner: IndexedDatabaseObject
+    #: Its published database node, ``db:N``.
+    node: str
+    #: Its kind, as published: column, parameter, return, transform.
+    member_kind: str
+    #: Its name as published: a column's or parameter's name, a transform's key.
+    name: str
+    data_type: str = ""
+    ordinal: int | None = None
+    #: A parameter's published mode.
+    mode: str = ""
+    #: A transform's published expression.
+    expression: str = ""
+
+    @property
+    def identity(self) -> str:
+        """Its canonical identity: its published database node."""
+        return self.node
+
+    def details(self) -> dict[str, Any]:
+        """What the index publishes of it, as facts."""
+        return {"member_kind": self.member_kind, "name": self.name,
+                "object": self.owner.label, "object_type": self.owner.object_type,
+                "data_type": self.data_type, "ordinal": self.ordinal, "mode": self.mode,
+                "expression": self.expression}
 
 
 def _text(row: dict[str, Any], column: str) -> str:

@@ -118,7 +118,8 @@ def test_it_offers_no_general_query_and_writes_no_sql() -> None:
 
     assert {"is_indexed", "related", "reached_by_code"} <= public
     assert not public & {"query", "execute", "read", "sql", "rows"}
-    assert set(module.__all__) == {"IndexedCodeReach", "IndexedDatabaseObject", "IndexedRelation"}
+    assert set(module.__all__) == {"IndexedCodeReach", "IndexedDatabaseMember",
+                                   "IndexedDatabaseObject", "IndexedRelation"}
     assert "SELECT" not in source and "execute_sql" not in source
 
 

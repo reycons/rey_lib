@@ -23,9 +23,8 @@ def _held(monkeypatch, rows):
                           {"sources": list(sources), "targets": list(targets)}))
             return rows
 
-    held = _architecture()
-    held._index_connection = SimpleNamespace(handle=lambda: "index")
-    held._control = Control()
+    held = _architecture(control=Control(),
+                         index_connection=SimpleNamespace(handle=lambda: "index"))
     return held, calls
 
 

@@ -144,6 +144,42 @@ class BaseMapObject:
         """Hide its column-level lines if shown, restore them if hidden."""
         self.map_state.connections_hidden = not self.map_state.connections_hidden
 
+    @property
+    def is_open(self) -> bool:
+        """Whether its members are shown (#1482 D5)."""
+        return self.map_state.expanded
+
+    @property
+    def are_column_connections_hidden(self) -> bool:
+        """Whether its column-level lines are hidden (#1482 D5)."""
+        return self.map_state.connections_hidden
+
+    @property
+    def are_relationship_connections_hidden(self) -> bool:
+        """Whether its object-to-object relationship lines are hidden (#1482 D5)."""
+        return self.map_state.relationships_hidden
+
+    @property
+    def are_neighbours_shown(self) -> bool:
+        """Whether its immediate neighbours are shown whatever the map's generations (#1482 D5)."""
+        return self.map_state.neighbours_shown
+
+    def set_open(self, shown: bool) -> None:
+        """Show its members, or hide them (#1482 D5)."""
+        self.map_state.expanded = shown
+
+    def set_column_connections_hidden(self, hidden: bool) -> None:
+        """Hide its column-level lines, or show them (#1482 D5)."""
+        self.map_state.connections_hidden = hidden
+
+    def set_relationship_connections_hidden(self, hidden: bool) -> None:
+        """Hide its object-to-object relationship lines, or show them (#1482 D5)."""
+        self.map_state.relationships_hidden = hidden
+
+    def set_neighbours_shown(self, shown: bool) -> None:
+        """Show its immediate neighbours whatever the map's generations, or not (#1482 D5)."""
+        self.map_state.neighbours_shown = shown
+
 
 def _extensions(base: type) -> list[type]:
     """Every class derived from ``base``, at any depth."""
@@ -160,14 +196,10 @@ def _database_identity(self: Any) -> tuple[str, str, str, str]:
     """Its natural identity as the published index asks it -- schema, name, the
     index's word for its type, and its signature (empty for a table or view) --
     from its inherited canonical identity. What IndexedDatabaseObject's governed
-    methods read through ``_identity()``."""
+    methods read through ``_identity()``, and its published ``map_identity``: the
+    retention key a map holds it by (#1482 D6)."""
     return (self.identity.schema, self.identity.name, self.INDEX_OBJECT_TYPE,
             getattr(self.identity, "signature", "") or "")
-
-
-def _database_map_identity(self: Any) -> tuple[str, str, str]:
-    """(schema, name, type) -- how the map names a database object it holds."""
-    return self.identity.schema, self.identity.name, self.INDEX_OBJECT_TYPE
 
 
 @dataclass(frozen=True)
@@ -181,7 +213,7 @@ class MapTable(DatabaseTable, BaseMapObject):
     is_indexed = IndexedDatabaseObject.is_indexed
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
-    map_identity = property(_database_map_identity)
+    map_identity = property(_database_identity)
 
     @property
     def opens(self) -> bool:
@@ -199,7 +231,7 @@ class MapViewObject(DatabaseView, BaseMapObject):
     is_indexed = IndexedDatabaseObject.is_indexed
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
-    map_identity = property(_database_map_identity)
+    map_identity = property(_database_identity)
 
     @property
     def opens(self) -> bool:
@@ -232,7 +264,7 @@ class MapProcedure(DatabaseProcedure, BaseMapObject):
     is_indexed = IndexedDatabaseObject.is_indexed
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
-    map_identity = property(_database_map_identity)
+    map_identity = property(_database_identity)
     member_groups = _member_groups
 
     @property
@@ -252,7 +284,7 @@ class MapFunction(DatabaseFunction, BaseMapObject):
     is_indexed = IndexedDatabaseObject.is_indexed
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
-    map_identity = property(_database_map_identity)
+    map_identity = property(_database_identity)
     member_groups = _member_groups
 
     @property
@@ -272,7 +304,7 @@ class MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject):
     """
 
     SUBJECT: ClassVar[type] = IndexedDatabaseObject
-    map_identity = property(lambda self: (self.schema, self.name, self.object_type))
+    map_identity = property(IndexedDatabaseObject._identity)
 
     @property
     def is_routine(self) -> bool:

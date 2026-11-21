@@ -83,10 +83,19 @@ def test_the_schema_readings_screen_state_is_its_own() -> None:
 
 #: The ObjectMap methods a reading may still call by their private names: those of the
 #: slices that move them (#1482 C3 D) -- #1491, #1493, #1494. Nothing else of the map's.
-_LATER_SLICES = {"_relationship_pills", "_pill_details", "_column_lineage", "_read_column_focus",
-                 "_derivation_edges", "_focus_marks", "_focus_details", "_mapped_edge",
+_LATER_SLICES = {"_relationship_pills", "_pill_details", "_column_lineage",
+                 "_derivation_edges", "_focus_marks", "_focus_details",
                  "_legend", "_view_actions", "_lineage_toggle", "_er_headers",
                  "_opens", "_is_code_object", "_schema_row"}
+
+
+def test_the_lineage_reads_and_traversal_are_the_schema_readings() -> None:
+    """The map keeps no lineage read and no relationship lookup of a reading (#1491)."""
+    for moved in ("_mapped_edge", "_member_lineage", "_read_column_focus"):
+        assert not hasattr(ObjectMap, moved), moved
+    for owned in ("read_column_lineage", "derivation_paths", "column_lineage"):
+        assert owned in SchemaReading.__dict__, owned
+    assert "_mapped_edge" in ObjectReading.__dict__
 
 
 def _source(name: str) -> str:
@@ -127,15 +136,71 @@ def test_the_map_writes_no_readings_state_outside_the_later_slices() -> None:
 
 
 def test_a_readings_fixed_context_is_the_maps_by_reference() -> None:
-    """Subject, Control, read and schema are handed over when the reading opens, never copied."""
-    held = _schema()
-    held._control = object()
+    """Subject, Control and schema are handed over when the reading opens, never copied; each
+    reading holds only the reads it interprets, the very rows the map read (#1482 V4)."""
+    held = _schema(control=object())
     reading = held._reading
     assert reading.subject is held.subject and reading.control is held._control
-    assert reading.read is held._read and reading.database is held._database
+    assert reading.database is held._database and reading.read == {}
     flows = _with_flows()
-    flow = flows._kept[FLOW_PROJECTION]
-    assert flow.read is flows._read and "flow_steps" not in flows._read
+    objects, flow = flows._kept[OBJECT_PROJECTION], flows._kept[FLOW_PROJECTION]
+    assert set(objects.read) == set(ObjectReading.READS) and set(flow.read) == {"flows"}
+    assert all(objects.read[name] is flows._read[name] for name in objects.read)
+    assert flow.read["flows"] is flows._read["flows"] and "flow_steps" not in flows._read
+
+
+def test_each_reading_declares_its_kind_its_reads_and_its_notice() -> None:
+    """The reading abstraction owns the projection kinds (#1482 P1); the map's factories read
+    exactly what each reading declares it interprets."""
+    assert (ObjectReading.KIND, FlowReading.KIND, SchemaReading.KIND) == (
+        OBJECT_PROJECTION, FLOW_PROJECTION, SCHEMA_PROJECTION)
+    assert ObjectReading.READS == ("claims", "relationships", "placements", "areas", "area_links")
+    assert FlowReading.READS == ("flows", "flow_commands", "flow_operations", "flow_requests")
+    assert SchemaReading.READS == ()
+    assert ObjectReading.NOTHING_PUBLISHED and SchemaReading.NOTHING_PUBLISHED
+
+
+def test_the_map_calls_no_readings_private_operation() -> None:
+    """Encapsulation both ways (#1482 V3): the map uses only a reading's published operations."""
+    import re
+
+    reached = set(re.findall(r"self\._reading\.(_\w+)", _source("object_map.py")))
+    assert not reached, sorted(reached)
+
+
+def test_the_map_sets_object_state_only_through_the_objects_operations() -> None:
+    """No setattr on a mapped object's state, no private identity, no state field: the map
+    reads and sets object state only through the objects' published operations (#1482 D5,
+    D6)."""
+    from rey_lib.inferred_architecture.object_map import _OBJECT_STATE
+
+    source = _source("object_map.py")
+    assert "setattr(" not in source and "._identity()" not in source
+    assert "map_state" not in source
+    assert all(callable(read) and callable(set_) for read, set_ in _OBJECT_STATE.values())
+
+
+def test_the_maps_fixed_context_is_given_only_at_construction() -> None:
+    """The Control, index installation, provider and both connections are never assigned
+    after the map is constructed (#1482 D7), nor a reading's context after it is opened."""
+    import ast
+
+    for name, fixed in (("object_map.py", {"_control", "_index_installation",
+                                           "_database_provider", "_index_connection",
+                                           "_connection"}),
+                        ("readings.py", {"subject", "control", "read", "database",
+                                         "index_installation", "database_provider"})):
+        assigned = set()
+        for method in ast.walk(ast.parse(_source(name))):
+            if not isinstance(method, ast.FunctionDef) or method.name == "__init__":
+                continue
+            for node in ast.walk(method):
+                targets = (node.targets if isinstance(node, ast.Assign) else
+                           [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign))
+                           else [])
+                assigned |= {target.attr for target in targets
+                             if isinstance(target, ast.Attribute) and target.attr in fixed}
+        assert not assigned, (name, sorted(assigned))
 
 
 def test_a_moved_selection_is_the_readings_to_answer() -> None:

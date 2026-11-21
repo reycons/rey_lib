@@ -68,14 +68,12 @@ class _Control:
 
 
 def _map() -> tuple[ObjectMap, _Control]:
+    control = _Control()
     held = ObjectMap({"kind": "database_schema", "connection": "rey apps",
                       "catalog": "rey_apps", "schema": "risk"}, SCHEMA_PROJECTION,
                      schema_objects(SCHEMA_READ, connection="rey apps", catalog="rey_apps",
-                                    schema="risk"))
-    control = _Control()
-    held._control = control
-    held._index_installation = "admin"
-    held._database_provider = "postgresql"
+                                    schema="risk"),
+                     control=control, index_installation="admin", database_provider="postgresql")
     return held, control
 
 

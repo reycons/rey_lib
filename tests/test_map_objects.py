@@ -208,6 +208,24 @@ def test_toggles_flip_only_their_own_state() -> None:
     assert mapped.map_state == MapObjectState(connections_hidden=True)
 
 
+def test_each_state_has_its_objects_absolute_setter() -> None:
+    """The object owns every flag of its state and the operation setting it (#1482 D5)."""
+    mapped = MapFunction.mapped(DatabaseFunction(identity=_routine_identity("f", ""),
+                                                 parameters=()))
+    mapped.set_open(True)
+    mapped.set_column_connections_hidden(True)
+    mapped.set_relationship_connections_hidden(True)
+    mapped.set_neighbours_shown(True)
+    assert mapped.map_state == MapObjectState(True, True, True, True)
+    mapped.set_open(True)
+    mapped.set_relationship_connections_hidden(False)
+    assert mapped.map_state == MapObjectState(expanded=True, connections_hidden=True,
+                                              neighbours_shown=True)
+    assert (mapped.is_open, mapped.are_column_connections_hidden,
+            mapped.are_relationship_connections_hidden, mapped.are_neighbours_shown) == (
+        True, True, False, True)
+
+
 def test_opens_and_kind_facts() -> None:
     """Tables, views and routines contain members; a class opens on published members."""
     by_class = {extension: extension.mapped(canonical) for extension, canonical in _subjects()}
@@ -222,10 +240,11 @@ def test_opens_and_kind_facts() -> None:
 
 
 def test_map_identity() -> None:
-    """(schema, name, type) for a database object; the published identity for code."""
+    """The retention identity (#1482 D6): schema, name, type and signature for a database
+    object; the published identity for code."""
     by_class = {extension: extension.mapped(canonical) for extension, canonical in _subjects()}
-    assert by_class[MapTable].map_identity == ("sales", "orders", "table")
-    assert by_class[MapFunction].map_identity == ("sales", "f_get", "function")
+    assert by_class[MapTable].map_identity == ("sales", "orders", "table", "")
+    assert by_class[MapFunction].map_identity == ("sales", "f_get", "function", "p_id bigint")
     assert by_class[MapClass].map_identity == IndexIdentity(CODE_SYMBOL, 1)
 
 
@@ -316,7 +335,7 @@ def test_an_indexed_reference_is_classified_by_its_published_type(object_type: s
     assert not mapped.IS_CODE_OBJECT
     assert mapped.is_routine is routine
     assert mapped._identity() == reference._identity()
-    assert mapped.map_identity == ("pg_temp", "staged", object_type)
+    assert mapped.map_identity == ("pg_temp", "staged", object_type, "")
     assert mapped.label == reference.label
 
 

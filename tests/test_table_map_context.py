@@ -63,8 +63,6 @@ def _index(monkeypatch, rows):
     """
     calls = []
     nodes = [node for row in rows for node in row.get("nodes") or []]
-    symbols = {node["identity"]["code_symbol_id"]: _published(node) for node in nodes
-               if (node.get("identity") or {}).get("dotted_identity")}
 
     class Control:
         def object_map_table_context(self, catalog, provider, schema, table, node, installation,
@@ -76,13 +74,13 @@ def _index(monkeypatch, rows):
             return rows
 
         def index_object(self, code_symbol_id):
-            return symbols.get(code_symbol_id)
+            # The published symbol of a Python node the context read currently returns.
+            return next((_published(node) for row in rows for node in row.get("nodes") or []
+                         if (node.get("identity") or {}).get("code_symbol_id") == code_symbol_id
+                         and node["identity"].get("dotted_identity")), None)
 
-    held = _schema()
-    held._index_connection = SimpleNamespace(handle=lambda: "index-handle")
-    held._control = Control()
-    held._index_installation = "admin"
-    held._database_provider = "postgres"
+    held = _schema(control=Control(), index_installation="admin", database_provider="postgres",
+                   index_connection=SimpleNamespace(handle=lambda: "index-handle"))
     own = held._database
     for schema in sorted({str(node["identity"]["schema"]) for node in nodes
                           if (node.get("identity") or {}).get("schema")} - {own.schema}):
@@ -95,9 +93,11 @@ def test_context_projects_the_index_graph_and_returns_to_the_same_schema(monkeyp
     held, calls = _index(monkeypatch, [{
         "root_count": 1, "root_id": "db:1",
         "nodes": [
-            {"id": "db:1", "kind": "table", "label": "control.run", "depth": 0},
-            {"id": "db:2", "kind": "table", "label": "control.run_log", "depth": 1},
-            {"id": "db:3", "kind": "view", "label": "control.run_vw", "depth": 2},
+            {"id": "db:1", "kind": "table", "label": "control.run", "depth": 0, "identity": RUN},
+            {"id": "db:2", "kind": "table", "label": "control.run_log", "depth": 1,
+             "identity": {**RUN, "name": "run_log"}},
+            {"id": "db:3", "kind": "view", "label": "control.run_vw", "depth": 2,
+             "identity": {**RUN, "name": "run_vw", "object_type": "view"}},
             {"id": "symbol:4", "kind": "code", "label": "rey_lib:run.py:read", "depth": 2},
             {"id": "db:6", "kind": "code", "label": "old signature label(bigint)",
              "identity": {"schema": "control", "name": "rate", "object_type": "function",
@@ -132,9 +132,11 @@ def test_a_table_map_states_its_centre_and_an_overview_none(monkeypatch) -> None
     held, _ = _index(monkeypatch, [{
         "root_count": 1, "root_id": "db:1",
         "nodes": [
-            {"id": "db:1", "kind": "table", "label": "control.run", "depth": 0},
-            {"id": "db:2", "kind": "table", "label": "control.run_log", "depth": 1},
-            {"id": "db:3", "kind": "view", "label": "control.run_vw", "depth": 2},
+            {"id": "db:1", "kind": "table", "label": "control.run", "depth": 0, "identity": RUN},
+            {"id": "db:2", "kind": "table", "label": "control.run_log", "depth": 1,
+             "identity": {**RUN, "name": "run_log"}},
+            {"id": "db:3", "kind": "view", "label": "control.run_vw", "depth": 2,
+             "identity": {**RUN, "name": "run_vw", "object_type": "view"}},
         ],
         "edges": [{"id": "fk:1", "kind": "foreign_key", "source": "db:2", "target": "db:1"},
                   {"id": "dep:1", "kind": "dependency", "source": "db:2", "target": "db:3"}],
@@ -167,15 +169,37 @@ def test_no_index_connection_refuses_instead_of_showing_an_empty_neighbourhood()
     assert held.projection()["focus"] == {"opened": []}
 
 
-def _graph(root, nodes):
+#: The schema table control.run, as the context read names it when it is the root.
+RUN = {"schema": "control", "name": "run", "object_type": "table", "signature": ""}
+
+
+def _identity(key, kind):
+    """A node's identity as the governed read states it (#1482 V7): a published Python
+    symbol for a symbol node, a database object of its kind otherwise."""
+    number = int(key.split(":", 1)[1])
+    if key.startswith("symbol:"):
+        return {"code_symbol_id": number, "object_type": "function", "name": f"mod.f{number}",
+                "dotted_identity": f"pkg.mod.f{number}", "repository_key": "rey_lib",
+                "relative_path": "pkg/mod.py", "start_line": 1}
+    object_type = kind if kind in ("table", "view") else "function"
+    return {"schema": "control", "name": f"{object_type}_{number}",
+            "object_type": object_type, "signature": ""}
+
+
+def _graph(root, nodes, identities=None):
+    """A context read's answer: each node with its identity, ``identities`` where given."""
+    named = identities or {}
     return {"root_count": 1, "root_id": root,
-            "nodes": [{"id": key, "kind": kind, "label": key} for key, kind in nodes],
+            "nodes": [{"id": key, "kind": kind, "label": key,
+                       "identity": named.get(key) or _identity(key, kind)} for key, kind in nodes],
             "edges": []}
 
 
 @pytest.mark.parametrize("kind,signature", [("view", ""), ("function", "integer"), ("procedure", "bigint")])
 def test_initial_view_or_routine_focus_uses_exact_identity_and_existing_breadcrumbs(monkeypatch, kind, signature):
-    rows = [_graph("db:80", [("db:80", "view" if kind == "view" else "code"), ("symbol:4", "code")])]
+    rows = [_graph("db:80", [("db:80", "view" if kind == "view" else "code"), ("symbol:4", "code")],
+                   {"db:80": {"schema": "control", "name": "named_object",
+                              "object_type": kind, "signature": signature}})]
     held, calls = _index(monkeypatch, rows)
     identity = {"name": "named_object", "object_type": kind, "signature": signature}
     # The schema holds the object, and -- for a routine -- an overload of it (#1441). A
@@ -194,7 +218,9 @@ def test_initial_view_or_routine_focus_uses_exact_identity_and_existing_breadcru
     assert {node["id"] for node in projected["nodes"]} == {"db:80", "symbol:4"}
     rows[:] = [_graph("symbol:4", [("symbol:4", "code")])]
     held.double_click("symbol:4")
-    rows[:] = [_graph("db:80", [("db:80", "code")])]
+    rows[:] = [_graph("db:80", [("db:80", "code")],
+                      {"db:80": {"schema": "control", "name": "named_object",
+                                "object_type": kind, "signature": signature}})]
     held.focus(**object_focus)
     assert held.projection()["focus"]["object"] == identity
     held.focus(opened=[])
@@ -212,7 +238,7 @@ def test_an_unknown_routine_overload_refuses_before_reading_or_changing_focus(mo
 
 
 def test_double_clicks_continue_from_view_to_code_and_breadcrumbs_keep_the_path(monkeypatch):
-    rows = [_graph("db:1", [("db:1", "table"), ("db:3", "view")])]
+    rows = [_graph("db:1", [("db:1", "table"), ("db:3", "view")], {"db:1": RUN})]
     held, calls = _index(monkeypatch, rows)
     held.double_click("table:run")
 
@@ -240,7 +266,7 @@ def test_double_clicks_continue_from_view_to_code_and_breadcrumbs_keep_the_path(
 
 
 def test_a_related_table_can_be_the_next_root(monkeypatch):
-    rows = [_graph("db:1", [("db:1", "table"), ("db:2", "table")])]
+    rows = [_graph("db:1", [("db:1", "table"), ("db:2", "table")], {"db:1": RUN})]
     held, calls = _index(monkeypatch, rows)
     held.double_click("table:run")
     rows[:] = [_graph("db:2", [("db:2", "table"), ("db:8", "view")])]
@@ -251,7 +277,9 @@ def test_a_related_table_can_be_the_next_root(monkeypatch):
 
 
 def test_a_known_external_table_uses_its_own_schema_identity(monkeypatch):
-    rows = [_graph("db:9", [("db:9", "table")])]
+    rows = [_graph("db:9", [("db:9", "table")], {"db:9": {
+        "schema": "code", "name": "installation", "object_type": "table",
+        "signature": ""}})]
     held, calls = _index(monkeypatch, rows)
     held.double_click("external:code.installation")
     assert calls[-1][1]["schema"] == "code"
@@ -271,7 +299,7 @@ def test_an_unseen_node_cannot_be_used_to_jump_to_arbitrary_index_objects(monkey
 
 @pytest.mark.parametrize("kind", ["table", "view", "function", "procedure"])
 def test_right_click_returns_the_standard_database_opening_without_moving_focus(monkeypatch, kind):
-    rows = [_graph("db:1", [("db:1", "table")])]
+    rows = [_graph("db:1", [("db:1", "table")], {"db:1": RUN})]
     rows[0]["nodes"].append({
         "id": "db:9", "kind": kind if kind in ("table", "view") else "code",
         "identity": {"schema": "other", "name": "named_object", "object_type": kind,
@@ -290,16 +318,15 @@ def test_right_click_returns_the_standard_database_opening_without_moving_focus(
     assert len(calls) == 1  # Opening is the existing opener's job; the map reads nothing again.
 
 
-def test_right_click_on_code_returns_the_existing_configured_file_opening(monkeypatch):
-    rows = [_graph("db:1", [("db:1", "table")])]
+def test_a_node_naming_only_a_source_file_is_refused(monkeypatch):
+    """The governed read names every node by a symbol or a database object; a node naming
+    only a source file has no subject to hold -- refused, never skipped (#1482 V7)."""
+    rows = [_graph("db:1", [("db:1", "table")], {"db:1": RUN})]
     rows[0]["nodes"].append({"id": "symbol:4", "kind": "code",
         "identity": {"repository_key": "rey_lib", "relative_path": "rey_lib/db/database_query.py"}})
     held, _ = _index(monkeypatch, rows)
-    held.double_click("table:run")
-    assert next(n for n in held.projection()["nodes"] if n["id"] == "symbol:4")["role"] == "file"
-    assert held.context_click("symbol:4") == {"identity": {
-        "kind": "configured_file", "root": "{apps}",
-        "relative_path": "rey_lib/rey_lib/db/database_query.py"}}
+    with pytest.raises(AppError, match="names no subject"):
+        held.double_click("table:run")
 
 
 def test_overview_table_and_external_table_use_the_same_database_opening():
@@ -317,7 +344,9 @@ def _python_context():
     return [{
         "root_count": 1, "root_id": "db:1",
         "nodes": [
-            {"id": "db:1", "kind": "table", "label": "ai.ai_instruction", "depth": 0},
+            {"id": "db:1", "kind": "table", "label": "control.run", "depth": 0,
+             "identity": {"schema": "control", "name": "run", "object_type": "table",
+                          "signature": ""}},
             {"id": "db:2", "kind": "code", "depth": 1, "identity": {
                 "schema": "ai", "name": "f_ai_instruction_get", "object_type": "function",
                 "signature": ""}},
@@ -497,7 +526,7 @@ def test_both_maps_select_on_single_drill_on_double_and_open_on_right(monkeypatc
         held.focus(level="area", area_id=10)
         node = "claim:1"
     else:
-        held, _ = _index(monkeypatch, [_graph("db:1", [("db:1", "table")])])
+        held, _ = _index(monkeypatch, [_graph("db:1", [("db:1", "table")], {"db:1": RUN})])
         node = "table:run"
     before = dict(held.projection()["focus"])
     assert held.click(node) is None
