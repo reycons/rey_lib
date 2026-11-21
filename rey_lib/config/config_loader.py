@@ -10,8 +10,6 @@ unchanged.
 
 from __future__ import annotations
 
-import os
-import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Optional
@@ -24,15 +22,6 @@ from rey_lib.errors.error_utils import ConfigError
 from rey_lib.logs import AppLogger
 
 _logger = AppLogger(__name__)
-
-# Matches ${VAR_NAME} and $VAR_NAME patterns in YAML string values.
-_ENV_VAR_PATTERN = re.compile(
-    r"""
-    \$\{([A-Z0-9_]+)\} |
-    \$([A-Z0-9_]+)
-    """,
-    re.VERBOSE,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +194,10 @@ def _merge_compatible_mapping(left: Any, right: Any, *, label: str) -> Any:
     return merged
 
 def validate_yaml_file(path: str | Path) -> dict:
-    """Validate a single YAML file for parse errors and unresolved env vars.
+    """Validate a single YAML file for read and parse errors.
+
+    Values are literal: ``${VAR}`` and ``$VAR`` text has no substitution meaning
+    in Rey configuration and is neither expanded nor checked here (#1540).
 
     Parameters
     ----------
@@ -215,8 +207,7 @@ def validate_yaml_file(path: str | Path) -> dict:
     Returns
     -------
     dict
-        Result with keys: status, checked_files, errors, warnings,
-        env_refs, unresolved_env_refs.
+        Result with keys: status, checked_files, errors, warnings.
         status is 'valid', 'warning', or 'invalid'.
     """
     path = Path(path)
@@ -244,7 +235,7 @@ def validate_yaml_file(path: str | Path) -> dict:
         return result
 
     try:
-        data = yaml.safe_load(text)
+        yaml.safe_load(text)
     except yaml.YAMLError as exc:
         line = column = None
         if hasattr(exc, "problem_mark") and exc.problem_mark:
@@ -258,20 +249,6 @@ def validate_yaml_file(path: str | Path) -> dict:
             line=line,
             column=column,
         )
-        return result
-
-    env_refs = sorted(_find_yaml_env_refs(data))
-    result["env_refs"] = env_refs
-
-    for env_name in env_refs:
-        if os.environ.get(env_name) is None:
-            result["unresolved_env_refs"].append(env_name)
-            _add_validation_issue(
-                result,
-                severity="warning",
-                file_path=path,
-                message=f"Unresolved environment variable: {env_name}",
-            )
 
     return result
 
@@ -298,11 +275,6 @@ def validate_yaml_folder(path: str | Path) -> dict:
         result["checked_files"].extend(file_result["checked_files"])
         result["errors"].extend(file_result["errors"])
         result["warnings"].extend(file_result["warnings"])
-        result["env_refs"].extend(file_result["env_refs"])
-        result["unresolved_env_refs"].extend(file_result["unresolved_env_refs"])
-
-    result["env_refs"]            = sorted(set(result["env_refs"]))
-    result["unresolved_env_refs"] = sorted(set(result["unresolved_env_refs"]))
 
     if result["errors"]:
         result["status"] = "invalid"
@@ -322,8 +294,6 @@ def _new_validation_result() -> dict:
         "checked_files": [],
         "errors": [],
         "warnings": [],
-        "env_refs": [],
-        "unresolved_env_refs": [],
     }
 
 def _add_validation_issue(
@@ -349,21 +319,6 @@ def _add_validation_issue(
         result["warnings"].append(issue)
         if result["status"] != "invalid":
             result["status"] = "warning"
-
-def _find_yaml_env_refs(value: Any) -> set[str]:
-    found: set[str] = set()
-    if isinstance(value, dict):
-        for v in value.values():
-            found.update(_find_yaml_env_refs(v))
-    elif isinstance(value, list):
-        for v in value:
-            found.update(_find_yaml_env_refs(v))
-    elif isinstance(value, str):
-        for match in _ENV_VAR_PATTERN.findall(value):
-            env_name = match[0] or match[1]
-            if env_name:
-                found.add(env_name)
-    return found
 
 def declared_env_file(config_path: Path) -> Optional[Path]:
     """Return the environment file a root config declares, or None.
