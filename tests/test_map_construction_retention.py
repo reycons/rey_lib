@@ -258,7 +258,7 @@ def test_the_focus_keeps_its_order_and_names_exactly() -> None:
     held = _schema()
     held.focus(opened=["run_log", "table:run"])
     assert held.projection()["focus"]["opened"] == ["run_log", "table:run"]
-    assert held._layout_scope() == {"reading": SCHEMA_PROJECTION,
+    assert held.layout_scope().to_dict() == {"reading": SCHEMA_PROJECTION,
                                     "focus": {"opened": ["run_log", "table:run"]}}
 
 

@@ -36,10 +36,9 @@ class Store:
 
 
 def mapped(store):
-    held = ObjectMap({"kind": "application", "application": "example"}, "flow", {
-        "flows": [], "flow_commands": [], "flow_operations": [], "flow_requests": []})
-    held.bind_layout(store)
-    return held
+    return ObjectMap({"kind": "application", "application": "example"}, "flow", {
+        "flows": [], "flow_commands": [], "flow_operations": [], "flow_requests": []},
+        layout_control=store)
 
 
 def saving(projected):

@@ -537,7 +537,6 @@ class Application:
             control = open_shared_control(ctx).shared_control
             self._maps["flow"] = ObjectMap.for_application(shared_connection(ctx, "tree"), self.name,
                                                            control)
-            self._maps["flow"].bind_layout(control)
         return self._maps["flow"]
 
     def map_action(self, ctx: Any, action: str = "open", **given: Any) -> Any:

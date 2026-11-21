@@ -966,6 +966,7 @@ def test_application_map_is_scoped_and_has_no_estate_navigation(monkeypatch):
         def object_map_flow_commands(self): return []
         def object_map_flow_operations(self): return []
         def object_map_flow_requests(self): return []
+        def map_layout(self, *_): return None  # its layout persistence (#1492): none saved
     held = ObjectMap.for_application(SimpleNamespace(handle=lambda:'index'), 'example', Control())
     assert held.projection()['subject'] == {'kind':'application', 'application':'example'}
     assert held.projection()['focus'] == {'flow':None, 'application':'example'}
@@ -981,6 +982,7 @@ def test_application_map_is_scoped_and_has_no_estate_navigation(monkeypatch):
 def test_architecture_factory_holds_only_the_object_reading():
     reads = []
     class Control:
+        def map_layout(self, *_): return None  # its layout persistence (#1492): none saved
         def __getattr__(self, name):
             if not name.startswith('object_map_'):
                 raise AttributeError(name)

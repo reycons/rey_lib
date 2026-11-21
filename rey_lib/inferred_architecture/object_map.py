@@ -35,8 +35,6 @@ subject's; neither is the map's.
 
 from __future__ import annotations
 
-import json
-
 from typing import Any, Final
 
 from rey_lib.db.database_objects import (
@@ -47,6 +45,7 @@ from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import (
     BaseMapObject, MapFunction, MapProcedure, MapTable, MapViewObject,
 )
+from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKeyColumn, IndexReference, MapRelationship,
 )
@@ -207,7 +206,8 @@ class ObjectMap:
     def __init__(self, subject: dict[str, Any], projection_kind: str,
                  read: dict[str, Any] | DatabaseSchema, *, control: Any = None,
                  index_installation: str = "", database_provider: str = "",
-                 index_connection: Any = None, connection: Any = None) -> None:
+                 index_connection: Any = None, connection: Any = None,
+                 layout_control: Any = None) -> None:
         """Hold what was read. Use ``for_architecture`` or ``for_schema``.
 
         A schema map's read is the ``DatabaseSchema`` itself (#1441): its tables,
@@ -218,7 +218,9 @@ class ObjectMap:
         provider and the two connections -- is given here and never assigned later
         (#1482 D7): each reading receives its part when it opens; a different context
         is a new map. The factories give a map all it reads by; a map constructed
-        without them reads nothing through them.
+        without them reads nothing through them. ``layout_control`` is the Control its
+        arrangements persist through (#1492): given, the map holds its MapLayout for its
+        lifetime; absent, it has no layout persistence and projects no layout.
         """
         self.subject = dict(subject)
         self.projection_kind = projection_kind
@@ -262,8 +264,10 @@ class ObjectMap:
         self._control: Any = control
         self._index_installation = index_installation
         self._database_provider = database_provider
-        self._layout_control: Any = None
-        self._layouts: dict[str, dict[str, Any]] = {}
+        #: Its arrangements (#1492): held, edited, saved and loaded by its MapLayout;
+        #: None for a map with no layout persistence.
+        self._layout: MapLayout | None = (
+            MapLayout(layout_control, self.subject) if layout_control is not None else None)
         #: The readings this map has opened (#1490), by kind: each owns its own screen
         #: state and keeps it while inactive; the active one is ``projection_kind``.
         self._kept: dict[str, Any] = {}
@@ -502,79 +506,39 @@ class ObjectMap:
         return IndexedDatabaseObject(schema=schema, name=name, object_type=object_type,
                                      signature=signature)
 
-    def bind_layout(self, control: Any) -> None:
-        """Use the existing Control for this map's geometry, without replacing the map."""
-        self._layout_control = control
+    def layout_scope(self) -> MapLayoutScope:
+        """The arrangement the map is showing: its active reading and its focus."""
+        return MapLayoutScope.of(self.projection_kind, self._focus)
 
-    def _layout_scope(self) -> dict[str, Any]:
-        return {"reading": self.projection_kind,
-                "focus": {key: value for key, value in self._focus.items() if key != "shown_neighbours"}}
+    def _map_layout(self) -> MapLayout:
+        """Its MapLayout.
 
-    def _layout(self, scope: dict[str, Any]) -> dict[str, Any]:
-        if self._layout_control is None:
+        Raises:
+            ConfigError: When the map has no layout persistence.
+        """
+        if self._layout is None:
             raise ConfigError("This map has no layout persistence connection.")
-        key = json.dumps(scope, sort_keys=True)
-        if key not in self._layouts:
-            if scope != self._layout_scope():
-                raise ConfigError("This map has not opened the requested layout scope.")
-            row = self._layout_control.map_layout(scope["reading"], self.subject, scope["focus"])
-            geometry = row["geometry"] if row else None
-            self._layouts[key] = {"geometry": geometry, "saved": geometry,
-                                  "revision": int(row["revision"]) if row else 0}
-        return self._layouts[key]
+        return self._layout
 
     def edit_layout(self, geometry: dict[str, Any], scope: dict[str, Any]) -> None:
-        """Hold a reported geometry edit; only Save writes it."""
-        if self._layout_control is None:
-            raise ConfigError("This map has no layout persistence connection.")
-        if not isinstance(geometry, dict) or not {"elements", "positions", "pan", "zoom"} <= geometry.keys():
-            raise ConfigError("A map layout edit requires its graph geometry.")
-        # ``routes``: the reader's routing of the lines they moved (#1426), by line id --
-        # held by layouts saved before #1456, read and ignored. ``widths``: the width
-        # the reader dragged a panel to (#1459), by panel id.
-        if geometry.keys() - {"elements", "positions", "pan", "zoom", "viewport", "routes", "widths"}:
-            raise ConfigError("A map layout contains geometry only.")
-        try:
-            copied = json.loads(json.dumps(geometry, allow_nan=False))
-        except (TypeError, ValueError) as exc:
-            raise ConfigError("A map layout must contain finite JSON geometry.") from exc
-        self._layout(scope)["geometry"] = copied
+        """Hold a reported geometry edit of the arrangement ``scope`` names; only Save
+        writes it."""
+        layout = self._map_layout()
+        layout.edit(geometry, MapLayoutScope.given(scope), self.layout_scope())
 
     def save(self, scope: dict[str, Any]) -> None:
-        """Save the held geometry and re-read its authoritative revision."""
-        held = self._layout(scope)
-        if held["geometry"] is None:
-            raise ConfigError("This map has no geometry to save.")
-        self._layout_control.save_map_layout(scope["reading"], self.subject, scope["focus"],
-                                             held["geometry"], held["revision"])
-        row = self._layout_control.map_layout(scope["reading"], self.subject, scope["focus"])
-        if row is None:
-            raise ConfigError("The saved map layout could not be recovered.")
-        held.update(geometry=row["geometry"], saved=row["geometry"], revision=int(row["revision"]))
+        """Save the held geometry of the arrangement ``scope`` names."""
+        layout = self._map_layout()
+        layout.save(MapLayoutScope.given(scope), self.layout_scope())
 
     def load(self, scope: dict[str, Any]) -> None:
-        """Hold the saved arrangement again for this scope (#1426); nothing is written."""
-        held = self._layout(scope)
-        if held["saved"] is None:
-            raise ConfigError("This map has no saved layout to open.")
-        held["geometry"] = json.loads(json.dumps(held["saved"]))
+        """Hold the saved arrangement ``scope`` names again (#1426); nothing is written."""
+        layout = self._map_layout()
+        layout.load(MapLayoutScope.given(scope), self.layout_scope())
 
     def layout_projection(self) -> dict[str, Any]:
         """Geometry and the exact commands this live map permits."""
-        scope = self._layout_scope()
-        held = self._layout(scope)
-        actions = [{"role": {"act": "set", "on": "map_layout"},
-                    "command": {"command": "map", "action": "edit_layout", "scope": scope},
-                    "inputs": {"geometry": ["geometry"]}}]
-        if held["geometry"] is not None and held["geometry"] != held["saved"]:
-            actions.append({"role": {"act": "save", "on": "map_layout"},
-                            "command": {"command": "map", "action": "save", "scope": scope}})
-        # Open from save (#1426): only where this scope has a saved arrangement.
-        if held["saved"] is not None:
-            actions.append({"role": {"act": "load", "on": "map_layout"},
-                            "command": {"command": "map", "action": "load", "scope": scope}})
-        return {"key": json.dumps(scope, sort_keys=True), "revision": held["revision"],
-                "geometry": json.loads(json.dumps(held["geometry"])), "actions": actions}
+        return self._map_layout().projection(self.layout_scope())
 
     # -- opening ---------------------------------------------------------------
 
@@ -598,7 +562,8 @@ class ObjectMap:
         }
         read = {name: [dict(row) for row in readers[name]()] for name in ObjectReading.READS}
         held = cls({"kind": "inferred_architecture", "installation": installation},
-                   OBJECT_PROJECTION, read, control=control, index_connection=connection)
+                   OBJECT_PROJECTION, read, control=control, index_connection=connection,
+                   layout_control=control)
         return held
 
     @classmethod
@@ -618,7 +583,7 @@ class ObjectMap:
         for name in ("flow_commands", "flow_operations", "flow_requests"):
             read[name] = [row for row in read[name] if row["application_name"] == application]
         held = cls({"kind": "application", "application": application}, FLOW_PROJECTION, read,
-                   control=control, index_connection=connection)
+                   control=control, index_connection=connection, layout_control=control)
         held.focus(application=application)
         return held
 
@@ -641,7 +606,8 @@ class ObjectMap:
                     "catalog": catalog, "schema": schema}, SCHEMA_PROJECTION, read,
                    control=control, index_installation=installation,
                    database_provider=str(getattr(connection, "provider", "") or ""),
-                   index_connection=index_connection, connection=connection)
+                   index_connection=index_connection, connection=connection,
+                   layout_control=control)
         return held
 
     # -- behaviour ---------------------------------------------------------------
@@ -751,7 +717,7 @@ class ObjectMap:
         return {
             "subject": dict(self.subject),
             "projection": self.projection_kind,
-            **({"layout": self.layout_projection()} if self._layout_control is not None else {}),
+            **({"layout": self.layout_projection()} if self._layout is not None else {}),
             # Every reading this one object holds (#1304); the active one is ``projection``.
             "readings": list(self._readings),
             "reading_labels": {one: _READING_LABELS.get(one, one) for one in self._readings},

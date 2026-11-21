@@ -226,7 +226,7 @@ def test_object_pill_toggles_immediate_relations_without_refocusing() -> None:
     held.click("table:books")
     before = held.projection()
     focus = deepcopy(held._focus)
-    scope = deepcopy(held._layout_scope())
+    scope = held.layout_scope()
     selected = held._selected
     reads = control.context_reads
     held.click("neighbours:db:3")
@@ -234,7 +234,7 @@ def test_object_pill_toggles_immediate_relations_without_refocusing() -> None:
     assert _objects(shown) == _objects(before) | {"db:4"}
     assert shown["center"] == before["center"]
     assert held._selected == selected
-    assert held._layout_scope() == scope
+    assert held.layout_scope() == scope
     assert {k: v for k, v in held._focus.items() if k != "shown_neighbours"} == focus
     assert next(n for n in shown["nodes"] if n["id"] == "neighbours:db:3")["pressed"]
     held.click("neighbours:db:1")
