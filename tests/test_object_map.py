@@ -15,6 +15,7 @@ import pytest
 
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.inferred_architecture import object_map as module
+from rey_lib.inferred_architecture.readings import FlowReading
 from rey_lib.inferred_architecture import (
     CLAIM_NODE_TYPE,
     FLOW_PROJECTION,
@@ -389,7 +390,7 @@ def test_trigger_opening_keeps_the_parent_from_its_indexed_relation() -> None:
 
     held = _schema()
     held._focus = {"node": "db:trigger"}
-    held._table_context = {"nodes": [
+    held._reading.table_context = {"nodes": [
         {"id": "db:trigger", "kind": "code", "identity": {
             "schema": "code", "name": "refuse_change", "object_type": "trigger", "signature": ""}},
         {"id": "db:parent", "kind": "table", "identity": {
@@ -404,7 +405,7 @@ def test_trigger_opening_keeps_the_parent_from_its_indexed_relation() -> None:
     identified = owner.identify(**{k: v for k, v in opened.items() if k not in ("kind", "subject_kind")})
     assert identified.table.name == "generation"
     assert identified.table.schema == "code"
-    held._table_context["edges"] = []
+    held._reading.table_context["edges"] = []
     with pytest.raises(module.AppError, match="parent table"):
         held.context_click("db:trigger")
 
@@ -991,9 +992,9 @@ def test_each_flow_screen_states_its_notice() -> None:  # #1438
     # Nothing to draw: why, by what the screen is focused on.
     empty = {'nodes': [], 'edges': []}
     held._focus = {'flow': 'example', 'request_id': 'execute'}
-    assert held._notice(empty) == 'No flow steps are available for this input.'
+    assert held._reading.notice(empty) == 'No flow steps are available for this input.'
     held._focus = {'flow': None, 'application': 'example'}
-    assert held._notice(empty) == 'No indexed inputs are available for this application.'
+    assert held._reading.notice(empty) == 'No indexed inputs are available for this application.'
     held._read['flows'] = []
     held.focus(reading='flow', flow=None)
     assert held.projection()['nodes'] == []
@@ -1076,7 +1077,7 @@ def test_backbone_does_not_prefer_a_branch_for_repeated_accessors_on_the_same_ow
                                  ('accessor','activity'),('end','activity_exit')]]
     relations = [({'id':f'{a}-{b}','source':a,'target':b,'label':''}, {}) for a,b in
                  [('start','work'),('work','choice'),('choice','accessor'),('accessor','end'),('choice','end')]]
-    process = ObjectMap._process_reading(elements, relations)
+    process = FlowReading._process_reading(elements, relations)
     assert process['nodes']['work'] == 'primary'
     assert process['nodes']['accessor'] == 'alternative'
     assert process['edges']['choice-end'] == 'primary'

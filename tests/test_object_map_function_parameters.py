@@ -11,7 +11,10 @@ from rey_lib.db.database_objects import (
     DatabaseParameter, DatabaseSchema, data_type_category, parameter_role,
 )
 from rey_lib.db.postgres_references import VALUE, carries_forward
-from rey_lib.inferred_architecture.object_map import ObjectMap, _transforms_anything
+from rey_lib.inferred_architecture.object_map import (
+    SCHEMA_PROJECTION, ObjectMap, _transforms_anything,
+)
+from rey_lib.inferred_architecture.readings import SchemaReading
 
 
 @pytest.mark.parametrize(("data_type", "category"), [
@@ -112,8 +115,10 @@ def _hiding(focus: dict[str, Any]) -> list[str]:
              {"id": "a.c-b.c", "source": "a.c", "target": "b.c"},
              {"id": "a.c-t", "source": "a.c", "target": "t"}]
     one = ObjectMap.__new__(ObjectMap)
-    one._objects, one._drawn, one._sequence, one._screen, one._listings = {}, {}, {}, {}, {}
+    one._objects, one._drawn, one._sequence, one._listings = {}, {}, {}, {}
     one._schema = None
+    # The map's schema reading, active (#1490): the hidden lines are its screen's.
+    one._kept, one.projection_kind = {SCHEMA_PROJECTION: SchemaReading(one)}, SCHEMA_PROJECTION
     # Panels a and b are objects the map holds (#1488): its state is theirs. Their
     # schema's live listing holds neither, so each is its indexed reference.
     one._hold_schema(DatabaseSchema(connection="c", catalog="rey", schema="s"))
@@ -121,7 +126,7 @@ def _hiding(focus: dict[str, Any]) -> list[str]:
         one._hold_node({"id": node["id"], "identity": {"schema": "s", "name": node["id"],
                                                       "object_type": node["kind"]}})
     one._focus = focus
-    one._drop_hidden_connections(nodes, edges)
+    one._reading._drop_hidden_connections(nodes, edges)
     return [edge["id"] for edge in edges]
 
 
