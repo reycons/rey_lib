@@ -707,6 +707,69 @@ class TestNothingIsLogged:
             assert value not in logged
 
 
+# -- The browser-facing contract: fail closed (#1529) -------------------------------
+
+
+class TestBrowserSessionCookie:
+    def _owner_and_ctx(self, monkeypatch: pytest.MonkeyPatch,
+                       redirect_uri: str | None) -> tuple[AuthenticationOwner, Any]:
+        login = Login(monkeypatch)
+        login.ctx.identity_provider_clients[0].redirect_uri = redirect_uri
+        return login.owner, login.ctx
+
+    def test_a_valid_configuration_answers_the_cookie_for_the_origin(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        owner, ctx = self._owner_and_ctx(monkeypatch, "http://127.0.0.1:8765/auth/callback")
+
+        cookie = owner.browser_session_cookie(ctx, "rey_bff", "http://127.0.0.1:8765")
+
+        assert cookie.origin == "http://127.0.0.1:8765" and not cookie.secure
+
+    @pytest.mark.parametrize("name", ["", "   ", None])
+    def test_no_client_named_is_refused_and_none_is_chosen(
+        self, monkeypatch: pytest.MonkeyPatch, name: Any,
+    ) -> None:
+        owner, ctx = self._owner_and_ctx(monkeypatch, "http://127.0.0.1:8765/auth/callback")
+
+        with pytest.raises(ConfigError, match="No identity provider client is named"):
+            owner.browser_session_cookie(ctx, name, "http://127.0.0.1:8765")
+        assert not owner._held
+
+    def test_an_undeclared_client_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        owner, ctx = self._owner_and_ctx(monkeypatch, "http://127.0.0.1:8765/auth/callback")
+
+        with pytest.raises(ConfigError, match="not declared"):
+            owner.browser_session_cookie(ctx, "missing", "http://127.0.0.1:8765")
+
+    def test_an_incomplete_policy_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        owner, ctx = self._owner_and_ctx(monkeypatch, "http://127.0.0.1:8765/auth/callback")
+        ctx.authentication_policies = [SimpleNamespace(name="pkce_s256", pkce="S256")]
+
+        with pytest.raises(ConfigError, match="session_idle_seconds"):
+            owner.browser_session_cookie(ctx, "rey_bff", "http://127.0.0.1:8765")
+
+    def test_no_redirect_uri_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        owner, ctx = self._owner_and_ctx(monkeypatch, None)
+
+        with pytest.raises(ConfigError, match="redirect_uri"):
+            owner.browser_session_cookie(ctx, "rey_bff", "http://127.0.0.1:8765")
+
+    def test_a_redirect_uri_off_the_origin_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        owner, ctx = self._owner_and_ctx(monkeypatch, "http://localhost:8765/auth/callback")
+
+        with pytest.raises(ConfigError, match="same"):
+            owner.browser_session_cookie(ctx, "rey_bff", "http://127.0.0.1:8765")
+
+    def test_plain_http_off_loopback_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        owner, ctx = self._owner_and_ctx(monkeypatch, "http://0.0.0.0:8765/auth/callback")
+
+        with pytest.raises(ConfigError, match="HTTPS"):
+            owner.browser_session_cookie(ctx, "rey_bff", "http://0.0.0.0:8765")
+
+
 # -- SessionCookie (#1528) -------------------------------------------------------
 
 

@@ -46,6 +46,7 @@ from rey_lib.auth.authenticated_session import AuthenticatedSession
 from rey_lib.auth.authentication_policy import AuthenticationPolicy
 from rey_lib.auth.identity_provider import IdentityProvider
 from rey_lib.auth.identity_provider_client import AuthorizationRequest, IdentityProviderClient
+from rey_lib.auth.session_cookie import SessionCookie
 from rey_lib.db.connection import _config_identity, connection_owner
 from rey_lib.errors.error_utils import AuthenticationError, ConfigError
 from rey_lib.secrets import SecretReference, SecretResolver
@@ -175,6 +176,39 @@ class AuthenticationOwner:
             policy=self.policy(ctx, _field(record, "policy")),
             redirect_uri=_field(record, "redirect_uri"),
         )
+
+    # -- the browser-facing contract (#1529) ------------------------------------
+
+    def browser_session_cookie(self, ctx: Any, client_name: str, origin: str) -> SessionCookie:
+        """Validate what a browser-facing server authenticates through; answer its cookie.
+
+        Authentication is a required deployment contract: a browser-facing server
+        starts only with a named, valid client. This is the whole validation, so
+        the server that calls it interprets none of it:
+
+        - a client is named -- nothing is selected or created when none is;
+        - it, its provider, its policy and its secret declaration resolve;
+        - the browser-facing ``origin`` is one the cookie policy accepts;
+        - the client declares a redirect URI, on that origin.
+
+        Raises:
+            ConfigError: When any of those fails.
+        """
+        name = str(client_name or "").strip()
+        if not name:
+            raise ConfigError(
+                "No identity provider client is named for this browser-facing server; it "
+                "does not start without a governed authentication configuration."
+            )
+        client = self.client(ctx, name)
+        cookie = SessionCookie(origin)
+        if client.redirect_uri is None:
+            raise ConfigError(
+                f"identity provider client '{client.name}' declares no redirect_uri; the "
+                "browser-facing server does not start without its exact callback."
+            )
+        cookie.require_on_origin(client.redirect_uri)
+        return cookie
 
     # -- logins ---------------------------------------------------------------
 
