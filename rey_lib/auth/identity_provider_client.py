@@ -14,9 +14,10 @@ party performs:
                               verifier; the ID token validated by the provider
                               against the request's nonce
 
-It owns no browser interaction and no transaction storage. Whoever drives the
-browser (the BFF) holds the returned :class:`AuthorizationRequest` until the
-callback arrives, correlates them by ``state``, and hands both back here.
+It owns no browser interaction and no transaction storage. The authentication
+owner (:class:`rey_lib.auth.owner.AuthenticationOwner`) holds the returned
+:class:`AuthorizationRequest` until the callback arrives, correlates them by
+``state``, and hands both back here (#1528).
 
 There is no provider-specific branch: Rey Auth and every external provider are
 reached through the same methods.

@@ -1,13 +1,21 @@
-"""What an authentication must satisfy (#1527).
+"""What an authentication must satisfy (#1527, #1528).
 
 An ``AuthenticationPolicy`` owns the requirements a client's authentication is
-held to. It declares one today: the PKCE method, and the only method it accepts
-is ``S256``. Nonce validation is not a policy choice -- it is OIDC protocol
-behaviour that :class:`rey_lib.auth.identity_provider.IdentityProvider` always
-performs -- so it is not configurable here.
+held to:
+
+- the PKCE method, and the only method it accepts is ``S256``;
+- how long what an authentication produces may live (#1528): an authenticated
+  session's idle and absolute lifetimes, and how long a login may wait for its
+  callback. They are the policy's, declared with it, and stated nowhere else.
+
+Nonce validation is not a policy choice -- it is OIDC protocol behaviour that
+:class:`rey_lib.auth.identity_provider.IdentityProvider` always performs -- so it
+is not configurable here.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 
@@ -26,14 +34,27 @@ class AuthenticationPolicy:
     Args:
         name: The policy's declared identity.
         pkce: The PKCE method required. ``S256`` is the only one accepted.
+        session_idle_seconds: How long an authenticated session survives unused.
+        session_max_seconds: How long an authenticated session survives at all,
+            however much it is used.
+        login_timeout_seconds: How long a login may wait for its callback.
 
     Raises:
-        ConfigError: When the name is blank or the PKCE method is not ``S256``.
+        ConfigError: When the name is blank, the PKCE method is not ``S256``, or
+            a lifetime is not a positive whole number of seconds.
     """
 
-    __slots__ = ("_name", "_pkce")
+    __slots__ = ("_name", "_pkce", "_session_idle", "_session_max", "_login_timeout")
 
-    def __init__(self, *, name: str, pkce: str) -> None:
+    def __init__(
+        self,
+        *,
+        name: str,
+        pkce: str,
+        session_idle_seconds: Any,
+        session_max_seconds: Any,
+        login_timeout_seconds: Any,
+    ) -> None:
         self._name = str(name or "").strip()
         if not self._name:
             raise ConfigError("An authentication policy is declared without a name.")
@@ -44,6 +65,18 @@ class AuthenticationPolicy:
                 f"{', '.join(_PKCE_METHODS)}; found {method or 'none'}."
             )
         self._pkce = method
+        self._session_idle = self._seconds("session_idle_seconds", session_idle_seconds)
+        self._session_max = self._seconds("session_max_seconds", session_max_seconds)
+        self._login_timeout = self._seconds("login_timeout_seconds", login_timeout_seconds)
+
+    def _seconds(self, field: str, value: Any) -> int:
+        """One declared lifetime: a positive whole number of seconds, or a refusal."""
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ConfigError(
+                f"authentication policy '{self._name}': {field} must be a positive "
+                f"whole number of seconds; found {value!r}."
+            )
+        return value
 
     def __repr__(self) -> str:
         return f"<AuthenticationPolicy {self._name} pkce={self._pkce}>"
@@ -61,3 +94,18 @@ class AuthenticationPolicy:
     def pkce_challenge(self, verifier: str) -> str:
         """The PKCE code challenge for ``verifier``, under this policy's method."""
         return str(create_s256_code_challenge(verifier))
+
+    @property
+    def session_idle_seconds(self) -> int:
+        """How long an authenticated session survives unused."""
+        return self._session_idle
+
+    @property
+    def session_max_seconds(self) -> int:
+        """How long an authenticated session survives, however much it is used."""
+        return self._session_max
+
+    @property
+    def login_timeout_seconds(self) -> int:
+        """How long a login may wait for its callback."""
+        return self._login_timeout

@@ -18,17 +18,36 @@ attribute is defined twice.
 
 Identity is the declaring configuration and the name within it, exactly as a
 connection's is.
+
+**It also owns authentication state and its lifecycle (#1528).** Two kinds,
+both held in this process's memory and nowhere else, so a restart ends them:
+
+- *pending logins* -- the :class:`AuthorizationRequest` a login began with,
+  keyed by its ``state``, until its callback arrives. A ``state`` is taken out
+  the moment a callback names it, before anything is exchanged, so a replayed
+  callback is refused whether or not the first exchange succeeded. One that
+  waited past its policy's ``login_timeout_seconds`` is refused.
+- *authenticated sessions* -- :class:`AuthenticatedSession`, created from a
+  completed login's validated claims, found by their opaque id (which also
+  records their use), expired by their policy's idle and absolute lifetimes,
+  and revoked on logout. An expired or revoked session is gone and cannot be
+  found again.
+
+Nothing about either is logged.
 """
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any, Callable, TypeVar
 
+from rey_lib.auth.authenticated_session import AuthenticatedSession
 from rey_lib.auth.authentication_policy import AuthenticationPolicy
 from rey_lib.auth.identity_provider import IdentityProvider
-from rey_lib.auth.identity_provider_client import IdentityProviderClient
+from rey_lib.auth.identity_provider_client import AuthorizationRequest, IdentityProviderClient
 from rey_lib.db.connection import _config_identity, connection_owner
-from rey_lib.errors.error_utils import ConfigError
+from rey_lib.errors.error_utils import AuthenticationError, ConfigError
 from rey_lib.secrets import SecretReference, SecretResolver
 
 __all__ = ["AuthenticationOwner", "authentication_owner"]
@@ -65,12 +84,33 @@ def _declared(ctx: Any, collection: str, name: str) -> Any:
     return records[0]
 
 
-class AuthenticationOwner:
-    """Holds one object per declared authentication identity, for the runtime."""
+class _PendingLogin:
+    """One login waiting for its callback: whose it is, what it began with, and when."""
 
-    def __init__(self) -> None:
+    __slots__ = ("client_key", "request", "began")
+
+    def __init__(self, client_key: tuple[str, ...], request: AuthorizationRequest,
+                 began: float) -> None:
+        self.client_key = client_key
+        self.request = request
+        self.began = began
+
+
+class AuthenticationOwner:
+    """Holds one object per declared authentication identity, and authentication state.
+
+    Args:
+        clock: Where time is read from: monotonic seconds. Supplied so expiry is
+            testable without waiting.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         """Hold nothing yet."""
         self._held: dict[tuple[str, ...], Any] = {}
+        self._clock = clock
+        self._state_guard = threading.Lock()
+        self._pending: dict[str, _PendingLogin] = {}
+        self._sessions: dict[str, AuthenticatedSession] = {}
 
     def __repr__(self) -> str:
         return f"<AuthenticationOwner {len(self._held)} held>"
@@ -104,7 +144,12 @@ class AuthenticationOwner:
 
     def _build_policy(self, ctx: Any, record: Any) -> AuthenticationPolicy:
         """An authentication policy from its declaration."""
-        return AuthenticationPolicy(name=_field(record, "name"), pkce=_field(record, "pkce"))
+        return AuthenticationPolicy(
+            name=_field(record, "name"), pkce=_field(record, "pkce"),
+            session_idle_seconds=_field(record, "session_idle_seconds"),
+            session_max_seconds=_field(record, "session_max_seconds"),
+            login_timeout_seconds=_field(record, "login_timeout_seconds"),
+        )
 
     def _build_provider(self, ctx: Any, record: Any) -> IdentityProvider:
         """An identity provider and the governed connection it is reached through."""
@@ -131,9 +176,116 @@ class AuthenticationOwner:
             redirect_uri=_field(record, "redirect_uri"),
         )
 
+    # -- logins ---------------------------------------------------------------
+
+    def begin_login(self, ctx: Any, client_name: str) -> str:
+        """Begin one login through the named client; answer where the browser is sent.
+
+        The request's state, nonce and PKCE verifier are the client's to make;
+        this holds the request until its callback, and nothing else sees it.
+
+        Raises:
+            ConfigError: When the client is not declared or has no redirect URI.
+            AuthenticationError: When the provider cannot satisfy the policy.
+        """
+        client = self.client(ctx, client_name)
+        request = client.authorization_request()
+        key = self._client_key(ctx, client_name)
+        with self._state_guard:
+            now = self._clock()
+            self._sweep(now)
+            self._pending[request.state] = _PendingLogin(key, request, now)
+        return request.url
+
+    def complete_login(self, ctx: Any, client_name: str, state: str,
+                       code: str) -> AuthenticatedSession:
+        """Complete the login a callback answers; answer the session it creates.
+
+        The state is taken out before anything else happens, so it is good for
+        one callback only. It must be one this owner began for this client,
+        within the policy's login timeout. The code is then exchanged and the ID
+        token validated by the client; only validated claims make a session.
+
+        Raises:
+            AuthenticationError: When the state is unknown, already used, timed
+                out or another client's, or the exchange or ID token is refused.
+            ConfigError: When the client is not declared.
+        """
+        client = self.client(ctx, client_name)
+        key = self._client_key(ctx, client_name)
+        with self._state_guard:
+            now = self._clock()
+            pending = self._pending.pop(str(state or ""), None)
+            self._sweep(now)
+        if pending is None or pending.client_key != key:
+            raise AuthenticationError(
+                "The login callback names no login this server began, or one already used."
+            )
+        if now - pending.began >= client.policy.login_timeout_seconds:
+            raise AuthenticationError("The login waited too long for its callback; begin again.")
+        claims = client.exchange_code(pending.request, code)
+        session = AuthenticatedSession(
+            client=client.name, provider=client.provider.name,
+            issuer=str(claims["iss"]), subject=str(claims["sub"]),
+            policy=client.policy, now=self._clock(),
+        )
+        with self._state_guard:
+            self._sessions[session.id] = session
+        return session
+
+    # -- sessions -------------------------------------------------------------
+
+    def validate_session(self, session_id: str) -> AuthenticatedSession:
+        """The live session with that id, its use recorded; or a refusal.
+
+        A session past either lifetime is removed here and refused; it cannot
+        be found again.
+
+        Raises:
+            AuthenticationError: When no live session has that id.
+        """
+        with self._state_guard:
+            now = self._clock()
+            self._sweep(now)
+            session = self._sessions.get(str(session_id or ""))
+            if session is None:
+                raise AuthenticationError("No authenticated session is open for this browser.")
+            session.touch(now)
+            return session
+
+    def revoke_session(self, session_id: str) -> None:
+        """End one session now. Revoking one that is already gone does nothing."""
+        with self._state_guard:
+            self._sessions.pop(str(session_id or ""), None)
+
+    def _sweep(self, now: float) -> None:
+        """Drop expired sessions and timed-out logins. Called under the state guard."""
+        for sid in [sid for sid, one in self._sessions.items() if one.expired(now)]:
+            del self._sessions[sid]
+        stale = [state for state, one in self._pending.items()
+                 if now - one.began >= self._login_timeout(one.client_key)]
+        for state in stale:
+            del self._pending[state]
+
+    def _login_timeout(self, client_key: tuple[str, ...]) -> float:
+        """The login timeout of the client a pending login belongs to."""
+        held = self._held.get(client_key)
+        return held.policy.login_timeout_seconds if held is not None else 0.0
+
+    @staticmethod
+    def _client_key(ctx: Any, client_name: str) -> tuple[str, ...]:
+        """The identity of one declared client, as it is held."""
+        return (_config_identity(ctx), "identity_provider_clients", str(client_name))
+
     def close(self) -> None:
-        """Hold nothing. Connections are closed by their own owner."""
+        """Hold nothing: no objects, no pending logins, no sessions.
+
+        Connections are closed by their own owner.
+        """
         self._held = {}
+        with self._state_guard:
+            self._pending.clear()
+            self._sessions.clear()
 
 
 _OWNER = AuthenticationOwner()

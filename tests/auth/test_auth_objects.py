@@ -25,6 +25,7 @@ from rey_lib.auth import (
     AuthenticationPolicy,
     IdentityProvider,
     IdentityProviderClient,
+    SessionCookie,
 )
 from rey_lib.errors.error_utils import AuthenticationError, ConfigError
 from rey_lib.secrets import SecretReference, SecretResolver
@@ -34,6 +35,9 @@ ISSUER = "https://idp.example.test/realms/rey"
 CLIENT_ID = "rey_bff"
 REDIRECT_URI = "https://console.example.test/auth/callback"
 SECRET = "synthetic-client-secret"
+#: The approved policy lifetimes (#1528 ruling), as a declaration carries them.
+LIFETIMES = {"session_idle_seconds": 28800, "session_max_seconds": 43200,
+             "login_timeout_seconds": 300}
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -114,7 +118,7 @@ def _client(provider: Provider, redirect_uri: str | None = REDIRECT_URI) -> Iden
             "env.REY_BFF_OIDC_CLIENT_SECRET", owner="test"),
         secrets=SecretResolver.for_context(_ctx()),
         provider=IdentityProvider(name="dev", connection=_connection(provider)),
-        policy=AuthenticationPolicy(name="pkce_s256", pkce="S256"),
+        policy=AuthenticationPolicy(name="pkce_s256", pkce="S256", **LIFETIMES),
         redirect_uri=redirect_uri,
     )
 
@@ -135,7 +139,7 @@ class TestTheClientSecret:
                 client_secret=SecretReference.from_declaration("env.UNDECLARED", owner="t"),
                 secrets=SecretResolver.for_context(_ctx()),
                 provider=IdentityProvider(name="dev", connection=_connection(Provider())),
-                policy=AuthenticationPolicy(name="pkce_s256", pkce="S256"),
+                policy=AuthenticationPolicy(name="pkce_s256", pkce="S256", **LIFETIMES),
             )
 
     def test_the_client_holds_the_reference_never_the_value(self) -> None:
@@ -165,11 +169,12 @@ class TestAuthenticationPolicy:
     @pytest.mark.parametrize("pkce", ["plain", "", None])
     def test_only_s256_is_accepted(self, pkce: Any) -> None:
         with pytest.raises(ConfigError, match="S256"):
-            AuthenticationPolicy(name="p", pkce=pkce)
+            AuthenticationPolicy(name="p", pkce=pkce, **LIFETIMES)
 
     def test_the_challenge_is_s256(self) -> None:
         verifier = "a" * 64
-        challenge = AuthenticationPolicy(name="p", pkce="S256").pkce_challenge(verifier)
+        challenge = AuthenticationPolicy(name="p", pkce="S256", **LIFETIMES).pkce_challenge(
+            verifier)
 
         import hashlib  # noqa: PLC0415 -- the expected value only
         expected = base64.urlsafe_b64encode(
@@ -404,7 +409,7 @@ def _declared_ctx(**overrides: Any) -> SimpleNamespace:
         "identity_provider_clients": [SimpleNamespace(
             name="rey_bff", provider="dev", policy="pkce_s256", client_id=CLIENT_ID,
             client_secret="env.REY_BFF_OIDC_CLIENT_SECRET", redirect_uri=None)],
-        "authentication_policies": [SimpleNamespace(name="pkce_s256", pkce="S256")],
+        "authentication_policies": [SimpleNamespace(name="pkce_s256", pkce="S256", **LIFETIMES)],
     }
     declarations.update(overrides)
     return _ctx(**declarations)
@@ -451,9 +456,329 @@ class TestAuthenticationOwner:
 
     def test_a_duplicate_declaration_is_refused(self) -> None:
         ctx = _declared_ctx(authentication_policies=[
-            SimpleNamespace(name="pkce_s256", pkce="S256"),
-            SimpleNamespace(name="pkce_s256", pkce="S256"),
+            SimpleNamespace(name="pkce_s256", pkce="S256", **LIFETIMES),
+            SimpleNamespace(name="pkce_s256", pkce="S256", **LIFETIMES),
         ])
 
         with pytest.raises(ConfigError, match="more than once"):
             AuthenticationOwner().policy(ctx, "pkce_s256")
+
+
+# -- AuthenticationPolicy lifetimes (#1528) -------------------------------------
+
+
+class TestPolicyLifetimes:
+    def test_the_policy_carries_its_declared_lifetimes(self) -> None:
+        policy = AuthenticationPolicy(name="p", pkce="S256", **LIFETIMES)
+
+        assert (policy.session_idle_seconds, policy.session_max_seconds,
+                policy.login_timeout_seconds) == (28800, 43200, 300)
+
+    @pytest.mark.parametrize("field", sorted(LIFETIMES))
+    @pytest.mark.parametrize("value", [None, 0, -1, "300", 1.5, True])
+    def test_a_lifetime_that_is_not_positive_whole_seconds_is_refused(
+        self, field: str, value: Any,
+    ) -> None:
+        with pytest.raises(ConfigError, match=field):
+            AuthenticationPolicy(name="p", pkce="S256", **{**LIFETIMES, field: value})
+
+    def test_an_undeclared_lifetime_is_refused_not_defaulted(self) -> None:
+        ctx = _declared_ctx(
+            config_path="/installations/test/policy-undeclared.yaml",
+            authentication_policies=[SimpleNamespace(name="pkce_s256", pkce="S256")])
+
+        with pytest.raises(ConfigError, match="session_idle_seconds"):
+            AuthenticationOwner().policy(ctx, "pkce_s256")
+
+
+# -- Logins and authenticated sessions (#1528) ----------------------------------
+
+
+class Clock:
+    """Monotonic seconds the test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Login:
+    """One owner over a synthetic provider, and the means to complete its logins."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.provider = Provider()
+        self.clock = Clock()
+        self.owner = AuthenticationOwner(clock=self.clock)
+        self.ctx = _declared_ctx(
+            config_path=f"/installations/test/login-{id(self)}.yaml",
+            identity_provider_clients=[SimpleNamespace(
+                name="rey_bff", provider="dev", policy="pkce_s256", client_id=CLIENT_ID,
+                client_secret="env.REY_BFF_OIDC_CLIENT_SECRET", redirect_uri=REDIRECT_URI)],
+        )
+        connection = _connection(self.provider)
+        monkeypatch.setattr("rey_lib.auth.owner.connection_owner",
+                            lambda: SimpleNamespace(resolve=lambda ctx, name: connection))
+
+    def begin(self) -> dict[str, str]:
+        """Begin a login; answer the authorization request's query."""
+        url = self.owner.begin_login(self.ctx, "rey_bff")
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+
+    def complete(self, query: dict[str, str], code: str = "code-1", **claims: Any) -> Any:
+        """Answer the callback for ``query`` with an ID token, and complete it."""
+        self.provider.id_token = self.provider.sign(**{"nonce": query["nonce"], **claims})
+        return self.owner.complete_login(self.ctx, "rey_bff", query["state"], code)
+
+
+@pytest.fixture
+def login(monkeypatch: pytest.MonkeyPatch) -> Login:
+    return Login(monkeypatch)
+
+
+class TestLogin:
+    def test_a_completed_login_is_a_session_of_the_validated_subject(self, login: Login) -> None:
+        session = login.complete(login.begin())
+
+        assert (session.subject, session.issuer, session.client, session.provider) == (
+            "user-1", ISSUER, "rey_bff", "dev")
+        assert login.owner.validate_session(session.id) is session
+
+    def test_the_session_id_is_opaque_unpredictable_and_not_a_token(self, login: Login) -> None:
+        first = login.complete(login.begin())
+        second = login.complete(login.begin())
+
+        assert first.id != second.id
+        assert len(first.id) >= 43
+        assert first.id not in (login.provider.id_token, "user-1", ISSUER)
+
+    def test_nothing_about_a_session_is_in_its_repr(self, login: Login) -> None:
+        session = login.complete(login.begin())
+
+        assert session.id not in repr(session)
+        assert "user-1" not in repr(session)
+
+    def test_a_replayed_callback_is_refused(self, login: Login) -> None:
+        query = login.begin()
+        login.complete(query)
+
+        with pytest.raises(AuthenticationError, match="already used"):
+            login.complete(query)
+
+    def test_a_callback_whose_exchange_failed_cannot_be_replayed(self, login: Login) -> None:
+        query = login.begin()
+        login.provider.token_status = 400
+        with pytest.raises(AuthenticationError, match="invalid_grant"):
+            login.complete(query)
+        login.provider.token_status = 200
+
+        with pytest.raises(AuthenticationError, match="already used"):
+            login.complete(query)
+
+    def test_a_state_this_server_never_began_is_refused(self, login: Login) -> None:
+        query = {**login.begin(), "state": "forged"}
+
+        with pytest.raises(AuthenticationError, match="no login this server began"):
+            login.complete(query)
+
+    def test_a_login_past_its_timeout_is_refused_before_any_exchange(self, login: Login) -> None:
+        query = login.begin()
+        login.clock.now += 300
+
+        with pytest.raises(AuthenticationError):
+            login.complete(query)
+        assert not [r for r in login.provider.requests if r.url.path.endswith("/token")]
+
+    def test_concurrent_logins_have_independent_state_and_nonce(self, login: Login) -> None:
+        first, second = login.begin(), login.begin()
+
+        assert first["state"] != second["state"] and first["nonce"] != second["nonce"]
+        assert login.complete(second).subject == "user-1"
+        assert login.complete(first).subject == "user-1"
+
+    def test_one_logins_nonce_does_not_complete_another(self, login: Login) -> None:
+        first, second = login.begin(), login.begin()
+        login.provider.id_token = login.provider.sign(nonce=second["nonce"])
+
+        with pytest.raises(AuthenticationError, match="failed validation"):
+            login.owner.complete_login(login.ctx, "rey_bff", first["state"], "code-1")
+
+    @pytest.mark.parametrize("claims", [
+        {"aud": "another_client"},
+        {"iss": "https://other.example.test/realms/rey"},
+        {"exp": int(time.time()) - 60},
+    ], ids=["audience", "issuer", "expired"])
+    def test_an_invalid_id_token_makes_no_session(self, login: Login,
+                                                  claims: dict[str, Any]) -> None:
+        with pytest.raises(AuthenticationError, match="failed validation"):
+            login.complete(login.begin(), **claims)
+        assert not login.owner._sessions
+
+    def test_a_tampered_id_token_makes_no_session(self, login: Login) -> None:
+        query = login.begin()
+        header, _payload, signature = login.provider.sign(nonce=query["nonce"]).split(".")
+        forged = base64.urlsafe_b64encode(
+            f'{{"iss":"{ISSUER}","sub":"admin","aud":"{CLIENT_ID}","nonce":"{query["nonce"]}",'
+            f'"iat":{int(time.time())},"exp":{int(time.time()) + 300}}}'.encode()
+        ).rstrip(b"=").decode()
+        login.provider.id_token = f"{header}.{forged}.{signature}"
+
+        with pytest.raises(AuthenticationError, match="failed validation"):
+            login.owner.complete_login(login.ctx, "rey_bff", query["state"], "code-1")
+        assert not login.owner._sessions
+
+
+class TestSessionLifetime:
+    def test_an_idle_session_expires(self, login: Login) -> None:
+        session = login.complete(login.begin())
+        login.clock.now += 28800
+
+        with pytest.raises(AuthenticationError):
+            login.owner.validate_session(session.id)
+
+    def test_use_resets_the_idle_limit(self, login: Login) -> None:
+        session = login.complete(login.begin())
+        login.clock.now += 20000
+        login.owner.validate_session(session.id)
+        login.clock.now += 20000  # 40000 since creation: past idle unless use reset it
+
+        assert login.owner.validate_session(session.id) is session
+
+    def test_the_absolute_limit_holds_despite_activity(self, login: Login) -> None:
+        session = login.complete(login.begin())
+        for _ in range(4):
+            login.clock.now += 10000
+            login.owner.validate_session(session.id)
+        login.clock.now += 3200  # 43200 since creation, never idle
+
+        with pytest.raises(AuthenticationError):
+            login.owner.validate_session(session.id)
+
+    def test_an_expired_session_cannot_be_found_again(self, login: Login) -> None:
+        session = login.complete(login.begin())
+        login.clock.now += 43200
+        with pytest.raises(AuthenticationError):
+            login.owner.validate_session(session.id)
+        login.clock.now = 1000.0
+
+        with pytest.raises(AuthenticationError):
+            login.owner.validate_session(session.id)
+
+    def test_a_revoked_session_cannot_be_reused(self, login: Login) -> None:
+        session = login.complete(login.begin())
+        login.owner.revoke_session(session.id)
+
+        with pytest.raises(AuthenticationError):
+            login.owner.validate_session(session.id)
+
+    def test_a_restart_ends_every_session(self, login: Login,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+        session = login.complete(login.begin())
+        restarted = Login(monkeypatch)
+
+        with pytest.raises(AuthenticationError):
+            restarted.owner.validate_session(session.id)
+
+    def test_closing_the_owner_ends_sessions_and_pending_logins(self, login: Login) -> None:
+        query = login.begin()
+        session = login.complete(login.begin())
+        login.owner.close()
+
+        with pytest.raises(AuthenticationError):
+            login.owner.validate_session(session.id)
+        with pytest.raises(AuthenticationError):
+            login.complete(query)
+
+
+class TestNothingIsLogged:
+    def test_no_code_token_secret_nonce_or_session_id_reaches_the_log(
+        self, login: Login, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level("DEBUG")
+        query = login.begin()
+        session = login.complete(query, code="the-authorization-code")
+        login.owner.validate_session(session.id)
+        login.owner.revoke_session(session.id)
+
+        logged = caplog.text
+        for value in (session.id, login.provider.id_token, SECRET, query["nonce"],
+                      query["state"], "the-authorization-code", query["code_challenge"]):
+            assert value not in logged
+
+
+# -- SessionCookie (#1528) -------------------------------------------------------
+
+
+class TestSessionCookie:
+    def test_http_loopback_is_httponly_lax_path_root_host_only_and_not_secure(self) -> None:
+        cookie = SessionCookie("http://127.0.0.1:8765")
+
+        header = cookie.issue("abc_DEF-123", 43200)
+
+        assert header == "rey_session=abc_DEF-123; Max-Age=43200; Path=/; HttpOnly; SameSite=Lax"
+        assert "Domain" not in header and not cookie.secure
+
+    def test_https_is_secure(self) -> None:
+        cookie = SessionCookie("https://console.example.test")
+
+        assert cookie.issue("abc", 60).endswith("; Secure")
+        assert cookie.expire().endswith("; Secure")
+
+    def test_the_expiring_cookie_carries_nothing_and_ends_now(self) -> None:
+        assert SessionCookie("http://127.0.0.1:8765").expire() == (
+            "rey_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+
+    @pytest.mark.parametrize("origin", [
+        "http://0.0.0.0:8765", "http://192.168.1.10:8765", "http://console.example.test",
+        "http://localhost:8765",
+    ])
+    def test_plain_http_off_loopback_is_refused(self, origin: str) -> None:
+        with pytest.raises(ConfigError, match="HTTPS"):
+            SessionCookie(origin)
+
+    def test_ipv6_loopback_is_accepted(self) -> None:
+        assert SessionCookie("http://[::1]:8765").origin == "http://[::1]:8765"
+
+    @pytest.mark.parametrize("origin", [
+        "http://127.0.0.1:8765/auth", "http://127.0.0.1:8765?x=1", "ftp://127.0.0.1"])
+    def test_what_is_not_an_origin_is_refused(self, origin: str) -> None:
+        with pytest.raises(ConfigError):
+            SessionCookie(origin)
+
+    def test_the_redirect_uri_must_be_on_the_browser_facing_origin(self) -> None:
+        cookie = SessionCookie("http://127.0.0.1:8765")
+        cookie.require_on_origin("http://127.0.0.1:8765/auth/callback")
+
+        for other in ("http://localhost:8765/auth/callback",
+                      "http://127.0.0.1:8766/auth/callback",
+                      "https://127.0.0.1:8765/auth/callback"):
+            with pytest.raises(ConfigError, match="same"):
+                cookie.require_on_origin(other)
+
+    def test_only_an_opaque_id_is_issued(self) -> None:
+        cookie = SessionCookie("http://127.0.0.1:8765")
+
+        for bad in ("", "a;b", "a b", "a=b"):
+            with pytest.raises(ConfigError):
+                cookie.issue(bad, 60)
+        with pytest.raises(ConfigError):
+            cookie.issue("abc", 0)
+
+    def test_the_session_id_is_read_from_the_cookie_header(self) -> None:
+        cookie = SessionCookie("http://127.0.0.1:8765")
+
+        assert cookie.session_id("theme=dark; rey_session=abc_DEF-1") == "abc_DEF-1"
+        assert cookie.session_id(None) == ""
+        assert cookie.session_id('rey_session="a;b"') == ""
+        assert cookie.session_id("other=1") == ""
+
+    def test_a_request_from_this_origin_passes(self) -> None:
+        SessionCookie("http://127.0.0.1:8765").require_same_origin("http://127.0.0.1:8765")
+
+    @pytest.mark.parametrize("origin", [
+        None, "", "null", "http://localhost:8765", "http://evil.example.test",
+        "http://127.0.0.1:8766"])
+    def test_a_missing_or_foreign_origin_is_refused(self, origin: Any) -> None:
+        with pytest.raises(AuthenticationError, match="refused"):
+            SessionCookie("http://127.0.0.1:8765").require_same_origin(origin)
