@@ -30,6 +30,17 @@ def test_presentation_uses_only_the_maps_published_operations() -> None:
     assert not re.findall(r"self\.map\._\w+", _source("map_presentation.py"))
 
 
+def test_no_reading_draws() -> None:
+    """Every reading's drawing is presentation's (#1546-#1548): no reading builds a details
+    row or a highlight, or keeps a chart, row or filter helper of its own."""
+    source = _source("readings.py")
+    assert '"rows"' not in source and '"highlight"' not in source
+    for moved in ("_flow_chart_nodes", "_python_member_rows", "_python_object",
+                  "_drop_hidden_objects", "_drop_hidden_connections", "_transform_label",
+                  "_column_type", "_FLOW_START"):
+        assert moved not in source, moved
+
+
 def test_the_map_keeps_no_drawing() -> None:
     """ObjectMap coordinates; drawing, marking and details rows are presentation's."""
     for moved in ("_marked", "_legend", "_view_actions", "_lineage_toggle", "_er_headers",

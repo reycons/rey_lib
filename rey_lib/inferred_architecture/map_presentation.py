@@ -99,6 +99,20 @@ _OUTPUT_ROLE: Final = "output"
 #: The node kinds drawn as a table's or view's box (decision (d)).
 _OPENABLE: Final = frozenset({"table", "view"})
 #: The shape / colour key of each reading's screen.
+#: A flow's entry and exits as the flow chart names them (#1453).
+_FLOW_START: Final = "Start"
+_FLOW_FAILED: Final = "Failed / refused"
+_FLOW_COMPLETE: Final = "Complete / return"
+_FLOW_AWAIT: Final = "Await next request"
+#: A refusal on the process route (#1453).
+_FLOW_REFUSED: Final = "Refused"
+#: A claim's details rows (#1119): each label and the claim row's field it shows.
+_CLAIM_ROWS: Final = (("Object", "object_key"), ("Responsibility", "responsibility"),
+                      ("Evaluation", "evaluation_outcome"), ("Why", "evaluation_reason"),
+                      ("Owner file", "owner_subject_id"), ("Kind", "owner_kind"),
+                      ("Public seam", "public_seam"), ("Must not bypass", "must_not_bypass"),
+                      ("Consumer files", "consumer_files"), ("Dependencies", "dependencies"),
+                      ("Unresolved edges", "unresolved_edges"))
 _FLOW_CHART_LEGEND: Final = (
     {"label": "Start / return", "shape": "ellipse", "color": "var(--good)"},
     {"label": "Activity / subprocess", "shape": "round-rectangle", "color": "#7a8794"},
@@ -336,6 +350,322 @@ class MapPresentation:
         self.stands_for[drawn] = element
         if control:
             self.controls[drawn] = (control, element)
+
+    # -- the architecture's screens (#1119) ---------------------------------------------
+
+    @staticmethod
+    def architecture(level: str | None, elements: list[tuple[dict[str, Any], Any]],
+                     relations: list[tuple[dict[str, Any], Any]],
+                     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The reading's scope drawn: on an area or object screen each claim with its
+        evaluation outcome and each relationship whether it is direct; on the estate each
+        area with its claim and relationship counts and each link its weight. Each
+        element keeps the reading's semantic identity."""
+        if level in ("area", "object"):
+            nodes = [element if row is None or element["kind"] != "claim" else
+                     {**element, "outcome": row.get("evaluation_outcome") or "unevaluated"}
+                     for element, row in elements]
+            edges = [{**relation, "direct": bool(row.get("is_direct"))}
+                     for relation, row in relations]
+            return nodes, edges
+        nodes = [{**element, "claim_count": row["claim_count"],
+                  "internal_relationship_count": row["internal_relationship_count"],
+                  "crossing_relationship_count": row["crossing_relationship_count"]}
+                 for element, row in elements]
+        edges = [{**relation, "weight": row["relationship_count"],
+                  "direct": bool(row["direct_relationship_count"])}
+                 for relation, row in relations]
+        return nodes, edges
+
+    @staticmethod
+    def evidence_details(kind: str, source: Any, target: Any,
+                         evidence: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """A selected relationship, as rows: its kind and ends, then -- once inspected --
+        each indexed call / reference site; before that a hint to inspect it."""
+        rows = [["Relationship", kind], ["Source", source], ["Target", target]]
+        if evidence is None:
+            return {"rows": rows, "hint": "Double-click for indexed call/reference evidence."}
+        if not evidence:
+            rows.append(["Evidence", "No indexed call/reference locations are available."])
+        for index, site in enumerate(evidence, 1):
+            location = f"{site['repository_key']}/{site['relative_path']}"
+            if site.get("source_line", 0) > 0:
+                location += f":{site['source_line']}"
+            rows.append([f"Evidence {index}",
+                         f"{site['edge_kind']}: {site['source_identity']} → "
+                         f"{site['target_identity']}\n{location}"])
+        return {"rows": rows}
+
+    @staticmethod
+    def claim_details(claim: dict[str, Any]) -> dict[str, Any]:
+        """A focused claim, as rows of what its own row states."""
+        return {"rows": [[label, claim.get(field)] for label, field in _CLAIM_ROWS]}
+
+    # -- the flow charts (#1304, #1453) --------------------------------------------------
+
+    @staticmethod
+    def flow_chart(nodes: list[dict[str, Any]],
+                   process: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """A flow screen's nodes as the chart reads them (#1453).
+
+        Every screen: the entry is the start, an exit a failure, a wait for the next
+        request, or a completion; each node states whether it has a resolved callee
+        (never the entry) and whether its details can open. On the process route a
+        refusal is named so, a step grouped on an input carries the input's label
+        and stands on its own -- the input groups are not drawn there.
+        """
+        groups = {node["id"]: node.get("label") or "" for node in nodes
+                  if node["kind"] == "participant"}
+        roles = (process or {}).get("nodes") or {}
+        shown: list[dict[str, Any]] = []
+        for node in nodes:
+            if process is not None and node["kind"] == "participant":
+                continue
+            label = node.get("label")
+            if node["kind"] == "activity_entry":
+                label = _FLOW_START
+            elif node["kind"] == "activity_exit":
+                label = (_FLOW_FAILED if roles.get(node["id"]) == "failure"
+                         else label if label == _FLOW_AWAIT else _FLOW_COMPLETE)
+            elif process is not None and node["kind"] == "raise":
+                label = _FLOW_REFUSED
+            elif process is not None and node.get("parent"):
+                label = f"{groups.get(node['parent'], '')}\n{label or ''}"
+            one = {**node, "label": label,
+                   "has_callee": bool(node.get("target_symbol_id"))
+                   and node["kind"] != "activity_entry",
+                   "can_open_details": bool(node.get("target_symbol_id")
+                                            or node.get("expand_symbol_id"))}
+            if process is not None:
+                one.pop("parent", None)
+            shown.append(one)
+        return shown
+
+    @staticmethod
+    def call_site_details(site: dict[str, Any]) -> dict[str, Any]:
+        """The call site a drilled screen came from, as rows."""
+        return {"rows": [["Caller", site["caller_symbol_id"]],
+                         ["Call site", f"{site['repository_key']}/{site['relative_path']}:"
+                                       f"{site['source_line']}"],
+                         ["Continuations", site["continuations"]]]}
+
+    @staticmethod
+    def transition_details(relation: dict[str, Any], row: dict[str, Any],
+                           names: dict[str, Any]) -> dict[str, Any]:
+        """A selected transition, as rows: its label, its ends and its indexed evidence."""
+        return {"rows": [["Transition", relation["label"]],
+                         ["From", names.get(relation["source"])],
+                         ["To", names.get(relation["target"])],
+                         ["Indexed transitions", row.get("transition_evidence") or [row]],
+                         ["Evidence", "Static possible path, not a runtime trace"]]}
+
+    @staticmethod
+    def flow_element_details(element: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+        """A selected flow-chart node, as rows of what its evidence row states, by kind."""
+        if element["kind"] == "participant":
+            return {"rows": [["Declared input", row["receiver"]],
+                             ["Declared type", row["annotation"]],
+                             ["Operations", row["operations"]],
+                             ["Evidence", "Grouped by the same formal input in this function; "
+                                          "not a runtime identity claim"]]}
+        if element["kind"] in ("activity", "support_activity"):
+            return {"rows": [["Activity", element["label"]],
+                             ["Operation", row.get("target_identity")],
+                             ["Declared description", row.get("target_label")],
+                             ["Object evidence", element.get("owner_keys")],
+                             ["Caller", row.get("dotted_identity")], ["Call site", row.get("text")],
+                             ["File", row.get("relative_path")], ["Line", row.get("source_line")],
+                             ["Column", row.get("source_column")],
+                             ["Resolution", row.get("resolution")],
+                             ["Coverage", row.get("coverage_status")],
+                             ["Inspect", "Double-click to follow this operation; right-click to "
+                                         "open its call site"]]}
+        if element["kind"] == "activity_entry":
+            return {"rows": [["Reading", row["reading"]],
+                             ["Implementation nodes", row["implementation_nodes"]],
+                             ["Indexed failure transitions", len(row["failure_edges"])],
+                             ["Inspect", "Double-click for the full indexed function control "
+                                         "flow, including failures"]]}
+        if element.get("declaration_kind"):
+            return {"rows": [["Declaration", element["declaration_kind"]],
+                             ["Name", element["label"]], ["Description", row.get("description")],
+                             ["Binding", "Source-proved input handler" if not element["role"] else
+                                         "No indexed declaration-to-implementation binding"],
+                             ["Evidence", "Declaration order does not establish execution order"]]}
+        if element["kind"] == "flow":
+            return {"rows": [["Application / entry", element.get("label")],
+                             ["Entry", row.get("entry_identity")],
+                             ["Repository", row.get("entry_repository_key")]]}
+        if element["kind"] == "boundary" and "coverage_status" not in row:
+            return {"rows": [["Boundary", element["label"]], ["Resolution", row.get("resolution")]]}
+        return {"rows": [["Code", row.get("text")], ["Kind", row.get("kind")],
+                         ["Function", row.get("dotted_identity")],
+                         ["Repository", row.get("repository_key")],
+                         ["File", row.get("relative_path")], ["Line", row.get("source_line")],
+                         ["Column", row.get("source_column")], ["End line", row.get("end_line")],
+                         ["End column", row.get("end_column")],
+                         ["Call target", row.get("target_identity")],
+                         ["Resolution", row.get("resolution")],
+                         ["Canonical owners", element.get("owner_keys")],
+                         ["Target repository", row.get("target_repository_key")],
+                         ["Coverage", row.get("coverage_status")],
+                         ["Coverage limitations", row.get("coverage_reason")],
+                         ["Evidence", "Static possible paths; exceptional destinations may be "
+                                      "conservative"]]}
+
+    # -- the schema's ER screen (#1426) ------------------------------------------------
+
+    @staticmethod
+    def table_rows(columns: Any, keyed: frozenset[str]) -> list[dict[str, Any]]:
+        """An opened table's column rows where no lineage is drawn: each of its
+        published columns, in its order, with whether it is in its primary key
+        (``keyed``, the table's own answer)."""
+        return [{"name": one.name, "type": one.type, "nullable": one.nullable,
+                 "primary_key": one.name in keyed}
+                for one in sorted(columns, key=lambda one: one.ordinal)]
+
+    def member_rows(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                    expanded: set[str], code: set[str]) -> None:
+        """An expanded code object's members as its rows (#1461), in the read's order --
+        a collapsed one shows its header alone -- and every line that names a member
+        ending at that member's row where it is drawn, at its object where it is not.
+        ``code`` are the drawn objects the reading holds as code objects."""
+        drawn: set[str] = set()
+        for node in list(nodes):
+            if node["id"] not in code or node["id"] not in expanded:
+                continue
+            for ordinal, member in enumerate(node.get("members") or [], start=1):
+                nodes.append({"id": member["id"], "kind": "column", "role": "member",
+                              "parent": node["id"], "label": member["name"],
+                              "member_kind": member["member_kind"], "ordinal": ordinal})
+                drawn.add(member["id"])
+        self.drawn_ids |= drawn
+        for edge in edges:
+            for end, member in (("source", "from_member"), ("target", "to_member")):
+                if edge.get(member) in drawn:
+                    edge[end] = edge[member]
+
+    @staticmethod
+    def relationship_details(edge: dict[str, Any], facts: dict[str, Any] | None,
+                             nodes: list[dict[str, Any]]) -> dict[str, Any]:
+        """A selected object-to-object line, as rows: its kind and ends, and a foreign
+        key's constraint and columns as the key states them (``facts``)."""
+        names = {node["id"]: node.get("label", node["id"]) for node in nodes}
+        rows = [["Relationship", edge["kind"]],
+                ["Source", names.get(edge["source"], edge["source"])],
+                ["Target", names.get(edge["target"], edge["target"])]]
+        if facts is not None:
+            rows.extend([["Constraint", facts["constraint"]],
+                         ["Columns", ", ".join(facts["columns"])],
+                         ["Referenced columns", ", ".join(facts["referenced_columns"])]])
+        return {"rows": rows}
+
+    @staticmethod
+    def drop_objects(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                     hidden: set[str]) -> None:
+        """Take out the ``hidden`` objects (#1426): with them their rows, every line with
+        an end among them, and every transform that lost a line."""
+        if not hidden:
+            return
+        nodes[:] = [node for node in nodes
+                    if node["id"] not in hidden and node.get("parent") not in hidden]
+        transforms = {node["id"] for node in nodes if node.get("kind") == "transform"}
+        gone = set(hidden)
+        while True:
+            kept = {node["id"] for node in nodes}
+            lost = [edge for edge in edges
+                    if edge["source"] not in kept or edge["target"] not in kept]
+            if not lost:
+                break
+            edges[:] = [edge for edge in edges if edge not in lost]
+            # A transform with a line gone shows a derivation it no longer completes.
+            broken = {end for edge in lost for end in (edge["source"], edge["target"])
+                      if end in transforms and end not in gone}
+            gone |= broken
+            nodes[:] = [node for node in nodes if node["id"] not in broken]
+
+    @staticmethod
+    def drop_hidden_lines(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                          hidden: set[str], unrelated: set[str]) -> None:
+        """Take out the hidden lines (#1426), each kind on its own: a header line
+        (object to object) of an object whose relationships are hidden (``unrelated``),
+        and a column line (with a row or transform at an end) of an object whose
+        connections are hidden (``hidden``). The objects, their rows and every other
+        line stay."""
+        if not hidden and not unrelated:
+            return
+        owner = {node["id"]: node.get("parent") or node["id"] for node in nodes}
+        objects = {node["id"] for node in nodes
+                   if not node.get("parent") and node.get("kind") != "transform"}
+        # A relationship pill (#1477) stands on its object-to-object line: both its
+        # halves are that line, and hide with its objects' relationships.
+        pills = {node["id"]: node["relationship"] for node in nodes if node.get("relationship")}
+        ends = {pill: [edge for edge in edges if pill in (edge["source"], edge["target"])]
+                for pill in pills}
+        beyond = {pill: {owner.get(end, end) for edge in lines
+                         for end in (edge["source"], edge["target"]) if end != pill}
+                  for pill, lines in ends.items()}
+
+        def shown(edge: dict[str, Any]) -> bool:
+            """Whether a line stays: no end's object hides lines of its kind."""
+            pill = next((one for one in (edge["source"], edge["target"]) if one in pills), None)
+            if pill is not None:
+                return not beyond[pill] & unrelated
+            header_line = edge["source"] in objects and edge["target"] in objects
+            off = unrelated if header_line else hidden
+            return (owner.get(edge["source"], edge["source"]) not in off
+                    and owner.get(edge["target"], edge["target"]) not in off)
+
+        edges[:] = [edge for edge in edges if shown(edge)]
+        # A pill whose line is hidden goes with it.
+        gone = {pill for pill in pills
+                if not any(pill in (edge["source"], edge["target"]) for edge in edges)}
+        nodes[:] = [node for node in nodes if node["id"] not in gone]
+
+    # -- a column's focused lineage (#1426) ---------------------------------------------
+
+    def focus_rows(self, boxes: list[dict[str, Any]], read: dict[str, Any],
+                   known: dict[str, dict[str, Any]],
+                   ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]],
+                              dict[str, dict[str, Any]]]:
+        """The focused lineage's boxes, header rows, column rows and transforms (#1426):
+        each object holding a participating column an ER box of its name and those
+        columns only, each column's type and keys as the reading resolved them through
+        their owners (``known``), each transform as its retained member states it.
+        Returns the nodes, the column rows and the transforms; each box's header stands
+        for its box."""
+        nodes: list[dict[str, Any]] = []
+        for box in boxes:
+            nodes.append({**box, "expandable": True})
+            header = f"{_HEADER}{box['id']}"
+            nodes.append({"id": header, "kind": "header", "parent": box["id"],
+                          "label": box["label"],
+                          "object_type": box["identity"]["object_type"], "ordinal": 0})
+            self.stands_for[header] = box["id"]
+        columns: dict[str, dict[str, Any]] = {}
+        transforms: dict[str, dict[str, Any]] = {}
+        for one in read.get("nodes") or []:
+            reach = {"depth": one["depth"], "upstream": one["upstream"],
+                     "downstream": one["downstream"],
+                     "owner": f"{one['schema']}.{one['object']}"}
+            if one["member_kind"] != "column":
+                # The retained member (#1491 Q6): its role is its published mode.
+                member = self.map.member(one["id"])
+                transforms[one["id"]] = {
+                    "id": one["id"], "kind": "transform", "role": member.mode,
+                    "label": self.transform_label(member.mode, member.expression, member.name),
+                    "expression": member.expression, **reach}
+                continue
+            column = known[one["id"]]
+            columns[one["id"]] = {
+                "id": one["id"], "kind": "column", "parent": one["object_id"],
+                "label": one["name"], "column": one["name"],
+                "data_type": column["data_type"], "ordinal": one["ordinal"],
+                **{key: one["name"] in held for key, held in column["keys"].items()}, **reach}
+            self.member_identities[one["id"]] = {
+                "schema": one["schema"], "object": one["object"],
+                "object_type": one["object_type"], "column": one["name"]}
+        return nodes, columns, transforms
 
     # -- relationship pills (#1477) ----------------------------------------------------
 

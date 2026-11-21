@@ -126,7 +126,9 @@ def _hiding(focus: dict[str, Any]) -> list[str]:
         one.hold_node({"id": node["id"], "identity": {"schema": "s", "name": node["id"],
                                                       "object_type": node["kind"]}})
     one.hold_lists(focus)
-    one._reading._drop_hidden_connections(nodes, edges)
+    # The map's object state says which lines hide; presentation takes them out (#1546).
+    MapPresentation.drop_hidden_lines(nodes, edges, one.flagged("hidden_connections"),
+                                      one.flagged("hidden_relationships"))
     return [edge["id"] for edge in edges]
 
 

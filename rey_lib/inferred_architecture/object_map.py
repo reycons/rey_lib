@@ -46,7 +46,7 @@ from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
 from rey_lib.inferred_architecture.readings import (
     FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, FlowReading, ObjectReading,
-    ReadingCommon, _TABLE, _python_object,
+    ReadingCommon, _TABLE,
 )
 from rey_lib.repository_map.index_object import (
     CODE_SYMBOL, IndexIdentity, IndexObject,
@@ -361,7 +361,9 @@ class ObjectMap:
                 listing holds more than one object of the identity.
         """
         identity = node.get("identity") or {}
-        if _python_object(node):
+        # The read names a code symbol by its dotted identity, a database object by
+        # its schema and name (#1461): which canonical subject it is read as.
+        if identity.get("dotted_identity"):
             # The symbol's id as the context read publishes it (#1482 C1), never read
             # out of the drawn id.
             if identity.get("code_symbol_id") is None:
