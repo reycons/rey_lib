@@ -68,7 +68,8 @@ COLUMNS = [
     _column(51, "exposure", "view", "book_name", 1), _column(52, "exposure", "view", "total", 2),
 ]
 TRANSFORMS = [
-    {"id": "db:31", "key": "1.q.value.1.book_name", "role": "value", "expression": "b.name",
+    {"id": "db:31", "key": "1.q.value.1.book_name", "role": "value",
+     "expression": "upper(b.name)",
      "schema": "risk", "name": "exposure", "object_type": "view", "signature": ""},
     {"id": "db:32", "key": "exposure.total", "role": "value", "expression": "sum(t.amount)",
      "schema": "risk", "name": "exposure", "object_type": "view", "signature": ""},
@@ -111,7 +112,7 @@ def _member(member: int, kind: str, name: str, obj: str, obj_node: int, depth: i
 FOCUS = {"nodes": [
     _member(22, "column", "name", "books", 2, 0, False, False, ordinal=2),
     _member(31, "transform", "1.q.value.1.book_name", "exposure", 3, 1, False, True,
-            expression="b.name"),
+            expression="upper(b.name)"),
     _member(51, "column", "book_name", "exposure", 3, 2, False, True, ordinal=1),
 ], "edges": [
     {"id": "reference:41", "source": "db:22", "target": "db:31", "kind": "derivation_input",
@@ -177,9 +178,11 @@ def test_collapsed_every_table_is_a_box_with_a_header_and_reads_no_lineage() -> 
     assert [(n["id"], n["kind"]) for n in projected["nodes"]] == [
         ("table:trades", "table"), ("table:books", "table"),
         ("header:table:trades", "header"), ("toggle:table:trades", "toggle"),
-        ("links:table:trades", "links"), ("controls:table:trades", "controls"),
+        ("links:table:trades", "links"), ("relations:table:trades", "relations"),
+        ("neighbours:table:trades", "neighbours"), ("controls:table:trades", "controls"),
         ("header:table:books", "header"), ("toggle:table:books", "toggle"),
-        ("links:table:books", "links"), ("controls:table:books", "controls")]
+        ("links:table:books", "links"), ("relations:table:books", "relations"),
+        ("neighbours:table:books", "neighbours"), ("controls:table:books", "controls")]
     assert _node(projected, "table:trades")["expandable"] is True
     assert _node(projected, "table:trades")["expanded"] is False
     assert _node(projected, "header:table:trades")["parent"] == "table:trades"
@@ -218,9 +221,9 @@ def test_tables_views_and_functions_are_one_panel_with_a_qualified_name() -> Non
                        "db:1": ("risk.trades", "table"),
                        "db:3": ("risk.exposure", "view"),
                        "db:4": ("risk.book_total", "function")}
-    # A function has no columns to show: no +/-.
+    # A function opens to its parameters (#1426, #1451): it has a +/- as well.
     assert {n["parent"] for n in projected["nodes"] if n["kind"] == "toggle"} == {
-        "table:books", "db:1", "db:3"}
+        "table:books", "db:1", "db:3", "db:4"}
     assert _node(projected, "db:4")["expandable"] is True
     # Column rows carry no data type text.
     assert _node(projected, "db:22")["label"] == "name"
@@ -282,35 +285,52 @@ def test_the_header_controls_sit_together_beside_the_title_in_one_pill() -> None
     assert controls["links:table:trades"]["hidden"] is False
 
 
-@pytest.mark.parametrize("opened", [[], ["books", "db:1", "db:3"]])
-def test_hiding_an_objects_connections_hides_its_lines_only(opened: list[str]) -> None:
-    """Every line into or out of the object -- at its panel or at its rows -- goes;
-    the object, its rows and every other line stay; a second click restores them."""
+#: The exposure view's column-to-column lines, drawn while every object is expanded.
+_EXPOSURE_COLUMN_LINES = {"column_flow:db:13:db:52", "column_flow:db:22:db:51"}
+#: Its header-to-header lines: it reads books, and calls book_total through a pill.
+_EXPOSURE_HEADER_LINES = {"reference:61", "reference:62:to-pill", "reference:62:from-pill"}
+
+
+#: The pill drawn on its call line to book_total.
+_EXPOSURE_CALL_PILL = {"pill:reference:62"}
+
+
+@pytest.mark.parametrize("control, state, opened, owned, drawing", [
+    # The connections control owns the object's column-to-column lines (#1426).
+    ("links", "hidden_connections", ["books", "db:1", "db:3"], _EXPOSURE_COLUMN_LINES, set()),
+    # The relationships control owns its header-to-header lines, collapsed or expanded,
+    # and the pills drawn on them.
+    ("relations", "hidden_relationships", [], _EXPOSURE_HEADER_LINES, _EXPOSURE_CALL_PILL),
+    ("relations", "hidden_relationships", ["books", "db:1", "db:3"], _EXPOSURE_HEADER_LINES,
+     _EXPOSURE_CALL_PILL),
+])
+def test_hiding_an_objects_connections_hides_its_lines_only(
+    control: str, state: str, opened: list[str], owned: set[str], drawing: set[str],
+) -> None:
+    """Each control hides exactly the object's lines it owns (and what is drawn on
+    them); the object, its rows and every other line stay; a second click restores."""
     held, _ = _map()
     held.focus(table="books", opened=opened)
     before = held.projection()
     held.click("table:books")
+    drawn = {e["id"] for e in before["edges"]}
+    assert owned <= drawn
 
-    held.click("links:db:3")
+    held.click(f"{control}:db:3")
     hidden = held.projection()
 
     nodes = {n["id"]: n for n in hidden["nodes"]}
-    owner = {key: one.get("parent") or key for key, one in nodes.items()}
-    lines = {e["id"]: (owner.get(e["source"], e["source"]), owner.get(e["target"], e["target"]))
-             for e in hidden["edges"]}
-    assert all("db:3" not in ends for ends in lines.values())
-    assert {e["id"] for e in before["edges"]} - set(lines) == {
-        e["id"] for e in before["edges"]
-        if "db:3" in (owner.get(e["source"], e["source"]), owner.get(e["target"], e["target"]))}
-    assert {n["id"] for n in before["nodes"]} == set(nodes)
-    assert nodes["links:db:3"]["hidden"] is True
+    assert {e["id"] for e in hidden["edges"]} == drawn - owned
+    assert {n["id"] for n in before["nodes"]} - drawing == set(nodes)
+    assert nodes[f"{control}:db:3"]["hidden"] is True
     assert held._selected == "table:books"
-    assert hidden["focus"]["hidden_connections"] == ["db:3"]
+    assert hidden["focus"][state] == ["db:3"]
 
-    held.click("links:db:3")
+    held.click(f"{control}:db:3")
     restored = held.projection()
-    assert {e["id"] for e in restored["edges"]} == {e["id"] for e in before["edges"]}
-    assert "hidden_connections" not in restored["focus"]
+    assert {e["id"] for e in restored["edges"]} == drawn
+    assert {n["id"] for n in restored["nodes"]} == {n["id"] for n in before["nodes"]}
+    assert state not in restored["focus"]
 
 
 def _view_actions(held: ObjectMap) -> dict[str, dict[str, Any]]:
@@ -329,7 +349,8 @@ def test_the_whole_views_plus_minus_is_the_declared_action_that_applies() -> Non
     assert "collapse" not in actions
     held.focus(**actions["expand"]["command"]["focus"])
     projected = held.projection()
-    assert sorted(projected["focus"]["opened"]) == ["books", "db:1", "db:3"]
+    # Every object that opens, the function to its parameters (#1426, #1451).
+    assert sorted(projected["focus"]["opened"]) == ["books", "db:1", "db:3", "db:4"]
     assert {n["parent"] for n in projected["nodes"] if n["kind"] == "column"} == {
         "table:books", "db:1", "db:3"}
 
@@ -340,24 +361,24 @@ def test_the_whole_views_plus_minus_is_the_declared_action_that_applies() -> Non
 
 
 def test_the_whole_views_connections_are_the_declared_action_that_applies() -> None:
-    """Hide every object's connections while none is hidden; show them all once
-    any is -- tables, views and functions alike."""
+    """Hide every object's relationships while none is hidden; show them all once
+    any is -- tables, views and functions alike (#1426: the header-to-header lines)."""
     held, _ = _map()
     held.focus(table="books")
 
     actions = _view_actions(held)
-    assert actions["hide"]["role"]["on"] == "hidden_connections"
+    assert actions["hide"]["role"]["on"] == "hidden_relationships"
     held.focus(**actions["hide"]["command"]["focus"])
     projected = held.projection()
-    assert sorted(projected["focus"]["hidden_connections"]) == [
+    assert sorted(projected["focus"]["hidden_relationships"]) == [
         "db:1", "db:3", "db:4", "table:books"]
     assert projected["edges"] == []
 
     actions = _view_actions(held)
-    assert "hide" not in actions
+    assert actions["show"]["role"]["on"] == "hidden_relationships"
     held.focus(**actions["show"]["command"]["focus"])
     restored = held.projection()
-    assert "hidden_connections" not in restored["focus"]
+    assert "hidden_relationships" not in restored["focus"]
     assert restored["edges"]
 
 
@@ -451,14 +472,16 @@ def test_transforms_show_inside_an_expanded_object_and_stay_hidden_in_a_collapse
     held.focus(table="books", opened=["books", "db:3"], lineage="transforms")
     projected = held.projection()
     # A short label (role, and what it applies); the expression stays in the details.
-    assert _node(projected, "db:31")["label"] == "book_name ← b.name"
-    assert _node(projected, "db:31")["expression"] == "b.name"
+    assert _node(projected, "db:31")["label"] == "book_name ← upper"
+    assert _node(projected, "db:31")["expression"] == "upper(b.name)"
     assert _edges(projected, "derivation") == {
         "reference:41": ("db:22", "db:31"), "reference:42": ("db:31", "db:51"),
         "reference:43": ("db:1", "db:32"), "reference:44": ("db:32", "db:52")}
     held.focus(table="books", opened=["books"], lineage="transforms")
     projected = held.projection()
-    assert not any(n["kind"] == "transform" for n in projected["nodes"])
+    # exposure is collapsed: its column transforms stay hidden (the relationship pill
+    # between two objects is no column transform).
+    assert not {"db:31", "db:32"} & {n["id"] for n in projected["nodes"]}
     assert _edges(projected, "derivation") == {"column_flow:db:22:db:51": ("db:22", "db:3")}
 
 
@@ -594,7 +617,7 @@ def test_a_double_clicked_column_focuses_its_lineage_to_three_graph_edges() -> N
         ("db:3", "view", None, "risk.exposure"),
         ("header:db:3", "header", "db:3", "risk.exposure"),
         ("db:22", "column", "db:2", "name"), ("db:51", "column", "db:3", "book_name"),
-        ("db:31", "transform", None, "book_name ← b.name")]
+        ("db:31", "transform", None, "book_name ← upper")]
     assert {e["id"]: (e["source"], e["target"]) for e in projected["edges"]} == {
         "reference:41": ("db:22", "db:31"), "reference:42": ("db:31", "db:51")}
     # Each header names its object's type: the icon that defines it.
@@ -638,9 +661,9 @@ def test_right_click_on_a_line_or_transform_states_its_expression_and_evidence()
     transform = held.projection()["details"]["rows"]
 
     assert line[:5] == [["Relationship", "derivation_input"], ["Source", "risk.books.name"],
-                        ["Target", "book_name ← b.name"], ["Expression", "b.name"],
+                        ["Target", "book_name ← upper"], ["Expression", "upper(b.name)"],
                         ["Evidence", "sql · resolved · b.name"]]
-    assert transform[:4] == [["Transform", "book_name ← b.name"], ["Expression", "b.name"],
+    assert transform[:4] == [["Transform", "book_name ← upper"], ["Expression", "upper(b.name)"],
                              ["Object", "risk.exposure"], ["Depth", 1]]
     assert ["Evidence", "sql · resolved · b.name"] in transform
 
@@ -660,7 +683,7 @@ def test_the_focused_lineage_is_marked_only_as_selected_and_described_from_the_c
     marks = {n["id"]: n["highlight"] for n in selected["nodes"]}
     assert (marks["db:22"], marks["db:51"]) == (["focus"], ["downstream"])
     assert {e["id"]: e["highlight"] for e in selected["edges"]} == {
-        "column_flow:db:22:db:51": ["downstream"]}
+        "reference:41": ["downstream"], "reference:42": ["downstream"]}
     # A selected object: its genealogy, as on the map it was zoomed from.
     held.click("db:3")
     marks = {n["id"]: n["highlight"] for n in held.projection()["nodes"]}
@@ -760,7 +783,8 @@ def test_column_lineage_reads_the_selected_columns_lineage_with_expressions_and_
     assert [(c["column"], c["depth"], c["downstream"]) for c in lineage["columns"]] == [
         ("name", 0, False), ("book_name", 2, True)]
     assert lineage["transforms"] == [{
-        "id": "db:31", "label": "book_name ← b.name", "role": "value", "expression": "b.name",
+        "id": "db:31", "label": "book_name ← upper", "role": "value",
+        "expression": "upper(b.name)",
         "schema": "risk", "object": "exposure", "object_type": "view", "depth": 1,
         "upstream": False, "downstream": True}]
     assert lineage["steps"][0] == {

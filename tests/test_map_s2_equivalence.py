@@ -84,9 +84,18 @@ def _schema() -> list[Any]:
     ])
 
 
-def _lineage() -> list[Any]:
-    from tests.test_object_map_column_lineage import _map
+#: The db:31 expression the baseline was recorded with (#1552), before the functional
+#: fixture gave db:31 a genuine transformation (#1521): the scenario's input is pinned.
+_BASELINE_DB31_EXPRESSION = "b.name"
 
+
+def _lineage(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    from tests.test_object_map_column_lineage import FOCUS, TRANSFORMS, _map
+
+    # Same inputs as the baseline: only db:31's expression, in each read that states it.
+    for one in [*TRANSFORMS, *FOCUS["nodes"]]:
+        if one["id"] == "db:31":
+            monkeypatch.setitem(one, "expression", _BASELINE_DB31_EXPRESSION)
     held, _ = _map()
     return _record(held, [
         ("table", lambda one: one.focus(table="books")),
@@ -122,7 +131,7 @@ def _context(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 def _scenarios(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
     """Every scenario's recorded behaviour."""
     return {"architecture": _architecture(), "flows": _flows(), "schema": _schema(),
-            "lineage": _lineage(), "context": _context(monkeypatch)}
+            "lineage": _lineage(monkeypatch), "context": _context(monkeypatch)}
 
 
 @pytest.mark.parametrize("name", ["architecture", "flows", "schema", "lineage", "context"])

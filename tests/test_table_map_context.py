@@ -96,7 +96,8 @@ def test_context_projects_the_index_graph_and_returns_to_the_same_schema(monkeyp
              "identity": {**RUN, "name": "run_log"}},
             {"id": "db:3", "kind": "view", "label": "control.run_vw", "depth": 2,
              "identity": {**RUN, "name": "run_vw", "object_type": "view"}},
-            {"id": "symbol:4", "kind": "code", "label": "rey_lib:run.py:read", "depth": 2},
+            {"id": "symbol:4", "kind": "code", "label": "rey_lib:run.py:read", "depth": 2,
+             "identity": _identity("symbol:4", "code")},
             {"id": "db:6", "kind": "code", "label": "old signature label(bigint)",
              "identity": {"schema": "control", "name": "rate", "object_type": "function",
                           "signature": "bigint"}, "depth": 1},
@@ -110,7 +111,8 @@ def test_context_projects_the_index_graph_and_returns_to_the_same_schema(monkeyp
     projected = held.projection()
     assert projected["focus"] == {"table": "run", "opened": []}
     assert projected["selected"] is None
-    assert {n["kind"] for n in projected["nodes"]} == {"table", "view", "code"}
+    assert {n["kind"] for n in projected["nodes"] if not n.get("parent")} == {
+        "table", "view", "code"}
     assert projected["edges"][0]["target"] == "table:run"
     routine = next(n for n in projected["nodes"] if n["id"] == "db:6")
     assert routine["label"] == "control.rate"
@@ -118,12 +120,14 @@ def test_context_projects_the_index_graph_and_returns_to_the_same_schema(monkeyp
     assert calls[0][1] == {"catalog": "rey_apps", "provider": "postgres",
                            "schema": "control", "table": "run", "node": None, "installation": "admin",
                            "object_type": "table", "signature": ""}
-    assert {e["id"] for e in held.inspect()["elements"]} == {n["id"] for n in projected["nodes"]}
+    assert {e["id"] for e in held.inspect()["elements"]} == {
+        n["id"] for n in projected["nodes"] if not n.get("parent")}
     held.click("symbol:4")
     assert held.projection()["selected"] == "symbol:4"
     held.focus(**projected["path"][0]["focus"])
     assert len(held.projection()["path"]) == 1
-    assert {n["kind"] for n in held.projection()["nodes"]} <= {"table", "external"}
+    assert {n["kind"] for n in held.projection()["nodes"] if not n.get("parent")} <= {
+        "table", "external"}
 
 
 def test_a_table_map_states_its_centre_and_an_overview_none(monkeypatch) -> None:  # #1457
@@ -213,7 +217,8 @@ def test_initial_view_or_routine_focus_uses_exact_identity_and_existing_breadcru
                              "table": "named_object", "node": None, "installation": "admin",
                              "object_type": kind, "signature": signature}
     object_focus = projected["path"][-1]["focus"]
-    assert {node["id"] for node in projected["nodes"]} == {"db:80", "symbol:4"}
+    assert {node["id"] for node in projected["nodes"] if not node.get("parent")} == {
+        "db:80", "symbol:4"}
     rows[:] = [_graph("symbol:4", [("symbol:4", "code")])]
     held.double_click("symbol:4")
     rows[:] = [_graph("db:80", [("db:80", "code")],
