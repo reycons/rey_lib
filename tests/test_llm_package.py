@@ -159,7 +159,9 @@ CONTRACT = ("contract:\n  name: rey_log_interpreter\n  version: 1.3.1\n"
 
 
 def _task(contract_body: str = CONTRACT) -> SimpleNamespace:
-    return SimpleNamespace(task_key="log_interpretation", instruction_key="log_interpreter",
+    return SimpleNamespace(id="task-1", task_key="log_interpretation",
+                           model_identifier="test-model", execution_mechanism="test-engine",
+                           instruction_key="log_interpreter",
                            contract_key="rey_log_interpreter", contract_version="1.3.1",
                            contract_body=contract_body)
 
@@ -171,8 +173,11 @@ def test_the_package_pairs_the_tasks_contract_with_the_source_record(tmp_path: P
     package = package_of(_task(), summary, "RESULTS_SUMMARY", runtime=None)
 
     assert list(package) == ["analysis_name", "source_record_type", "instructions", "source",
-                             "task_key"]
+                             "task_key", "task_id", "model_identifier", "execution_mechanism"]
     assert package["task_key"] == "log_interpretation"
+    assert package["task_id"] == "task-1"
+    assert package["model_identifier"] == "test-model"
+    assert package["execution_mechanism"] == "test-engine"
     assert package["analysis_name"] == "log_interpreter"
     assert package["source_record_type"] == "RESULTS_SUMMARY"
     assert package["instructions"] == {
@@ -205,4 +210,5 @@ def test_declared_references_are_loaded_through_the_one_loader(tmp_path: Path) -
     assert package["references"] == [{"name": "guide", "role": "guidance",
                                       "content": "Read this first."}]
     assert list(package) == ["analysis_name", "source_record_type", "instructions",
-                             "references", "source", "task_key"]
+                             "references", "source", "task_key", "task_id",
+                             "model_identifier", "execution_mechanism"]

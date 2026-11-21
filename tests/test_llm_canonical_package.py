@@ -166,7 +166,12 @@ def test_the_log_package_carries_the_contract_beside_the_situation() -> None:
     package = package_of(_task(), {"record_type": "RESULTS_SUMMARY", "summary": "..."},
                          "RESULTS_SUMMARY", runtime=None)
 
-    assert set(package) == {"analysis_name", "source_record_type", "instructions", "source"}
+    assert set(package) == {"analysis_name", "source_record_type", "instructions", "source",
+                            "task_id", "task_key", "model_identifier", "execution_mechanism"}
+    assert package["task_id"] == ""
+    assert package["task_key"] == ""
+    assert package["model_identifier"] == ""
+    assert package["execution_mechanism"] == ""
     assert package["analysis_name"] == "log_interpreter"
     assert package["instructions"]["contract"] == {"name": "rey_log_interpreter"}
     assert package["source"] == {"record_type": "RESULTS_SUMMARY", "summary": "..."}
