@@ -47,6 +47,10 @@ from rey_lib.db.postgres_references import (
     VALUE, carries_forward, derivation_place, expression_head,
 )
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
+from rey_lib.inferred_architecture.map_objects import (
+    BaseMapObject, MapFunction, MapIndexedDatabaseObject, MapProcedure, MapTable, MapViewObject,
+)
+from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity, IndexObject
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
 __all__ = ["CLAIM_NODE_TYPE", "FLOW_PROJECTION", "OBJECT_PROJECTION", "SCHEMA_PROJECTION",
@@ -126,6 +130,16 @@ _NEIGHBOURS: Final = "neighbours:"
 #: holds the objects whose lines of that kind are hidden: the connections control
 #: the column-to-column lines, the relationships control the header-to-header ones.
 _HIDDEN_LINES: Final = ((_LINKS, "hidden_connections"), (_RELATIONS, "hidden_relationships"))
+#: Each focus list naming objects by their per-object state (#1488), and the
+#: ``MapObjectState`` field an object it names holds: the focus keeps the list's
+#: order and its names exactly as given; the object holds the state.
+_OBJECT_STATE: Final = {"opened": "expanded", "hidden_connections": "connections_hidden",
+                        "hidden_relationships": "relationships_hidden",
+                        "shown_neighbours": "neighbours_shown"}
+#: The live database extensions: an object of one of their index types is read
+#: from its schema's live listing (#1488 C); every other indexed type is held as
+#: its indexed reference.
+_LIVE_EXTENSIONS: Final = (MapTable, MapViewObject, MapProcedure, MapFunction)
 #: The generations an object-focused map can hide (#1426 Map Options): the
 #: objects one hop from the focused object, and those two hops away.
 _GENERATIONS: Final = frozenset({1, 2})
@@ -394,10 +408,28 @@ class ObjectMap:
         """
         self.subject = dict(subject)
         self.projection_kind = projection_kind
+        #: The mapped objects this map retains (#1488): one per canonical identity --
+        #: a database object's whole identity, its signature included; a code
+        #: object's published identity -- each holding its own mapping state.
+        self._objects: dict[Any, BaseMapObject] = {}
+        #: Each name the map draws or a focus names an object by -- a schema table's
+        #: name, a drawn node id -- to that object's key: one object, many names.
+        self._drawn: dict[str, Any] = {}
+        #: The focus lists of _OBJECT_STATE as the Map sequences them: each entry its
+        #: object's key and the name it was given by, in the order given.
+        self._sequence: dict[str, list[tuple[Any, Any]]] = {}
+        #: The focus's other keys; an _OBJECT_STATE key here only marks the list present.
+        self._screen: dict[str, Any] = {}
+        #: Each schema's live listing this map has read, its own schema's first.
+        self._listings: dict[str, DatabaseSchema] = {}
+        #: The live connection a schema map lists another schema through (#1488 C).
+        self._connection: Any = None
         self._schema: DatabaseSchema | None = (
             read if projection_kind == SCHEMA_PROJECTION and isinstance(read, DatabaseSchema) else None)
         if projection_kind == SCHEMA_PROJECTION and self._schema is None:
             raise ConfigError("A schema map reads its schema as a DatabaseSchema.")
+        if self._schema is not None:
+            self._hold_schema(self._schema)
         self._read: dict[str, Any] = read if isinstance(read, dict) else {}
         #: The readings this one object holds (#1304): the active one is
         #: ``projection_kind``; ``focus(reading=...)`` moves between them. An
@@ -409,7 +441,7 @@ class ObjectMap:
         self._kept: dict[str, dict[str, Any]] = {}
         # The object projection opens on the estate; the flow projection on its
         # flows; the schema projection on every table closed to its name.
-        self._focus: dict[str, Any] = dict(_OPENING_FOCUS[projection_kind])
+        self._focus = dict(_OPENING_FOCUS[projection_kind])
         self._project: dict[str, Callable[[], dict[str, Any]]] = {
             OBJECT_PROJECTION: self._object_projection,
             SCHEMA_PROJECTION: self._schema_projection,
@@ -464,6 +496,166 @@ class ObjectMap:
         if self._schema is None:
             raise ConfigError("This map reads no database schema.")
         return self._schema
+
+    # -- the mapped objects this map retains (#1488) -----------------------------
+
+    @property
+    def _focus(self) -> dict[str, Any]:
+        """The focus as every caller reads it: the screen's keys, and each
+        _OBJECT_STATE list rebuilt from the Map's sequence -- its order and its
+        names exactly as given, so commands and saved-layout keys are unchanged."""
+        return {key: ([name for _, name in self._sequence.get(key, [])]
+                      if key in _OBJECT_STATE else value)
+                for key, value in self._screen.items()}
+
+    @_focus.setter
+    def _focus(self, focus: dict[str, Any]) -> None:
+        """Hold a focus: its _OBJECT_STATE lists as the Map's sequence of the objects
+        they name, each object's state set from them; its other keys as the screen.
+
+        Raises:
+            ConfigError: When a list names no object this map holds.
+        """
+        sequence = {key: [(self._named(name), name) for name in focus.get(key) or []]
+                    for key in _OBJECT_STATE if key in focus}
+        self._screen = {key: (None if key in _OBJECT_STATE else value)
+                        for key, value in focus.items()}
+        self._sequence = sequence
+        for held in self._objects.values():
+            for flag in _OBJECT_STATE.values():
+                setattr(held.map_state, flag, False)
+        for key, entries in sequence.items():
+            for named, _ in entries:
+                setattr(self._objects[named].map_state, _OBJECT_STATE[key], True)
+
+    def _named(self, name: Any) -> Any:
+        """The key of the object a focus list or a drawn node names.
+
+        Raises:
+            ConfigError: When the name is no object this map holds.
+        """
+        if str(name) not in self._drawn:
+            raise ConfigError(f"This map holds no object {name!r}.")
+        return self._drawn[str(name)]
+
+    def _flagged(self, key: str) -> set[str]:
+        """Every name of every object whose state ``key`` names (ruling F: one
+        object's state applies wherever it is drawn)."""
+        flag = _OBJECT_STATE[key]
+        return {name for name, held in self._drawn.items()
+                if getattr(self._objects[held].map_state, flag)}
+
+    def _toggle_state(self, key: str, element_id: str, name: str) -> None:
+        """Turn one drawn object's ``key`` state off where it is on -- every entry
+        naming that object leaves the list -- or on, appended by ``name``."""
+        held = self._named(element_id)
+        entries = self._sequence.get(key, [])
+        kept = [entry for entry in entries if entry[0] != held]
+        listed = [one for _, one in (kept if len(kept) != len(entries)
+                                     else entries + [(held, name)])]
+        focus = {one: value for one, value in self._focus.items() if one != key}
+        if listed or key == "opened":
+            focus[key] = listed
+        self._focus = focus
+
+    def _register(self, requested: Any, canonical: Any) -> BaseMapObject:
+        """The one mapped object of ``requested``'s identity: the one held, or the
+        canonical object's extension, validated before it is held.
+
+        Raises:
+            TypeError: When no mapped extension has the object's exact class.
+            AppError: When the object read is not the identity requested --
+                schema, name, type and signature, or the published symbol.
+        """
+        held = self._objects.get(requested)
+        if held is not None:
+            return held
+        mapped = BaseMapObject.of(canonical)
+        key = mapped.identity if mapped.IS_CODE_OBJECT else mapped._identity()
+        if key != requested:
+            raise AppError(f"The object read is {key!r}, not the {requested!r} requested.")
+        self._objects[key] = mapped
+        return mapped
+
+    def _hold_schema(self, schema: DatabaseSchema) -> None:
+        """A live schema listing's tables, views and routines as mapped objects; a
+        table of the map's own schema is named by its name and its drawn id."""
+        self._listings[schema.schema] = schema
+        for extension in _LIVE_EXTENSIONS:
+            for entry in getattr(schema, extension.SUBJECT.KIND):
+                requested = (schema.schema, entry.identity.name, extension.INDEX_OBJECT_TYPE,
+                             str(getattr(entry.identity, "signature", "") or ""))
+                self._register(requested, entry)
+                if extension is MapTable and schema is self._schema:
+                    self._drawn[entry.identity.name] = requested
+                    self._drawn[f"{_TABLE}{entry.identity.name}"] = requested
+
+    def _listing(self, schema: str) -> DatabaseSchema:
+        """The live listing of ``schema``: the map's own, or read once through the
+        live connection (#1488 C) -- a failed read stays a failure.
+
+        Raises:
+            AppError: When this map holds no live connection to list another schema.
+        """
+        if schema not in self._listings:
+            if self._connection is None:
+                raise AppError(f"This map has no live connection to list schema {schema!r}.")
+            self._hold_schema(DatabaseSchema.read(self._connection.handle(), self._connection.name,
+                                                  self.subject["catalog"], schema))
+        return self._listings[schema]
+
+    def _hold_node(self, node: dict[str, Any], *also: str) -> None:
+        """The mapped object a drawn node names, held and named by the node's id
+        (and ``also``): a Python object through IndexObject.read; a database object
+        from its schema's live listing where its type is a live one and the listing
+        holds it, else as its indexed reference. A node naming neither (a source
+        file) names no subject.
+
+        Raises:
+            AppError: When a symbol is not published, or a listing holds more than one
+                object of the identity.
+        """
+        identity = node.get("identity") or {}
+        if _python_object(node):
+            symbol = int(str(node["id"]).split(":", 1)[1])
+            requested: Any = IndexIdentity(CODE_SYMBOL, symbol)
+            if requested not in self._objects:
+                read = IndexObject.read(self._control, symbol)
+                if read is None:
+                    raise AppError(f"The index publishes no symbol {symbol}.")
+                self._register(requested, read)
+        elif identity.get("object_type"):
+            requested = (str(identity["schema"]), str(identity["name"]),
+                         str(identity["object_type"]), str(identity.get("signature") or ""))
+            if requested not in self._objects:
+                self._register(requested, self._database_object(*requested))
+        else:
+            return
+        for name in (str(node["id"]), *also):
+            self._drawn[name] = requested
+
+    def _database_object(self, schema: str, name: str, object_type: str,
+                         signature: str) -> Any:
+        """The canonical object of one indexed database identity: its live object
+        where its type is a live one and its schema's live listing holds it, else
+        the indexed reference -- absence is the listing's answer, never an error.
+
+        Raises:
+            AppError: When the listing holds more than one object of the identity.
+        """
+        live = next((one for one in _LIVE_EXTENSIONS if one.INDEX_OBJECT_TYPE == object_type),
+                    None)
+        if live is not None:
+            matches = [entry for entry in getattr(self._listing(schema), live.SUBJECT.KIND)
+                       if entry.identity.name == name
+                       and str(getattr(entry.identity, "signature", "") or "") == signature]
+            if len(matches) > 1:
+                raise AppError(f"The live schema {schema!r} holds {len(matches)} "
+                               f"{object_type} {name!r}.")
+            if matches:
+                return matches[0]
+        return IndexedDatabaseObject(schema=schema, name=name, object_type=object_type,
+                                     signature=signature)
 
     def bind_layout(self, control: Any) -> None:
         """Use the existing Control for this map's geometry, without replacing the map."""
@@ -610,6 +802,7 @@ class ObjectMap:
         held._index_installation = installation
         held._database_provider = str(getattr(connection, "provider", "") or "")
         held._control = control
+        held._connection = connection
         return held
 
     # -- behaviour ---------------------------------------------------------------
@@ -742,6 +935,8 @@ class ObjectMap:
                 self._context_path = self._context_path[:at] + [step]
                 if column:
                     self._column_focus = context
+                    for box in self._focus_boxes():
+                        self._hold_node(box)
                 else:
                     self._table_context = context
             else:
@@ -2399,6 +2594,8 @@ class ObjectMap:
                 node.update(id=root_id)
                 if table is not None and alias is None and object_type == "table":
                     node["table"] = table
+            # Every drawn object is a mapped object (#1488); the root keeps its read id too.
+            self._hold_node(node, *((root,) if node["id"] == root_id else ()))
         edges = [{**edge,
                   "source": root_id if edge["source"] == root else edge["source"],
                   "target": root_id if edge["target"] == root else edge["target"]}
@@ -2452,7 +2649,7 @@ class ObjectMap:
         self._member_identities = {}
         if self._focus.get("column") and self._column_focus:
             return self._column_focus_projection()
-        opened = set(self._focus.get("opened") or [])
+        opened = self._flagged("opened")
         elements, relations = self._schema_scope()
         # Where the index can be read (#1426), every table and view is an ER box
         # with a +/- header; an expanded one shows its columns as rows, and
@@ -2632,7 +2829,7 @@ class ObjectMap:
                                 **focus, **({key: sorted(values)} if values else {})}}})
         if openable:
             every = [str(element.get("table") or element["id"]) for element in openable]
-            opened = set(self._focus.get("opened") or [])
+            opened = self._flagged("opened")
             closed = any(element["id"] not in opened and element.get("table") not in opened
                          for element in openable)
             # A hidden object stays as open or closed as it was.
@@ -2667,9 +2864,9 @@ class ObjectMap:
         and its header lines, each on its own."""
         boxes = {element["id"] for element in openable}
         code = {element["id"] for element in panels}
-        hidden = set(self._focus.get("hidden_connections") or [])
-        unrelated = set(self._focus.get("hidden_relationships") or [])
-        neighbours = set(self._focus.get("shown_neighbours") or [])
+        hidden = self._flagged("hidden_connections")
+        unrelated = self._flagged("hidden_relationships")
+        neighbours = self._flagged("shown_neighbours")
         for node in list(nodes):
             if node["id"] not in boxes | code:
                 continue
@@ -2747,15 +2944,8 @@ class ObjectMap:
         return node_id
 
     def _toggle_connections(self, element_id: str, key: str) -> None:
-        """Toggle a drawn object's existing map visibility option."""
-        hidden = list(self._focus.get(key) or [])
-        if element_id in hidden:
-            hidden.remove(element_id)
-        else:
-            hidden.append(element_id)
-        self._focus = {one: value for one, value in self._focus.items() if one != key}
-        if hidden:
-            self._focus[key] = hidden
+        """Toggle a drawn object's existing map visibility option: its object's state."""
+        self._toggle_state(key, element_id, element_id)
 
     def _center(self) -> dict[str, str]:
         """The map's centre (#1457): the object a focused map is about, where there is one."""
@@ -2780,7 +2970,7 @@ class ObjectMap:
         generations = set(self._focus.get("hidden_generations") or [])
         types = set(self._focus.get("hidden_object_types") or [])
         root = self._subject_id()
-        neighbours = set(self._focus.get("shown_neighbours") or [])
+        neighbours = self._flagged("shown_neighbours")
         shown = set(neighbours)
         if neighbours:
             for edge, _ in self._schema_scope()[1]:
@@ -2817,8 +3007,8 @@ class ObjectMap:
         (object to object) of an object whose relationships are hidden, and a
         column line (with a row or transform at an end) of an object whose
         connections are hidden. The objects, their rows and every other line stay."""
-        hidden = set(self._focus.get("hidden_connections") or [])
-        unrelated = set(self._focus.get("hidden_relationships") or [])
+        hidden = self._flagged("hidden_connections")
+        unrelated = self._flagged("hidden_relationships")
         if not hidden and not unrelated:
             return
         owner = {node["id"]: node.get("parent") or node["id"] for node in nodes}
@@ -2852,11 +3042,7 @@ class ObjectMap:
     def _toggle_open(self, element_id: str) -> None:
         """Show or hide a drawn table's or view's columns: tables by name, others by node."""
         element = next(n for n, _ in self._schema_scope()[0] if n["id"] == element_id)
-        name = str(element.get("table") or element_id)
-        opened = [one for one in self._focus.get("opened") or [] if one not in (name, element_id)]
-        if len(opened) == len(self._focus.get("opened") or []):
-            opened.append(name)
-        self._focus["opened"] = opened
+        self._toggle_state("opened", element_id, str(element.get("table") or element_id))
 
     def _schema_row(self, element: dict[str, Any], row: Any) -> DatabaseTable | None:
         """The schema read's table for a table in the map's schema: its keys are known there.

@@ -9,6 +9,7 @@ from rey_lib.db.database_objects import (
     DatabaseObjectIdentity,
     DatabaseProcedure,
     DatabaseRoutineIdentity,
+    DatabaseSchema,
     DatabaseView,
 )
 from rey_lib.errors.error_utils import AppError
@@ -32,9 +33,33 @@ def _holding(schema, kind, signatures, name="named_object"):
     return replace(schema, **{kind + "s": tuple(made(identity=identity(one)) for one in signatures)})
 
 
+def _published(node):
+    """A drawn Python node's published symbol, as code.f_index_object answers it (#1488)."""
+    identity = node["identity"]
+    return {"code_symbol_id": int(node["id"].split(":", 1)[1]),
+            "symbol_kind": identity["object_type"], "name": identity["name"].rsplit(".", 1)[-1],
+            "qualified_name": identity["name"], "dotted_identity": identity["dotted_identity"],
+            "is_public": True, "repository_key": identity.get("repository_key", ""),
+            "relative_path": identity.get("relative_path", ""), "language": "python",
+            "revision": "r1", "working_tree_status": "clean",
+            "start_line": identity.get("start_line", 1), "start_column": 0, "end_line": 1,
+            "end_column": 0, "name_line": 1, "name_column": 0, "returns_annotation": None,
+            "is_generator": False, "code_file_id": 1, "repository_id": 1,
+            "owner_code_symbol_id": None, "owner_symbol_kind": None, "members": [],
+            "outgoing": [], "incoming": [], "class_attributes": []}
+
+
 def _index(monkeypatch, rows):
-    """The shared Control's governed table-context read (#1360): its calls recorded."""
+    """The shared Control's governed table-context read (#1360): its calls recorded.
+
+    Every other schema the rows draw from is listed live as holding none of their
+    objects -- each is held as its indexed reference (#1488 C) -- and each Python
+    node is a published symbol the Control's index_object read answers.
+    """
     calls = []
+    nodes = [node for row in rows for node in row.get("nodes") or []]
+    symbols = {int(node["id"].split(":", 1)[1]): _published(node) for node in nodes
+               if (node.get("identity") or {}).get("dotted_identity")}
 
     class Control:
         def object_map_table_context(self, catalog, provider, schema, table, node, installation,
@@ -45,11 +70,19 @@ def _index(monkeypatch, rows):
                 "object_type": object_type, "signature": signature}))
             return rows
 
+        def index_object(self, code_symbol_id):
+            return symbols.get(code_symbol_id)
+
     held = _schema()
     held._index_connection = SimpleNamespace(handle=lambda: "index-handle")
     held._control = Control()
     held._index_installation = "admin"
     held._database_provider = "postgres"
+    own = held._database
+    for schema in sorted({str(node["identity"]["schema"]) for node in nodes
+                          if (node.get("identity") or {}).get("schema")} - {own.schema}):
+        held._hold_schema(DatabaseSchema(connection=own.connection, catalog=own.catalog,
+                                         schema=schema))
     return held, calls
 
 

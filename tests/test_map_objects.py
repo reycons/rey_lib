@@ -19,12 +19,13 @@ from rey_lib.db.database_objects import (
     DatabaseRoutineIdentity, DatabaseTable, DatabaseView,
 )
 from rey_lib.inferred_architecture.map_objects import (
-    BaseMapObject, MapClass, MapCodeFunction, MapFunction, MapMethod, MapObjectState,
-    MapProcedure, MapProperty, MapTable, MapViewObject,
+    BaseMapObject, MapClass, MapCodeFunction, MapFunction, MapIndexedDatabaseObject,
+    MapIndexObject, MapMethod, MapObjectState, MapProcedure, MapProperty, MapTable,
+    MapViewObject,
 )
 from rey_lib.repository_map.index_object import (
     CODE_SYMBOL, IndexClass, IndexFunction, IndexIdentity, IndexLocation, IndexMethod,
-    IndexProperty,
+    IndexObject, IndexProperty,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
@@ -215,7 +216,9 @@ def test_opens_and_kind_facts() -> None:
     assert not by_class[MapClass].opens
     assert not by_class[MapCodeFunction].opens
     assert {e for e in by_class if e.IS_ROUTINE} == {MapProcedure, MapFunction}
-    assert {e for e in by_class if not e.IS_CODE_OBJECT} == {MapTable, MapViewObject}
+    # A code object is a code-index symbol, never a database object (#1488 J).
+    assert {e for e in by_class if e.IS_CODE_OBJECT} == {
+        MapClass, MapCodeFunction, MapMethod, MapProperty}
 
 
 def test_map_identity() -> None:
@@ -287,3 +290,46 @@ def test_the_governed_reads_are_asked_by_the_mapped_identity() -> None:
                              ("reached", identity)]
     assert [(one.schema, one.name, one.signature) for one in related] == [
         ("sales", "customers", "")]
+
+
+# -- the indexed and general extensions (#1488) ------------------------------------
+
+
+def test_of_builds_the_extension_of_the_objects_exact_class() -> None:
+    """Each canonical class has one mapped extension; an object of no subject class has none."""
+    for extension, canonical in _subjects():
+        assert type(BaseMapObject.of(canonical)) is extension
+    with pytest.raises(TypeError):
+        BaseMapObject.of(object())
+
+
+@pytest.mark.parametrize(("object_type", "routine"), [
+    ("temp", False), ("trigger", False), ("table", False), ("view", False),
+    ("procedure", True), ("function", True),
+])
+def test_an_indexed_reference_is_classified_by_its_published_type(object_type: str,
+                                                                  routine: bool) -> None:
+    """A database object, never a code object; a routine only where its type is one's."""
+    reference = IndexedDatabaseObject("pg_temp", "staged", object_type, "")
+    mapped = BaseMapObject.of(reference)
+    assert type(mapped) is MapIndexedDatabaseObject
+    assert not mapped.IS_CODE_OBJECT
+    assert mapped.is_routine is routine
+    assert mapped._identity() == reference._identity()
+    assert mapped.map_identity == ("pg_temp", "staged", object_type)
+    assert mapped.label == reference.label
+
+
+def test_the_general_extension_keeps_the_published_symbol() -> None:
+    """A module variable is its IndexObject: identity, location and relationships kept."""
+    variable = _index(IndexObject, 21, "variable")
+    mapped = BaseMapObject.of(variable)
+    assert type(mapped) is MapIndexObject and mapped.IS_CODE_OBJECT
+    assert mapped.map_identity == IndexIdentity(CODE_SYMBOL, 21)
+    assert mapped.location is variable.location and mapped.outgoing is variable.outgoing
+
+
+def test_routines_report_is_routine_from_their_class() -> None:
+    """The instance fact follows the class fact for every live and code extension."""
+    for extension, canonical in _subjects():
+        assert extension.mapped(canonical).is_routine is extension.IS_ROUTINE

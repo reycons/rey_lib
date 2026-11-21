@@ -7,6 +7,8 @@ never a wrapper around the subject, never a second object for it:
     MapViewObject(DatabaseView, BaseMapObject)  MapCodeFunction(IndexFunction, BaseMapObject)
     MapProcedure(DatabaseProcedure, BaseMapObject)  MapMethod(IndexMethod, BaseMapObject)
     MapFunction(DatabaseFunction, BaseMapObject)    MapProperty(IndexProperty, BaseMapObject)
+    MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject)
+    MapIndexObject(IndexObject, BaseMapObject)
 
 **Construction (#1486, verified).** A subject is read through its existing
 canonical class and factory -- a database read, ``IndexObject.read`` -- and the
@@ -34,13 +36,14 @@ from rey_lib.db.database_objects import (
     DatabaseFunction, DatabaseProcedure, DatabaseTable, DatabaseView,
 )
 from rey_lib.repository_map.index_object import (
-    IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexProperty,
+    IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject, IndexProperty,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
 __all__ = [
-    "BaseMapObject", "MapClass", "MapCodeFunction", "MapFunction", "MapMethod",
-    "MapObjectState", "MapProcedure", "MapProperty", "MapTable", "MapViewObject",
+    "BaseMapObject", "MapClass", "MapCodeFunction", "MapFunction", "MapIndexObject",
+    "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapProcedure", "MapProperty",
+    "MapTable", "MapViewObject",
 ]
 
 _Mapped = TypeVar("_Mapped", bound="BaseMapObject")
@@ -77,8 +80,8 @@ class BaseMapObject:
     SUBJECT: ClassVar[type]
     #: A routine: a database object whose members are its parameters.
     IS_ROUTINE: ClassVar[bool] = False
-    #: A code object, drawn as a code panel -- not a table or view.
-    IS_CODE_OBJECT: ClassVar[bool] = True
+    #: A code-index symbol -- never a database object, executable or not (#1488 J).
+    IS_CODE_OBJECT: ClassVar[bool] = False
 
     def __post_init__(self) -> None:
         """Hold its own copy of the mapping state it was constructed with.
@@ -109,6 +112,25 @@ class BaseMapObject:
         return cls(**{one.name: getattr(canonical, one.name)
                       for one in fields(cls.SUBJECT) if one.init})
 
+    @staticmethod
+    def of(canonical: Any) -> "BaseMapObject":
+        """The mapped extension of one canonical object: the extension whose subject
+        is exactly its class, built by :meth:`mapped`.
+
+        Raises:
+            TypeError: When no mapped extension has the object's class as its subject.
+        """
+        extensions = [one for one in _extensions(BaseMapObject)
+                      if one.__dict__.get("SUBJECT") is type(canonical)]
+        if len(extensions) != 1:
+            raise TypeError(f"no mapped extension has a {type(canonical).__name__} as its subject")
+        return extensions[0].mapped(canonical)
+
+    @property
+    def is_routine(self) -> bool:
+        """Whether it is a routine: its class's fact."""
+        return self.IS_ROUTINE
+
     @property
     def opens(self) -> bool:
         """Whether it opens to show its members on a map."""
@@ -121,6 +143,14 @@ class BaseMapObject:
     def toggle_connections(self) -> None:
         """Hide its column-level lines if shown, restore them if hidden."""
         self.map_state.connections_hidden = not self.map_state.connections_hidden
+
+
+def _extensions(base: type) -> list[type]:
+    """Every class derived from ``base``, at any depth."""
+    found: list[type] = []
+    for one in base.__subclasses__():
+        found += [one, *_extensions(one)]
+    return found
 
 
 # -- database extensions: live structure, published index knowledge ----------------
@@ -146,7 +176,6 @@ class MapTable(DatabaseTable, BaseMapObject):
 
     SUBJECT: ClassVar[type] = DatabaseTable
     INDEX_OBJECT_TYPE: ClassVar[str] = "table"
-    IS_CODE_OBJECT: ClassVar[bool] = False
 
     _identity = _database_identity
     is_indexed = IndexedDatabaseObject.is_indexed
@@ -165,7 +194,6 @@ class MapViewObject(DatabaseView, BaseMapObject):
 
     SUBJECT: ClassVar[type] = DatabaseView
     INDEX_OBJECT_TYPE: ClassVar[str] = "view"
-    IS_CODE_OBJECT: ClassVar[bool] = False
 
     _identity = _database_identity
     is_indexed = IndexedDatabaseObject.is_indexed
@@ -232,6 +260,26 @@ class MapFunction(DatabaseFunction, BaseMapObject):
         return self.MEMBERS is not None
 
 
+@dataclass(frozen=True)
+class MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject):
+    """A database object the published index holds and the live catalog does not show
+    (a temporary table, a trigger, an object no live listing holds), with its mapping
+    state: its identity and published relationships are the index's, and it is never
+    presented as a live database object -- no structure is reconstructed from index rows.
+
+    It is classified by its published ``object_type`` alone: a database object, and a
+    routine only where its published type is a routine's.
+    """
+
+    SUBJECT: ClassVar[type] = IndexedDatabaseObject
+    map_identity = property(lambda self: (self.schema, self.name, self.object_type))
+
+    @property
+    def is_routine(self) -> bool:
+        """Whether its published type is a routine's -- a procedure's or a function's."""
+        return self.object_type in (MapProcedure.INDEX_OBJECT_TYPE, MapFunction.INDEX_OBJECT_TYPE)
+
+
 # -- code extensions over the published index ---------------------------------------
 
 
@@ -245,6 +293,7 @@ class MapClass(IndexClass, BaseMapObject):
     """A class on a map: its published members -- methods and class attributes -- are its rows."""
 
     SUBJECT: ClassVar[type] = IndexClass
+    IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
 
     @property
@@ -257,6 +306,7 @@ class MapCodeFunction(IndexFunction, BaseMapObject):
     """A function no class owns, on a map as its own object."""
 
     SUBJECT: ClassVar[type] = IndexFunction
+    IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
 
 
@@ -265,6 +315,7 @@ class MapMethod(IndexMethod, BaseMapObject):
     """A method on a map: an owned member of its class, never a standalone map object."""
 
     SUBJECT: ClassVar[type] = IndexMethod
+    IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
 
 
@@ -273,4 +324,16 @@ class MapProperty(IndexProperty, BaseMapObject):
     """A property on a map: an owned member of its class, from a published classification."""
 
     SUBJECT: ClassVar[type] = IndexProperty
+    IS_CODE_OBJECT: ClassVar[bool] = True
+    map_identity = property(_code_map_identity)
+
+
+@dataclass(frozen=True)
+class MapIndexObject(IndexObject, BaseMapObject):
+    """A published symbol with no specialized mapped extension -- a module variable, a
+    re-export -- as the canonical IndexObject states it: its published identity,
+    members, relationships and provenance, nothing inferred."""
+
+    SUBJECT: ClassVar[type] = IndexObject
+    IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
