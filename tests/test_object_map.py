@@ -83,9 +83,7 @@ def test_the_architecture_map_reads_its_five_reads_through_the_shared_control() 
             read = name.removeprefix("object_map_")
             return lambda: ran.append(read) or [dict(row) for row in READ[read]]
 
-    connection = SimpleNamespace(handle=lambda: "handle")
-
-    held = ObjectMap.for_architecture(connection, "admin", _Control())
+    held = ObjectMap.for_architecture("admin", _Control())
 
     assert held.subject == {"kind": "inferred_architecture", "installation": "admin"}
     assert held.projection_kind == OBJECT_PROJECTION
@@ -121,7 +119,6 @@ def test_a_schema_map_reads_the_schema_as_the_database_domains_objects(
     connection = SimpleNamespace(handle=lambda: "handle", name="rey apps")
 
     held = ObjectMap.for_schema(connection, "rey_apps", "control",
-                                index_connection=SimpleNamespace(handle=lambda: "index"),
                                 installation="admin", control=object())
 
     assert asked == [("handle", "rey apps", "rey_apps", "control")]
@@ -575,11 +572,13 @@ def _flow_reading(held: ObjectMap) -> FlowReading:
     return held._kept[FLOW_PROJECTION]
 
 
-def _with_flows(**context: Any):
+def _with_flows(*, reads: dict[str, Any] | None = None, **context: Any):
+    # The map's reads are its construction input (#1482 D7): a test gives its own here.
     read={**READ,"flows":[{"flow_key":"example","label":"main","entry_repository_key":"example",
                           "entry_code_symbol_id":100,"entry_identity":"example.main.run"},
                          {"flow_key":"missing","label":"main.py","entry_repository_key":"missing",
-                          "entry_code_symbol_id":None,"entry_identity":"main.py"}]}
+                          "entry_code_symbol_id":None,"entry_identity":"main.py"}],
+          **(reads or {})}
     held = ObjectMap({"kind":"inferred_architecture","installation":"admin"},OBJECT_PROJECTION,read,
                      **context)
     _flow_reading(held).flow_steps = _flow_rows()
@@ -597,13 +596,14 @@ def test_application_without_input_evidence_never_falls_back_to_whole_main():
 
 
 def test_application_overview_lists_cli_and_requests_without_main():
-    held = _with_flows()
-    _flow_reading(held).read["flow_commands"] = [
+    held = _with_flows(reads={'flow_commands': [
         {"application_name":"example", "application_command_id":7,
-        "command_name":"run", "description":"CLI run", "code_symbol_id":100, "node_key":"test"}]
-    _flow_reading(held).read["flow_requests"] = [
+        "command_name":"run", "description":"CLI run", "code_symbol_id":100,
+        "node_key":"test"}],
+        'flow_requests': [
         {"application_name":"example", "application_request_id":"100:run",
-        "request_name":"run", "description":"Requested run", "code_symbol_id":100, "node_key":"test"}]
+        "request_name":"run", "description":"Requested run", "code_symbol_id":100,
+        "node_key":"test"}]})
     held.focus(reading="flow", application="example")
     assert {n["label"] for n in held.projection()["nodes"]} == {"CLI: run", "Request: run"}
     held.double_click("request:100:run")
@@ -615,17 +615,18 @@ def test_application_overview_lists_cli_and_requests_without_main():
 
 
 def test_cli_dictionary_binding_enters_handler_without_a_true_guard():
-    held = _with_flows()
-    _flow_reading(held).read["flow_commands"] = [
+    held = _with_flows(reads={'flow_commands': [
         {"application_name":"example", "application_command_id":7,
-        "command_name":"run", "description":"CLI run", "code_symbol_id":100, "node_key":"entry"}]
+        "command_name":"run", "description":"CLI run", "code_symbol_id":100, "node_key":"entry"}]})
     held.focus(reading="flow", flow="example", command_id=7, detail=True)
     assert {n["id"] for n in held.projection()["nodes"]} == {
         "control:100:entry", "control:100:test", "control:100:call", "control:100:exit"}
 
 
 def test_one_request_stops_at_next_receive_and_excludes_sibling_dispatch():
-    held = _with_flows()
+    held = _with_flows(reads={'flow_requests': [
+        {"application_name":"example", "application_request_id":"100:run",
+        "request_name":"run", "code_symbol_id":100,"node_key":"test"}]})
     base = _flow_rows()[0]
     _flow_reading(held).flow_steps = [
         {**base,"node_key":"loop","kind":"loop","source_line":1,"end_line":30,"to_key":"test","transition_kind":"body"},
@@ -633,9 +634,6 @@ def test_one_request_stops_at_next_receive_and_excludes_sibling_dispatch():
         {**base,"node_key":"test","kind":"condition","text":"name == 'run'","to_key":"other","transition_kind":"false"},
         {**base,"node_key":"run","kind":"call","to_key":"loop","transition_kind":"next"},
         {**base,"node_key":"other","kind":"call","to_key":"loop","transition_kind":"next"}]
-    _flow_reading(held).read["flow_requests"] = [
-        {"application_name":"example", "application_request_id":"100:run",
-        "request_name":"run", "code_symbol_id":100,"node_key":"test"}]
     held.focus(reading="flow", flow="example", request_id="100:run", detail=True)
     assert {n["id"] for n in held.projection()["nodes"]} == {"control:100:test", "control:100:run"}
     assert len(held.projection()["edges"]) == 1
@@ -668,8 +666,7 @@ def test_drill_enters_exact_resolved_callee_and_breadcrumb_returns(monkeypatch):
         def object_map_flow_steps(self,symbol_id):
             calls.append(symbol_id)
             return _flow_rows(symbol_id)
-    held=_with_flows(control=Control(),
-                     index_connection=SimpleNamespace(handle=lambda:"existing-index"))
+    held=_with_flows(control=Control())
     held.focus(reading="flow",flow="example")
     held.double_click("control:100:call")
     focus = held.projection()["focus"]
@@ -713,7 +710,7 @@ def test_failed_flow_read_keeps_previous_focus(monkeypatch):
         def object_map_flow_steps(self,symbol_id):
             if symbol_id == 200: raise module.AppError("read refused")
             return _flow_rows(symbol_id)
-    held=_with_flows(control=Control(), index_connection=SimpleNamespace(handle=lambda:"handle"))
+    held=_with_flows(control=Control())
     held.focus(reading="flow",flow="example")
     before=held.projection()
     with pytest.raises(module.AppError,match="read refused"):
@@ -723,14 +720,12 @@ def test_failed_flow_read_keeps_previous_focus(monkeypatch):
 
 
 def test_command_and_workflow_declarations_are_discovered_without_name_inference():
-    held = _with_flows()
-    _flow_reading(held).read["flow_commands"] = [
+    held = _with_flows(reads={'flow_commands': [
         {"application_name":"example", "application_command_id":7,
         "command_name":"serve", "description":"Serve the application", "ordinal":1,
-        "code_symbol_id":100,"node_key":"test"}]
-    _flow_reading(held).read["flow_operations"] = [
+        "code_symbol_id":100,"node_key":"test"}], 'flow_operations': [
         {"application_name":"example", "application_operation_id":8,
-        "operation_name":"serve", "description":"Workflow declaration", "ordinal":1}]
+        "operation_name":"serve", "description":"Workflow declaration", "ordinal":1}]})
     held.focus(reading="flow", application="example")
     nodes = {n["id"]:n for n in held.projection()["nodes"]}
     assert nodes["command:7"]["role"] == ""
@@ -755,7 +750,7 @@ def test_call_sites_to_same_callee_remain_distinct_with_their_return_paths(monke
     class Control:
         def object_map_flow_steps(self, symbol_id):
             return caller if symbol_id == 100 else _flow_rows(200)
-    held = _with_flows(control=Control(), index_connection=SimpleNamespace(handle=lambda:"index"))
+    held = _with_flows(control=Control())
     _flow_reading(held).flow_steps = caller
     held.focus(reading="flow",flow="example")
     held.double_click("control:100:first")
@@ -849,11 +844,10 @@ def test_operation_uses_registered_index_binding_and_reads_exact_callable(monkey
         def object_map_flow_steps(self, symbol_id):
             reads.append({"symbol_id": symbol_id})
             return _flow_rows(200)
-    held = _with_flows(control=Control(), index_connection=SimpleNamespace(handle=lambda: "handle"))
-    _flow_reading(held).read["flow_operations"] = [
+    held = _with_flows(control=Control(), reads={'flow_operations': [
         {"application_name":"example", "application_operation_id":8,
         "operation_name":"export", "description":"Export database DDL", "ordinal":1,
-        "code_symbol_id":200}]
+        "code_symbol_id":200}]})
     held.focus(reading="flow", application="example")
     held.double_click("operation:8")
     projection = held.projection()
@@ -891,10 +885,9 @@ def test_overview_retains_construction_decision_and_explicit_refusal():
 
 
 def test_request_root_detail_keeps_the_selected_request_instead_of_full_dispatcher():
-    held = _with_flows()
-    _flow_reading(held).read['flow_requests'] = [
+    held = _with_flows(reads={'flow_requests': [
         {'application_name':'example', 'application_request_id':'100:run',
-        'request_name':'run', 'code_symbol_id':100, 'node_key':'test'}]
+        'request_name':'run', 'code_symbol_id':100, 'node_key':'test'}]})
     held.focus(reading='flow', flow='example', request_id='100:run')
     held.double_click('control:100:test')
     projection = held.projection()
@@ -905,7 +898,9 @@ def test_request_root_detail_keeps_the_selected_request_instead_of_full_dispatch
 
 
 def test_request_overview_keeps_activities_that_return_to_the_command_loop():
-    held = _with_flows()
+    held = _with_flows(reads={'flow_requests': [{'application_name':'example',
+        'application_request_id':'100:execute', 'request_name':'execute',
+        'code_symbol_id':100, 'node_key':'test'}]})
     base = _flow_rows()[0]
     _flow_reading(held).flow_steps = [
         {**base, 'node_key':'receive', 'kind':'loop', 'source_line':1, 'end_line':30,
@@ -921,9 +916,6 @@ def test_request_overview_keeps_activities_that_return_to_the_command_loop():
          'source_line':12, 'end_line':12,
          'to_key':'receive', 'transition_kind':'next'},
     ]
-    _flow_reading(held).read['flow_requests'] = [{'application_name':'example',
-        'application_request_id':'100:execute', 'request_name':'execute',
-        'code_symbol_id':100, 'node_key':'test'}]
     held.focus(reading='flow', application='example')
     held.double_click('request:100:execute')
     projection = held.projection()
@@ -948,11 +940,10 @@ def test_flow_right_click_opens_resolved_function_definition_in_its_own_file():
 
 
 def test_flow_input_right_click_opens_the_bound_handler_at_its_indexed_line():
-    held = _with_flows()
-    _flow_reading(held).read['flow_commands'] = [
+    held = _with_flows(reads={'flow_commands': [
         {'application_name':'example', 'application_command_id':7,
         'command_name':'scan', 'code_symbol_id':100, 'node_key':'entry',
-        'repository_key':'example', 'relative_path':'main.py', 'source_line':52}]
+        'repository_key':'example', 'relative_path':'main.py', 'source_line':52}]})
     held.focus(reading='flow', application='example')
     assert held.context_click('command:7') == {
         'identity': {'kind':'configured_file', 'root':'{apps}', 'relative_path':'example/main.py'},
@@ -967,7 +958,7 @@ def test_application_map_is_scoped_and_has_no_estate_navigation(monkeypatch):
         def object_map_flow_operations(self): return []
         def object_map_flow_requests(self): return []
         def map_layout(self, *_): return None  # its layout persistence (#1492): none saved
-    held = ObjectMap.for_application(SimpleNamespace(handle=lambda:'index'), 'example', Control())
+    held = ObjectMap.for_application('example', Control())
     assert held.projection()['subject'] == {'kind':'application', 'application':'example'}
     assert held.projection()['focus'] == {'flow':None, 'application':'example'}
     assert all(s['label'] != 'Applications' for s in held.projection()['path'])
@@ -987,7 +978,7 @@ def test_architecture_factory_holds_only_the_object_reading():
             if not name.startswith('object_map_'):
                 raise AttributeError(name)
             return lambda: reads.append(name) or []
-    held = ObjectMap.for_architecture(SimpleNamespace(handle=lambda:None), 'local', Control())
+    held = ObjectMap.for_architecture('local', Control())
     assert held.projection()['readings'] == ['object']
     assert len(reads) == 5
     assert not any(name.startswith('object_map_flow') for name in reads)
@@ -1019,10 +1010,11 @@ def test_each_flow_screen_states_its_notice() -> None:  # #1438
     assert held._reading.notice(empty) == 'No flow steps are available for this input.'
     held._reading.screen = {'flow': None, 'application': 'example'}
     assert held._reading.notice(empty) == 'No indexed inputs are available for this application.'
-    _flow_reading(held).read['flows'] = []
-    held.focus(reading='flow', flow=None)
-    assert held.projection()['nodes'] == []
-    assert held.projection()['notice'] == 'No application entries are indexed.'
+    # An estate with no entries is another map: its reads are its construction (#1482 D7).
+    empty_estate = _with_flows(reads={'flows': []})
+    empty_estate.focus(reading='flow', flow=None)
+    assert empty_estate.projection()['nodes'] == []
+    assert empty_estate.projection()['notice'] == 'No application entries are indexed.'
 
 
 def test_an_empty_object_screen_says_nothing_is_published_and_a_drawn_one_nothing() -> None:  # #1438
@@ -1111,7 +1103,10 @@ def test_backbone_does_not_prefer_a_branch_for_repeated_accessors_on_the_same_ow
 
 
 def test_negative_request_guard_follows_its_false_branch_and_preserves_request_context():
-    held = _with_flows()
+    held = _with_flows(reads={'flow_requests': [
+        {'application_name':'example', 'application_request_id':'100:task',
+        'request_name':'task', 'request_branch':'false', 'code_symbol_id':100,
+        'node_key':'guard'}]})
     base = _flow_rows()[0]
     _flow_reading(held).flow_steps = [
         {**base, 'node_key':'guard', 'kind':'condition', 'text':"name != 'task'",
@@ -1125,9 +1120,6 @@ def test_negative_request_guard_follows_its_false_branch_and_preserves_request_c
         {**base, 'node_key':'error', 'kind':'exception_exit', 'to_key':None, 'transition_kind':None},
         {**base, 'node_key':'exit', 'kind':'exit', 'to_key':None, 'transition_kind':None},
     ]
-    _flow_reading(held).read['flow_requests'] = [
-        {'application_name':'example', 'application_request_id':'100:task',
-        'request_name':'task', 'request_branch':'false', 'code_symbol_id':100, 'node_key':'guard'}]
     held.focus(reading='flow', flow='example', request_id='100:task', detail=True)
     projection = held.projection()
     assert {n['id'] for n in projection['nodes']} == {'control:100:guard','control:100:create','control:100:exit'}

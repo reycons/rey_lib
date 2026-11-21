@@ -21,12 +21,12 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from rey_lib.db.database_objects import (
-    DatabaseChildIdentity, DatabaseObjectListing, DatabaseSchema, DatabaseTable,
+    DatabaseChildIdentity, DatabaseObjectListing, DatabaseSchema, DatabaseTable, DatabaseView,
 )
-from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
+from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.inferred_architecture.map_objects import MapFile
 from rey_lib.inferred_architecture.map_presentation import (
-    _BOX_PARTS, _HEADER, _HIDDEN_LINES, _OPENABLE, MapPresentation,
+    _BOX_PARTS, _HEADER, _HIDDEN_LINES, MapPresentation,
 )
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKey, IndexReference,
@@ -46,11 +46,6 @@ _Mapped = tuple[dict[str, Any], "dict[str, Any] | None"]
 
 _TABLE: Final = "table:"
 _EXTERNAL: Final = "external:"
-#: The column keys of an object the map holds no catalog read of (#1441): none known --
-#: the same three DatabaseTable.column_keys answers, each empty.
-_NO_COLUMN_KEYS: Final = {"primary_key": frozenset(), "foreign_key": frozenset(),
-                          "unique": frozenset()}
-
 #: Column lineage levels on an opened table or view (#1426). Both draw the same
 #: #1425 relationships: column flow hides the transforms between two columns,
 #: derivation detail shows them with their expressions.
@@ -92,17 +87,6 @@ _COLUMN_FOCUS_LEGEND: Final = (
     {"label": "Transform", "shape": "round-rectangle", "color": "var(--progress-fill)"},
     {"label": "Column derivation (flow)", "shape": "line", "color": "var(--progress-fill)"},
 )
-
-
-def _members_of(object_type: str | None) -> str | None:
-    """What a database object of this type contains -- ``columns`` or ``parameters`` --
-    as its type declares it (DatabaseObject.MEMBERS, #1442); None for a type that
-    contains none, and for a word that names no database object type (an external
-    table)."""
-    try:
-        return DatabaseObjectListing.object_type(f"{object_type or ''}s").MEMBERS
-    except DatabaseError:
-        return None
 
 
 def _object_type_of(node: dict[str, Any]) -> str | None:
@@ -1911,8 +1895,7 @@ class SchemaReading(ReadingCommon):
                     if self.control is not None else [])
         # Functions and procedures are the same panel (#1426 design): each opens
         # like a view, to its parameters -- IN, OUT and INOUT (#1440).
-        panels = ([element for element, _ in elements
-                   if self._is_code_object(element) and not self._opens(element)]
+        panels = ([element for element, _ in elements if self._is_panel(element)]
                   if self.control is not None else [])
         # The column lineage is the database objects' (#1461): a Python class's rows
         # are its members, as the context read lists them.
@@ -1935,7 +1918,7 @@ class SchemaReading(ReadingCommon):
         expanded = {element["id"] for element in openable
                     if element["id"] in opened or element.get("table") in opened}
         presentation.er_headers(nodes, openable, expanded, panels,
-                                {element["id"]: self.opened_identity(element)
+                                {element["id"]: self._lineage_identity(element)
                                  for element in openable + panels if not self._is_code(element)})
         presentation.member_rows(nodes, edges, expanded,
                                  {node["id"] for node in nodes if self._is_code(node)})
@@ -1950,10 +1933,8 @@ class SchemaReading(ReadingCommon):
                 **self.map.current_focus,
                 "lineage": _COLUMN_FLOW if detail else _DERIVATION_DETAIL})]}
             if expanded_database:
-                rows = {element["id"]: self._schema_row(element, row)
-                        for element, row in elements}
                 lineage = self._column_lineage(presentation, nodes, edges, database,
-                                               expanded_database, rows, detail)
+                                               expanded_database, detail)
                 if lineage is not None:
                     presentation.relationship_pills(nodes, edges)
                     self._retain(presentation)
@@ -1983,13 +1964,6 @@ class SchemaReading(ReadingCommon):
 
     # -- what the schema reading presents, and how its lineage is read ---------------
 
-    @staticmethod
-    def _is_code_object(element: dict[str, Any]) -> bool:
-        """A database object on the screen that is no table or view (a function, a
-        procedure): it has an indexed object type."""
-        identity = element.get("identity") or {}
-        return element.get("kind") not in _OPENABLE and bool(identity.get("object_type"))
-
     def _is_code(self, node: dict[str, Any]) -> bool:
         """Whether a drawn node stands for a code object (#1461): its held mapped
         object's own answer (IS_CODE_OBJECT); a node naming no held object is none."""
@@ -1997,68 +1971,54 @@ class SchemaReading(ReadingCommon):
                 and self.map.object_named(node["id"]).IS_CODE_OBJECT)
 
     def _opens(self, element: dict[str, Any]) -> bool:
-        """Whether a drawn object opens to show its rows (#1426): its type contains
-        members (#1442) -- a table's or view's columns, a routine's parameters, a
-        code object's members as the read lists them (#1461)."""
-        if self._is_code(element):
-            return bool(element.get("members"))
-        if element.get("kind") in _OPENABLE:
-            return _members_of(element["kind"]) is not None
-        return self._is_code_object(element) and _members_of(
-            (element.get("identity") or {}).get("object_type")) is not None
+        """Whether a drawn object opens to show its rows (#1426, #1494): its held mapped
+        object's own answer; a node naming no held object (an external table) does not."""
+        return self.map.holds_object(element["id"]) and self.map.object_named(element["id"]).opens
 
-    def opened_identity(self, element: dict[str, Any]) -> tuple[str, str, str]:
-        """(schema, name, object_type) of a drawn table or view, as the index names it."""
-        identity = element.get("identity") or {}
-        if identity:
-            return (str(identity["schema"]), str(identity["name"]), str(identity["object_type"]))
-        return (self.subject["schema"], str(element.get("table") or element["label"]),
-                str(element["kind"]))
+    def _is_panel(self, element: dict[str, Any]) -> bool:
+        """Whether a drawn object is a panel with no rows to open (#1426): a held object --
+        a code function, a trigger -- that does not open, by its own answer."""
+        return (self.map.holds_object(element["id"])
+                and not self.map.object_named(element["id"]).opens)
 
-    def _schema_row(self, element: dict[str, Any], row: Any) -> DatabaseTable | None:
-        """The schema read's table for a table in the map's schema: its keys are known there.
+    def _lineage_identity(self, element: dict[str, Any]) -> tuple[str, str, str]:
+        """How the lineage reads name a drawn object: its held mapped object's own
+        lineage identity (#1494 C-2)."""
+        return self.map.object_named(element["id"]).lineage_identity
 
-        A table outside the map's schema, and every view, has none here.
-        """
-        if row is not None:
-            return row
-        identity = element.get("identity") or {}
-        if (identity.get("schema") != self.subject["schema"]
-                or identity.get("object_type") != "table"):
-            return None
-        return self.database.table(str(identity.get("name")))
-
-    def _known_column(self, table: DatabaseTable | None, node: str, name: str,
-                      ) -> dict[str, Any]:
-        """A drawn column's type and keys, each from its owner (#1545): its catalog
-        column's type (DatabaseTable.column) and its table's keys where the map holds
-        the table; otherwise the index's published member's type, and no keys known."""
-        catalog = table.column(name) if table is not None else None
+    def _known_column(self, owner: Any, node: str, name: str) -> dict[str, Any]:
+        """A drawn column's type and keys, each from its canonical owner (#1494 C-1): a
+        live table's or view's catalog column, a table's own keys; a routine's
+        parameter row and an index-only object's row their published member's type,
+        with no keys -- none is imposed on them."""
+        catalog = owner.column(name) if isinstance(owner, (DatabaseTable, DatabaseView)) else None
         member = self.map.member(node)
         return {"data_type": (catalog.type if catalog is not None
                               else member.data_type if member is not None else ""),
-                "keys": table.column_keys() if table is not None else _NO_COLUMN_KEYS}
+                "keys": owner.column_keys() if isinstance(owner, DatabaseTable) else None}
 
     def _column_lineage(self, presentation: MapPresentation, nodes: list[dict[str, Any]],
                         edges: list[dict[str, Any]], openable: list[dict[str, Any]],
-                        expanded: set[str], rows: dict[str, Any],
-                        detail: bool) -> dict[str, Any] | None:
+                        expanded: set[str], detail: bool) -> dict[str, Any] | None:
         """The opened objects' column lineage (#1426): read once per projection through
         the governed read, each column resolved through its owners, drawn by
         presentation; where the selection is one of its rows, transforms or lines, its
         upstream and downstream marked and described. None otherwise."""
-        identities = {element["id"]: self.opened_identity(element) for element in openable}
+        identities = {element["id"]: self._lineage_identity(element) for element in openable}
         read = self.read_column_lineage(list(identities.values()))
         owner_of = {identity: element_id for element_id, identity in identities.items()}
-        known = {column["id"]: self._known_column(rows.get(owner), column["id"], column["column"])
+        # Each opened object is its held mapped object: the owner of its columns' facts.
+        held = {element["id"]: self.map.object_named(element["id"]) for element in openable}
+        rows = {element_id: one for element_id, one in held.items()
+                if isinstance(one, DatabaseTable)}
+        known = {column["id"]: self._known_column(held[owner], column["id"], column["column"])
                  for column in read.get("columns") or []
                  if (owner := owner_of.get((column["schema"], column["name"],
                                             column["object_type"]))) is not None}
         # Database objects only: a Python class or function (#1461) has no schema identity.
-        owners = {self.opened_identity(node): node["id"] for node in nodes
+        owners = {self._lineage_identity(node): node["id"] for node in nodes
                   if (node.get("identity") or {}).get("object_type") and not self._is_code(node)}
-        routines = {owner for owner, (_, _, kind) in identities.items()
-                    if _members_of(kind) == "parameters"}
+        routines = {owner for owner in identities if self.map.object_named(owner).is_routine}
         external = {(key.referenced_schema, key.referenced_table): drawn
                     for row in rows.values() if row is not None for key in row.foreign_keys
                     if any(edge["target"] == (drawn := f"{_EXTERNAL}{key.referenced_schema}."
@@ -2394,6 +2354,17 @@ class SchemaReading(ReadingCommon):
                 "columns": bounded(columns), "transforms": bounded(transforms),
                 "steps": bounded(steps)}
 
+    def _focus_owner(self, box: dict[str, Any]) -> Any:
+        """The canonical owner of a focused-lineage box's columns: the schema's own table
+        where the box is one -- the map's DatabaseSchema answers it -- else its indexed
+        reference, which states no catalog columns."""
+        identity = box["identity"]
+        if identity["schema"] == self.subject["schema"] and identity["object_type"] == "table":
+            return self.database.table(str(identity["name"]))
+        return IndexedDatabaseObject(str(identity["schema"]), str(identity["name"]),
+                                     str(identity["object_type"]),
+                                     str(identity.get("signature") or ""))
+
     def _column_focus_projection(self) -> dict[str, Any]:
         """A double-clicked column's lineage within the map's depth (#1426).
 
@@ -2411,8 +2382,8 @@ class SchemaReading(ReadingCommon):
         presentation = MapPresentation(self.map, self.map.current_focus)
         # Each column resolved through its owners: its table where the map holds it.
         known = {one["id"]: self._known_column(
-                     self._schema_row(next(b for b in boxes if b["id"] == one["object_id"]),
-                                      None), one["id"], one["name"])
+                     self._focus_owner(next(b for b in boxes if b["id"] == one["object_id"])),
+                     one["id"], one["name"])
                  for one in read.get("nodes") or [] if one["member_kind"] == "column"}
         nodes, columns, transforms = presentation.focus_rows(boxes, read, known)
         # Every path between two drawn columns, its transforms shown -- but for one

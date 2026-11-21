@@ -334,7 +334,8 @@ def test_no_listed_database_object_states_its_own_presentation() -> None:
     """#1215: a database object's presentation is its governed subject's, never its own."""
     from rey_lib.db.database_objects import _LISTED
 
-    assert len(_LISTED) == 12
+    # A temporary table is a table of its own kind (#1494).
+    assert len(_LISTED) == 13
     assert [owner.__name__ for owner in _LISTED if hasattr(owner, "PANEL_TYPE")] == []
 
 

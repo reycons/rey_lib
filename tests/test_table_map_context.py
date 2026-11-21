@@ -1,6 +1,5 @@
 """A table context changes the same live map; no selection opens another panel."""
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
@@ -79,8 +78,7 @@ def _index(monkeypatch, rows):
                          if (node.get("identity") or {}).get("code_symbol_id") == code_symbol_id
                          and node["identity"].get("dotted_identity")), None)
 
-    held = _schema(control=Control(), index_installation="admin", database_provider="postgres",
-                   index_connection=SimpleNamespace(handle=lambda: "index-handle"))
+    held = _schema(control=Control(), index_installation="admin", database_provider="postgres")
     own = held._database
     for schema in sorted({str(node["identity"]["schema"]) for node in nodes
                           if (node.get("identity") or {}).get("schema")} - {own.schema}):

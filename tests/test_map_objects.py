@@ -352,3 +352,18 @@ def test_routines_report_is_routine_from_their_class() -> None:
     """The instance fact follows the class fact for every live and code extension."""
     for extension, canonical in _subjects():
         assert extension.mapped(canonical).is_routine is extension.IS_ROUTINE
+
+
+@pytest.mark.parametrize(("object_type", "opens"), [
+    ("table", True), ("temp", True), ("view", True), ("function", True), ("procedure", True),
+    ("trigger", False),
+])
+def test_an_indexed_reference_opens_by_its_canonical_type(object_type: str, opens: bool) -> None:
+    """The indexed reference owns opens (#1494): a type whose canonical type contains members
+    opens -- a temporary table is a table -- a trigger does not."""
+    from rey_lib.db.database_objects import DatabaseTable, DatabaseTemporaryTable
+
+    assert issubclass(DatabaseTemporaryTable, DatabaseTable)
+    reference = BaseMapObject.of(IndexedDatabaseObject("pg_temp", "staged", object_type, ""))
+    assert reference.opens is opens
+

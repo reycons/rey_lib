@@ -91,8 +91,7 @@ class ObjectMap:
     def __init__(self, subject: dict[str, Any], projection_kind: str,
                  read: dict[str, Any] | DatabaseSchema, *, control: Any = None,
                  index_installation: str = "", database_provider: str = "",
-                 index_connection: Any = None, connection: Any = None,
-                 layout_control: Any = None) -> None:
+                 connection: Any = None, layout_control: Any = None) -> None:
         """Hold what was read. Use ``for_architecture`` or ``for_schema``.
 
         A schema map's read is the ``DatabaseSchema`` itself (#1441): its tables,
@@ -146,7 +145,6 @@ class ObjectMap:
         #: The selected node (#1099), which a click sets and the projection
         #: highlights. None when nothing is selected.
         self._selected: str | None = None
-        self._index_connection: Any = index_connection
         #: The runtime's shared Control: every index read is its governed read (#1360).
         self._control: Any = control
         self._index_installation = index_installation
@@ -447,12 +445,10 @@ class ObjectMap:
     # -- opening ---------------------------------------------------------------
 
     @classmethod
-    def for_architecture(cls, connection: Any, installation: str, control: Any) -> "ObjectMap":
+    def for_architecture(cls, installation: str, control: Any) -> "ObjectMap":
         """The estate's object map: its five reads through the shared Control (#1360).
 
         Args:
-            connection: The shared Connection the host resolved, held for the
-                map's later index reads; never opened or closed here.
             installation: The installation the map subject names.
             control: The runtime's shared Control, whose governed reads
                 (``code.f_object_map_*``) answer the five object-map reads.
@@ -466,12 +462,11 @@ class ObjectMap:
         }
         read = {name: [dict(row) for row in readers[name]()] for name in ObjectReading.READS}
         held = cls({"kind": "inferred_architecture", "installation": installation},
-                   OBJECT_PROJECTION, read, control=control, index_connection=connection,
-                   layout_control=control)
+                   OBJECT_PROJECTION, read, control=control, layout_control=control)
         return held
 
     @classmethod
-    def for_application(cls, connection: Any, application: str, control: Any) -> "ObjectMap":
+    def for_application(cls, application: str, control: Any) -> "ObjectMap":
         """The selected application's input flows, with no estate-level navigation.
 
         The four flow reads are the shared Control's governed reads (#1360).
@@ -487,13 +482,13 @@ class ObjectMap:
         for name in ("flow_commands", "flow_operations", "flow_requests"):
             read[name] = [row for row in read[name] if row["application_name"] == application]
         held = cls({"kind": "application", "application": application}, FLOW_PROJECTION, read,
-                   control=control, index_connection=connection, layout_control=control)
+                   control=control, layout_control=control)
         held.focus(application=application)
         return held
 
     @classmethod
     def for_schema(cls, connection: Any, catalog: str, schema: str, *,
-                   index_connection: Any, installation: str, control: Any) -> "ObjectMap":
+                   installation: str, control: Any) -> "ObjectMap":
         """One database schema's map, from the canonical database read.
 
         The schema and its tables are read as the database domain's own objects
@@ -510,8 +505,7 @@ class ObjectMap:
                     "catalog": catalog, "schema": schema}, SCHEMA_PROJECTION, read,
                    control=control, index_installation=installation,
                    database_provider=str(getattr(connection, "provider", "") or ""),
-                   index_connection=index_connection, connection=connection,
-                   layout_control=control)
+                   connection=connection, layout_control=control)
         return held
 
     # -- behaviour ---------------------------------------------------------------

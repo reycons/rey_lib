@@ -92,6 +92,8 @@ _SHOW: Final = "show"
 #: An INOUT parameter (``input_output``) is in both groups (#1451).
 _PARAMETER_GROUPS: Final = (("inputs:", "Inputs", frozenset({"input", "input_output"})),
                             ("outputs:", "Outputs", frozenset({"output", "input_output"})))
+#: The key flags a column row shows (#1440): primary key, foreign key, unique.
+_KEY_FLAGS: Final = ("primary_key", "foreign_key", "unique")
 #: A function's return member (#1481): a column of its returned result, shown
 #: among its Outputs -- the output role -- yet never a parameter.
 _RETURN: Final = "return"
@@ -194,6 +196,12 @@ class MapPresentation:
         return [["Evidence", f"{evidence['fact_source']} · {evidence['resolution']}"
                              f" · {evidence['evidence']}"]
                 for evidence in edge.get("evidence") or []]
+
+    @staticmethod
+    def _key_flags(column: str, keys: dict[str, frozenset[str]] | None) -> dict[str, bool]:
+        """A column row's key flags, from the keys its owner states (a table's own); an
+        owner stating none (a view, a routine, an index-only object) flags none."""
+        return {flag: column in (keys or {}).get(flag, ()) for flag in _KEY_FLAGS}
 
     # -- highlighting, as the reading decided it -----------------------------------
 
@@ -661,7 +669,7 @@ class MapPresentation:
                 "id": one["id"], "kind": "column", "parent": one["object_id"],
                 "label": one["name"], "column": one["name"],
                 "data_type": column["data_type"], "ordinal": one["ordinal"],
-                **{key: one["name"] in held for key, held in column["keys"].items()}, **reach}
+                **self._key_flags(one["name"], column["keys"]), **reach}
             self.member_identities[one["id"]] = {
                 "schema": one["schema"], "object": one["object"],
                 "object_type": one["object_type"], "column": one["name"]}
@@ -791,7 +799,7 @@ class MapPresentation:
                 **({"mode": column["mode"]} if column.get("mode") else {}),
                 # A column of a function's returned result (#1481): no parameter.
                 **({"member_kind": _RETURN} if column.get("member_kind") == _RETURN else {}),
-                **{key: column["column"] in held for key, held in known["keys"].items()},
+                **self._key_flags(column["column"], known["keys"]),
             }
             self.member_identities[column["id"]] = {
                 "schema": column["schema"], "object": column["name"],
@@ -967,8 +975,7 @@ class MapPresentation:
         if selected in columns:
             column = columns[selected]
             rows: list[list[Any]] = [["Column", member["name"]], ["Type", column["data_type"]]]
-            keys = [key.replace("_", " ") for key in ("primary_key", "foreign_key", "unique")
-                    if column.get(key)]
+            keys = [key.replace("_", " ") for key in _KEY_FLAGS if column.get(key)]
             if keys:
                 rows.append(["Keys", ", ".join(keys)])
         elif selected in transforms:

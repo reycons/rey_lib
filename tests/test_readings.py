@@ -183,8 +183,8 @@ def test_the_maps_fixed_context_is_given_only_at_construction() -> None:
     import ast
 
     for name, fixed in (("object_map.py", {"_control", "_index_installation",
-                                           "_database_provider", "_index_connection",
-                                           "_connection", "_layout"}),
+                                           "_database_provider", "_connection",
+                                           "_layout"}),
                         ("readings.py", {"subject", "control", "read", "database",
                                          "index_installation", "database_provider"})):
         assigned = set()

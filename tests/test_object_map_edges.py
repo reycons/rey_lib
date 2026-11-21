@@ -1,5 +1,4 @@
 """Code-map edge gestures reuse the live map, index evidence and file opener."""
-from types import SimpleNamespace
 
 import pytest
 
@@ -23,8 +22,7 @@ def _held(monkeypatch, rows):
                           {"sources": list(sources), "targets": list(targets)}))
             return rows
 
-    held = _architecture(control=Control(),
-                         index_connection=SimpleNamespace(handle=lambda: "index"))
+    held = _architecture(control=Control())
     return held, calls
 
 

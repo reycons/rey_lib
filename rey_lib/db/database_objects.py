@@ -62,6 +62,7 @@ __all__ = [
     "DatabaseSchemaIdentity",
     "DatabaseSequence",
     "DatabaseTable",
+    "DatabaseTemporaryTable",
     "DatabaseTrigger",
     "DatabaseUserDefinedType",
     "DatabaseView",
@@ -1784,6 +1785,16 @@ class DatabaseTable(DatabaseObject):
 
 
 @dataclass(frozen=True)
+class DatabaseTemporaryTable(DatabaseTable):
+    """A temporary table (#1494): a table -- its columns, keys and members are
+    DatabaseTable's own -- that exists only for its session, so a catalog listing holds
+    none; the code index publishes it by its own kind (``temp``)."""
+
+    #: Its kind in the canonical vocabulary: its own, as the index states it.
+    KIND: ClassVar[str] = "temps"
+
+
+@dataclass(frozen=True)
 class DatabaseView(DatabaseObject):
     """One view: its columns, its definition, and how it opens.
 
@@ -1803,6 +1814,10 @@ class DatabaseView(DatabaseObject):
     IDENTITY: ClassVar[type] = DatabaseObjectIdentity
     #: It contains its columns (#1440).
     MEMBERS: ClassVar[str | None] = "columns"
+
+    def column(self, name: str) -> DatabaseColumn | None:
+        """Its column of that name (#1494); None where it has none."""
+        return next((one for one in self.columns if one.name == name), None)
 
     @classmethod
     def read(
@@ -2419,6 +2434,7 @@ _LISTED: tuple[type, ...] = (
     DatabaseUserDefinedType,
     DatabaseSequence,
     DatabaseTable,
+    DatabaseTemporaryTable,
     DatabasePrimaryKey,
     DatabaseForeignKey,
     DatabaseConstraint,

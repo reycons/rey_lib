@@ -34,8 +34,9 @@ from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
 from rey_lib.db.database_objects import (
-    DatabaseFunction, DatabaseProcedure, DatabaseTable, DatabaseView,
+    DatabaseFunction, DatabaseObjectListing, DatabaseProcedure, DatabaseTable, DatabaseView,
 )
+from rey_lib.errors.error_utils import DatabaseError
 from rey_lib.files.file import File
 from rey_lib.repository_map.index_object import (
     IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject, IndexProperty,
@@ -204,6 +205,12 @@ def _database_identity(self: Any) -> tuple[str, str, str, str]:
             getattr(self.identity, "signature", "") or "")
 
 
+
+def _lineage_identity(self: Any) -> tuple[str, str, str]:
+    """(schema, name, the index's word for its type) -- how the lineage reads name the
+    object (#1494 C-2); its retention identity, the signature with it, stays opaque."""
+    return self.identity.schema, self.identity.name, self.INDEX_OBJECT_TYPE
+
 @dataclass(frozen=True)
 class MapTable(DatabaseTable, BaseMapObject):
     """A table on a map: its live structure, its published index knowledge, its mapping state."""
@@ -216,6 +223,7 @@ class MapTable(DatabaseTable, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    lineage_identity = property(_lineage_identity)
 
     @property
     def opens(self) -> bool:
@@ -234,6 +242,7 @@ class MapViewObject(DatabaseView, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    lineage_identity = property(_lineage_identity)
 
     @property
     def opens(self) -> bool:
@@ -267,6 +276,7 @@ class MapProcedure(DatabaseProcedure, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    lineage_identity = property(_lineage_identity)
     member_groups = _member_groups
 
     @property
@@ -287,6 +297,7 @@ class MapFunction(DatabaseFunction, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    lineage_identity = property(_lineage_identity)
     member_groups = _member_groups
 
     @property
@@ -307,6 +318,18 @@ class MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject):
 
     SUBJECT: ClassVar[type] = IndexedDatabaseObject
     map_identity = property(IndexedDatabaseObject._identity)
+    lineage_identity = property(lambda self: (self.schema, self.name, self.object_type))
+
+    @property
+    def opens(self) -> bool:
+        """Whether it opens to show its members (#1494): the canonical type its published
+        type names contains members -- a table's (a temporary table is one) or a view's
+        columns, a routine's parameters, as the index publishes them; a type naming none
+        (a trigger), or no canonical type, does not."""
+        try:
+            return DatabaseObjectListing.object_type(f"{self.object_type}s").MEMBERS is not None
+        except DatabaseError:
+            return False
 
     @property
     def is_routine(self) -> bool:
