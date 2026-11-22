@@ -1,4 +1,4 @@
-"""Behavior tests for explicit RESULTS_SUMMARY creation in the run JSONL."""
+"""Behavior tests for RunLog-owned RESULTS_SUMMARY creation at close."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import pytest
 from tests.conftest import make_db_run_log
 
 from rey_lib.logs import (
-    create_results_summary,
     log_file_operation,
     log_run_complete,
     log_run_start,
@@ -63,10 +62,9 @@ def _completed_run(
 
 def test_results_summary_is_appended_to_completed_run_log(tmp_path: Path) -> None:
     run_log, log = _completed_run(tmp_path)
-    result = create_results_summary(run_log)
+    run_log.close()
 
-    records = _records(log)
-    assert result["action"] == "created"
+    records = [r for r in _records(log) if r["record_type"] != "RUN_PHASES"]
     assert records[-1]["record_type"] == "RESULTS_SUMMARY"
     assert records[-1]["status"] == "success"
     assert records[-1]["run_id"] == "r1"
@@ -77,16 +75,14 @@ def test_results_summary_is_appended_to_completed_run_log(tmp_path: Path) -> Non
 
 def test_results_summary_requires_terminal_run(tmp_path: Path) -> None:
     run_log, log = _completed_run(tmp_path, complete=False)
-    result = create_results_summary(run_log)
-    assert result["action"] is None
-    assert result["skipped"] == ["no_terminal_record"]
+    run_log.close()
     assert not any(record["record_type"] == "RESULTS_SUMMARY" for record in _records(log))
 
 
 def test_failed_summary_preserves_failure_evidence(tmp_path: Path) -> None:
     run_log, log = _completed_run(tmp_path, "failed")
-    create_results_summary(run_log)
-    summary = _records(log)[-1]
+    run_log.close()
+    summary = next(r for r in _records(log) if r["record_type"] == "RESULTS_SUMMARY")
     assert summary["record_type"] == "RESULTS_SUMMARY"
     assert summary["status"] == "failed"
     assert "error-1" in summary["diagnostics"]["failure_record_ids"]
@@ -96,9 +92,8 @@ def test_a_separately_opened_run_log_uses_authoritative_companion_state(
         tmp_path: Path) -> None:
     """A finalizer that did not write the run still continues its sequence."""
     _, log = _completed_run(tmp_path)
-    result = create_results_summary(make_db_run_log(tmp_path, path=str(log)))
-    assert result["action"] == "created"
-    assert _records(log)[-1]["record_type"] == "RESULTS_SUMMARY"
+    make_db_run_log(tmp_path, path=str(log)).close()
+    assert any(r["record_type"] == "RESULTS_SUMMARY" for r in _records(log))
 
 
 def test_results_summary_payload_is_unchanged_apart_from_hierarchy(
@@ -113,7 +108,7 @@ def test_results_summary_payload_is_unchanged_apart_from_hierarchy(
     """
     run_log, log = _completed_run(tmp_path)
     captured: dict[str, dict] = {}
-    from rey_lib.logs import summary as summary_module
+    from rey_lib.logs import results_summary as summary_module
 
     original = summary_module.build_results_summary
 
@@ -123,12 +118,13 @@ def test_results_summary_payload_is_unchanged_apart_from_hierarchy(
         return built
 
     monkeypatch.setattr(summary_module, "build_results_summary", capture)
-    result = create_results_summary(run_log)
-    emitted = dict(result["summary"])
+    run_log.close()
+    summary = next(r for r in _records(log) if r["record_type"] == "RESULTS_SUMMARY")
+    emitted = dict(summary)
     for field in ("run_log_id", "parent_run_log_id", "nest_level", "app"):
         emitted.pop(field)
     assert emitted == captured["built"]
-    assert _records(log)[-1] == result["summary"]
+    assert summary in _records(log)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +135,8 @@ def test_results_summary_uses_active_scope(
     tmp_path: Path, semantic_level: str, expected_nest: int,
 ) -> None:
     run_log, _ = _completed_run(tmp_path, semantic_level=semantic_level)
-    summary = create_results_summary(run_log)["summary"]
+    run_log.close()
+    summary = next(r for r in _records(Path(run_log.path())) if r["record_type"] == "RESULTS_SUMMARY")
     assert summary["nest_level"] == expected_nest
     assert summary["parent_run_log_id"] is None
 
@@ -154,7 +151,8 @@ def test_results_summary_uses_active_workflow_parentage(tmp_path: Path) -> None:
     log_step_end(run_log, "one", "success", step_id="one")
     log_run_complete(run_log, "success")
 
-    summary = create_results_summary(run_log)["summary"]
+    run_log.close()
+    summary = next(r for r in _records(Path(run_log.path())) if r["record_type"] == "RESULTS_SUMMARY")
     assert summary["nest_level"] == 4
     assert summary["parent_run_log_id"] == app_record_id
 
@@ -163,7 +161,8 @@ def test_durable_result_record_matrix_preserves_hierarchy_invariant(run_log,
     tmp_path: Path,
 ) -> None:
     run_log, log = _completed_run(tmp_path, semantic_level="pipeline")
-    assert create_results_summary(run_log)["action"] == "created"
+    run_log.close()
+    assert sum(r["record_type"] == "RESULTS_SUMMARY" for r in _records(log)) == 1
 
     result_types = (
         "LLM_PACKAGE", "LLM_INTERPRETATION", "LLM_ANALYSIS_FAILURE",
@@ -185,3 +184,51 @@ def test_durable_result_record_matrix_preserves_hierarchy_invariant(run_log,
         parent = record["parent_run_log_id"]
         assert parent is None or parent in preceding_ids
         preceding_ids.add(record["run_log_id"])
+
+
+def test_close_without_jsonl_keeps_database_output_and_skips_summary(tmp_path):
+    from tests.conftest import make_run_log
+
+    log = make_run_log(tmp_path, destination="db")
+    log_run_start(log)
+    log_run_complete(log, "success")
+    log.close()
+    log.close()
+    assert log.is_closed
+    assert log.path() is None
+    assert [row["record_type"] for row in log.writer._database.rows] == [
+        "RUN_START", "RUN_COMPLETE", "RUN_PHASES",
+    ]
+
+
+@pytest.mark.parametrize("broken", ["read", "write"])
+def test_close_persistence_failure_is_reported_and_finishes_timeline(
+        tmp_path, monkeypatch, broken):
+    from rey_lib.logs import evidence_projection
+    from rey_lib.errors.error_utils import AppError
+
+    log, path = _completed_run(tmp_path)
+    reported = []
+    monkeypatch.setattr(AppError, "report", lambda self, context, **kw: reported.append(self))
+
+    def refuse(*args, **kwargs):
+        raise OSError("storage failure")
+
+    if broken == "read":
+        monkeypatch.setattr(evidence_projection, "read_run_log_sections", refuse)
+    else:
+        original = log.append
+
+        def append(record_type, **fields):
+            if record_type == "RESULTS_SUMMARY":
+                refuse()
+            return original(record_type, **fields)
+
+        monkeypatch.setattr(log, "append", append)
+    log.close()
+    log.close()
+    assert log.is_closed
+    assert log.phases.active_phase() is None
+    assert len(reported) == 1
+    assert isinstance(reported[0].__cause__, OSError)
+    assert [r["record_type"] for r in _records(path)][-1] == "RUN_PHASES"

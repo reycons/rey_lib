@@ -41,7 +41,7 @@ from rey_lib.config.config_utils import Namespace, build_ctx_from_path
 from rey_lib.config.applications import build_applications
 from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.logs import (
-    AppLogger, classified, finalize_run_phases,
+    AppLogger, classified,
 )
 from rey_lib.db.connection import build_connections, connection_owner
 from rey_lib.run import Run, establish_run_identity
@@ -826,13 +826,6 @@ def _app_runtime(*args: Any, **kwargs: Any) -> Iterator[Any]:
         failed = True
         raise
     finally:
-        # The run's timeline closes here and nowhere else. A finally is what
-        # makes it every termination path rather than the four returns anyone
-        # thought to annotate -- an unplanned exception ends a run too, and is
-        # the run whose phases are worth the most. None when the run log itself
-        # could not be opened.
-        if run_log is not None:
-            finalize_run_phases(run_log)
         # Terminal status first, before anything this run owns is collected.
         # A poll that arrives after the process is gone is answered from the
         # manifest, so the row has to say how the run ended before the run
@@ -858,6 +851,11 @@ def _app_runtime(*args: Any, **kwargs: Any) -> Iterator[Any]:
                     f"recording the terminal status of run {getattr(run, 'run_id', '?')}",
                     source=__name__,
                 )
+
+        # The log owns summary/phase completion. Do it before Control and
+        # connections are collected; collection can harmlessly close it again.
+        if run_log is not None:
+            run_log.close()
 
         # THE OUTCOME, AS A FACT -- not a shutdown instruction. Control closes
         # its own batch when it is collected, a few lines below; what it cannot

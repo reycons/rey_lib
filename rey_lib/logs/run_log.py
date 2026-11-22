@@ -41,6 +41,7 @@ import time
 
 from rey_lib.logs.jsonl_handler import SENSITIVE_FIELD
 from rey_lib.logs.phase_timeline import PhaseTimeline
+from rey_lib.logs import results_summary
 
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -512,8 +513,62 @@ class RunLog:
             self._level_anchors[nest_level] = run_log_id
 
     def close(self) -> None:
-        """Close the run log. Idempotent; called by runtime collection."""
-        self._closed = True
+        """Complete this log's automatic summary and timeline, once.
+
+        The runtime calls this after the run ends and before its persistence
+        dependencies are collected. Child runs sharing this log do not close it.
+        A log without terminal evidence or a JSONL output is not summarized.
+        Summary/diagnostic failures never replace the execution's outcome.
+        """
+        if self._closed:
+            return
+        from datetime import datetime, timezone
+        from rey_lib.errors.error_utils import AppError
+        from rey_lib.logs.evidence_projection import (
+            _run_log_identity, _run_log_sections, read_run_log_sections,
+        )
+
+        try:
+            if self.phases.active_phase() is not None:
+                self.enter_phase("summarize")
+            path = self.path()
+            if path is not None and Path(path).exists():
+                payload = read_run_log_sections(path)
+                records = payload["records"]
+                types = [RunLogRecord(record).record_type for record in records]
+                if "RUN_COMPLETE" in types and "RESULTS_SUMMARY" not in types:
+                    sections = _run_log_sections(records)
+                    identity = _run_log_identity(Path(payload["path"]), records, sections)
+                    summary = results_summary.build_results_summary(
+                        sections, identity, records, {"kind": "app"},
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                    )
+                    fields = dict(summary)
+                    fields.pop("record_type", None)
+                    self.append("RESULTS_SUMMARY", **fields)
+        except Exception as exc:  # noqa: BLE001 -- this is the log's completion boundary
+            error = exc if isinstance(exc, AppError) else AppError(
+                f"unexpected {type(exc).__name__}")
+            if error is not exc:
+                error.__cause__ = exc
+            error.report(f"summarizing run {self.run_id}", source=__name__)
+        finally:
+            try:
+                # Summary work is inside the partition; persisting RUN_PHASES
+                # follows its final mark and is outside it, as before.
+                if self.phases.finish():
+                    self.append(
+                        "RUN_PHASES", phases=self.phases.phases(),
+                        total_ms=self.phases.total_ms(),
+                        unattributed_ms=self.phases.unattributed_ms(),
+                    )
+            except Exception as exc:  # noqa: BLE001 -- diagnostics never replace execution
+                error = exc if isinstance(exc, AppError) else AppError(
+                    f"unexpected {type(exc).__name__}")
+                if error is not exc:
+                    error.__cause__ = exc
+                error.report(f"recording phases for run {self.run_id}", source=__name__)
+            self._closed = True
 
     @property
     def is_closed(self) -> bool:

@@ -32,7 +32,6 @@ from rey_lib.logs.evidence_projection import (
     run_summary,
     runs_in_run_log,
 )
-from rey_lib.logs.summary import create_results_summary, finalize_run_log
 from rey_lib.logs.execution_records import (
     log_app_execution,
     log_execution_plan,
@@ -40,7 +39,6 @@ from rey_lib.logs.execution_records import (
     log_run_start,
     log_run_summary,
     log_row_count,
-    finalize_run_phases,
     log_step_end,
     monotonic_ms,
     log_step_failure,
@@ -105,10 +103,7 @@ __all__ = [
     "log_run_record",
     "log_run_start",
     "log_execution_plan",
-    "create_results_summary",
-    "finalize_run_log",
     "log_step_start",
-    "finalize_run_phases",
     "log_step_end",
     "monotonic_ms",
     "log_step_failure",

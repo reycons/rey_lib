@@ -126,11 +126,8 @@ def run_app_operation(
         log_run_complete(run_log, "success")
         return result
     finally:
-        # RESULTS_SUMMARY creation is NOT done here: a generic app operation may be a
-        # nested pipeline sub-app sharing the owner's log, so finalizing here would
-        # create an early, incorrect summary. The top-level run-owning application calls
-        # create_results_summary explicitly after its final RUN_COMPLETE
-        # (SGC_Rey_Lib_Explicit_Results_Summary_Creation).
+        # A nested operation does not close its shared log. RunLog.close owns
+        # the automatic summary at the outer runtime's completion boundary.
         clear_run()
 
 

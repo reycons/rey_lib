@@ -64,7 +64,7 @@ class TestNoEdgeKindIsSpecial:
         assert _attributed(path, "Python")[(1, "os")] == ""
 
     def test_an_import_inside_a_function_belongs_to_it(self, tmp_path: Path) -> None:
-        """The real case: finalize_run_log imports inside its own body.
+        """The real case: RunLog.close imports inside its own body.
 
         A rule that excluded imports by kind would lose this, and "what does
         this function depend on?" would be wrong about it.

@@ -266,16 +266,16 @@ class TestIsGenerator:
 
 
 class TestTheBenchmarkSubject:
-    """The subject did not move, so its true answer is asserted here."""
+    """The current object-owned completion method is the benchmark subject."""
 
-    def test_finalize_run_log_returns_one_collection_literal(self) -> None:
-        """Since #1305 finalization returns once: the summary, and no package."""
-        path = Path(__file__).resolve().parents[1] / "rey_lib/logs/summary.py"
+    def test_run_log_close_has_only_its_idempotent_early_return(self) -> None:
+        """RunLog.close returns early only after it has already completed."""
+        path = Path(__file__).resolve().parents[1] / "rey_lib/logs/run_log.py"
 
         found = [
             (r.ordinal, r.value_kind)
             for r in extract_return_sites(path, "Python", path.name)
-            if r.owner_qualified_name == "finalize_run_log"
+            if r.owner_qualified_name == "RunLog.close"
         ]
 
-        assert found == [(0, "collection_literal")]
+        assert found == [(0, None)]

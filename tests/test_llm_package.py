@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from tests.conftest import make_run_log
 
 from rey_lib.ai.evidence import package_of
-from rey_lib.logs import create_results_summary, finalize_run_log
 from rey_lib.logs.record_enrichment import log_run_record
 
 
@@ -93,47 +92,42 @@ def _unfinalized_run(tmp_path: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# finalize_run_log lifecycle (#1305): the summary, and nothing else
+# RunLog close lifecycle (#1305/#1316): summary and phases, never AI
 # ---------------------------------------------------------------------------
 
-def test_finalize_writes_the_summary_and_nothing_else(tmp_path: Path) -> None:
+def test_close_writes_the_summary_and_phases_without_ai(tmp_path: Path) -> None:
     log_path = _unfinalized_run(tmp_path)
     before = [record["record_type"] for record in _records(log_path)]
 
-    result = finalize_run_log(_log(log_path))
+    _log(log_path).close()
 
     types = [record["record_type"] for record in _records(log_path)]
     assert types[:len(before)] == before
-    assert types[len(before):] == ["RESULTS_SUMMARY"]
+    assert types[len(before):] == ["RESULTS_SUMMARY", "RUN_PHASES"]
     assert types.count("RUN_COMPLETE") == before.count("RUN_COMPLETE") == 1
     assert "LLM_PACKAGE" not in types
     assert "LLM_INTERPRETATION" not in types
     assert "LLM_ANALYSIS_FAILURE" not in types
-    assert result["summary"] is not None
-    assert result["package"] is None
-    assert result["analysis"] is None
 
 
 def test_finalizing_twice_returns_the_one_summary(tmp_path: Path) -> None:
     log_path = _unfinalized_run(tmp_path)
 
-    first = finalize_run_log(_log(log_path))
-    second = finalize_run_log(_log(log_path))
+    run_log = _log(log_path)
+    run_log.close()
+    run_log.close()
 
     types = [record["record_type"] for record in _records(log_path)]
     assert types.count("RESULTS_SUMMARY") == 1
-    assert second["summary"] == first["summary"]
-    assert "already_summarized" in second["skipped"]
+    assert types.count("RUN_PHASES") == 1
 
 
 def test_a_run_with_no_terminal_record_is_not_summarized(tmp_path: Path) -> None:
     log_path = tmp_path / "demo.20260714_120000.jsonl"
     _write_completed_run(log_path, _completed_records()[:-1])
 
-    result = finalize_run_log(_log(log_path))
+    _log(log_path).close()
 
-    assert result["summary"] is None and result["package"] is None
-    assert "no_terminal_record" in result["skipped"]
     assert not any(r["record_type"] == "RESULTS_SUMMARY" for r in _records(log_path))
 
 
@@ -141,9 +135,10 @@ def test_finalization_calls_no_ai_and_builds_no_package() -> None:
     """The finalizer reaches nothing of the AI subsystem and no package builder."""
     import inspect
 
+    from rey_lib.logs.run_log import RunLog
     from rey_lib.logs import summary
 
-    source = inspect.getsource(summary.finalize_run_log)
+    source = inspect.getsource(RunLog.close)
     assert "llm_package" not in source
     assert "ApplicationAI" not in source
     assert "LLM_PACKAGE" not in source
@@ -168,7 +163,8 @@ def _task(contract_body: str = CONTRACT) -> SimpleNamespace:
 
 def test_the_package_pairs_the_tasks_contract_with_the_source_record(tmp_path: Path) -> None:
     log_path = _unfinalized_run(tmp_path)
-    summary = create_results_summary(_log(log_path))["summary"]
+    _log(log_path).close()
+    summary = next(r for r in _records(log_path) if r["record_type"] == "RESULTS_SUMMARY")
 
     package = package_of(_task(), summary, "RESULTS_SUMMARY", runtime=None)
 

@@ -12,6 +12,7 @@ import os
 import signal
 import time
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -93,7 +94,6 @@ class TestAppRuntimeHoldsItFromThere:
         if failing == "register_runtime_object":
             monkeypatch.setattr(bootstrap, "open_run_log",
                                 lambda ctx, phase_started=None: SimpleNamespace(close=lambda: None))
-            monkeypatch.setattr(bootstrap, "finalize_run_phases", lambda run_log: None)
         monkeypatch.setattr(bootstrap, failing, _refuse)
 
         with pytest.raises(AppError, match="unexpected RuntimeError"):
@@ -112,7 +112,6 @@ class TestTerminationPolicy:
         monkeypatch.setattr(bootstrap, "build_ctx_for_app", lambda *a, **k: ctx)
         monkeypatch.setattr(bootstrap, "open_run_log",
                             lambda ctx, phase_started=None: SimpleNamespace(close=lambda: None))
-        monkeypatch.setattr(bootstrap, "finalize_run_phases", lambda run_log: None)
 
     @pytest.mark.parametrize("policy, code", [("ABORTED", 143), ("SUCCEEDED", 0)])
     def test_sigterm_finishes_the_run_as_the_policy_says(
@@ -178,3 +177,98 @@ class TestTerminationPolicy:
         with pytest.raises(ConfigError, match="on_terminate"):
             with bootstrap.app_runtime("cfg", "app", "run", on_terminate="CANCELLED"):
                 pytest.fail("the block must not run")
+
+
+@pytest.mark.parametrize("outcome", ["success", "reported_failure", "app_error", "unexpected", "exit_zero", "exit_nonzero"])
+@pytest.mark.parametrize("broken", [None, "summary", "phases"])
+def test_log_completion_precedes_dependency_collection_and_preserves_outcome(
+        monkeypatch, tmp_path, outcome, broken) -> None:
+    from tests.conftest import make_run_log
+    from rey_lib.logs import results_summary
+    from rey_lib.logs.phase_timeline import PhaseTimeline
+    from rey_lib.logs.record_enrichment import log_run_record
+    from rey_lib.runtime import register_runtime_object
+    import json
+
+    events = []
+    run = _Run()
+    original_finish = run.finish
+
+    def finish(status, finished_at=None):
+        events.append("manifest")
+        original_finish(status, finished_at)
+
+    run.finish = finish
+    log = make_run_log(tmp_path)
+    ctx = SimpleNamespace(run=run, run_failed=outcome == "reported_failure")
+
+    def close_dependency():
+        assert log.is_closed
+        records = [json.loads(line) for line in Path(log.path()).read_text().splitlines()]
+        types = [record["record_type"] for record in records]
+        assert types.count("RESULTS_SUMMARY") == (broken != "summary")
+        assert types.count("RUN_PHASES") == (broken != "phases")
+        if broken is None:
+            assert types[-2:] == ["RESULTS_SUMMARY", "RUN_PHASES"]
+            assert records[-1]["phases"][-1]["phase"] == "summarize"
+        assert events == ["manifest"]
+        events.append("dependency")
+
+    register_runtime_object(ctx, SimpleNamespace(close=close_dependency))
+    monkeypatch.setattr(bootstrap, "build_ctx_for_app", lambda *a, **k: ctx)
+    monkeypatch.setattr(bootstrap, "open_run_log", lambda *a, **k: log)
+    monkeypatch.setattr(AppError, "report", lambda *a, **k: None)
+
+    def refuse(*a, **k):
+        raise OSError("completion failed")
+
+    if broken == "summary":
+        monkeypatch.setattr(results_summary, "build_results_summary", refuse)
+    elif broken == "phases":
+        monkeypatch.setattr(PhaseTimeline, "finish", refuse)
+
+    error = {"app_error": AppError("original"), "unexpected": RuntimeError("original"),
+             "exit_zero": SystemExit(0), "exit_nonzero": SystemExit(3)}.get(outcome)
+    try:
+        with bootstrap.app_runtime("cfg", "app", "run"):
+            log_run_record(log, "RUN_START")
+            failed = outcome not in ("success", "exit_zero")
+            fields = dict(failure_record_id="failure-1", failed_step_id="step-1",
+                          failed_step_name="step", failure_message="original") if failed else {}
+            log_run_record(log, "RUN_COMPLETE", status="failed" if failed else "success", **fields)
+            if error is not None:
+                raise error
+    except BaseException as raised:
+        assert error is not None
+        if outcome == "unexpected":
+            assert isinstance(raised, AppError)
+            assert raised.__cause__ is error
+        else:
+            assert raised is error
+    else:
+        assert error is None
+    assert run.finished == ["SUCCEEDED" if outcome in ("success", "exit_zero") else "FAILED"]
+    assert events == ["manifest", "dependency"]
+    assert ctx.runtime_objects == []
+
+
+def test_finishing_a_child_does_not_close_its_shared_log(tmp_path) -> None:
+    from tests.conftest import make_run_log
+    from rey_lib.run.run import AppExecute
+    from rey_lib.logs.record_enrichment import log_run_record
+    import json
+
+    log = make_run_log(tmp_path)
+    finished = []
+    control = SimpleNamespace(finish_run_manifest=lambda *a, **k: finished.append(a))
+    child = AppExecute(run_id=2, control=control, parent_run_id=1)
+    child.log = log
+    log_run_record(log, "RUN_START")
+    child.finish("SUCCEEDED")
+    assert finished == [(2, "SUCCEEDED")]
+    assert not log.is_closed
+    log_run_record(log, "RUN_COMPLETE", status="success")
+    assert all(json.loads(line)["record_type"] != "RESULTS_SUMMARY"
+               for line in Path(log.path()).read_text().splitlines())
+    log.close()
+    assert log.is_closed
