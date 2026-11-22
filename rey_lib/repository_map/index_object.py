@@ -231,6 +231,13 @@ class IndexObject:
         row = control.index_object(code_symbol_id)
         if row is None:
             return None
+        return cls.from_row(row)
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> IndexObject:
+        """The published symbol a governed read states in ``row`` -- code.f_index_object's
+        facts by its names, as another read may carry them for its symbols (#1561) -- as
+        its concrete type: the index's answer, its published kind and owner."""
         return _type_of(row)._from_row(row)
 
     @classmethod

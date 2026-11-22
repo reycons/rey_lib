@@ -49,7 +49,7 @@ from rey_lib.inferred_architecture.readings import (
     ReadingCommon, _TABLE,
 )
 from rey_lib.repository_map.index_object import (
-    CODE_SYMBOL, IndexIdentity, IndexObject,
+    CODE_SYMBOL, IndexIdentity, IndexMethod, IndexObject,
 )
 from rey_lib.repository_map.indexed_database_object import (
     IndexedDatabaseMember, IndexedDatabaseObject,
@@ -384,6 +384,31 @@ class ObjectMap:
             raise AppError(f"The context read names no subject for node {node['id']!r}.")
         for name in (str(node["id"]), *also):
             self._drawn[name] = requested
+
+    def hold_method(self, row: dict[str, Any], owner: int) -> bool:
+        """A class's member row, held as its own mapped object (#1561) where the index
+        publishes the member as a method -- built from the published symbol the context
+        read states in the row (code.f_index_object's facts), never read again one member
+        at a time; named by the row's id. A member of any other published type is not
+        held: its row is drawn as before (#1562). Returns whether it is held.
+
+        Raises:
+            AppError: When the read states no symbol id for the row, or publishes the
+                member as owned by no class ``owner``.
+        """
+        if row.get("code_symbol_id") is None:
+            raise AppError(f"The context read states no code_symbol_id for member {row['id']!r}.")
+        requested = IndexIdentity(CODE_SYMBOL, int(row["code_symbol_id"]))
+        held = self._objects.get(requested)
+        read = held if held is not None else IndexObject.from_row(row)
+        # The index decides what the member is; the map never reclassifies it.
+        if not isinstance(read, IndexMethod):
+            return False
+        if read.owner_code_symbol_id != owner:
+            raise AppError(f"The index publishes no class {owner} owning member {row['id']!r}.")
+        self._register(requested, read)
+        self._drawn[str(row["id"])] = requested
+        return True
 
     def _database_object(self, schema: str, name: str, object_type: str,
                          signature: str) -> Any:

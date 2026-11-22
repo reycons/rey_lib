@@ -13,7 +13,7 @@ import pytest
 
 from rey_lib.errors.error_utils import AppError
 from rey_lib.inferred_architecture.object_map import ObjectMap
-from tests.test_table_map_context import _index, _published, _python_context
+from tests.test_table_map_context import _index, _published_symbols, _python_context
 
 
 def _member_map(monkeypatch: pytest.MonkeyPatch,
@@ -32,10 +32,9 @@ def _member_map(monkeypatch: pytest.MonkeyPatch,
 
 
 def _drawn_symbols() -> dict[int, dict[str, Any]]:
-    """Each drawn Python node's published symbol, exactly as the drawing names it."""
-    nodes = _python_context()[0]["nodes"]
-    return {node["identity"]["code_symbol_id"]: _published(node) for node in nodes
-            if node["id"].startswith("symbol:")}
+    """Each drawn Python node's and member's published symbol, exactly as the drawing
+    names it (#1561: every method is its own mapped object)."""
+    return _published_symbols(_python_context())
 
 
 def test_a_member_rows_identity_is_its_classs_canonical_member(monkeypatch) -> None:

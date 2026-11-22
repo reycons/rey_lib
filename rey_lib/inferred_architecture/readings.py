@@ -1604,12 +1604,16 @@ class SchemaReading(ReadingCommon):
         # this screen.
         drawn = {f"{_TABLE}{name}" for name in names} | (
             {n["id"] for n in context["nodes"]} if step is not None and not column else set())
+        # A class's methods are map objects too (#1561): each its own neighbours shown.
+        methods = ({one["id"] for n in context["nodes"] for one in n.get("members") or []
+                    if self.map.holds_object(one["id"])}
+                   if step is not None and not column else set())
         hidden_lines: dict[str, list[str]] = {}
         for key in [key for _, key in _HIDDEN_LINES] + ["shown_neighbours"]:
             hidden = [str(one) for one in focus.get(key) or []]
-            if set(hidden) - drawn:
-                raise ConfigError(
-                    f"This screen draws no object {sorted(set(hidden) - drawn)}.")
+            undrawn = set(hidden) - drawn - (methods if key == "shown_neighbours" else set())
+            if undrawn:
+                raise ConfigError(f"This screen draws no object {sorted(undrawn)}.")
             if hidden:
                 hidden_lines[key] = hidden
         if step is not None:
@@ -1834,6 +1838,10 @@ class SchemaReading(ReadingCommon):
                     node["table"] = table
             # Every drawn object is a mapped object (#1488); the root keeps its read id too.
             self.map.hold_node(node, *((root,) if node["id"] == root_id else ()))
+            # Each method the read lists is its own mapped object (#1561), owned by the
+            # class whose row it is.
+            for member in node.get("members") or []:
+                self.map.hold_method(member, int(node["identity"]["code_symbol_id"]))
             # A code object (#1461) is drawn as itself, labelled by its dotted identity as
             # the read states it; a database object by its indexed name.
             if not self._is_code(node) and (node.get("identity") or {}).get("object_type"):
@@ -1923,6 +1931,13 @@ class SchemaReading(ReadingCommon):
                                   in self.map.hold_relationship(ForeignKey(key)).details().items()
                                   if name != "constraint"} if key else {})}
                  for relation, key in relations]
+        # A call between two methods of one class (#1561) is drawn only while one of
+        # its two methods shows its immediate relations.
+        neighbours = self.map.flagged("shown_neighbours")
+        edges = [edge for edge in edges
+                 if edge["source"] != edge["target"] or not edge.get("from_member")
+                 or not edge.get("to_member")
+                 or {edge["from_member"], edge["to_member"]} & neighbours]
         self.lineage_ids = set()
         presentation = MapPresentation(self.map, self.map.current_focus)
         toggles: dict[str, Any] = {}
@@ -1934,7 +1949,9 @@ class SchemaReading(ReadingCommon):
                                  for element in openable + panels if element["id"] not in code},
                                 code, {kind: self.map.flagged(state)
                                        for kind, state in self.CONTROL_STATES.items()})
-        presentation.member_rows(nodes, edges, expanded, code)
+        presentation.member_rows(nodes, edges, expanded, code, neighbours, {
+            one["id"] for node in nodes if node["id"] in code
+            for one in node.get("members") or [] if self.map.holds_object(one["id"])})
         database = [element for element in openable if not self._is_code(element)]
         expanded_database = expanded & {element["id"] for element in database}
         # Whether the map is focused on one object: its generations can then be hidden.
@@ -2192,18 +2209,27 @@ class SchemaReading(ReadingCommon):
         neighbours = self.map.flagged("shown_neighbours")
         shown = set(neighbours)
         if neighbours:
+            # An object's immediate relations, or a method's -- its own lines (#1561).
             for edge, _ in self._schema_scope()[1]:
-                if edge["source"] in neighbours:
+                if edge["source"] in neighbours or edge.get("from_member") in neighbours:
                     shown.add(edge["target"])
-                if edge["target"] in neighbours:
+                if edge["target"] in neighbours or edge.get("to_member") in neighbours:
                     shown.add(edge["source"])
         hidden = set() if self.screen.get("column") else {
             node["id"] for node in objects if node["id"] != root and (
                 (root is not None and node.get("depth") in generations and node["id"] not in shown)
                 or self._of_types(node, types))}
+        # The objects of a hidden generation shown only for a pressed circle (#1561):
+        # first order only -- none of their other lines is shown.
+        revealed = set() if self.screen.get("column") or root is None else {
+            node["id"] for node in objects if node["id"] != root
+            and node.get("depth") in generations and node["id"] not in hidden}
         presentation.drop_objects(nodes, edges, hidden)
+        presentation.drop_unrevealed_lines(nodes, edges, revealed, neighbours)
         presentation.drop_hidden_lines(nodes, edges, self.map.flagged("hidden_connections"),
                                        self.map.flagged("hidden_relationships"))
+        # A member shown for its lines goes once none of them is drawn (#1560).
+        self.lineage_ids -= presentation.drop_unconnected_members(nodes, edges)
         return {node["id"] for node in objects if node["id"] not in hidden}
 
     def focus_boxes(self) -> list[dict[str, Any]]:

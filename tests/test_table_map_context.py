@@ -1,4 +1,5 @@
 """A table context changes the same live map; no selection opens another panel."""
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
@@ -11,8 +12,10 @@ from rey_lib.db.database_objects import (
     DatabaseSchema,
     DatabaseView,
 )
-from rey_lib.errors.error_utils import AppError
+from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.inferred_architecture import object_map as module
+from rey_lib.inferred_architecture.map_objects import MapMethod
+from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity
 from tests.test_object_map import _schema
 
 
@@ -53,6 +56,28 @@ def _published(node):
             "outgoing": [], "incoming": [], "class_attributes": []}
 
 
+def _published_member(node, member):
+    """A drawn class's member row's published symbol (#1561): its own symbol, owned by
+    the class, of the kind the read states it as."""
+    return {**_published({"identity": {
+                **node["identity"], "code_symbol_id": member["code_symbol_id"],
+                "object_type": member["member_kind"], "name": member["qualified_name"],
+                "dotted_identity": member["dotted_identity"], "start_line": member["ordinal"]}}),
+            "is_public": member["is_public"],
+            "owner_code_symbol_id": node["identity"]["code_symbol_id"],
+            "owner_symbol_kind": node["identity"]["object_type"]}
+
+
+def _published_symbols(rows):
+    """Every published symbol a context read's rows draw (#1561): each Python node's, and
+    each of its member rows'."""
+    nodes = [node for row in rows for node in row.get("nodes") or []
+             if (node.get("identity") or {}).get("dotted_identity")]
+    return {**{node["identity"]["code_symbol_id"]: _published(node) for node in nodes},
+            **{member["code_symbol_id"]: _published_member(node, member)
+               for node in nodes for member in node.get("members") or []}}
+
+
 def _index(monkeypatch, rows):
     """The shared Control's governed table-context read (#1360): its calls recorded.
 
@@ -72,11 +97,14 @@ def _index(monkeypatch, rows):
                 "object_type": object_type, "signature": signature}))
             return rows
 
+        #: Every symbol the map asked the index for, one read each (#1561).
+        symbols_read: list[int] = []
+
         def index_object(self, code_symbol_id):
-            # The published symbol of a Python node the context read currently returns.
-            return next((_published(node) for row in rows for node in row.get("nodes") or []
-                         if (node.get("identity") or {}).get("code_symbol_id") == code_symbol_id
-                         and node["identity"].get("dotted_identity")), None)
+            # The published symbol of a Python node or member the context read currently
+            # returns.
+            self.symbols_read.append(code_symbol_id)
+            return _published_symbols(rows).get(code_symbol_id)
 
     held = _schema(control=Control(), index_installation="admin", database_provider="postgres")
     own = held._database
@@ -342,9 +370,10 @@ def test_overview_table_and_external_table_use_the_same_database_opening():
 
 def _python_context():
     """ai.ai_instruction's neighbourhood as the #1461 read states it: a Python class
-    (Control) whose member calls a routine, and a function that belongs to no class."""
+    (Control) whose member calls a routine, and a function that belongs to no class.
+    Each member row carries its published symbol, as the read states it (#1561)."""
     python = {"repository_key": "rey_lib", "relative_path": "rey_lib/control/control.py"}
-    return [{
+    return _with_published_members([{
         "root_count": 1, "root_id": "db:1",
         "nodes": [
             {"id": "db:1", "kind": "table", "label": "control.run", "depth": 0,
@@ -359,7 +388,7 @@ def _python_context():
                           "dotted_identity": "rey_lib.control.control.Control", "start_line": 30},
              "members": [
                  {"id": f"symbol:{key}", "code_symbol_id": key, "name": name,
-                  "member_kind": kind, "ordinal": line,
+                  "member_kind": kind, "ordinal": line, "is_public": True,
                   "qualified_name": f"Control.{name}",
                   "dotted_identity": f"rey_lib.control.control.Control.{name}"}
                  for key, name, kind, line in ((11, "ai_instructions", "method", 40),
@@ -377,7 +406,16 @@ def _python_context():
             {"id": "call:1", "kind": "call", "source": "symbol:20", "target": "symbol:10",
              "to_member": "symbol:12"},
         ],
-    }]
+    }])
+
+
+def _with_published_members(rows):
+    """The read's ``rows``, each class's member rows carrying their published symbols --
+    code.f_index_object's facts by its names, as the context read states them (#1561)."""
+    for node in (node for row in rows for node in row.get("nodes") or []):
+        for member in node.get("members") or []:
+            member.update(_published_member(node, member))
+    return rows
 
 
 def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_rows(monkeypatch) -> None:  # #1461
@@ -388,19 +426,23 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
     held.focus(table="run", hidden_generations=[])
     nodes = {n["id"]: n for n in held.projection()["nodes"]}
     edges = {e["id"]: e for e in held.projection()["edges"]}
-    # The class: a panel, collapsed to its header -- its dotted identity, its kind.
+    # The class: a panel, collapsed -- its dotted identity, its kind.
     control = nodes["symbol:10"]
     assert (control["expandable"], control["expanded"]) == (True, False)
     assert (nodes["header:symbol:10"]["label"], nodes["header:symbol:10"]["object_type"]) == (
         "rey_lib.control.control.Control", "class")
     assert "toggle:symbol:10" in nodes
-    assert not any(n.get("parent") == "symbol:10" and n["kind"] == "column" for n in nodes.values())
-    # Collapsed, its lines end at the class. Its line to the procedure runs through
-    # that relationship's CALL pill (#1477).
-    assert edges["bridge:1:2:to-pill"]["source"] == "symbol:10"
+    # Collapsed, it shows only the members its drawn lines name (#1560): a relationship
+    # map, not a class inventory -- run_log, on no line, is not shown.
+    assert sorted(n["id"] for n in nodes.values()
+                  if n.get("parent") == "symbol:10" and n["kind"] == "column") == [
+        "symbol:11", "symbol:12"]
+    # Each line ends at its member. The line to the procedure runs through that
+    # relationship's CALL pill (#1477).
+    assert edges["bridge:1:2:to-pill"]["source"] == "symbol:11"
     assert (nodes["pill:bridge:1:2"]["label"], nodes["pill:bridge:1:2"]["role"]) == (
         "CALL", "relationship")
-    assert edges["call:1"]["target"] == "symbol:10"
+    assert edges["call:1"]["target"] == "symbol:12"
     # The function that belongs to no class: its own panel, no members to open.
     assert nodes["symbol:20"]["expandable"] is True
     assert "toggle:symbol:20" not in nodes
@@ -419,6 +461,203 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
         ("symbol:13", "run_log", "variable")]
     assert edges["bridge:1:2:to-pill"]["source"] == "symbol:11"
     assert edges["call:1"]["target"] == "symbol:12"
+
+
+def test_a_member_shown_for_its_line_goes_when_its_line_is_hidden(monkeypatch) -> None:  # #1560
+    """A collapsed class's member row is there for its drawn lines: hide the only line
+    to ai_settings and its row goes; ai_instructions, still on a line, stays."""
+    held, _ = _index(monkeypatch, _python_context())
+    held.double_click("table:run")
+    held.focus(table="run", hidden_generations=[])
+    held.projection()
+
+    held.click("links:symbol:20")
+    nodes = {n["id"]: n for n in held.projection()["nodes"]}
+
+    assert "call:1" not in {e["id"] for e in held.projection()["edges"]}
+    assert sorted(n["id"] for n in nodes.values()
+                  if n.get("parent") == "symbol:10" and n["kind"] == "column") == ["symbol:11"]
+
+
+def _method_context():
+    """The #1461 read with calls between Control's own methods (#1561): ai_instructions
+    calls the private _read, ai_settings calls ai_instructions; ai_settings also invokes
+    the run table, and the function no class owns does too."""
+    rows = deepcopy(_python_context())
+    control = next(node for node in rows[0]["nodes"] if node["id"] == "symbol:10")
+    control["members"].append({
+        "id": "symbol:14", "code_symbol_id": 14, "name": "_read", "member_kind": "method",
+        "ordinal": 70, "is_public": False, "qualified_name": "Control._read",
+        "dotted_identity": "rey_lib.control.control.Control._read"})
+    control["members"][-1].update(_published_member(control, control["members"][-1]))
+    rows[0]["edges"] += [
+        {"id": "call:2", "kind": "call", "source": "symbol:10", "target": "symbol:10",
+         "from_member": "symbol:11", "to_member": "symbol:14"},
+        {"id": "call:3", "kind": "call", "source": "symbol:10", "target": "symbol:10",
+         "from_member": "symbol:12", "to_member": "symbol:11"},
+        {"id": "bridge:3:1", "kind": "invoke", "source": "symbol:10", "target": "db:1",
+         "from_member": "symbol:12"},
+        {"id": "bridge:4:1", "kind": "invoke", "source": "symbol:20", "target": "db:1"}]
+    return rows
+
+
+def _method_map(monkeypatch, hidden_generations):
+    """The #1561 read's map, focused on its table with ``hidden_generations`` hidden."""
+    held, _ = _index(monkeypatch, _method_context())
+    held.double_click("table:run")
+    held.focus(table="run", hidden_generations=hidden_generations)
+    held.projection()
+    return held
+
+
+def _drawn(held):
+    """The projection's nodes and the ends of each of its lines, by id."""
+    screen = held.projection()
+    return ({node["id"]: node for node in screen["nodes"]},
+            {edge["id"]: (edge["source"], edge["target"]) for edge in screen["edges"]})
+
+
+def test_each_method_row_is_its_own_mapped_method_owned_by_its_class(monkeypatch) -> None:
+    """Every method row resolves to its own MapMethod by its published identity, owned by
+    its class; a member the index publishes as no method keeps its row, unheld (#1562)."""
+    held = _method_map(monkeypatch, [])
+    for row, symbol in (("symbol:11", 11), ("symbol:12", 12), ("symbol:14", 14)):
+        method = held.object_named(row)
+        assert isinstance(method, MapMethod)
+        assert (method.map_identity, method.owner_code_symbol_id) == (
+            IndexIdentity(CODE_SYMBOL, symbol), 10)
+    assert held.object_named("symbol:11") is not held.object_named("symbol:12")
+    assert not held.holds_object("symbol:13")
+    held.click("toggle:symbol:10")
+    nodes, _ = _drawn(held)
+    assert "symbol:13" in nodes
+    assert {"neighbours:symbol:11", "neighbours:symbol:12"} <= set(nodes)
+    assert "neighbours:symbol:13" not in nodes
+
+
+def test_the_map_reads_no_method_on_its_own(monkeypatch) -> None:
+    """Every method is built from the context read's own row: the index is asked for no
+    member, whatever the map draws or presses (#1561)."""
+    held = _method_map(monkeypatch, [])
+    held.click("toggle:symbol:10")
+    held.click("neighbours:symbol:12")
+    held.projection()
+    assert not {11, 12, 13, 14} & set(held._control.symbols_read)
+    assert held.object_named("symbol:12").outgoing == ()
+
+
+def test_a_method_rows_circle_is_the_header_circle_at_its_row(monkeypatch) -> None:
+    """The class header's circle action and pill, beside the method's own row."""
+    held = _method_map(monkeypatch, [])
+    nodes, _ = _drawn(held)
+    circle = nodes["neighbours:symbol:11"]
+    assert (circle["kind"], circle["parent"], circle["beside"], circle["action_id"],
+            circle["pressed"]) == (
+        "neighbours", "symbol:10", "symbol:11", "toggle_immediate_relations", False)
+    assert nodes["controls:symbol:11"]["wraps"] == "symbol:11"
+    assert nodes["neighbours:symbol:10"]["beside"] == "header:symbol:10"
+
+
+def test_calls_inside_a_class_show_only_while_one_of_their_methods_is_pressed(monkeypatch) -> None:
+    """Hidden by default; either end's circle shows it at its two rows; a private method
+    shows in its expanded class only for such a drawn line."""
+    held = _method_map(monkeypatch, [])
+    nodes, edges = _drawn(held)
+    assert not {"call:2", "call:3"} & set(edges)
+    held.click("toggle:symbol:10")
+    nodes, _ = _drawn(held)
+    assert "symbol:14" not in nodes
+    held.click("toggle:symbol:10")
+
+    held.click("neighbours:symbol:11")
+    nodes, edges = _drawn(held)
+    assert (edges["call:2"], edges["call:3"]) == (("symbol:11", "symbol:14"),
+                                                  ("symbol:12", "symbol:11"))
+    assert nodes["symbol:14"]["parent"] == "symbol:10"
+    held.click("neighbours:symbol:11")
+    held.click("neighbours:symbol:12")
+    _, edges = _drawn(held)
+    assert edges["call:3"] == ("symbol:12", "symbol:11")
+    assert "call:2" not in edges
+
+
+def test_a_circle_reveals_first_order_only(monkeypatch) -> None:
+    """A header circle shows its immediate neighbours beyond the generation limit with the
+    lines to it alone; a revealed object neither expands nor shows its other lines."""
+    held = _method_map(monkeypatch, [2])
+    nodes, _ = _drawn(held)
+    assert not {"symbol:10", "symbol:20"} & set(nodes)
+
+    held.click("neighbours:db:2")
+    nodes, edges = _drawn(held)
+    assert "symbol:10" in nodes and "symbol:20" not in nodes
+    assert nodes["symbol:10"]["expanded"] is False
+    assert edges["bridge:1:2:to-pill"] == ("symbol:11", "pill:bridge:1:2")
+    assert "bridge:3:1" not in edges
+    # Its member shown only for the line now hidden goes with that line (#1560).
+    assert "symbol:12" not in nodes
+
+
+def test_a_method_circle_reveals_its_own_first_order_beyond_the_generations(monkeypatch) -> None:
+    """A method's circle shows its own immediate connections -- beyond the generation
+    limit, its calls inside its class among them -- and none of the revealed objects'."""
+    held = _method_map(monkeypatch, [2])
+    held.click("neighbours:db:2")
+    held.click("toggle:symbol:10")
+    held.click("neighbours:symbol:12")
+    nodes, edges = _drawn(held)
+    assert "symbol:20" in nodes
+    assert edges["call:1"] == ("symbol:20", "symbol:12")
+    assert edges["bridge:3:1"] == ("symbol:12", "table:run")
+    assert edges["call:3"] == ("symbol:12", "symbol:11")
+    # The function it revealed shows none of its own other lines: second order is not.
+    assert "bridge:4:1" not in edges
+    # Nor does the private method a call of ai_instructions reaches: only 12's are.
+    assert "call:2" not in edges
+
+
+def test_circles_union_and_each_takes_back_only_its_own(monkeypatch) -> None:
+    """Two circles show the union of what each reveals; turning one off keeps what the
+    other still requires."""
+    held = _method_map(monkeypatch, [2])
+    held.click("neighbours:db:2")
+    held.click("neighbours:table:run")
+    _, edges = _drawn(held)
+    assert {"bridge:1:2:to-pill", "bridge:3:1", "bridge:4:1"} <= set(edges)
+
+    held.click("neighbours:db:2")
+    nodes, edges = _drawn(held)
+    assert {"symbol:10", "symbol:20"} <= set(nodes)
+    assert {"bridge:3:1", "bridge:4:1"} <= set(edges)
+    assert "bridge:1:2:to-pill" not in edges
+
+
+def test_class_and_method_circles_are_independent(monkeypatch) -> None:
+    """Pressing a method's circle leaves its class's circle as it was, and the reverse;
+    each is saved in the focus by its own name."""
+    held = _method_map(monkeypatch, [])
+    held.click("neighbours:symbol:12")
+    nodes, _ = _drawn(held)
+    assert (nodes["neighbours:symbol:12"]["pressed"], nodes["neighbours:symbol:10"]["pressed"],
+            nodes["neighbours:symbol:11"]["pressed"]) == (True, False, False)
+    held.click("neighbours:symbol:10")
+    nodes, _ = _drawn(held)
+    assert (nodes["neighbours:symbol:12"]["pressed"], nodes["neighbours:symbol:10"]["pressed"],
+            nodes["neighbours:symbol:11"]["pressed"]) == (True, True, False)
+    assert held.current_focus["shown_neighbours"] == ["symbol:12", "symbol:10"]
+
+
+def test_a_saved_method_circle_is_restored_and_an_unheld_member_refused(monkeypatch) -> None:
+    """A focus naming a method's circle restores it; a member held as no map object, or
+    a method in another saved-state list, is no object the screen draws."""
+    held = _method_map(monkeypatch, [])
+    held.focus(table="run", hidden_generations=[], shown_neighbours=["symbol:12"])
+    nodes, _ = _drawn(held)
+    assert nodes["neighbours:symbol:12"]["pressed"] is True
+    with pytest.raises(ConfigError):
+        held.focus(table="run", shown_neighbours=["symbol:13"])
+    with pytest.raises(ConfigError):
+        held.focus(table="run", hidden_connections=["symbol:12"])
 
 
 def _python_member_map(monkeypatch):
@@ -444,7 +683,7 @@ def test_a_clicked_member_row_lights_its_own_lines_and_what_they_reach(monkeypat
     # ai_instructions invokes the routine: its line -- through the relationship's
     # pill (#1477) -- and the routine are its first order.
     assert edges["bridge:1:2:to-pill"]["highlight"] == ["first"]
-    assert edges["bridge:1:2:from-pill"]["highlight"] == ["first"]
+    assert edges["bridge:1:2:to-pill"]["highlight"] == ["first"]
     assert nodes["pill:bridge:1:2"]["highlight"] == ["first"]
     assert nodes["db:2"]["highlight"] == ["first"]
     # ai_settings' caller is not ai_instructions': its line stays unlit.

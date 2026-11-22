@@ -369,7 +369,9 @@ class MapCodeFunction(IndexFunction, BaseMapObject):
 
 @dataclass(frozen=True)
 class MapMethod(IndexMethod, BaseMapObject):
-    """A method on a map: an owned member of its class, never a standalone map object."""
+    """A method on a map: its own map object (#1561) -- its published identity and its own
+    mapping state -- still owned by its class (its published owner), drawn as a row of
+    that class's panel."""
 
     SUBJECT: ClassVar[type] = IndexMethod
     IS_CODE_OBJECT: ClassVar[bool] = True

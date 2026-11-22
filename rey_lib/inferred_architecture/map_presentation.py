@@ -147,6 +147,9 @@ class MapPresentation:
         self.focus = focus
         #: The drawn ids its screen selects but never opens or drills (#1426).
         self.drawn_ids: set[str] = set()
+        #: The member rows drawn only because a line names them (#1560): a class not
+        #: expanded shows these alone.
+        self.connected_rows: set[str] = set()
         #: Each drawn part standing for an object -- a header row, a control, a
         #: group heading or display row -- to that object.
         self.stands_for: dict[str, str] = {}
@@ -551,20 +554,42 @@ class MapPresentation:
                 for one in sorted(columns, key=lambda one: one.ordinal)]
 
     def member_rows(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
-                    expanded: set[str], code: set[str]) -> None:
-        """An expanded code object's members as its rows (#1461), in the read's order --
-        a collapsed one shows its header alone -- and every line that names a member
-        ending at that member's row where it is drawn, at its object where it is not.
-        ``code`` are the drawn objects the reading holds as code objects."""
+                    expanded: set[str], code: set[str], neighbours: set[str],
+                    methods: set[str]) -> None:
+        """A code object's members as its rows (#1461), in the read's order: the members
+        a line names (#1560) -- a relationship map, not a class inventory -- and, once
+        it is expanded, every public member the read lists (a private one only for a
+        line, #1561). Every line that names a member ends at that member's row where it
+        is drawn, at its object where it is not. A row of one of the ``methods`` the
+        reading holds as map objects has its own circle (#1561): that method's immediate
+        relations, pressed for the members in ``neighbours``. ``code`` are the drawn
+        objects the reading holds as code objects."""
+        named = {edge.get(end) for edge in edges for end in ("from_member", "to_member")}
         drawn: set[str] = set()
         for node in list(nodes):
-            if node["id"] not in code or node["id"] not in expanded:
+            if node["id"] not in code:
                 continue
+            opened = node["id"] in expanded
             for ordinal, member in enumerate(node.get("members") or [], start=1):
+                if member["id"] not in named and not (opened and member["is_public"]):
+                    continue
                 nodes.append({"id": member["id"], "kind": "column", "role": "member",
                               "parent": node["id"], "label": member["name"],
                               "member_kind": member["member_kind"], "ordinal": ordinal})
                 drawn.add(member["id"])
+                if not opened:
+                    self.connected_rows.add(member["id"])
+                if member["id"] not in methods:
+                    continue
+                shown = f"{_NEIGHBOURS}{member['id']}"
+                nodes.append({"id": shown, "kind": "neighbours", "parent": node["id"],
+                              "beside": member["id"], "label": "", "ordinal": 0,
+                              "pressed": member["id"] in neighbours,
+                              "action_id": "toggle_immediate_relations"})
+                self._stands(shown, member["id"], "neighbours")
+                # The pill the row's circle sits in, as a header's controls sit in theirs.
+                nodes.append({"id": f"{_CONTROLS}{member['id']}", "kind": "controls",
+                              "parent": node["id"], "wraps": member["id"], "label": ""})
         self.drawn_ids |= drawn
         for edge in edges:
             for end, member in (("source", "from_member"), ("target", "to_member")):
@@ -609,6 +634,44 @@ class MapPresentation:
                       if end in transforms and end not in gone}
             gone |= broken
             nodes[:] = [node for node in nodes if node["id"] not in broken]
+
+    def drop_unrevealed_lines(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                              revealed: set[str], pressed: set[str]) -> None:
+        """Take out every line of an object shown only for a pressed circle (#1561, first
+        order only) but the lines to what was pressed: a line stays where no end's object
+        is ``revealed``, or where an end -- an object or a member row -- or an end's
+        object is ``pressed``. A line through a relationship pill (#1477) is its whole
+        line's; a pill whose line goes goes with it."""
+        if not revealed:
+            return
+        owner = {node["id"]: node.get("parent") or node["id"] for node in nodes}
+
+        def ends(edge: dict[str, Any]) -> set[str]:
+            """A line's ends -- through a pill, its whole line's -- and their objects."""
+            whole = next((self.pills[one]["edge"] for one in (edge["source"], edge["target"])
+                          if one in self.pills), edge)
+            drawn = {whole["source"], whole["target"]}
+            return drawn | {owner.get(end, end) for end in drawn}
+
+        edges[:] = [edge for edge in edges
+                    if not ends(edge) & revealed or ends(edge) & pressed]
+        gone = {pill for pill in self.pills
+                if not any(pill in (edge["source"], edge["target"]) for edge in edges)}
+        nodes[:] = [node for node in nodes if node["id"] not in gone]
+
+    def drop_unconnected_members(self, nodes: list[dict[str, Any]],
+                                 edges: list[dict[str, Any]]) -> set[str]:
+        """Take out each member row drawn only for its lines (#1560) once none of its
+        lines is drawn -- an object or a line the Map Options hide took them -- with the
+        row's own circle and its pill (#1561). Returns the rows and circles taken out."""
+        ends = {end for edge in edges for end in (edge["source"], edge["target"])}
+        rows = {row for row in self.connected_rows if row not in ends}
+        gone = rows | {node["id"] for node in nodes
+                       if node.get("beside") in rows or node.get("wraps") in rows}
+        nodes[:] = [node for node in nodes if node["id"] not in gone]
+        self.drawn_ids -= gone
+        self.connected_rows -= rows
+        return gone
 
     @staticmethod
     def drop_hidden_lines(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
