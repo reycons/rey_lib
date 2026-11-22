@@ -395,9 +395,11 @@ def execute_statements(
     from rey_lib.db._sqlalchemy import raw_dbapi_connection
     from rey_lib.db.database_query import StatementResult
 
+    driver = None
     cursor = None
     try:
-        cursor = raw_dbapi_connection(conn).cursor()
+        driver = raw_dbapi_connection(conn)
+        cursor = driver.cursor()
         cursor.execute(sql_text)
         collected: list[Any] = []
         while _advanced(cursor) if collected else True:
@@ -417,8 +419,15 @@ def execute_statements(
                 )
         return collected
     except Exception as exc:
-        # No rollback: the connection is in AUTOCOMMIT, so a failed statement
-        # leaves no transaction to clear and the next consumer is unaffected.
+        # AUTOCOMMIT normally leaves no transaction to clear. The caller's
+        # text may explicitly BEGIN one: recover only that failed transaction,
+        # so the shared session remains usable without hiding the original error.
+        state = getattr(getattr(driver, "info", None), "transaction_status", None)
+        if state is not None and state == _psycopg().pq.TransactionStatus.INERROR:
+            try:
+                driver.rollback()
+            except Exception:  # noqa: BLE001 -- keep the original execution failure
+                pass
         raise DatabaseError(f"postgres_utils: execution failed: {_reason(exc)}") from None
     finally:
         if cursor is not None and hasattr(cursor, "close"):

@@ -50,6 +50,7 @@ run_load(ctx, run_log, sql_dir)
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -64,7 +65,7 @@ from rey_lib.db.database_objects import (
     DatabaseTable,
     schema_and_table,
 )
-from rey_lib.db.procedure_map import execute_sql_text
+from rey_lib.db.database_query import DatabaseQuery
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.files.data_file import DataFile
 from rey_lib.files.file import File
@@ -91,6 +92,7 @@ from rey_lib.logs.log_utils import (
     log_validation_result,
 )
 from rey_lib.logs.app_logger import AppLogger
+from rey_lib.logs import log_sql_execution
 
 __all__ = [
     "load_file_to_table",
@@ -801,7 +803,7 @@ def _execute_post_load_sql(ctx: Any, run_log, conn: Any, data_source: Any, sql_d
     Parameters
     ----------
     conn : Any
-        Open database connection — must support ``conn.execute(sql)``.
+        Existing shared database handle; retained by its runtime.
     data_source : Any
         Data source Namespace; may have a ``post_load_sql`` list attribute.
     sql_dir : Optional[Path]
@@ -819,15 +821,24 @@ def _execute_post_load_sql(ctx: Any, run_log, conn: Any, data_source: Any, sql_d
                 f"(data_source='{data_source.name}')"
             )
         sql_text = sql_path.read_text(encoding="utf-8")
-        execute_sql_text(
-            ctx,
-            run_log, conn,
-            sql_text,
-            sql_path=str(sql_path),
-            sql_label=sql_filename,
-            operation="post_load_sql",
-            safe_to_preview=True,
-            data_source=getattr(data_source, "name", ""),
+        evidence = {
+            "sql_path": str(sql_path), "sql_label": sql_filename,
+            "operation": "post_load_sql", "safe_to_preview": True,
+            "data_source": getattr(data_source, "name", ""),
+        }
+        started = time.monotonic()
+        try:
+            DatabaseQuery(sql_text).run(conn, limit=1)
+        except AppError as exc:
+            log_sql_execution(
+                run_log, **evidence, status="failed",
+                duration_ms=int((time.monotonic() - started) * 1000),
+                error_message=str(exc),
+            )
+            raise
+        log_sql_execution(
+            run_log, **evidence, status="success",
+            duration_ms=int((time.monotonic() - started) * 1000),
         )
         _logger.info("post_load_sql executed: %s", sql_filename)
 

@@ -75,7 +75,6 @@ __all__ = [
     "resolve_sql_binding",
     "ProcedureMap",
     "execute_operation",
-    "execute_sql_text",
 ]
 
 _logger = AppLogger(__name__)
@@ -540,47 +539,6 @@ class ProcedureMap:
             "rows": rows,
             "status": "success",
         }
-
-
-def execute_sql_text(
-    ctx: Any, run_log,
-    conn: Any,
-    sql_text: str,
-    *,
-    sql_label: str,
-    operation: str,
-    sql_path: str = "",
-    safe_to_preview: bool = False,
-    **context: Any,
-) -> Any:
-    """Execute raw SQL text and emit authoritative SQL_EXECUTION evidence."""
-    t0 = time.monotonic()
-    try:
-        result = _db.run_sql(conn, sql_text)
-    except Exception as exc:
-        log_sql_execution(run_log,
-            sql_path=sql_path,
-            sql_label=sql_label,
-            operation=operation,
-            status="failed",
-            duration_ms=int((time.monotonic() - t0) * 1000),
-            # A driver's own message can quote a value; only rey_lib's is kept (#1357).
-            error_message=str(exc) if isinstance(exc, AppError) else type(exc).__name__,
-            safe_to_preview=safe_to_preview,
-            **context,
-        )
-        raise
-
-    log_sql_execution(run_log,
-        sql_path=sql_path,
-        sql_label=sql_label,
-        operation=operation,
-        status="success",
-        duration_ms=int((time.monotonic() - t0) * 1000),
-        safe_to_preview=safe_to_preview,
-        **context,
-    )
-    return result
 
 
 def _execute_sql(

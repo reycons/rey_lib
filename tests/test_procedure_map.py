@@ -24,7 +24,6 @@ from rey_lib.db.postgres_utils import execute_named_sql
 from rey_lib.db.procedure_map import (
     ProcedureMap,
     execute_operation,
-    execute_sql_text,
     get_procedure_map,
     resolve_routine_binding,
     resolve_sql_binding,
@@ -495,109 +494,6 @@ def test_sql_failure_logs_sanitized_failure_evidence(run_log, tmp_path: Path):
     text = json.dumps(record)
     assert "DELETE FROM" not in text
     assert "SECRET" not in text
-
-
-def test_execute_sql_text_delegates_to_adapter_run_sql(tmp_path: Path):
-    # execute_sql_text is provider-neutral: it must route ad hoc SQL through the
-    # DBAdapter (which owns provider dispatch), never call conn.execute() itself.
-    ctx = _log_ctx(tmp_path)
-    run_log = make_run_log(tmp_path)
-    conn = object()  # no .execute() — a raw connection API access would AttributeError
-    with patch("rey_lib.db.procedure_map._db") as db:
-        db.run_sql.return_value = 1
-        execute_sql_text(
-            ctx,
-            run_log, conn,
-            "select secret_value from source",
-            sql_label="hook_file",
-            operation="hook_sql_file",
-            sql_path="/tmp/hook.sql",
-            safe_to_preview=True,
-        )
-
-    db.run_sql.assert_called_once_with(conn, "select secret_value from source")
-    records = [r for r in _run_records(run_log) if r["record_type"] == "SQL_EXECUTION"]
-    assert len(records) == 1
-    assert records[0]["operation"] == "hook_sql_file"
-    assert records[0]["sql_label"] == "hook_file"
-    assert records[0]["status"] == "success"
-    assert "secret_value" not in json.dumps(records[0])
-
-
-def test_execute_sql_text_runs_through_postgres_core_connection(tmp_path: Path):
-    # End-to-end through the real DBAdapter + postgres_utils: SQLAlchemy remains
-    # behind the Rey connection handle and the application sees no execute API.
-    ctx = _log_ctx(tmp_path)
-    run_log = make_run_log(tmp_path)
-
-    class FakeResult:
-        rowcount = 3
-
-    class FakeCore:
-        def __init__(self) -> None:
-            self.executed: list[str] = []
-            self.commits = 0
-
-        def exec_driver_sql(self, sql: str, _params=None) -> FakeResult:
-            self.executed.append(sql)
-            return FakeResult()
-
-        def commit(self) -> None:
-            self.commits += 1
-
-        def rollback(self) -> None:  # pragma: no cover — success path
-            raise AssertionError("rollback must not run on success")
-
-    core = FakeCore()
-    conn = ReyConnection("postgres", object(), core)
-    assert not hasattr(conn, "execute")  # guard: no DuckDB-style connection API
-    execute_sql_text(
-        ctx,
-        run_log, conn,
-        "select secret_value from source",
-        sql_label="hook_file",
-        operation="post_load_sql",
-        sql_path="/tmp/hook.sql",
-        safe_to_preview=True,
-    )
-
-    # run_sql owns the layer's one atomicity contract, and issues it as SQL
-    # because the connection is in AUTOCOMMIT.
-    assert core.executed == ["BEGIN", "select secret_value from source", "COMMIT"]
-    # Not the handle's commit: SQLAlchemy's bookkeeping is not managing this.
-    assert core.commits == 0
-    records = [r for r in _run_records(run_log) if r["record_type"] == "SQL_EXECUTION"]
-    assert len(records) == 1
-    assert records[0]["status"] == "success"
-    assert "secret_value" not in json.dumps(records[0])
-
-
-def test_execute_sql_text_failure_logs_one_sanitized_failed_record(tmp_path: Path):
-    # A provider failure must propagate and leave exactly one failed, sanitized
-    # SQL_EXECUTION record — no second commit/rollback added by the shared layer.
-    ctx = _log_ctx(tmp_path)
-    run_log = make_run_log(tmp_path)
-    conn = object()
-    with patch("rey_lib.db.procedure_map._db") as db:
-        db.run_sql.side_effect = DatabaseError("postgres_utils: run_sql failed: boom")
-        with pytest.raises(DatabaseError, match="run_sql failed"):
-            execute_sql_text(
-                ctx,
-                run_log, conn,
-                "delete from source where api_key = 'SECRET'",
-                sql_label="hook_file",
-                operation="hook_sql_file",
-                sql_path="/tmp/hook.sql",
-                safe_to_preview=False,
-            )
-
-    records = [r for r in _run_records(run_log) if r["record_type"] == "SQL_EXECUTION"]
-    assert len(records) == 1
-    assert records[0]["status"] == "failed"
-    assert "run_sql failed" in records[0]["error_message"]["message"]
-    text = json.dumps(records[0])
-    assert "SECRET" not in text
-    assert "delete from source" not in text
 
 
 def test_operation_missing_execution_target_fails_closed(run_log):

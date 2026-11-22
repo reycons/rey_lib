@@ -51,6 +51,7 @@ __all__ = [
     "execute",
     "fetch",
     "run_sql",
+    "execute_statements",
     "load_sql",
     "bulk_insert",
     "insert",
@@ -334,6 +335,34 @@ def run_sql(
         Raw DuckDB result.
     """
     return conn.execute(sql_text, params or [])
+
+
+def execute_statements(
+    conn: duckdb.DuckDBPyConnection,
+    sql_text: str,
+    *,
+    limit: int = 1_000,
+) -> list[Any]:
+    """Run on the caller's session and return DuckDB's last exposed result.
+
+    DuckDB's cursor() opens another transaction context. Executing on the
+    supplied connection preserves its transaction, temporary objects and
+    lifetime; this operation neither commits nor closes the caller's session.
+    """
+    from rey_lib.db.database_query import StatementResult
+
+    try:
+        result = conn.execute(sql_text)
+        columns = [str(column[0]) for column in result.description or []]
+        values = result.fetchmany(max(1, int(limit))) if columns else []
+        count = result.rowcount
+        return [StatementResult(
+            columns=columns,
+            rows=[dict(zip(columns, row)) for row in values],
+            row_count=count if count >= 0 else None,
+        )]
+    except duckdb.Error as exc:
+        raise DatabaseError(f"duckdb_utils: execution failed: {_reason(exc)}") from None
 
 
 def bulk_insert(

@@ -591,3 +591,37 @@ def test_mysql_query_rows_unbounded_returns_every_row() -> None:
 
     assert columns == ["id"]
     assert rows == [{"id": 1}, {"id": 2}, {"id": 3}]
+
+
+@pytest.mark.parametrize("state_name,recovery_fails", [
+    ("INERROR", False), ("INERROR", True), ("IDLE", False), ("INTRANS", False),
+])
+def test_postgres_execution_recovers_only_a_failed_transaction(
+    monkeypatch: pytest.MonkeyPatch, state_name: str, recovery_fails: bool,
+) -> None:
+    from psycopg.pq import TransactionStatus
+    import rey_lib.db._sqlalchemy as boundary
+    from rey_lib.db.database_query import DatabaseQuery
+
+    calls = []
+
+    def execute(_sql):
+        raise RuntimeError("private original value")
+
+    def rollback():
+        calls.append("rollback")
+        if recovery_fails:
+            raise RuntimeError("private recovery value")
+
+    cursor = SimpleNamespace(execute=execute, close=lambda: calls.append("close"))
+    driver = SimpleNamespace(
+        cursor=lambda: cursor, rollback=rollback,
+        info=SimpleNamespace(transaction_status=getattr(TransactionStatus, state_name)),
+    )
+    monkeypatch.setattr(boundary, "raw_dbapi_connection", lambda _conn: driver)
+
+    with pytest.raises(DatabaseError) as failed:
+        DatabaseQuery("SELECT 1").run(SimpleNamespace(provider="postgres"), limit=1)
+
+    assert str(failed.value) == "postgres_utils: execution failed: RuntimeError"
+    assert calls == (["rollback", "close"] if state_name == "INERROR" else ["close"])
