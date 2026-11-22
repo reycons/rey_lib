@@ -104,7 +104,8 @@ class Connection:
     """One configured database connection, opened once and shared."""
 
     def __init__(self, config: Any, ctx: Any = None,
-                 credential: Optional[Callable[[], Any]] = None) -> None:
+                 credential: Optional[Callable[[], Any]] = None,
+                 requested_role: Optional[str] = None) -> None:
         """Hold a resolved connection config; open nothing yet.
 
         Parameters
@@ -129,6 +130,7 @@ class Connection:
         self._ctx = ctx
         self._handle: Optional[Any] = None
         self._credential = credential
+        self._requested_role = requested_role
         #: When the token the open handle was opened with expires (#1578).
         self._opened_until: Optional[float] = None
 
@@ -204,8 +206,10 @@ class Connection:
                 and time.time() >= self._opened_until:
             self.close()
         if self._handle is None:
-            self._handle = _db.get_connection(self._config, ctx=self._ctx,
-                                              credential=self._credential)
+            self._handle = _db.get_connection(
+                self._config, ctx=self._ctx, credential=self._credential,
+                **({"role": self._requested_role} if self._requested_role is not None else {}),
+            )
             self._opened_until = current.expires_at
         return self._handle
 
@@ -309,6 +313,7 @@ class ConnectionOwner:
 
     def resolve(
         self, ctx: Any, name: str, definition: Optional[dict[str, Any]] = None,
+        *, role: Optional[str] = None,
     ) -> Connection:
         """Return the Connection for the named configured connection.
 
@@ -335,6 +340,11 @@ class ConnectionOwner:
             The connection's name within that configuration.
         definition : dict, optional
             A governed job's connection record. None resolves a declared one.
+        role : str, optional
+            Requested execution role for a signed-in-user connection. Omitted,
+            the configured username is used. This is a request, not an
+            authorization decision; the database authorizes it. Connections are
+            held separately for each user, configured name and requested role.
 
         Raises
         ------
@@ -345,6 +355,9 @@ class ConnectionOwner:
         if not name:
             raise ConfigError("connection: no connection name was given.")
         if definition is not None:
+            if role is not None:
+                raise ConfigError("A requested database role applies only to a "
+                                  "signed-in-user database connection.")
             return self._governed(ctx, str(name), definition)
 
         # Translate BEFORE the cache key is built. The contract above is that
@@ -356,13 +369,9 @@ class ConnectionOwner:
 
         key = (_config_identity(ctx), str(name))
         held = self._owned.get(key)
-        if held is not None:
+        if held is not None and role is None:
             return held
         identity = _database_identity(ctx)
-        if identity:
-            held = self._owned.get(key + (_USER_NAMESPACE, identity))
-            if held is not None:
-                return held
 
         definitions = _connection_definitions(ctx)
         record = definitions.get(str(name))
@@ -372,7 +381,10 @@ class ConnectionOwner:
                 f"{', '.join(sorted(definitions)) or 'none'}."
             )
         if _requires_signed_in_user(record):
-            return self._user_connection(ctx, key, str(name), identity, record)
+            return self._user_connection(ctx, key, str(name), identity, record, role=role)
+        if role is not None:
+            raise ConfigError("A requested database role applies only to a "
+                              "signed-in-user database connection.")
         # AN HTTP ENDPOINT IS A CONNECTION TOO, declared in the same list and
         # held by the same owner -- only the object differs. Imported here so
         # rey_lib.web_utils is never an import-time dependency of rey_lib.db.
@@ -440,7 +452,7 @@ class ConnectionOwner:
         with self._guard:
             self._credentials.pop(identity, None)
             ended = [key for key in self._owned
-                     if len(key) == 4 and key[2] == _USER_NAMESPACE and key[3] == identity]
+                     if len(key) == 5 and key[2] == _USER_NAMESPACE and key[3] == identity]
             held = [self._owned.pop(key) for key in ended]
             watchers = list(self._watchers.get(identity, ()))
         for connection in held:
@@ -465,15 +477,22 @@ class ConnectionOwner:
         return credential
 
     def _user_connection(self, ctx: Any, key: tuple[str, ...], name: str, identity: str,
-                         record: Any) -> Connection:
+                         record: Any, *, role: Optional[str] = None) -> Connection:
         """The connection ``identity`` holds for the user-authenticated ``record``."""
         if not identity:
             raise ConfigError(
                 f"connection: '{name}' logs in as the signed-in user, and this context "
                 "names no signed-in user. It is never opened under another login."
             )
-        user_key = key + (_USER_NAMESPACE, identity)
-        built = Connection(record, ctx=ctx, credential=lambda: self._credential(identity))
+        requested = role if role is not None else (
+            record.get("username") if isinstance(record, dict)
+            else getattr(record, "username", None)
+        )
+        if requested is not None and (not isinstance(requested, str) or not requested):
+            raise ConfigError("A requested database role must be a nonempty role name.")
+        user_key = key + (_USER_NAMESPACE, identity, requested or "")
+        built = Connection(record, ctx=ctx, credential=lambda: self._credential(identity),
+                           requested_role=role)
         with self._guard:
             held = self._owned.setdefault(user_key, built)
         return held
@@ -762,6 +781,7 @@ def requires_signed_in_user(ctx: Any, name: str) -> bool:
 
 def shared_connection(
     ctx: Any, name: str, definition: Optional[dict[str, Any]] = None,
+    *, role: Optional[str] = None,
 ) -> Connection:
     """Return the shared Connection named ``name``.
 
@@ -784,4 +804,4 @@ def shared_connection(
         When no connection is configured under that name, or a governed
         definition disagrees with the one held.
     """
-    return _OWNER.resolve(ctx, name, definition)
+    return _OWNER.resolve(ctx, name, definition, **({"role": role} if role is not None else {}))

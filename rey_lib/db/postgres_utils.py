@@ -102,7 +102,8 @@ def _refuse_unsupported_autocommit(db_cfg: Any) -> None:
 
 
 def get_connection(db_cfg: Any, *, ctx: Any = None,
-                   credential: Optional[Callable[[], Any]] = None) -> Any:
+                   credential: Optional[Callable[[], Any]] = None,
+                   role: Optional[str] = None) -> Any:
     """
     Open a SQLAlchemy-backed connection from a connection config Namespace.
 
@@ -149,7 +150,9 @@ def get_connection(db_cfg: Any, *, ctx: Any = None,
     name     = getattr(db_cfg, "name", "<unnamed>")
 
     if credential is not None:
-        return _oauth_connection(db_cfg, credential)
+        return _oauth_connection(db_cfg, credential, role=role)
+    if role is not None:
+        raise ConfigError("A requested database role requires the signed-in user's credential.")
 
     if not host or not database or not username:
         raise ConfigError(
@@ -184,11 +187,13 @@ def get_connection(db_cfg: Any, *, ctx: Any = None,
         ) from None
 
 
-def _oauth_connection(db_cfg: Any, credential: Callable[[], Any]) -> Any:
+def _oauth_connection(db_cfg: Any, credential: Callable[[], Any],
+                      *, role: Optional[str] = None) -> Any:
     """Open ``db_cfg`` as its governed role, authenticated by the signed-in user's token (#1578).
 
     PostgreSQL 18 OAuth, the native mechanism: no password; the role is the one
-    the record names (``username``), TLS is required, libpq is pointed at the
+    caller requests, or the record names (``username``) when omitted. TLS is
+    required, libpq is pointed at the
     issuer's discovery document, and the user's access token is presented as the
     bearer token on every physical connect. The server maps the token's identity
     to the role and records the person as system_user.
@@ -202,8 +207,8 @@ def _oauth_connection(db_cfg: Any, credential: Callable[[], Any]) -> Any:
     host = getattr(db_cfg, "host", None)
     port = getattr(db_cfg, "port", 5432)
     database = getattr(db_cfg, "database", None)
-    role = getattr(db_cfg, "username", None)
-    if not host or not database or not role:
+    role = role if role is not None else getattr(db_cfg, "username", None)
+    if not host or not database or not isinstance(role, str) or not role:
         raise ConfigError(
             f"postgres_utils: connection '{name}' is missing required fields "
             "(host, database, username -- the governed role it executes as)."

@@ -379,7 +379,8 @@ class DBAdapter:
     # ------------------------------------------------------------------
 
     def get_connection(self, db_cfg: Any, *, ctx: Any = None,
-                       credential: Optional[Callable[[], Any]] = None) -> Any:
+                       credential: Optional[Callable[[], Any]] = None,
+                       role: Optional[str] = None) -> Any:
         """
         Open a backend-appropriate connection for ``db_cfg``.
 
@@ -415,9 +416,21 @@ class DBAdapter:
         provider = self._provider_for_cfg(db_cfg)
         backend = _backend(provider)
         if credential is None:
+            if role is not None:
+                raise ConfigError(
+                    "A requested database role requires the signed-in user's credential."
+                )
             conn = backend.get_connection(db_cfg, ctx=ctx)
         elif "credential" in inspect.signature(backend.get_connection).parameters:
-            conn = backend.get_connection(db_cfg, ctx=ctx, credential=credential)
+            accepted = inspect.signature(backend.get_connection).parameters
+            if role is not None and "role" not in accepted:
+                raise ConfigError(
+                    f"Provider '{provider}' does not accept a requested execution role."
+                )
+            conn = backend.get_connection(
+                db_cfg, ctx=ctx, credential=credential,
+                **({"role": role} if role is not None else {}),
+            )
         else:
             raise ConfigError(
                 f"Connection '{getattr(db_cfg, 'name', '?')}': provider '{provider}' does not "

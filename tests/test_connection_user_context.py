@@ -1,6 +1,6 @@
 """ConnectionOwner's user context: a connection that logs in as the signed-in user (#1578).
 
-A record declaring ``authentication.type: 'oauth'`` is held per signed-in user,
+A record declaring ``authentication.type: 'signed_in_user'`` is held per signed-in user,
 opens with the credential presented for that user and no other, is refused for a
 context naming no user, and is ended when the user's credential is withdrawn. A
 handle opened with a token that has since expired is closed, never reused. Every
@@ -69,10 +69,13 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
     """Every handle the backend is asked to open: the record's name and the credential source."""
     calls: list[tuple[str, Any]] = []
 
-    def get_connection(config: Any, *, ctx: Any = None, credential: Any = None) -> _Handle:
+    def get_connection(config: Any, *, ctx: Any = None, credential: Any = None,
+                       role: str | None = None) -> _Handle:
         name = config["name"] if isinstance(config, dict) else config.name
         calls.append((name, credential))
-        return _Handle(credential)
+        handle = _Handle(credential)
+        handle.role = role
+        return handle
 
     monkeypatch.setattr(connection_module._db, "get_connection", get_connection)
     return calls
@@ -107,6 +110,49 @@ class TestEachUserHasTheirOwnConnection:
 
         ((_, source),) = opened
         assert source() is refreshed
+
+    def test_one_human_can_request_two_roles_without_sharing_handles(self, opened: Any) -> None:
+        owner = ConnectionOwner()
+        credential = _credential("user_a", token="opaque-human-token")
+        owner.present("sub-a", credential)
+        first = owner.resolve(_ctx("sub-a"), "Rey Apps", role="configured_role")
+        second = owner.resolve(_ctx("sub-a"), "Rey Apps", role="rey_loader")
+
+        assert first is not second
+        assert first is owner.resolve(_ctx("sub-a"), "Rey Apps")
+        assert second is owner.resolve(_ctx("sub-a"), "Rey Apps", role="rey_loader")
+        assert first.handle().role == "configured_role"
+        assert second.handle().role == "rey_loader"
+        assert [source() for _, source in opened] == [credential, credential]
+        assert USER_RECORD["username"] == "configured_role"
+
+    def test_refresh_and_withdraw_cover_every_requested_role(self, opened: Any) -> None:
+        owner = ConnectionOwner()
+        owner.present("sub-a", _credential("user_a"))
+        owner.present("sub-b", _credential("user_b"))
+        first = owner.resolve(_ctx("sub-a"), "Rey Apps", role="configured_role")
+        second = owner.resolve(_ctx("sub-a"), "Rey Apps", role="rey_loader")
+        other = owner.resolve(_ctx("sub-b"), "Rey Apps", role="rey_loader")
+        handles = [first.handle(), second.handle(), other.handle()]
+        refreshed = _credential("user_a", token="refreshed")
+        owner.present("sub-a", refreshed)
+        assert all(source() is refreshed for _, source in opened[:2])
+
+        assert owner.withdraw("sub-a") == 2
+        assert all(handle.closed for handle in handles[:2])
+        assert not handles[2].closed
+        assert other.handle() is handles[2]
+
+    def test_saved_credentials_cannot_be_used_for_a_requested_user_role(self, opened: Any) -> None:
+        owner = ConnectionOwner()
+        owner.resolve(_ctx(), "control")
+        with pytest.raises(ConfigError, match="only to a signed-in-user"):
+            owner.resolve(_ctx("sub-a"), "control", role="configured_role")
+        assert opened == []
+
+    def test_an_empty_explicit_role_does_not_fall_back_to_the_record(self, opened: Any) -> None:
+        with pytest.raises(ConfigError, match="nonempty role name"):
+            ConnectionOwner().resolve(_ctx("sub-a"), "Rey Apps", role="")
 
     def test_the_automation_context_is_unchanged(self, opened: Any) -> None:
         owner = ConnectionOwner()
@@ -223,6 +269,36 @@ class TestThePostgresOpener:
         with pytest.raises(ConfigError, match="the governed role it executes as"):
             postgres_utils.get_connection(SimpleNamespace(**record),
                                           credential=lambda: _credential("user_a"))
+
+    def test_an_explicit_role_works_without_a_record_username(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        seen: dict[str, Any] = {}
+        monkeypatch.setattr("rey_lib.db._sqlalchemy.open_connection",
+                            lambda *args, **kwargs: seen.update(kwargs) or "handle")
+        record = {key: value for key, value in USER_RECORD.items() if key != "username"}
+        owner = ConnectionOwner()
+        owner.present("sub-a", _credential("user_a", token="opaque-human-token"))
+        ctx = _ctx("sub-a")
+        ctx.connections = [SimpleNamespace(**record)]
+        for role in ("configured_role", "rey_loader"):
+            conn = owner.resolve(ctx, "Rey Apps", role=role)
+            assert conn.handle() == "handle"
+            assert seen["username"] == role and seen["password"] is None
+            assert seen["connect_args"]["sslmode"] == "require"
+        assert "username" not in record
+
+    def test_authorization_refusal_comes_from_the_database(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import Mock
+        opened = Mock(side_effect=OperationalError("connect", {}, Exception("role not authorized")))
+        monkeypatch.setattr("rey_lib.db._sqlalchemy.open_connection", opened)
+        credential = _credential("user_a", token="opaque-token-not-decoded-by-rey")
+        with pytest.raises(DatabaseError, match="as 'rey_loader'"):
+            postgres_utils.get_connection(SimpleNamespace(**USER_RECORD),
+                                          credential=lambda: credential, role="rey_loader")
+        assert opened.call_args.kwargs["username"] == "rey_loader"
 
     def test_a_provider_that_authenticates_no_user_is_refused_the_credential(self) -> None:
         record = SimpleNamespace(name="local", provider="duckdb", database=":memory:")
