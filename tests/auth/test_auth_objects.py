@@ -48,6 +48,7 @@ def _discovery(**overrides: Any) -> dict[str, Any]:
         "issuer": ISSUER,
         "authorization_endpoint": f"{ISSUER}/protocol/openid-connect/auth",
         "token_endpoint": f"{ISSUER}/protocol/openid-connect/token",
+        "end_session_endpoint": f"{ISSUER}/protocol/openid-connect/logout",
         "jwks_uri": f"{ISSUER}/protocol/openid-connect/certs",
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
@@ -111,7 +112,8 @@ def _ctx(**extra: Any) -> SimpleNamespace:
     return SimpleNamespace(**fields)
 
 
-def _client(provider: Provider, redirect_uri: str | None = REDIRECT_URI) -> IdentityProviderClient:
+def _client(provider: Provider, redirect_uri: str | None = REDIRECT_URI,
+            post_logout_redirect_uri: str | None = None) -> IdentityProviderClient:
     return IdentityProviderClient(
         name="rey_bff", client_id=CLIENT_ID,
         client_secret=SecretReference.from_declaration(
@@ -120,6 +122,7 @@ def _client(provider: Provider, redirect_uri: str | None = REDIRECT_URI) -> Iden
         provider=IdentityProvider(name="dev", connection=_connection(provider)),
         policy=AuthenticationPolicy(name="pkce_s256", pkce="S256", **LIFETIMES),
         redirect_uri=redirect_uri,
+        post_logout_redirect_uri=post_logout_redirect_uri,
     )
 
 
@@ -356,9 +359,12 @@ class TestCodeExchange:
         request = client.authorization_request()
         synthetic.id_token = synthetic.sign(nonce=request.nonce)
 
-        claims = client.exchange_code(request, "code-1")
+        login = client.exchange_code(request, "code-1")
 
-        assert claims["sub"] == "user-1"
+        assert login.claims["sub"] == "user-1"
+        # Kept for the provider's logout hint (#1572), never in the repr.
+        assert login.id_token == synthetic.id_token
+        assert synthetic.id_token not in repr(login)
         token_call = [r for r in synthetic.requests if r.url.path.endswith("/token")][0]
         body = dict(urllib.parse.parse_qsl(token_call.content.decode()))
         assert body == {"grant_type": "authorization_code", "code": "code-1",
@@ -891,6 +897,50 @@ class TestGroupMembership:
 
     def test_a_client_declaring_no_claim_holds_none(self) -> None:
         assert _client(Provider()).groups_claim is None
+
+
+# -- ending the provider's session (#1572) ------------------------------------------------
+
+
+class TestEndSession:
+    def test_the_end_session_url_is_the_providers_endpoint_naming_this_client(self) -> None:
+        assert _client(Provider()).end_session_url() == (
+            f"{ISSUER}/protocol/openid-connect/logout?client_id={CLIENT_ID}")
+
+    def test_the_hint_and_the_registered_return_make_it_one_step(self) -> None:
+        client = _client(Provider(), post_logout_redirect_uri="https://console.example.test/")
+
+        url = urllib.parse.urlsplit(client.end_session_url("an.id.token"))
+
+        assert dict(urllib.parse.parse_qsl(url.query)) == {
+            "client_id": CLIENT_ID, "id_token_hint": "an.id.token",
+            "post_logout_redirect_uri": "https://console.example.test/"}
+
+    def test_a_post_logout_pattern_is_refused(self) -> None:
+        with pytest.raises(ConfigError, match="post_logout_redirect_uri"):
+            _client(Provider(), post_logout_redirect_uri="https://console.example.test/*")
+
+    def test_a_revoked_session_answers_itself_and_its_hint(self, login: Login) -> None:
+        session = login.complete(login.begin())
+
+        ended = login.owner.revoke_session(session.id)
+
+        assert ended is session
+        assert session.id_token == login.provider.id_token
+        assert session.id_token not in repr(session)
+        assert "id_token_hint=" in login.owner.end_session_url(login.ctx, "rey_bff", ended)
+
+    def test_a_provider_without_an_end_session_endpoint_is_refused(self) -> None:
+        provider = Provider()
+        provider.discovery = _discovery(end_session_endpoint="")
+
+        with pytest.raises(AuthenticationError, match="end_session_endpoint"):
+            _client(provider).end_session_url()
+
+    def test_the_owner_answers_its_declared_clients_end_session_url(
+            self, login: Login) -> None:
+        assert login.owner.end_session_url(login.ctx, "rey_bff") == (
+            f"{ISSUER}/protocol/openid-connect/logout?client_id={CLIENT_ID}")
 
 
 class TestInstallationAccess:

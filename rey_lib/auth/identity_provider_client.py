@@ -26,6 +26,7 @@ reached through the same methods.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from urllib.parse import urlencode
 
 from authlib.common.security import generate_token
 from authlib.oauth2.auth import ClientAuth
@@ -36,7 +37,7 @@ from rey_lib.auth.identity_provider import IdentityProvider
 from rey_lib.errors.error_utils import AuthenticationError, ConfigError
 from rey_lib.secrets import SecretReference, SecretResolver
 
-__all__ = ["AuthorizationRequest", "IdentityProviderClient"]
+__all__ = ["AuthorizationRequest", "IdentityProviderClient", "ValidatedLogin"]
 
 #: The scope OpenID Connect requires on every authentication request.
 _OPENID_SCOPE = "openid"
@@ -64,6 +65,19 @@ class AuthorizationRequest:
     code_verifier: str = field(repr=False)
 
 
+@dataclass(frozen=True)
+class ValidatedLogin:
+    """What a completed code exchange answers: the validated claims, and the ID token.
+
+    The ID token is kept only so the session can end the provider's session in one
+    step (``id_token_hint``, #1572). It is never in the repr, so logging this exposes
+    nothing.
+    """
+
+    claims: dict[str, object]
+    id_token: str = field(repr=False)
+
+
 class IdentityProviderClient:
     """One client registration with an identity provider.
 
@@ -77,6 +91,9 @@ class IdentityProviderClient:
         policy: The authentication requirements this client is held to.
         redirect_uri: The exact registered callback URI, or None until one is
             registered. No wildcard is accepted.
+        post_logout_redirect_uri: Where the provider returns the browser after it ends
+            its session (#1572), exact and registered with the provider; None
+            leaves the provider on its own page.
         groups_claim: The ID-token claim the provider carries the user's group
             names in (#1557), or None where the client declares none -- then a
             session made through it belongs to no group.
@@ -97,6 +114,7 @@ class IdentityProviderClient:
         policy: AuthenticationPolicy,
         redirect_uri: str | None = None,
         groups_claim: str | None = None,
+        post_logout_redirect_uri: str | None = None,
     ) -> None:
         self._name = str(name or "").strip()
         if not self._name:
@@ -117,6 +135,13 @@ class IdentityProviderClient:
         self._policy = policy
         self._redirect_uri = uri
         self._groups_claim = str(groups_claim or "").strip() or None
+        after = str(post_logout_redirect_uri or "").strip() or None
+        if after is not None and "*" in after:
+            raise ConfigError(
+                f"identity provider client '{self._name}': post_logout_redirect_uri must be"
+                " one exact URI, never a pattern."
+            )
+        self._post_logout_redirect_uri = after
 
     def __repr__(self) -> str:
         return (f"<IdentityProviderClient {self._name} client_id={self._client_id}"
@@ -191,8 +216,27 @@ class IdentityProviderClient:
         )
         return AuthorizationRequest(url=url, state=state, nonce=nonce, code_verifier=verifier)
 
-    def exchange_code(self, request: AuthorizationRequest, code: str) -> dict[str, object]:
-        """Exchange a callback's code for the validated ID-token claims.
+    def end_session_url(self, id_token_hint: str | None = None) -> str:
+        """Where a browser ends its session with the provider (OpenID Connect RP-initiated logout).
+
+        The provider's own end_session_endpoint, from its validated discovery
+        document, naming this client. With the session's ID token as
+        ``id_token_hint`` and this client's registered post-logout redirect, the
+        provider ends its session without asking and returns the browser (#1572);
+        without them it confirms the logout on its own page.
+
+        Raises:
+            AuthenticationError: When the provider's discovery names no end_session_endpoint.
+        """
+        query: dict[str, str] = {"client_id": self._client_id}
+        if id_token_hint:
+            query["id_token_hint"] = id_token_hint
+        if self._post_logout_redirect_uri is not None:
+            query["post_logout_redirect_uri"] = self._post_logout_redirect_uri
+        return f"{self._provider.endpoint('end_session_endpoint')}?{urlencode(query)}"
+
+    def exchange_code(self, request: AuthorizationRequest, code: str) -> ValidatedLogin:
+        """Exchange a callback's code for the validated ID-token claims, and the ID token.
 
         The caller has already matched the callback to ``request`` by ``state``.
         The code is exchanged with this client's credential and ``request``'s
@@ -229,9 +273,10 @@ class IdentityProviderClient:
                 f"identity provider client '{self._name}': the token response carried no "
                 "ID token."
             )
-        return self._provider.validate_id_token(
+        claims = self._provider.validate_id_token(
             id_token, client_id=self._client_id, nonce=request.nonce,
         )
+        return ValidatedLogin(claims=claims, id_token=id_token)
 
     def _require_redirect_uri(self) -> str:
         """The registered redirect URI, or a refusal naming that none is registered."""

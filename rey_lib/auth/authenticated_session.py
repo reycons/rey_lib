@@ -45,10 +45,12 @@ class AuthenticatedSession:
         policy: The policy whose lifetimes this session lives by.
         now: The owner's clock reading at creation.
         groups: The group names the validated ID token carried; none by default.
+        id_token: The validated ID token, kept only as the provider's logout hint
+            (#1572); empty where none was kept.
     """
 
     __slots__ = ("_id", "_client", "_provider", "_issuer", "_subject",
-                 "_idle", "_max", "_created", "_last_used", "_groups")
+                 "_idle", "_max", "_created", "_last_used", "_groups", "_id_token")
 
     def __init__(
         self,
@@ -60,6 +62,7 @@ class AuthenticatedSession:
         policy: AuthenticationPolicy,
         now: float,
         groups: Iterable[str] = (),
+        id_token: str = "",
     ) -> None:
         self._id = secrets.token_urlsafe(_ID_BYTES)
         self._client = client
@@ -71,6 +74,7 @@ class AuthenticatedSession:
         self._created = now
         self._last_used = now
         self._groups = frozenset(str(group) for group in groups)
+        self._id_token = str(id_token or "")
 
     def __repr__(self) -> str:
         return f"<AuthenticatedSession client={self._client} provider={self._provider}>"
@@ -109,6 +113,11 @@ class AuthenticatedSession:
     def groups(self) -> frozenset[str]:
         """The group names the validated ID token carried at sign-in."""
         return self._groups
+
+    @property
+    def id_token(self) -> str:
+        """The validated ID token, as the provider's logout hint only; never logged."""
+        return self._id_token
 
     def is_member_of(self, group: str) -> bool:
         """Whether the provider stated membership of ``group`` at sign-in."""

@@ -198,6 +198,7 @@ class AuthenticationOwner:
             policy=self.policy(ctx, _field(record, "policy")),
             redirect_uri=_field(record, "redirect_uri"),
             groups_claim=_field(record, "groups_claim"),
+            post_logout_redirect_uri=_field(record, "post_logout_redirect_uri"),
         )
 
     # -- the browser-facing contract (#1529) ------------------------------------
@@ -280,12 +281,14 @@ class AuthenticationOwner:
             )
         if now - pending.began >= client.policy.login_timeout_seconds:
             raise AuthenticationError("The login waited too long for its callback; begin again.")
-        claims = client.exchange_code(pending.request, code)
+        login = client.exchange_code(pending.request, code)
+        claims = login.claims
         session = AuthenticatedSession(
             client=client.name, provider=client.provider.name,
             issuer=str(claims["iss"]), subject=str(claims["sub"]),
             policy=client.policy, now=self._clock(),
             groups=_groups(client, claims),
+            id_token=login.id_token,
         )
         with self._state_guard:
             self._sessions[session.id] = session
@@ -332,10 +335,20 @@ class AuthenticationOwner:
             )
         return session is not None and session.is_member_of(group)
 
-    def revoke_session(self, session_id: str) -> None:
-        """End one session now. Revoking one that is already gone does nothing."""
+    def revoke_session(self, session_id: str) -> AuthenticatedSession | None:
+        """End one session now; answer it. Revoking one that is already gone does nothing."""
         with self._state_guard:
-            self._sessions.pop(str(session_id or ""), None)
+            return self._sessions.pop(str(session_id or ""), None)
+
+    def end_session_url(self, ctx: Any, client_name: str,
+                        session: AuthenticatedSession | None = None) -> str:
+        """Where a browser ends its provider session after this owner revoked Rey's (#1572).
+
+        Revoking the Rey session leaves the provider's: without ending it there, the
+        next sign-in at the same browser completes silently as the same person.
+        """
+        return self.client(ctx, client_name).end_session_url(
+            session.id_token if session is not None else None)
 
     def _sweep(self, now: float) -> None:
         """Drop expired sessions and timed-out logins. Called under the state guard."""
