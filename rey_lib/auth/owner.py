@@ -6,8 +6,11 @@ declares its connections::
 
     identity_providers:         name, connection
     identity_provider_clients:  name, provider, policy, client_id, client_secret,
-                                redirect_uri
+                                redirect_uri, groups_claim
     authentication_policies:    name, pkce
+
+and the Keycloak group whose members may use it, in its security block
+(``security.keycloak_group``, #1557).
 
 The installation's context is discovery: it says what is declared. This owner
 turns a declared name into the object, the first time it is asked, and answers
@@ -83,6 +86,25 @@ def _declared(ctx: Any, collection: str, name: str) -> Any:
     if len(records) > 1:
         raise ConfigError(f"{collection} declares '{name}' more than once.")
     return records[0]
+
+
+def _groups(client: IdentityProviderClient, claims: dict[str, Any]) -> tuple[str, ...]:
+    """The group names a validated ID token carries in the client's declared claim.
+
+    None where the client declares no claim or the token carries none.
+
+    Raises:
+        AuthenticationError: When the claim is present but is not a list of names.
+    """
+    if client.groups_claim is None or client.groups_claim not in claims:
+        return ()
+    value = claims[client.groups_claim]
+    if not isinstance(value, list) or not all(isinstance(one, str) for one in value):
+        raise AuthenticationError(
+            f"identity provider client '{client.name}': the ID token's "
+            f"'{client.groups_claim}' claim is not a list of group names."
+        )
+    return tuple(value)
 
 
 class _PendingLogin:
@@ -175,6 +197,7 @@ class AuthenticationOwner:
             provider=self.provider(ctx, _field(record, "provider")),
             policy=self.policy(ctx, _field(record, "policy")),
             redirect_uri=_field(record, "redirect_uri"),
+            groups_claim=_field(record, "groups_claim"),
         )
 
     # -- the browser-facing contract (#1529) ------------------------------------
@@ -262,6 +285,7 @@ class AuthenticationOwner:
             client=client.name, provider=client.provider.name,
             issuer=str(claims["iss"]), subject=str(claims["sub"]),
             policy=client.policy, now=self._clock(),
+            groups=_groups(client, claims),
         )
         with self._state_guard:
             self._sessions[session.id] = session
@@ -286,6 +310,27 @@ class AuthenticationOwner:
                 raise AuthenticationError("No authenticated session is open for this browser.")
             session.touch(now)
             return session
+
+    def may_open(self, session: AuthenticatedSession | None, ctx: Any) -> bool:
+        """Whether ``session`` may use the installation ``ctx`` is the context of (#1557).
+
+        Its user may when the provider stated, at sign-in, membership of the
+        Keycloak group the installation declares in ``security.keycloak_group``.
+        No session is no membership.
+
+        Raises:
+            ConfigError: When the installation declares no Keycloak group: an
+                installation nobody is said to belong to is a configuration
+                failure, never an open door and never a denial.
+        """
+        group = str(_field(getattr(ctx, "security", None), "keycloak_group") or "").strip()
+        if not group:
+            installation = getattr(getattr(ctx, "installation", None), "name", "") or "?"
+            raise ConfigError(
+                f"installation '{installation}': security.keycloak_group is not declared, "
+                "so no one can be admitted to it."
+            )
+        return session is not None and session.is_member_of(group)
 
     def revoke_session(self, session_id: str) -> None:
         """End one session now. Revoking one that is already gone does nothing."""

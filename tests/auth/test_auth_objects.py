@@ -507,7 +507,7 @@ class Clock:
 class Login:
     """One owner over a synthetic provider, and the means to complete its logins."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, groups_claim: str | None = None) -> None:
         self.provider = Provider()
         self.clock = Clock()
         self.owner = AuthenticationOwner(clock=self.clock)
@@ -515,7 +515,8 @@ class Login:
             config_path=f"/installations/test/login-{id(self)}.yaml",
             identity_provider_clients=[SimpleNamespace(
                 name="rey_bff", provider="dev", policy="pkce_s256", client_id=CLIENT_ID,
-                client_secret="env.REY_BFF_OIDC_CLIENT_SECRET", redirect_uri=REDIRECT_URI)],
+                client_secret="env.REY_BFF_OIDC_CLIENT_SECRET", redirect_uri=REDIRECT_URI,
+                groups_claim=groups_claim)],
         )
         connection = _connection(self.provider)
         monkeypatch.setattr("rey_lib.auth.owner.connection_owner",
@@ -845,3 +846,81 @@ class TestSessionCookie:
     def test_a_missing_or_foreign_origin_is_refused(self, origin: Any) -> None:
         with pytest.raises(AuthenticationError, match="refused"):
             SessionCookie("http://127.0.0.1:8765").require_same_origin(origin)
+
+
+# -- installation membership (#1557) -----------------------------------------------------
+
+
+def _installation(group: str | None) -> SimpleNamespace:
+    """An installation's context: its identity and its security block."""
+    security = SimpleNamespace(keycloak_group=group) if group is not None else SimpleNamespace()
+    return SimpleNamespace(installation=SimpleNamespace(name="local"), security=security)
+
+
+class TestGroupMembership:
+    def test_a_login_carries_the_groups_the_declared_claim_names(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        login = Login(monkeypatch, groups_claim="groups")
+
+        session = login.complete(login.begin(), groups=["local", "console"])
+
+        assert session.groups == frozenset({"local", "console"})
+        assert session.is_member_of("local") and not session.is_member_of("admin")
+
+    def test_a_client_declaring_no_claim_makes_a_session_of_no_group(
+            self, login: Login) -> None:
+        session = login.complete(login.begin(), groups=["local"])
+
+        assert session.groups == frozenset()
+
+    def test_a_token_without_the_claim_is_a_session_of_no_group(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        login = Login(monkeypatch, groups_claim="groups")
+
+        assert login.complete(login.begin()).groups == frozenset()
+
+    @pytest.mark.parametrize("value", ["local", [1, 2], {"local": True}, ["local", None]],
+                             ids=["string", "numbers", "object", "mixed"])
+    def test_a_claim_that_is_not_a_list_of_names_is_refused(
+            self, monkeypatch: pytest.MonkeyPatch, value: Any) -> None:
+        login = Login(monkeypatch, groups_claim="groups")
+
+        with pytest.raises(AuthenticationError, match="not a list of group names"):
+            login.complete(login.begin(), groups=value)
+        assert login.owner._sessions == {}
+
+    def test_a_client_declaring_no_claim_holds_none(self) -> None:
+        assert _client(Provider()).groups_claim is None
+
+
+class TestInstallationAccess:
+    def test_a_member_of_the_declared_group_may_open_it(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        login = Login(monkeypatch, groups_claim="groups")
+        session = login.complete(login.begin(), groups=["local"])
+
+        assert login.owner.may_open(session, _installation("local")) is True
+
+    def test_a_non_member_may_not(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        login = Login(monkeypatch, groups_claim="groups")
+        session = login.complete(login.begin(), groups=["console"])
+
+        assert login.owner.may_open(session, _installation("local")) is False
+
+    def test_no_session_may_not(self) -> None:
+        assert AuthenticationOwner().may_open(None, _installation("local")) is False
+
+    @pytest.mark.parametrize("group", [None, "", "  "], ids=["absent", "empty", "blank"])
+    def test_an_installation_declaring_no_group_is_a_configuration_failure(
+            self, group: str | None) -> None:
+        with pytest.raises(ConfigError, match="'local': security.keycloak_group is not declared"):
+            AuthenticationOwner().may_open(None, _installation(group))
+
+    def test_a_dict_security_block_is_read_as_a_namespace_is(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        login = Login(monkeypatch, groups_claim="groups")
+        session = login.complete(login.begin(), groups=["local"])
+        ctx = SimpleNamespace(installation=SimpleNamespace(name="local"),
+                              security={"keycloak_group": "local"})
+
+        assert login.owner.may_open(session, ctx) is True

@@ -77,6 +77,9 @@ class IdentityProviderClient:
         policy: The authentication requirements this client is held to.
         redirect_uri: The exact registered callback URI, or None until one is
             registered. No wildcard is accepted.
+        groups_claim: The ID-token claim the provider carries the user's group
+            names in (#1557), or None where the client declares none -- then a
+            session made through it belongs to no group.
 
     Raises:
         ConfigError: When the name or client_id is blank, or the redirect URI is
@@ -93,6 +96,7 @@ class IdentityProviderClient:
         provider: IdentityProvider,
         policy: AuthenticationPolicy,
         redirect_uri: str | None = None,
+        groups_claim: str | None = None,
     ) -> None:
         self._name = str(name or "").strip()
         if not self._name:
@@ -112,6 +116,7 @@ class IdentityProviderClient:
         self._provider = provider
         self._policy = policy
         self._redirect_uri = uri
+        self._groups_claim = str(groups_claim or "").strip() or None
 
     def __repr__(self) -> str:
         return (f"<IdentityProviderClient {self._name} client_id={self._client_id}"
@@ -148,6 +153,11 @@ class IdentityProviderClient:
     def redirect_uri(self) -> str | None:
         """The exact registered callback URI; None until one is registered."""
         return self._redirect_uri
+
+    @property
+    def groups_claim(self) -> str | None:
+        """The ID-token claim carrying the user's group names; None where none is declared."""
+        return self._groups_claim
 
     # -- protocol -----------------------------------------------------------
 

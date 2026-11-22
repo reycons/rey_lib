@@ -10,6 +10,10 @@ Its identity is an opaque, unguessable id. The id is what a browser holds; the
 session itself never leaves the server. Nothing about it -- the id, the subject
 -- appears in its representation, so logging a session exposes neither.
 
+It also holds the group names the validated ID token carried (#1557): the
+installation memberships the provider stated at sign-in. They are fixed for the
+session's life; a membership change takes effect at the next sign-in.
+
 It owns its own expiry rule and nothing else. Two limits, independent of each
 other: idle (time since it was last used) and absolute (time since it was
 made). Either one ends it. Use resets the idle limit and never moves the
@@ -20,6 +24,7 @@ absolute one. Creation, lookup, revocation and the registry they share are
 from __future__ import annotations
 
 import secrets
+from collections.abc import Iterable
 
 from rey_lib.auth.authentication_policy import AuthenticationPolicy
 
@@ -39,10 +44,11 @@ class AuthenticatedSession:
         subject: The validated ID token's ``sub``.
         policy: The policy whose lifetimes this session lives by.
         now: The owner's clock reading at creation.
+        groups: The group names the validated ID token carried; none by default.
     """
 
     __slots__ = ("_id", "_client", "_provider", "_issuer", "_subject",
-                 "_idle", "_max", "_created", "_last_used")
+                 "_idle", "_max", "_created", "_last_used", "_groups")
 
     def __init__(
         self,
@@ -53,6 +59,7 @@ class AuthenticatedSession:
         subject: str,
         policy: AuthenticationPolicy,
         now: float,
+        groups: Iterable[str] = (),
     ) -> None:
         self._id = secrets.token_urlsafe(_ID_BYTES)
         self._client = client
@@ -63,6 +70,7 @@ class AuthenticatedSession:
         self._max = policy.session_max_seconds
         self._created = now
         self._last_used = now
+        self._groups = frozenset(str(group) for group in groups)
 
     def __repr__(self) -> str:
         return f"<AuthenticatedSession client={self._client} provider={self._provider}>"
@@ -96,6 +104,15 @@ class AuthenticatedSession:
     def max_seconds(self) -> int:
         """The absolute lifetime this session was given."""
         return self._max
+
+    @property
+    def groups(self) -> frozenset[str]:
+        """The group names the validated ID token carried at sign-in."""
+        return self._groups
+
+    def is_member_of(self, group: str) -> bool:
+        """Whether the provider stated membership of ``group`` at sign-in."""
+        return str(group) in self._groups
 
     def expired(self, now: float) -> bool:
         """Whether either limit has been reached at ``now``."""
