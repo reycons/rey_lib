@@ -15,6 +15,7 @@ import pytest
 from rey_lib.control.control import Control
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
+from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 from tests.schema_objects import schema_objects
 
 SCHEMA_READ = {"tables": [
@@ -168,6 +169,21 @@ def _node(projected: dict[str, Any], node_id: str) -> dict[str, Any]:
 
 def _edges(projected: dict[str, Any], kind: str) -> dict[str, tuple[str, str]]:
     return {e["id"]: (e["source"], e["target"]) for e in projected["edges"] if e["kind"] == kind}
+
+
+def test_a_routine_parameter_is_owned_by_its_own_signed_routine() -> None:  # #1541
+    """A column row states its object's published signature: the member the map holds
+    for a routine's parameter is owned by that overload's identity, never a signature-less
+    one; a table's column by its table's, whose signature is none."""
+    held, _ = _map()
+    held._reading._hold_members({"columns": [
+        {"id": "db:41", "schema": "risk", "name": "book_total", "object_type": "function",
+         "signature": "bigint", "column": "p_book_id", "data_type": "bigint", "ordinal": 1,
+         "mode": "IN", "member_kind": "parameter"},
+        {**_column(21, "books", "table", "book_id", 1), "signature": ""}]})
+    assert held.member("db:41").owner == IndexedDatabaseObject(
+        "risk", "book_total", "function", "bigint")
+    assert held.member("db:21").owner == IndexedDatabaseObject("risk", "books", "table", "")
 
 
 def test_collapsed_every_table_is_a_box_with_a_header_and_reads_no_lineage() -> None:
