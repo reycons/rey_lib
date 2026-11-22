@@ -586,10 +586,8 @@ class MapPresentation:
                               "beside": member["id"], "label": "", "ordinal": 0,
                               "pressed": member["id"] in neighbours,
                               "action_id": "toggle_immediate_relations"})
+                # The button alone: no pill round it (the user, 2026-11-22).
                 self._stands(shown, member["id"], "neighbours")
-                # The pill the row's circle sits in, as a header's controls sit in theirs.
-                nodes.append({"id": f"{_CONTROLS}{member['id']}", "kind": "controls",
-                              "parent": node["id"], "wraps": member["id"], "label": ""})
         self.drawn_ids |= drawn
         for edge in edges:
             for end, member in (("source", "from_member"), ("target", "to_member")):
@@ -663,11 +661,10 @@ class MapPresentation:
                                  edges: list[dict[str, Any]]) -> set[str]:
         """Take out each member row drawn only for its lines (#1560) once none of its
         lines is drawn -- an object or a line the Map Options hide took them -- with the
-        row's own circle and its pill (#1561). Returns the rows and circles taken out."""
+        row's own circle (#1561). Returns the rows and circles taken out."""
         ends = {end for edge in edges for end in (edge["source"], edge["target"])}
         rows = {row for row in self.connected_rows if row not in ends}
-        gone = rows | {node["id"] for node in nodes
-                       if node.get("beside") in rows or node.get("wraps") in rows}
+        gone = rows | {node["id"] for node in nodes if node.get("beside") in rows}
         nodes[:] = [node for node in nodes if node["id"] not in gone]
         self.drawn_ids -= gone
         self.connected_rows -= rows

@@ -547,14 +547,15 @@ def test_the_map_reads_no_method_on_its_own(monkeypatch) -> None:
 
 
 def test_a_method_rows_circle_is_the_header_circle_at_its_row(monkeypatch) -> None:
-    """The class header's circle action and pill, beside the method's own row."""
+    """The class header's circle action, beside the method's own row: the button alone,
+    no pill round it (the user, 2026-11-22)."""
     held = _method_map(monkeypatch, [])
     nodes, _ = _drawn(held)
     circle = nodes["neighbours:symbol:11"]
     assert (circle["kind"], circle["parent"], circle["beside"], circle["action_id"],
             circle["pressed"]) == (
         "neighbours", "symbol:10", "symbol:11", "toggle_immediate_relations", False)
-    assert nodes["controls:symbol:11"]["wraps"] == "symbol:11"
+    assert not any(node.get("wraps") == "symbol:11" for node in nodes.values())
     assert nodes["neighbours:symbol:10"]["beside"] == "header:symbol:10"
 
 
