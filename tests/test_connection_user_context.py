@@ -291,3 +291,17 @@ class TestTheDatabaseExplorerReadsAsTheSignedInUser:
         assert connection_snapshot(_ctx("sub-a"), "Rey Apps") == {
             "catalogs": [], "schemas": []}
         assert [source().login for _, source in opened] == ["user_a"]
+
+
+class TestStartupChecksEveryOtherConnection:
+    def test_build_connections_skips_signed_in_user_connections_without_a_user(
+            self, opened: Any) -> None:
+        built = connection_module.build_connections(_ctx())
+
+        assert sorted(built) == ["control"]
+        assert opened == []
+
+    def test_build_connections_includes_them_for_a_signed_in_user(self, opened: Any) -> None:
+        built = connection_module.build_connections(_ctx("sub-a"))
+
+        assert sorted(built) == ["Rey Apps", "control"]

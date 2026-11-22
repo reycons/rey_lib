@@ -733,10 +733,16 @@ def build_connections(ctx: Any) -> dict[str, Connection]:
 
     What it still is: the eager check that a configuration is usable, which
     fails at composition rather than at the first query.
+
+    A connection that must authenticate as the signed-in user (#1578) is not
+    built for a context naming no user -- an application starting up, say: it
+    is resolved later, per user, and is never opened another way.
     """
+    identity = _database_identity(ctx)
     return {
         name: _OWNER.resolve(ctx, name)
-        for name in _connection_definitions(ctx)
+        for name, record in _connection_definitions(ctx).items()
+        if identity or not _requires_signed_in_user(record)
     }
 
 
