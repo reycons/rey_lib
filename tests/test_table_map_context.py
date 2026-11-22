@@ -661,6 +661,55 @@ def test_a_saved_method_circle_is_restored_and_an_unheld_member_refused(monkeypa
         held.focus(table="run", hidden_connections=["symbol:12"])
 
 
+def test_a_circle_reads_its_objects_first_generation_beyond_the_screen(monkeypatch) -> None:
+    """A method's circle requests its object's relations, all of them, one generation
+    (#1571): a caller the screen's read never reached is read when pressed, drawn with
+    its line to the method's row and none of its own other lines; released, it goes."""
+    held = _method_map(monkeypatch, [])
+    python = {"repository_key": "rey_lib", "relative_path": "rey_lib/runner.py"}
+
+    def symbol(number, name):
+        return {"id": f"symbol:{number}", "kind": "code", "label": f"rey_lib.runner.{name}",
+                "identity": {**python, "code_symbol_id": number, "object_type": "function",
+                             "name": name, "dotted_identity": f"rey_lib.runner.{name}",
+                             "start_line": 1}}
+    control = next(node for node in _method_context()[0]["nodes"] if node["id"] == "symbol:10")
+    # Control's own read: its caller run, and run's call of report -- second order to it.
+    rooted = [{"root_count": 1, "root_id": "symbol:10",
+               "nodes": [{**control, "depth": 0}, {**symbol(30, "run"), "depth": 1},
+                         {**symbol(31, "report"), "depth": 2}],
+               "edges": [{"id": "call:9", "kind": "call", "source": "symbol:30",
+                          "target": "symbol:10", "to_member": "symbol:12"},
+                         {"id": "call:10", "kind": "call", "source": "symbol:30",
+                          "target": "symbol:31"}]}]
+    screen = held._control.object_map_table_context
+    reads = []
+
+    def object_map_table_context(*args):
+        reads.append(args[4])
+        return rooted if args[4] == "symbol:10" else screen(*args)
+    published = held._control.index_object
+    held._control.object_map_table_context = object_map_table_context
+    held._control.index_object = lambda number: (
+        _published(symbol(number, {30: "run", 31: "report"}[number]))
+        if number in (30, 31) else published(number))
+
+    nodes, _ = _drawn(held)
+    assert "symbol:30" not in nodes
+
+    held.click("neighbours:symbol:12")
+    nodes, edges = _drawn(held)
+    assert reads == ["symbol:10"]
+    assert edges["call:9"] == ("symbol:30", "symbol:12")
+    assert "symbol:31" not in nodes and "call:10" not in edges
+    held.projection()
+    assert reads == ["symbol:10"]
+
+    held.click("neighbours:symbol:12")
+    nodes, edges = _drawn(held)
+    assert "symbol:30" not in nodes and "call:9" not in edges
+
+
 def _python_member_map(monkeypatch):
     """The #1461 map focused on its table, Control expanded to its member rows."""
     held, _ = _index(monkeypatch, _python_context())

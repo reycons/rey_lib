@@ -1485,6 +1485,10 @@ class SchemaReading(ReadingCommon):
         owner.hold_lists({"opened": []})
         #: The focused object's indexed neighbourhood (#1426), as its read answered.
         self.table_context: dict[str, Any] | None = None
+        #: Each pressed circle's first generation (#1571), by the name it is pressed by:
+        #: its object's relations, all of them, one generation -- read once when pressed,
+        #: dropped when released or the screen's object changes.
+        self.neighbourhoods: dict[str, dict[str, Any]] = {}
         #: A focused column's lineage (#1426), as its read answered; the screen it draws.
         self.column_focus: dict[str, Any] | None = None
         #: The relationship pills its screen last drew (#1477): each its line and the
@@ -1604,18 +1608,22 @@ class SchemaReading(ReadingCommon):
         # this screen.
         drawn = {f"{_TABLE}{name}" for name in names} | (
             {n["id"] for n in context["nodes"]} if step is not None and not column else set())
-        # A class's methods are map objects too (#1561): each its own neighbours shown.
-        methods = ({one["id"] for n in context["nodes"] for one in n.get("members") or []
-                    if self.map.holds_object(one["id"])}
-                   if step is not None and not column else set())
         hidden_lines: dict[str, list[str]] = {}
         for key in [key for _, key in _HIDDEN_LINES] + ["shown_neighbours"]:
             hidden = [str(one) for one in focus.get(key) or []]
-            undrawn = set(hidden) - drawn - (methods if key == "shown_neighbours" else set())
+            undrawn = set(hidden) - drawn
+            # A pressed circle on an object's screen (#1561, #1571): an object or a
+            # method it draws, with what the circles pressed before it brought.
+            if key == "shown_neighbours" and step is not None and not column:
+                undrawn = set()
             if undrawn:
                 raise ConfigError(f"This screen draws no object {sorted(undrawn)}.")
             if hidden:
                 hidden_lines[key] = hidden
+        neighbourhoods = (self._pressed_generations(
+            context, hidden_lines.get("shown_neighbours", []),
+            self.neighbourhoods if same_object else {})
+            if step is not None and not column else {})
         if step is not None:
             # Keep only the visited path, not another object or transport registry.
             at = next((i for i, s in enumerate(self.context_path)
@@ -1629,6 +1637,7 @@ class SchemaReading(ReadingCommon):
                 self.table_context = context
         else:
             self.context_path = []
+        self.neighbourhoods = neighbourhoods
         self.screen = {**({"table": table} if table else {}),
                        **({"node": node} if node else {}),
                        **({"column": column} if column else {}),
@@ -1758,7 +1767,8 @@ class SchemaReading(ReadingCommon):
         """
         if node_id not in self.lineage_ids or self.table_context is None:
             return None
-        holder, drawn = next(((node, one) for node in self.table_context["nodes"]
+        holder, drawn = next(((node, one) for node in self._drawn_context(
+                                  self.table_context, self.neighbourhoods)["nodes"]
                               if self._is_code(node) for one in node.get("members") or []
                               if one["id"] == node_id), (None, None))
         if holder is None:
@@ -1798,7 +1808,8 @@ class SchemaReading(ReadingCommon):
             return any(box["id"] == node_id for box in self.focus_boxes())
         if any(self.screen.get(key) for key in ("table", "node", "object")) \
                 and self.table_context:
-            return any(node["id"] == node_id for node in self.table_context["nodes"])
+            return any(node["id"] == node_id for node in
+                       self._drawn_context(self.table_context, self.neighbourhoods)["nodes"])
         if node_id.startswith(_TABLE):
             return node_id[len(_TABLE):] in self._table_names()
         if node_id.startswith(_EXTERNAL):
@@ -1854,7 +1865,72 @@ class SchemaReading(ReadingCommon):
                   "source": root_id if edge["source"] == root else edge["source"],
                   "target": root_id if edge["target"] == root else edge["target"]}
                  for edge in read.get("edges") or []]
-        return {"root_id": root_id, "nodes": nodes, "edges": edges}
+        # The root's read id too (#1571): another read names it so.
+        return {"root_id": root_id, "read_root": root, "nodes": nodes, "edges": edges}
+
+    def _first_generation(self, context: dict[str, Any], pressed: str,
+                          nodes: list[dict[str, Any]]) -> dict[str, Any]:
+        """A pressed circle's first generation (#1571): its object's relations, all of
+        them, one generation -- the existing context read rooted at its object (a
+        method's at its class), its lines that end at the pressed object or method and
+        the objects at their other ends. The screen's own object needs no read: its
+        context is its first generation. ``nodes`` are the objects the screen draws."""
+        owner = next((node["id"] for node in nodes for one in node.get("members") or []
+                      if one["id"] == pressed), pressed)
+        if owner == context["root_id"]:
+            return {"nodes": [], "edges": []}
+        read = self._read_table_context(node=owner)
+        # The screen's object as the screen names it.
+        names = {context["read_root"]: context["root_id"]}
+        lines = [{**edge, "source": names.get(edge["source"], edge["source"]),
+                  "target": names.get(edge["target"], edge["target"])}
+                 for edge in read["edges"]
+                 if (pressed in (edge.get("from_member"), edge.get("to_member"))
+                     if pressed != owner else owner in (edge["source"], edge["target"]))]
+        ends = {end for edge in lines for end in (edge["source"], edge["target"])} | {owner}
+        # Its generation is the pressed object's, not the screen's: none of its own.
+        reached = [{**{key: value for key, value in node.items() if key != "depth"},
+                    "id": names.get(node["id"], node["id"])}
+                   for node in read["nodes"] if names.get(node["id"], node["id"]) in ends]
+        return {"nodes": reached, "edges": lines}
+
+    def _drawn_context(self, context: dict[str, Any],
+                       neighbourhoods: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """The screen's context with each pressed circle's first generation (#1571): an
+        object or line read twice is drawn once, as the screen's read states it; an
+        object's members are every member either read lists for it."""
+        nodes = {node["id"]: dict(node) for node in context["nodes"]}
+        edges = {edge["id"]: edge for edge in context["edges"]}
+        for read in neighbourhoods.values():
+            for node in read["nodes"]:
+                held = nodes.setdefault(node["id"], dict(node))
+                listed = {one["id"] for one in held.get("members") or []}
+                added = [one for one in node.get("members") or [] if one["id"] not in listed]
+                if added:
+                    held["members"] = [*(held.get("members") or []), *added]
+            for edge in read["edges"]:
+                edges.setdefault(edge["id"], edge)
+        return {**context, "nodes": list(nodes.values()), "edges": list(edges.values())}
+
+    def _pressed_generations(self, context: dict[str, Any], pressed: list[str],
+                             known: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """The first generation of each of the ``pressed`` circles, in their order (#1571):
+        the one already read (``known``), else read now -- each pressed by an object or
+        method its screen draws, with the circles pressed before it.
+
+        Raises:
+            ConfigError: When a circle names nothing the screen draws.
+        """
+        neighbourhoods: dict[str, dict[str, Any]] = {}
+        for name in pressed:
+            drawn = self._drawn_context(context, neighbourhoods)["nodes"]
+            names = {node["id"] for node in drawn} | {
+                one["id"] for node in drawn for one in node.get("members") or []
+                if self.map.holds_object(one["id"])}
+            if name not in names:
+                raise ConfigError(f"This screen draws no object {[name]}.")
+            neighbourhoods[name] = known.get(name) or self._first_generation(context, name, drawn)
+        return neighbourhoods
 
     def _schema_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """The schema's tables, the external tables its foreign keys reach, and those keys.
@@ -1868,9 +1944,11 @@ class SchemaReading(ReadingCommon):
         held = self.database
         if any(self.screen.get(key) for key in ("table", "node", "object")) \
                 and self.table_context:
+            # With each pressed circle's first generation (#1571).
+            drawn = self._drawn_context(self.table_context, self.neighbourhoods)
             return ([(dict(n), held.table(str(n.get("table", ""))))
-                     for n in self.table_context["nodes"]],
-                    [(dict(e), None) for e in self.table_context["edges"]])
+                     for n in drawn["nodes"]],
+                    [(dict(e), None) for e in drawn["edges"]])
         schema = self.subject["schema"]
         here = set(self._table_names())
         elements: dict[str, _Mapped] = {}
@@ -1905,6 +1983,12 @@ class SchemaReading(ReadingCommon):
         self.column_rows = set()
         if self.screen.get("column") and self.column_focus:
             return self._column_focus_projection()
+        # Each pressed circle's first generation, read once when pressed (#1571); a
+        # released one's dropped.
+        if any(self.screen.get(key) for key in ("table", "node", "object")) and self.table_context:
+            self.neighbourhoods = self._pressed_generations(
+                self.table_context, [str(one) for one in self.map.listed("shown_neighbours")],
+                self.neighbourhoods)
         opened = self.map.flagged("opened")
         elements, relations = self._schema_scope()
         # Where the index can be read (#1426), every table and view is an ER box

@@ -59,9 +59,18 @@ class _Control:
     def __init__(self) -> None:
         self.context_reads = 0
 
-    def object_map_table_context(self, *_: Any) -> list[dict[str, Any]]:
+    def object_map_table_context(self, *args: Any) -> list[dict[str, Any]]:
         self.context_reads += 1
-        return [CONTEXT]
+        node = args[4]
+        if node is None:
+            return [CONTEXT]
+        # Rooted at another object (#1571): it and its first generation, as the read
+        # answers for that root.
+        lines = [edge for edge in CONTEXT["edges"] if node in (edge["source"], edge["target"])]
+        ends = {end for edge in lines for end in (edge["source"], edge["target"])} | {node}
+        return [{"root_count": 1, "root_id": node, "edges": lines,
+                 "nodes": [{**one, "depth": 0 if one["id"] == node else 1}
+                           for one in CONTEXT["nodes"] if one["id"] in ends]}]
 
     def object_map_column_lineage(self, *_: Any) -> dict[str, Any]:
         return {"columns": [], "transforms": [], "edges": [], "upstream": [], "downstream": []}
@@ -246,7 +255,8 @@ def test_object_pill_toggles_immediate_relations_without_refocusing() -> None:
     assert _objects(restored) == _objects(before)
     assert restored["edges"] == before["edges"]
     assert held._focus == focus
-    assert control.context_reads == reads
+    # Each pressed object's relations are requested once, when pressed (#1571).
+    assert control.context_reads == reads + 2
 
 
 def test_pill_controls_project_the_owners_on_off_state() -> None:
