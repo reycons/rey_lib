@@ -148,6 +148,15 @@ async def accept_one(
     return None
 
 
+async def receive_within(
+    stream: MessageStream, timeout: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """The next message on ``stream``; None when none came within ``timeout`` or it closed."""
+    with anyio.move_on_after(timeout):
+        return await stream.receive()
+    return None
+
+
 async def connect_local(port: int) -> MessageStream:
     """Connect to the localhost listener on ``port``."""
     return MessageStream(await anyio.connect_tcp(LOCALHOST, port))

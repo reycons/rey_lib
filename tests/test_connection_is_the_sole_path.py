@@ -93,8 +93,15 @@ class TestConnectionIsTheRuntimePath:
         # is_database_connection and is_http_connection are the questions a
         # consumer of one kind asks of the heterogeneous list (backlogs 673,
         # 668), answered beside the dispatch.
+        #
+        # DATABASE_IDENTITY_ATTR is where a context names the signed-in user its
+        # database work is done as (#1578): the BFF and the launched application
+        # set it, ConnectionOwner reads it, as with CONNECTION_ALIASES_ATTR.
+        # SIGNED_IN_USER is the authentication.type a record declares when it must
+        # authenticate as that user -- ConnectionOwner's rule, database-independent.
         assert set(connection.__all__) == {
-            "Connection", "ConnectionOwner", "CONNECTION_ALIASES_ATTR",
+            "Connection", "ConnectionOwner", "CONNECTION_ALIASES_ATTR", "DATABASE_IDENTITY_ATTR",
+            "SIGNED_IN_USER", "requires_signed_in_user",
             "build_connections", "call_routine", "connection_owner",
             "is_database_connection", "is_http_connection", "shared_connection",
             "validate_connection_aliases"}

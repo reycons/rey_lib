@@ -37,7 +37,7 @@ from rey_lib.auth.identity_provider import IdentityProvider
 from rey_lib.errors.error_utils import AuthenticationError, ConfigError
 from rey_lib.secrets import SecretReference, SecretResolver
 
-__all__ = ["AuthorizationRequest", "IdentityProviderClient", "ValidatedLogin"]
+__all__ = ["AuthorizationRequest", "IdentityProviderClient", "TokenGrant", "ValidatedLogin"]
 
 #: The scope OpenID Connect requires on every authentication request.
 _OPENID_SCOPE = "openid"
@@ -66,16 +66,31 @@ class AuthorizationRequest:
 
 
 @dataclass(frozen=True)
+class TokenGrant:
+    """The access token a token endpoint issued, the refresh token beside it, and its life (#1578).
+
+    Neither token is in the repr, so logging a grant exposes nothing.
+    ``expires_in`` is the access token's lifetime in seconds, as the endpoint stated it.
+    """
+
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    expires_in: int
+
+
+@dataclass(frozen=True)
 class ValidatedLogin:
-    """What a completed code exchange answers: the validated claims, and the ID token.
+    """What a completed code exchange answers: the validated claims, the ID token, the grant.
 
     The ID token is kept only so the session can end the provider's session in one
     step (``id_token_hint``, #1572). It is never in the repr, so logging this exposes
-    nothing.
+    nothing. ``grant`` is the access and refresh tokens the exchange issued (#1578),
+    None where the endpoint issued no access token.
     """
 
     claims: dict[str, object]
     id_token: str = field(repr=False)
+    grant: TokenGrant | None = field(default=None, repr=False)
 
 
 class IdentityProviderClient:
@@ -97,6 +112,10 @@ class IdentityProviderClient:
         groups_claim: The ID-token claim the provider carries the user's group
             names in (#1557), or None where the client declares none -- then a
             session made through it belongs to no group.
+        database_scope: The scope whose access token a database accepts as the
+            signed-in user's login (#1578), requested at sign-in; None where the
+            client declares none -- then a session made through it has no database
+            credential.
 
     Raises:
         ConfigError: When the name or client_id is blank, or the redirect URI is
@@ -115,6 +134,7 @@ class IdentityProviderClient:
         redirect_uri: str | None = None,
         groups_claim: str | None = None,
         post_logout_redirect_uri: str | None = None,
+        database_scope: str | None = None,
     ) -> None:
         self._name = str(name or "").strip()
         if not self._name:
@@ -135,6 +155,7 @@ class IdentityProviderClient:
         self._policy = policy
         self._redirect_uri = uri
         self._groups_claim = str(groups_claim or "").strip() or None
+        self._database_scope = str(database_scope or "").strip() or None
         after = str(post_logout_redirect_uri or "").strip() or None
         if after is not None and "*" in after:
             raise ConfigError(
@@ -184,6 +205,11 @@ class IdentityProviderClient:
         """The ID-token claim carrying the user's group names; None where none is declared."""
         return self._groups_claim
 
+    @property
+    def database_scope(self) -> str | None:
+        """The scope requested so the access token is a database login (#1578); None for none."""
+        return self._database_scope
+
     # -- protocol -----------------------------------------------------------
 
     def authorization_request(self) -> AuthorizationRequest:
@@ -208,7 +234,8 @@ class IdentityProviderClient:
             self._client_id,
             "code",
             redirect_uri=redirect_uri,
-            scope=_OPENID_SCOPE,
+            scope=(f"{_OPENID_SCOPE} {self._database_scope}" if self._database_scope
+                   else _OPENID_SCOPE),
             state=state,
             nonce=nonce,
             code_challenge=self._policy.pkce_challenge(verifier),
@@ -276,7 +303,60 @@ class IdentityProviderClient:
         claims = self._provider.validate_id_token(
             id_token, client_id=self._client_id, nonce=request.nonce,
         )
-        return ValidatedLogin(claims=claims, id_token=id_token)
+        # The tokens are kept only where the client asked for a database login; a
+        # client that declares none keeps nothing beyond the ID token, as before.
+        grant = self._grant(tokens) if self._database_scope is not None else None
+        return ValidatedLogin(claims=claims, id_token=id_token, grant=grant)
+
+    def refresh(self, refresh_token: str) -> TokenGrant:
+        """A new access token for a session's refresh token, with this client's credential (#1578).
+
+        Raises:
+            AuthenticationError: When no refresh token is given, the provider refuses
+                the refresh, or answers no access token.
+            ConfigError: When the credential's variable is unset.
+        """
+        if not str(refresh_token or "").strip():
+            raise AuthenticationError(
+                f"identity provider client '{self._name}': there is no refresh token to refresh with."
+            )
+        body = prepare_token_request("refresh_token", refresh_token=refresh_token)
+        token_endpoint = self._provider.endpoint("token_endpoint")
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        }
+        _uri, headers, body = ClientAuth(
+            self._client_id, self._secrets.resolve(self._secret), "client_secret_basic",
+        ).prepare("POST", token_endpoint, headers, body)
+        grant = self._grant(self._provider.request_tokens(headers, body), refresh_token)
+        if grant is None:
+            raise AuthenticationError(
+                f"identity provider client '{self._name}': the refresh answered no access token."
+            )
+        return grant
+
+    def _grant(self, tokens: dict[str, object], refresh_token: str = "") -> TokenGrant | None:
+        """The access token, refresh token and lifetime a token response carries; None for none.
+
+        A response that rotates the refresh token carries the new one; one that does
+        not keeps ``refresh_token``.
+
+        Raises:
+            AuthenticationError: When an access token comes without a usable lifetime.
+        """
+        access = str(tokens.get("access_token") or "")
+        if not access:
+            return None
+        lifetime = tokens.get("expires_in")
+        if isinstance(lifetime, bool) or not isinstance(lifetime, int) or lifetime <= 0:
+            raise AuthenticationError(
+                f"identity provider client '{self._name}': the access token came without a "
+                "positive expires_in."
+            )
+        return TokenGrant(access_token=access,
+                          refresh_token=str(tokens.get("refresh_token") or refresh_token),
+                          expires_in=lifetime)
 
     def _require_redirect_uri(self) -> str:
         """The registered redirect URI, or a refusal naming that none is registered."""

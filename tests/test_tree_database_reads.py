@@ -33,6 +33,9 @@ from rey_lib.tree.database import connection_snapshot, load_database_schema
 
 
 class _Connection:
+    #: The Database Explorer reads only connections that sign in as the user (#1578).
+    requires_signed_in_user = True
+
     def handle(self) -> str:
         return "handle"
 
@@ -123,6 +126,9 @@ def test_a_connection_that_cannot_open_is_a_database_error(
 
 
 class _Shared:
+    #: The Database Explorer reads only connections that sign in as the user (#1578).
+    requires_signed_in_user = True
+
     def handle(self) -> str:
         return "handle"
 

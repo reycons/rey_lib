@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import threading
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
 from rey_lib.errors.error_utils import ConfigError, DatabaseError
@@ -205,12 +205,13 @@ def open_connection(
     drivername: str,
     *,
     username: str,
-    password: str,
+    password: str | None,
     host: str,
     port: int,
     database: str,
     connect_args: dict[str, Any] | None = None,
     isolation_level: str = "",
+    presenting: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> ReyConnection:
     """Create an Engine and return its connection behind the Rey handle.
 
@@ -218,6 +219,10 @@ def open_connection(
     statement runs and is never toggled per call. PostgreSQL passes AUTOCOMMIT:
     its connections are shared, and an implicit transaction left open by a
     failed statement made every later consumer fail whatever its own SQL said.
+
+    ``presenting`` (#1578), when given, is entered around every physical connect
+    the Engine makes -- the first one and each the pool makes later -- so a
+    session opened after a credential was refreshed presents the current one.
     """
     URL, create_engine = _sqlalchemy()
     url = URL.create(
@@ -239,6 +244,14 @@ def open_connection(
         pool_pre_ping=True,
         **({"isolation_level": isolation_level} if isolation_level else {}),
     )
+    if presenting is not None:
+        from sqlalchemy import event  # noqa: PLC0415
+
+        def _connect_presenting(dialect: Any, _record: Any, cargs: Any, cparams: Any) -> Any:
+            with presenting():
+                return dialect.connect(*cargs, **cparams)
+
+        event.listen(engine, "do_connect", _connect_presenting)
     try:
         connection = engine.connect()
     except Exception:

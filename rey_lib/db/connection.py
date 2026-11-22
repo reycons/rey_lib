@@ -50,7 +50,9 @@ of identifying that configured connection resolves to that same object.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import threading
+import time
+from typing import Any, Callable, Optional
 
 from rey_lib.db.db_adapter import DBAdapter
 from rey_lib.errors.error_utils import ConfigError
@@ -59,11 +61,14 @@ __all__ = [
     "Connection",
     "ConnectionOwner",
     "CONNECTION_ALIASES_ATTR",
+    "DATABASE_IDENTITY_ATTR",
+    "SIGNED_IN_USER",
     "build_connections",
     "connection_owner",
     "call_routine",
     "is_database_connection",
     "is_http_connection",
+    "requires_signed_in_user",
     "shared_connection",
     "validate_connection_aliases",
 ]
@@ -81,13 +86,25 @@ _HTTP_PROVIDER = "http"
 #: the owner holds it under, apart from the declared connections (backlog 838).
 _GOVERNED_NAMESPACE = "control.http_adapter"
 
+#: Where a context names the signed-in user its database work is done as (#1578):
+#: an opaque identity for one authenticated session -- an identifier, never a
+#: secret. An ordinary ctx attribute, as CONNECTION_ALIASES_ATTR is.
+DATABASE_IDENTITY_ATTR = "database_identity"
+#: The authentication.type a connection record declares when it must authenticate as
+#: the signed-in user (#1578). Database-independent: it says who authenticates, not
+#: how -- that is each database adapter's native implementation.
+SIGNED_IN_USER = "signed_in_user"
+#: The namespace a user-context connection is held under, beside its identity.
+_USER_NAMESPACE = "user"
+
 _db = DBAdapter()
 
 
 class Connection:
     """One configured database connection, opened once and shared."""
 
-    def __init__(self, config: Any, ctx: Any = None) -> None:
+    def __init__(self, config: Any, ctx: Any = None,
+                 credential: Optional[Callable[[], Any]] = None) -> None:
         """Hold a resolved connection config; open nothing yet.
 
         Parameters
@@ -97,6 +114,9 @@ class Connection:
         ctx : Any
             Carried through to the backend so a credential naming an
             environment variable can be read as the connection opens.
+        credential : callable, optional
+            For a connection that logs in as one signed-in user (#1578): answers
+            that user's current credential. Its owner supplies it; nothing else.
         """
         name = getattr(config, "name", None)
         if name is None and isinstance(config, dict):
@@ -108,6 +128,9 @@ class Connection:
         self._config = config
         self._ctx = ctx
         self._handle: Optional[Any] = None
+        self._credential = credential
+        #: When the token the open handle was opened with expires (#1578).
+        self._opened_until: Optional[float] = None
 
     def __repr__(self) -> str:
         state = "open" if self._handle is not None else "closed"
@@ -155,6 +178,11 @@ class Connection:
         """Whether a live handle is currently held."""
         return self._handle is not None
 
+    @property
+    def requires_signed_in_user(self) -> bool:
+        """Whether this connection authenticates as the signed-in user (#1578)."""
+        return self._credential is not None
+
     # -- lifecycle ----------------------------------------------------------
 
     def handle(self) -> Any:
@@ -164,8 +192,21 @@ class Connection:
         repeated operations against one configured connection do not each open
         their own.
         """
+        if self._credential is None:
+            if self._handle is None:
+                self._handle = _db.get_connection(self._config, ctx=self._ctx)
+            return self._handle
+        # A user-context connection (#1578): a handle opened with a token that has
+        # since expired is closed, never reused; the next one opens with the
+        # credential current now. Asking for it first refuses a withdrawn identity.
+        current = self._credential()
+        if self._handle is not None and self._opened_until is not None \
+                and time.time() >= self._opened_until:
+            self.close()
         if self._handle is None:
-            self._handle = _db.get_connection(self._config, ctx=self._ctx)
+            self._handle = _db.get_connection(self._config, ctx=self._ctx,
+                                              credential=self._credential)
+            self._opened_until = current.expires_at
         return self._handle
 
     def close(self) -> None:
@@ -176,6 +217,7 @@ class Connection:
         other holder.
         """
         handle, self._handle = self._handle, None
+        self._opened_until = None
         if handle is None:
             return
         try:
@@ -227,6 +269,22 @@ class ConnectionOwner:
 
     Nothing is opened here. ``Connection`` opens lazily on first use, so holding
     one costs nothing until somebody works through it.
+
+    **THE USER CONTEXT** (#1578). Every interactive database connection
+    authenticates as the actual signed-in user, with its database system's own
+    authentication. Whether a connection must is this owner's decision: its record
+    declares ``authentication.type: 'signed_in_user'`` (``SIGNED_IN_USER``). How is
+    the database adapter's native implementation, given the user's credential; an
+    adapter that implements none refuses it, so the connection fails -- it is
+    never opened with saved credentials instead. This owner names no database
+    mechanism. Such a connection logs in as the signed-in user, never as a saved
+    login. It resolves only for a context naming that user
+    (``DATABASE_IDENTITY_ATTR``), is held per user -- two users never share one --
+    and opens with the credential presented for that user (``present``). A
+    context naming no user, or a user with no credential presented, is refused:
+    there is no fallback to another login. ``withdraw`` ends the user's
+    connections and forgets the credential. Every other record -- the automation
+    context, with its saved credentials -- is held exactly as before.
     """
 
     def __init__(self) -> None:
@@ -235,6 +293,11 @@ class ConnectionOwner:
         #: Each held governed connection's definition, to check the next asker
         #: against (backlog 838). Never a value read from the environment.
         self._definitions: dict[tuple[str, ...], dict[str, Any]] = {}
+        #: Each signed-in user's current database credential, by identity (#1578).
+        self._credentials: dict[str, Any] = {}
+        #: Who is told each user's credential as it is presented and withdrawn.
+        self._watchers: dict[str, list[Callable[[Any], None]]] = {}
+        self._guard = threading.Lock()
 
     def __repr__(self) -> str:
         return f"<ConnectionOwner {len(self._owned)} held>"
@@ -295,6 +358,11 @@ class ConnectionOwner:
         held = self._owned.get(key)
         if held is not None:
             return held
+        identity = _database_identity(ctx)
+        if identity:
+            held = self._owned.get(key + (_USER_NAMESPACE, identity))
+            if held is not None:
+                return held
 
         definitions = _connection_definitions(ctx)
         record = definitions.get(str(name))
@@ -303,6 +371,8 @@ class ConnectionOwner:
                 f"connection: '{name}' is not configured. Known connections: "
                 f"{', '.join(sorted(definitions)) or 'none'}."
             )
+        if _requires_signed_in_user(record):
+            return self._user_connection(ctx, key, str(name), identity, record)
         # AN HTTP ENDPOINT IS A CONNECTION TOO, declared in the same list and
         # held by the same owner -- only the object differs. Imported here so
         # rey_lib.web_utils is never an import-time dependency of rey_lib.db.
@@ -314,6 +384,99 @@ class ConnectionOwner:
             built = Connection(record, ctx=ctx)
         self._owned[key] = built
         return built
+
+    def present(self, identity: str, credential: Any) -> None:
+        """Hold ``credential`` as the signed-in user ``identity``'s, replacing any before.
+
+        Called by whoever holds the user's authentication -- the BFF for its
+        sessions, the attached end of a launched application's channel -- and on
+        every refresh. Connections already held for the user open their next
+        session with it.
+
+        Raises:
+            ConfigError: When no identity or no credential is given.
+        """
+        if not identity or credential is None:
+            raise ConfigError("connection: a user credential needs an identity and a credential.")
+        with self._guard:
+            self._credentials[str(identity)] = credential
+            watchers = list(self._watchers.get(str(identity), ()))
+        for watcher in watchers:
+            watcher(credential)
+
+    def watch(self, identity: str, watcher: Callable[[Any], None]) -> Callable[[], None]:
+        """Tell ``watcher`` the user ``identity``'s credential, now and whenever it changes.
+
+        Told the credential presented now, if any, then each one presented after,
+        and None when it is withdrawn. For whoever carries the user's credential on
+        to where it is used -- a launcher, to the application it launched (#1578).
+        Answers the call that stops the telling.
+        """
+        identity = str(identity or "")
+        with self._guard:
+            self._watchers.setdefault(identity, []).append(watcher)
+            current = self._credentials.get(identity)
+
+        def unwatch() -> None:
+            with self._guard:
+                held = self._watchers.get(identity, [])
+                if watcher in held:
+                    held.remove(watcher)
+                if not held:
+                    self._watchers.pop(identity, None)
+
+        if current is not None:
+            watcher(current)
+        return unwatch
+
+    def withdraw(self, identity: str) -> int:
+        """End every connection held for ``identity`` and forget its credential.
+
+        Called when the user's session ends -- sign-out, expiry, revocation. A
+        connection asked for afterwards is refused until a credential is
+        presented again. Returns how many connections were ended.
+        """
+        identity = str(identity or "")
+        with self._guard:
+            self._credentials.pop(identity, None)
+            ended = [key for key in self._owned
+                     if len(key) == 4 and key[2] == _USER_NAMESPACE and key[3] == identity]
+            held = [self._owned.pop(key) for key in ended]
+            watchers = list(self._watchers.get(identity, ()))
+        for connection in held:
+            connection.close()
+        for watcher in watchers:
+            watcher(None)
+        return len(held)
+
+    def _credential(self, identity: str) -> Any:
+        """The credential presented for ``identity``.
+
+        Raises:
+            ConfigError: When none is presented -- never answered with another.
+        """
+        with self._guard:
+            credential = self._credentials.get(identity)
+        if credential is None:
+            raise ConfigError(
+                "connection: no database credential is presented for the signed-in user; "
+                "a connection that logs in as the user cannot open without one."
+            )
+        return credential
+
+    def _user_connection(self, ctx: Any, key: tuple[str, ...], name: str, identity: str,
+                         record: Any) -> Connection:
+        """The connection ``identity`` holds for the user-authenticated ``record``."""
+        if not identity:
+            raise ConfigError(
+                f"connection: '{name}' logs in as the signed-in user, and this context "
+                "names no signed-in user. It is never opened under another login."
+            )
+        user_key = key + (_USER_NAMESPACE, identity)
+        built = Connection(record, ctx=ctx, credential=lambda: self._credential(identity))
+        with self._guard:
+            held = self._owned.setdefault(user_key, built)
+        return held
 
     def _governed(self, ctx: Any, name: str, definition: dict[str, Any]) -> Any:
         """The held HttpConnection for one governed connection definition."""
@@ -355,6 +518,8 @@ class ConnectionOwner:
         """
         held, self._owned = list(self._owned.values()), {}
         self._definitions = {}
+        self._credentials = {}
+        self._watchers = {}
         for connection in held:
             connection.close()
 
@@ -388,6 +553,26 @@ def _config_identity(ctx: Any) -> str:
     vocabulary for saying which one this is.
     """
     return str(getattr(ctx, "config_path", "") or "")
+
+
+def _database_identity(ctx: Any) -> str:
+    """The signed-in user a context's database work is done as; empty for none (#1578)."""
+    return str(getattr(ctx, DATABASE_IDENTITY_ATTR, "") or "")
+
+
+def _requires_signed_in_user(record: Any) -> bool:
+    """Whether ``record`` must authenticate as the signed-in user (#1578): this owner's rule.
+
+    Its declaration alone decides it -- ``authentication.type: 'signed_in_user'`` --
+    never what a database adapter can do.
+    """
+    auth = getattr(record, "authentication", None)
+    if auth is None and isinstance(record, dict):
+        auth = record.get("authentication")
+    kind = getattr(auth, "type", None)
+    if kind is None and isinstance(auth, dict):
+        kind = auth.get("type")
+    return str(kind or "").strip().lower() == SIGNED_IN_USER
 
 
 def _connection_definitions(ctx: Any) -> dict[str, Any]:
@@ -553,6 +738,20 @@ def build_connections(ctx: Any) -> dict[str, Connection]:
         name: _OWNER.resolve(ctx, name)
         for name in _connection_definitions(ctx)
     }
+
+
+def requires_signed_in_user(ctx: Any, name: str) -> bool:
+    """Whether the connection ``name`` must authenticate as the signed-in user (#1578).
+
+    Read from its declaration -- this owner's rule (``SIGNED_IN_USER``) -- after the
+    run's alias, exactly as ``shared_connection`` would resolve it. Nothing is
+    opened or held. A name that is not configured answers False: it cannot be
+    opened at all.
+    """
+    if not name:
+        return False
+    record = _connection_definitions(ctx).get(_effective_connection_name(ctx, str(name)))
+    return record is not None and _requires_signed_in_user(record)
 
 
 def shared_connection(

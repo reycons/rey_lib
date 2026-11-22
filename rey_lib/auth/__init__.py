@@ -15,10 +15,11 @@ from rey_lib.auth.authenticated_session import AuthenticatedSession
 from rey_lib.auth.authentication_policy import AuthenticationPolicy
 from rey_lib.auth.identity_provider import IdentityProvider
 from rey_lib.auth.identity_provider_client import AuthorizationRequest, IdentityProviderClient
-from rey_lib.auth.owner import AuthenticationOwner, authentication_owner
+from rey_lib.auth.owner import AccessGrant, AuthenticationOwner, authentication_owner
 from rey_lib.auth.session_cookie import SessionCookie
 
 __all__ = [
+    "AccessGrant",
     "AuthenticatedSession",
     "AuthenticationOwner",
     "AuthenticationPolicy",

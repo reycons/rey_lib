@@ -35,26 +35,57 @@ both held in this process's memory and nowhere else, so a restart ends them:
   records their use), expired by their policy's idle and absolute lifetimes,
   and revoked on logout. An expired or revoked session is gone and cannot be
   found again.
+- *token grants* (#1578) -- where a session's client declares a database scope,
+  the access and refresh tokens its login was issued, held beside the session
+  and never on it. :meth:`AuthenticationOwner.access_grant` answers the current
+  access token, refreshing it once it is within the policy's
+  ``token_refresh_seconds`` of expiry; a refresh the provider refuses ends the
+  session. A grant ends with its session. What a token is used for is its
+  holder's: this owner manages no database connection.
 
-Nothing about either is logged.
+Nothing about any of them is logged.
 """
 
 from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
 
 from rey_lib.auth.authenticated_session import AuthenticatedSession
 from rey_lib.auth.authentication_policy import AuthenticationPolicy
 from rey_lib.auth.identity_provider import IdentityProvider
-from rey_lib.auth.identity_provider_client import AuthorizationRequest, IdentityProviderClient
+from rey_lib.auth.identity_provider_client import (
+    AuthorizationRequest, IdentityProviderClient, TokenGrant,
+)
 from rey_lib.auth.session_cookie import SessionCookie
 from rey_lib.db.connection import _config_identity, connection_owner
 from rey_lib.errors.error_utils import AuthenticationError, ConfigError
 from rey_lib.secrets import SecretReference, SecretResolver
 
-__all__ = ["AuthenticationOwner", "authentication_owner"]
+__all__ = ["AccessGrant", "AuthenticationOwner", "authentication_owner"]
+
+#: The ID-token claim naming the user's login, which a database login is asked for as.
+#: The database binds the token's subject to the login it may use, so this is a
+#: request the server checks, never a trust decision.
+_LOGIN_CLAIM = "preferred_username"
+
+
+@dataclass(frozen=True)
+class AccessGrant:
+    """A session's current access token, as its holder presents it (#1578).
+
+    ``login`` is the user's login name, ``issuer`` and ``client_id`` say who issued
+    the token to whom, ``expires_at`` is when it expires in seconds since the
+    epoch. The token is never in the repr.
+    """
+
+    login: str
+    issuer: str
+    client_id: str
+    access_token: str = field(repr=False)
+    expires_at: float
 
 _Built = TypeVar("_Built")
 
@@ -107,6 +138,22 @@ def _groups(client: IdentityProviderClient, claims: dict[str, Any]) -> tuple[str
     return tuple(value)
 
 
+class _HeldGrant:
+    """One session's token grant: the client that refreshes it, and when it expires."""
+
+    __slots__ = ("client", "login", "issuer", "grant", "expires_at", "refreshing")
+
+    def __init__(self, client: IdentityProviderClient, login: str, issuer: str,
+                 grant: TokenGrant, expires_at: float) -> None:
+        self.client = client
+        self.login = login
+        self.issuer = issuer
+        self.grant = grant
+        self.expires_at = expires_at
+        # One refresh at a time per session: a refresh token is spent by its use.
+        self.refreshing = threading.Lock()
+
+
 class _PendingLogin:
     """One login waiting for its callback: whose it is, what it began with, and when."""
 
@@ -125,12 +172,18 @@ class AuthenticationOwner:
     Args:
         clock: Where time is read from: monotonic seconds. Supplied so expiry is
             testable without waiting.
+        wall_clock: Where token expiry is read from: seconds since the epoch, the
+            time a token's lifetime is stated in (#1578). Supplied for tests.
     """
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], float] = time.time) -> None:
         """Hold nothing yet."""
         self._held: dict[tuple[str, ...], Any] = {}
         self._clock = clock
+        self._wall_clock = wall_clock
+        #: Each session's token grant, by session id (#1578).
+        self._grants: dict[str, _HeldGrant] = {}
         self._state_guard = threading.Lock()
         self._pending: dict[str, _PendingLogin] = {}
         self._sessions: dict[str, AuthenticatedSession] = {}
@@ -172,6 +225,7 @@ class AuthenticationOwner:
             session_idle_seconds=_field(record, "session_idle_seconds"),
             session_max_seconds=_field(record, "session_max_seconds"),
             login_timeout_seconds=_field(record, "login_timeout_seconds"),
+            token_refresh_seconds=_field(record, "token_refresh_seconds"),
         )
 
     def _build_provider(self, ctx: Any, record: Any) -> IdentityProvider:
@@ -187,7 +241,7 @@ class AuthenticationOwner:
     def _build_client(self, ctx: Any, record: Any) -> IdentityProviderClient:
         """An identity provider client and the provider and policy it references."""
         name = str(_field(record, "name") or "")
-        return IdentityProviderClient(
+        client = IdentityProviderClient(
             name=name,
             client_id=_field(record, "client_id"),
             client_secret=SecretReference.from_declaration(
@@ -199,7 +253,15 @@ class AuthenticationOwner:
             redirect_uri=_field(record, "redirect_uri"),
             groups_claim=_field(record, "groups_claim"),
             post_logout_redirect_uri=_field(record, "post_logout_redirect_uri"),
+            database_scope=_field(record, "database_scope"),
         )
+        if client.database_scope is not None and client.policy.token_refresh_seconds is None:
+            raise ConfigError(
+                f"identity provider client '{name}' declares database_scope, and its policy "
+                f"'{client.policy.name}' declares no token_refresh_seconds: a database "
+                "credential it cannot refresh would end mid-session."
+            )
+        return client
 
     # -- the browser-facing contract (#1529) ------------------------------------
 
@@ -283,6 +345,7 @@ class AuthenticationOwner:
             raise AuthenticationError("The login waited too long for its callback; begin again.")
         login = client.exchange_code(pending.request, code)
         claims = login.claims
+        held = self._held_grant(client, claims, login.grant)
         session = AuthenticatedSession(
             client=client.name, provider=client.provider.name,
             issuer=str(claims["iss"]), subject=str(claims["sub"]),
@@ -292,7 +355,61 @@ class AuthenticationOwner:
         )
         with self._state_guard:
             self._sessions[session.id] = session
+            if held is not None:
+                self._grants[session.id] = held
         return session
+
+    def _held_grant(self, client: IdentityProviderClient, claims: dict[str, Any],
+                    grant: TokenGrant | None) -> _HeldGrant | None:
+        """The grant a login's session holds; None where its client declares no database scope.
+
+        Raises:
+            AuthenticationError: When the client declares one and the login was
+                issued no access token, or its ID token names no login.
+        """
+        if client.database_scope is None:
+            return None
+        login = str(claims.get(_LOGIN_CLAIM) or "")
+        if grant is None or not login:
+            raise AuthenticationError(
+                f"identity provider client '{client.name}': the sign-in was issued no access "
+                f"token or names no {_LOGIN_CLAIM}, so it carries no database login."
+            )
+        return _HeldGrant(client, login, str(claims["iss"]), grant,
+                          self._wall_clock() + grant.expires_in)
+
+    def access_grant(self, session: AuthenticatedSession) -> AccessGrant | None:
+        """The session's current access token, refreshed first when it is near expiry (#1578).
+
+        Refreshed once it is within the policy's ``token_refresh_seconds`` of
+        expiry. None where the session holds no grant -- its client declares no
+        database scope.
+
+        Raises:
+            AuthenticationError: When the session is no longer live, or the
+                provider refuses the refresh -- the session is ended then.
+        """
+        with self._state_guard:
+            live = session.id in self._sessions
+            held = self._grants.get(session.id)
+        if not live:
+            raise AuthenticationError("No authenticated session is open for this browser.")
+        if held is None:
+            return None
+        with held.refreshing:
+            margin = held.client.policy.token_refresh_seconds or 0
+            if held.expires_at - self._wall_clock() <= margin:
+                try:
+                    held.grant = held.client.refresh(held.grant.refresh_token)
+                except AuthenticationError:
+                    self.revoke_session(session.id)
+                    raise AuthenticationError(
+                        "The sign-in could not be renewed; sign in again.") from None
+                held.expires_at = self._wall_clock() + held.grant.expires_in
+            return AccessGrant(login=held.login, issuer=held.issuer,
+                               client_id=held.client.client_id,
+                               access_token=held.grant.access_token,
+                               expires_at=held.expires_at)
 
     # -- sessions -------------------------------------------------------------
 
@@ -338,6 +455,7 @@ class AuthenticationOwner:
     def revoke_session(self, session_id: str) -> AuthenticatedSession | None:
         """End one session now; answer it. Revoking one that is already gone does nothing."""
         with self._state_guard:
+            self._grants.pop(str(session_id or ""), None)
             return self._sessions.pop(str(session_id or ""), None)
 
     def end_session_url(self, ctx: Any, client_name: str,
@@ -354,6 +472,7 @@ class AuthenticationOwner:
         """Drop expired sessions and timed-out logins. Called under the state guard."""
         for sid in [sid for sid, one in self._sessions.items() if one.expired(now)]:
             del self._sessions[sid]
+            self._grants.pop(sid, None)
         stale = [state for state, one in self._pending.items()
                  if now - one.began >= self._login_timeout(one.client_key)]
         for state in stale:
@@ -378,6 +497,7 @@ class AuthenticationOwner:
         with self._state_guard:
             self._pending.clear()
             self._sessions.clear()
+            self._grants.clear()
 
 
 _OWNER = AuthenticationOwner()

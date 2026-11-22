@@ -38,13 +38,17 @@ class AuthenticationPolicy:
         session_max_seconds: How long an authenticated session survives at all,
             however much it is used.
         login_timeout_seconds: How long a login may wait for its callback.
+        token_refresh_seconds: How long before its access token expires a
+            session's token is refreshed (#1578); None where the policy declares
+            none -- then a client held to it keeps no database credential.
 
     Raises:
         ConfigError: When the name is blank, the PKCE method is not ``S256``, or
             a lifetime is not a positive whole number of seconds.
     """
 
-    __slots__ = ("_name", "_pkce", "_session_idle", "_session_max", "_login_timeout")
+    __slots__ = ("_name", "_pkce", "_session_idle", "_session_max", "_login_timeout",
+                 "_token_refresh")
 
     def __init__(
         self,
@@ -54,6 +58,7 @@ class AuthenticationPolicy:
         session_idle_seconds: Any,
         session_max_seconds: Any,
         login_timeout_seconds: Any,
+        token_refresh_seconds: Any = None,
     ) -> None:
         self._name = str(name or "").strip()
         if not self._name:
@@ -68,6 +73,8 @@ class AuthenticationPolicy:
         self._session_idle = self._seconds("session_idle_seconds", session_idle_seconds)
         self._session_max = self._seconds("session_max_seconds", session_max_seconds)
         self._login_timeout = self._seconds("login_timeout_seconds", login_timeout_seconds)
+        self._token_refresh = (None if token_refresh_seconds is None
+                               else self._seconds("token_refresh_seconds", token_refresh_seconds))
 
     def _seconds(self, field: str, value: Any) -> int:
         """One declared lifetime: a positive whole number of seconds, or a refusal."""
@@ -109,3 +116,8 @@ class AuthenticationPolicy:
     def login_timeout_seconds(self) -> int:
         """How long a login may wait for its callback."""
         return self._login_timeout
+
+    @property
+    def token_refresh_seconds(self) -> int | None:
+        """How long before expiry an access token is refreshed (#1578); None for none declared."""
+        return self._token_refresh

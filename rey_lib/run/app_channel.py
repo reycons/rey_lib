@@ -18,6 +18,14 @@ It carries plain messages and owns no application's behaviour or state. The
 application's Run is not part of it: an application attaches with its Application
 Run's id, which the hello carries as its identity, and nothing here reads or
 changes that Run.
+
+**The signed-in user's database credential (#1578)** travels only here: when the
+launching context names a signed-in user (``DATABASE_IDENTITY_ATTR``), the
+launcher sends that user's credential as a control message right after the hello,
+and again whenever it is refreshed or withdrawn; the attached end consumes it --
+presents it to its own process's ``ConnectionOwner`` -- and never hands it to the
+application's commands. It is never in the environment, the arguments, an event,
+a routed request or a log; the environment says only that one is coming.
 """
 
 from __future__ import annotations
@@ -42,6 +50,12 @@ __all__ = [
 #: Where a launched application finds its launcher, and the token it proves itself with.
 _ADDRESS_ENV = "REY_APP_EXECUTE_PORT"
 _TOKEN_ENV = "REY_APP_EXECUTE_TOKEN"
+#: Set when the launcher sends a signed-in user's database credential after the hello
+#: (#1578). Its value says only that one is coming; the credential is never in it.
+_DATABASE_LOGIN_ENV = "REY_APP_DATABASE_LOGIN"
+#: The control message carrying that credential: its identity, and the credential's
+#: channel form, or None when it is withdrawn.
+_CREDENTIAL_MESSAGE = "database_credential"
 
 #: How long an application asked to close has to end on its own before it is stopped.
 _CLOSE_GRACE_SECONDS = 10.0
@@ -117,7 +131,16 @@ class LaunchedApp:
         )
         if configured is None:
             raise ConfigError(f"application '{application}' is not configured.")
-        return cls.launch(configured.command_line(ctx, operation, inputs))
+        # The signed-in user this context works for (#1578): the application is told a
+        # credential is coming, and is sent it after the hello, never in its environment.
+        from rey_lib.db.connection import DATABASE_IDENTITY_ATTR  # noqa: PLC0415
+
+        identity = str(getattr(ctx, DATABASE_IDENTITY_ATTR, "") or "")
+        launched = cls.launch(configured.command_line(ctx, operation, inputs),
+                              env={_DATABASE_LOGIN_ENV: "1"} if identity else None)
+        if identity:
+            launched._carry_credentials(identity)
+        return launched
 
     def __init__(
         self,
@@ -145,6 +168,12 @@ class LaunchedApp:
         self._process: Any = None
         #: Whether close has released this launch's process transport (#1168).
         self._released = False
+        #: The signed-in user's credential carried to the application (#1578): the
+        #: message waiting for the hello, the call that stops the carrying, and the
+        #: lock that orders a message against the attachment.
+        self._credential_message: Optional[dict[str, Any]] = None
+        self._uncarry: Any = None
+        self._carrying = threading.Lock()
         self._loop = async_runtime.Loop()
         listener, port = self._loop.call(async_runtime.listen_local)
         #: The attachment's listener, until the first attempt spends it -- held so a
@@ -188,7 +217,13 @@ class LaunchedApp:
             self._refused()
             return
         self._mark("token accepted, hello received")
-        self._channel = channel
+        with self._carrying:
+            self._channel = channel
+            waiting, self._credential_message = self._credential_message, None
+        if waiting is not None:
+            # Before the application is connected, so it has its credential before
+            # any command reaches it (#1578).
+            await channel.send(waiting)
         self.run_id = hello.get("hello")
         self.state = CONNECTED
         self._mark("connected")
@@ -284,6 +319,28 @@ class LaunchedApp:
     def _mark(self, point: str) -> None:
         self.trace.append((time.monotonic(), point))
 
+    def _carry_credentials(self, identity: str) -> None:
+        """Carry the user ``identity``'s database credential to the application (#1578).
+
+        Told by the connection owner now and on every refresh and withdrawal; sent
+        as one control message each, or held for the hello when not yet attached.
+        Nothing about it is marked in the trace beyond that a credential was sent.
+        """
+        from rey_lib.db.connection import connection_owner  # noqa: PLC0415
+
+        def carry(credential: Any) -> None:
+            message = {_CREDENTIAL_MESSAGE: {
+                "identity": identity,
+                "credential": None if credential is None else credential.channel_form()}}
+            with self._carrying:
+                if self._channel is None:
+                    self._credential_message = message
+                    return
+            self._loop.call(self._channel.send, message)
+            self._mark("credential sent")
+
+        self._uncarry = connection_owner().watch(identity, carry)
+
     def close(self) -> None:
         """End the application, then release the loop.
 
@@ -293,6 +350,9 @@ class LaunchedApp:
         killed if it has not ended ``_KILL_GRACE_SECONDS`` after that. One
         that has already ended is not asked.
         """
+        if self._uncarry is not None:
+            self._uncarry()
+            self._uncarry = None
         if self.run_id is not None and self.exit_code is None:
             self.send({"command": "close"})
             try:
@@ -337,7 +397,7 @@ class AttachedApp:
     """A launched application's end of the channel to its launcher."""
 
     @classmethod
-    def attach(cls, run_id: int) -> "AttachedApp":
+    def attach(cls, run_id: int, ctx: Any = None) -> "AttachedApp":
         """From inside a launched application: the channel to whoever launched it.
 
         Connects to the launcher's address with the one-time token it was given,
@@ -346,13 +406,19 @@ class AttachedApp:
         touched. Commands arrive through :meth:`commands`; events leave through
         :meth:`emit`.
 
+        Where the launcher sends a signed-in user's database credential (#1578),
+        it is received here, before this returns: presented to this process's
+        connection owner, and the user's identity set on ``ctx``, so the
+        application's database work logs in as that user.
+
         Raises:
             StateError: When this process was not launched through
-                :meth:`LaunchedApp.launch`.
+                :meth:`LaunchedApp.launch`, or a credential said to be coming did
+                not arrive within the IO bound.
         """
-        return cls(run_id)
+        return cls(run_id, ctx)
 
-    def __init__(self, run_id: int) -> None:
+    def __init__(self, run_id: int, ctx: Any = None) -> None:
         port = os.environ.get(_ADDRESS_ENV)
         token = os.environ.get(_TOKEN_ENV)
         if not port or not token:
@@ -370,6 +436,8 @@ class AttachedApp:
                 self._loop.call(self._channel.close)
             self._loop.close()
             raise
+        if os.environ.get(_DATABASE_LOGIN_ENV):
+            self._receive_credential(ctx)
         # One sender at a time: an application may emit from more than one thread.
         self._sending = threading.Lock()
         # The requests this application has sent and not yet had answered, by
@@ -386,6 +454,10 @@ class AttachedApp:
         is told so.
         """
         while (message := self._loop.call(self._channel.receive)) is not None:
+            if isinstance(message, dict) and _CREDENTIAL_MESSAGE in message:
+                # The launcher's, never the application's (#1578).
+                _present_credential(message[_CREDENTIAL_MESSAGE])
+                continue
             waiter = self._waiter(message)
             if waiter is not None:
                 _hand(waiter, message)
@@ -444,6 +516,24 @@ class AttachedApp:
             with self._waiting:
                 self._pending.pop(request_id, None)
 
+    def _receive_credential(self, ctx: Any) -> None:
+        """Receive the credential the launcher sends after the hello; present and bind it.
+
+        Raises:
+            StateError: When none arrives within the IO bound, or the first message is
+                not one.
+        """
+        message = self._loop.call(async_runtime.receive_within, self._channel, IO_REQUEST_SECONDS)
+        if not isinstance(message, dict) or _CREDENTIAL_MESSAGE not in message:
+            self._loop.call(self._channel.close)
+            self._loop.close()
+            raise StateError("the launcher said a database credential was coming and sent none.")
+        identity = _present_credential(message[_CREDENTIAL_MESSAGE])
+        if ctx is not None and identity:
+            from rey_lib.db.connection import DATABASE_IDENTITY_ATTR  # noqa: PLC0415
+
+            setattr(ctx, DATABASE_IDENTITY_ATTR, identity)
+
     def _waiter(self, message: Any) -> Optional[queue.Queue[Optional[dict[str, Any]]]]:
         """The request waiting for this message, or None when it is a command."""
         if not isinstance(message, dict):
@@ -476,6 +566,26 @@ class AttachedApp:
         self._release_waiting()
         self._loop.call(self._channel.close)
         self._loop.close()
+
+
+def _present_credential(carried: Any) -> str:
+    """Present (or withdraw) the credential a launcher carried, in this process; its identity.
+
+    Raises:
+        StateError: When the message names no identity.
+    """
+    from rey_lib.db.connection import connection_owner  # noqa: PLC0415
+    from rey_lib.db.user_credential import UserCredential  # noqa: PLC0415
+
+    identity = str((carried or {}).get("identity") or "") if isinstance(carried, dict) else ""
+    if not identity:
+        raise StateError("the launcher's database credential names no identity.")
+    form = carried.get("credential")
+    if form is None:
+        connection_owner().withdraw(identity)
+    else:
+        connection_owner().present(identity, UserCredential.from_channel_form(form))
+    return identity
 
 
 def _hand(answered: "queue.Queue[Optional[dict[str, Any]]]",

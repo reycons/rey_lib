@@ -135,6 +135,12 @@ def tree_roots(
         record["tree_configuration"] = _resolved_configuration(
             ctx, record.get("tree_configuration"), bindings,
         )
+        # A source may decline to show a root it would refuse to read (#1578):
+        # asked only where it offers the question.
+        source = _tree.rey_lib_sources().get(str(record.get("tree_object_key") or ""))
+        exposes = getattr(source, "exposes", None)
+        if callable(exposes) and not exposes(ctx, record):
+            continue
         # Whether a place changes under a reader is a fact its configuration declares.
         if "refresh" in record["tree_configuration"]:
             record["refreshable"] = bool(record["tree_configuration"]["refresh"])

@@ -35,7 +35,7 @@ import json
 import math
 import re
 from decimal import Decimal
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from rey_lib.db.routine_call import InvocationShape, RoutineCall
 from rey_lib.encryption import sha256_text
@@ -101,19 +101,29 @@ def _refuse_unsupported_autocommit(db_cfg: Any) -> None:
         )
 
 
-def get_connection(db_cfg: Any, *, ctx: Any = None) -> Any:
+def get_connection(db_cfg: Any, *, ctx: Any = None,
+                   credential: Optional[Callable[[], Any]] = None) -> Any:
     """
     Open a SQLAlchemy-backed connection from a connection config Namespace.
 
     Parameters
     ----------
     db_cfg : Any
-        Connection config Namespace. Required fields: host, database, username.
-        Optional fields: port (default 5432), password.
+        Connection config Namespace. Required fields: host, database, and --
+        unless a user credential is given -- username. Optional fields: port
+        (default 5432), password.
     ctx : Any
         Application context, for the env declarations a password reference may
         name. The password is a secret field: empty means none, anything else is
         a secret reference resolved by the shared SecretResolver (#1532).
+    credential : callable, optional
+        Given by ConnectionOwner for a connection that must authenticate as the
+        signed-in user (#1578): answers the user's current
+        :class:`rey_lib.db.user_credential.UserCredential`. PostgreSQL's native
+        authentication for it is PostgreSQL 18 OAuth: the connection logs in as
+        the user's login with no password, over TLS, and every physical connect
+        presents the user's access token as the OAuth bearer token. The saved
+        login, if the record names one, is never used then.
 
     Returns
     -------
@@ -136,6 +146,9 @@ def get_connection(db_cfg: Any, *, ctx: Any = None) -> Any:
     username = getattr(db_cfg, "username", None)
     password = getattr(db_cfg, "password", None)
     name     = getattr(db_cfg, "name", "<unnamed>")
+
+    if credential is not None:
+        return _oauth_connection(db_cfg, credential)
 
     if not host or not database or not username:
         raise ConfigError(
@@ -167,6 +180,54 @@ def get_connection(db_cfg: Any, *, ctx: Any = None) -> Any:
     except Exception as exc:
         raise DatabaseError(
             f"postgres_utils: failed to connect to '{database}' on '{host}': {_reason(exc)}"
+        ) from None
+
+
+def _oauth_connection(db_cfg: Any, credential: Callable[[], Any]) -> Any:
+    """Open ``db_cfg`` as the signed-in user its credential names (#1578).
+
+    PostgreSQL 18 OAuth, the native mechanism: no password and no saved login;
+    the login is the credential's, TLS is required, libpq is pointed at the
+    issuer's discovery document, and the user's access token is presented as the
+    bearer token on every physical connect. Without a credential the connection
+    is refused -- never opened under another login.
+    """
+    from sqlalchemy.exc import SQLAlchemyError  # noqa: PLC0415
+
+    from rey_lib.db._sqlalchemy import open_connection  # noqa: PLC0415
+    from rey_lib.db.postgres_oauth import oauth_bearer_hook  # noqa: PLC0415
+
+    name = getattr(db_cfg, "name", "<unnamed>")
+    host = getattr(db_cfg, "host", None)
+    port = getattr(db_cfg, "port", 5432)
+    database = getattr(db_cfg, "database", None)
+    if not host or not database:
+        raise ConfigError(
+            f"postgres_utils: connection '{name}' is missing required fields (host, database)."
+        )
+    _refuse_unsupported_autocommit(db_cfg)
+    current = credential()
+    try:
+        return open_connection(
+            "postgres",
+            "postgresql+psycopg",
+            host=str(host),
+            port=int(port),
+            database=str(database),
+            username=current.login,
+            password=None,
+            # With the full discovery URI libpq asks for the token at once.
+            connect_args={"sslmode": "require",
+                          "oauth_issuer": f"{current.issuer}/.well-known/openid-configuration",
+                          "oauth_client_id": current.client_id},
+            isolation_level="AUTOCOMMIT",
+            # The credential current at each connect, not the one this opened with.
+            presenting=lambda: oauth_bearer_hook().presenting(credential().access_token()),
+        )
+    except SQLAlchemyError as exc:
+        raise DatabaseError(
+            f"postgres_utils: failed to connect to '{database}' on '{host}' as "
+            f"'{current.login}': {_reason(exc)}"
         ) from None
 
 

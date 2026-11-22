@@ -39,7 +39,7 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from typing import Any
 
-from rey_lib.db.connection import shared_connection
+from rey_lib.db.connection import requires_signed_in_user, shared_connection
 from rey_lib.db.database_objects import (
     DatabaseFunction,
     DatabaseProcedure,
@@ -186,6 +186,17 @@ def _objects_under_schema(configured: dict[str, Any]) -> str | None:
 
 class DatabaseDataObject:
     """The children of a record that stands at a connection, or within one."""
+
+    def exposes(self, ctx: Any, record: dict[str, Any]) -> bool:
+        """Whether a record standing at a connection is shown at all (#1578).
+
+        The Database Explorer is interactive: it advertises only connections that
+        authenticate as the signed-in user, never one it would refuse to open. A
+        record naming no connection is not this question's.
+        """
+        configured = dict(record.get("tree_configuration") or {})
+        connection = str(configured.get("connection") or "")
+        return not connection or requires_signed_in_user(ctx, connection)
 
     def state_key(self, record: dict[str, Any]) -> str | None:
         """What the source state this record needs is held under.
@@ -1044,6 +1055,24 @@ def _indexed_object(configured: dict[str, Any]) -> IndexedDatabaseObject:
 # -- the two reads, and the projection that crosses (moved, backlog 1057) ----
 
 
+def _explorer_connection(ctx: Any, named: str) -> Any:
+    """The connection the Database Explorer reads through: the signed-in user's only (#1578).
+
+    The explorer is interactive, so it reads as the signed-in user and never
+    through a saved login.
+
+    Raises:
+        ConfigError: When the connection does not authenticate as the signed-in user.
+    """
+    connection = shared_connection(ctx, named)
+    if not getattr(connection, "requires_signed_in_user", False):
+        raise ConfigError(
+            f"The Database Explorer reads only connections that sign in as you; "
+            f"'{named}' uses a saved login."
+        )
+    return connection
+
+
 def connection_snapshot(ctx: Any, connection: str) -> dict[str, Any]:
     """
     What one configured connection contains.
@@ -1080,7 +1109,7 @@ def connection_snapshot(ctx: Any, connection: str) -> dict[str, Any]:
     if not named:
         raise ConfigError("A connection's contents are read on a named connection.")
     try:
-        handle = shared_connection(ctx, named).handle()
+        handle = _explorer_connection(ctx, named).handle()
     except Exception as exc:  # noqa: BLE001 -- the database-read boundary (#1057)
         raise DatabaseError(str(exc)) from exc
     try:
@@ -1128,7 +1157,7 @@ def load_database_schema(
     # what comes back. The one place every schema read passes through.
     _logger.debug("Reading schema %s.%s on connection %s", catalog, schema, named)
     try:
-        handle = shared_connection(ctx, named).handle()
+        handle = _explorer_connection(ctx, named).handle()
     except Exception as exc:  # noqa: BLE001 -- the database-read boundary (#1057)
         raise DatabaseError(str(exc)) from exc
 

@@ -230,3 +230,46 @@ def test_a_nodes_children_are_the_canonical_traversals_enabled_children(monkeypa
     assert children == [{"node_key": "c1", "is_enabled": "t"}]
     assert _Traversal.built == [("persisted", {"folder": "files"})]
     assert _Traversal.asked == [({"node_key": "7:1"}, projection, True, assemble)]
+
+
+def _connections_ctx() -> SimpleNamespace:
+    """An installation context declaring one signed-in-user and one saved-login connection."""
+    ctx = _ctx()
+    ctx.config_path = "/installations/local/installation.yaml"
+    ctx.connections = [
+        SimpleNamespace(name="interactive", provider="postgres", host="h", database="d",
+                        authentication=SimpleNamespace(type="signed_in_user")),
+        SimpleNamespace(name="rey_apps", provider="postgres", host="h", database="d",
+                        username="rey_user"),
+    ]
+    return ctx
+
+
+def test_the_explorer_shows_only_connections_that_sign_in_as_the_user(monkeypatch) -> None:
+    """#1578: a database root naming a saved-login connection is not advertised."""
+    _roots(monkeypatch, [
+        {"node_key": "mine", "is_enabled": True, "tree_object_key": "database",
+         "tree_configuration": {"connection": "interactive"}},
+        {"node_key": "saved", "is_enabled": True, "tree_object_key": "database",
+         "tree_configuration": {"connection": "rey_apps"}},
+        {"node_key": "unknown", "is_enabled": True, "tree_object_key": "database",
+         "tree_configuration": {"connection": "nowhere"}},
+        {"node_key": "folder", "is_enabled": True, "tree_object_key": "folder",
+         "tree_configuration": {}},
+    ])
+
+    found = tree_roots(_connections_ctx(), 7)
+
+    assert [root["node_key"] for root in found] == ["mine", "folder"]
+
+
+def test_a_bound_connection_is_judged_as_it_resolves(monkeypatch) -> None:
+    """#1578: a runtime-bound connection is shown only when what it binds to signs in as you."""
+    _roots(monkeypatch, [{"node_key": "tables", "is_enabled": True,
+                          "tree_object_key": "database",
+                          "tree_configuration": {"connection": "{connection}"}}])
+
+    assert tree_roots(_connections_ctx(), 7, {"connection": "rey_apps"}) == []
+    assert [root["node_key"] for root in
+            tree_roots(_connections_ctx(), 7, {"connection": "interactive"})] == ["tables"]
+

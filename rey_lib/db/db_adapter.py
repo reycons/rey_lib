@@ -30,7 +30,8 @@ All other methods detect the provider from the open connection object via
 from __future__ import annotations
 
 import importlib
-from typing import Any, Optional
+import inspect
+from typing import Any, Callable, Optional
 
 from rey_lib.db.database_query import PageResult, StatementResult
 from rey_lib.db.routine_call import RoutineCall
@@ -377,7 +378,8 @@ class DBAdapter:
     # Connection
     # ------------------------------------------------------------------
 
-    def get_connection(self, db_cfg: Any, *, ctx: Any = None) -> Any:
+    def get_connection(self, db_cfg: Any, *, ctx: Any = None,
+                       credential: Optional[Callable[[], Any]] = None) -> Any:
         """
         Open a backend-appropriate connection for ``db_cfg``.
 
@@ -391,6 +393,12 @@ class DBAdapter:
             Application context, carried through to the backend so a credential
             naming an environment variable can be read as the connection opens.
             Backends needing no credential ignore it.
+        credential : callable, optional
+            The signed-in user's credential source, for a connection that must log
+            in as that user (#1578) -- ConnectionOwner's decision. The backend
+            authenticates the user with its database's native mechanism; a backend
+            implementing none refuses it, and the connection fails rather than
+            opening with saved credentials.
 
         Returns
         -------
@@ -400,11 +408,21 @@ class DBAdapter:
         Raises
         ------
         ConfigError
-            If the provider is missing, unknown, or cannot be inferred, or a
-            credential names an environment variable that cannot be read now.
+            If the provider is missing, unknown, or cannot be inferred, a
+            credential names an environment variable that cannot be read now,
+            or a user credential is given to a backend that takes none.
         """
         provider = self._provider_for_cfg(db_cfg)
-        conn = _backend(provider).get_connection(db_cfg, ctx=ctx)
+        backend = _backend(provider)
+        if credential is None:
+            conn = backend.get_connection(db_cfg, ctx=ctx)
+        elif "credential" in inspect.signature(backend.get_connection).parameters:
+            conn = backend.get_connection(db_cfg, ctx=ctx, credential=credential)
+        else:
+            raise ConfigError(
+                f"Connection '{getattr(db_cfg, 'name', '?')}': provider '{provider}' does not "
+                "authenticate signed-in users."
+            )
         try:
             setattr(conn, "provider", provider)
         except (AttributeError, TypeError):
