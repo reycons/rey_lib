@@ -29,24 +29,24 @@ class UserCredential:
     """What Keycloak issued the signed-in user, as a database connection presents it.
 
     Args:
-        login: The user's login name, which the connection asks the database for.
-            The database binds the token to the login it may use, so a wrong name
-            is refused, never trusted.
+        login: The user's login name, as the identity provider stated it. It is
+            not a database login: a connection executes as the governed role its
+            record names, and the database records the person from the token.
         issuer: The issuer that signed the token.
         client_id: The identity provider client the token was issued to.
         token: The access token.
         expires_at: When the token expires, in seconds since the epoch.
 
     Raises:
-        ConfigError: When the login, issuer, client or token is empty.
+        ConfigError: When the issuer, client or token is empty.
     """
 
     __slots__ = ("_login", "_issuer", "_client_id", "_token", "_expires_at")
 
     def __init__(self, *, login: str, issuer: str, client_id: str, token: str,
                  expires_at: float) -> None:
-        if not login or not issuer or not client_id or not token:
-            raise ConfigError("A user credential needs a login, an issuer, a client and a token.")
+        if not issuer or not client_id or not token:
+            raise ConfigError("A user credential needs an issuer, a client and a token.")
         self._login = str(login)
         self._issuer = str(issuer).rstrip("/")
         self._client_id = str(client_id)
@@ -58,7 +58,7 @@ class UserCredential:
 
     @property
     def login(self) -> str:
-        """The user's login name, which the connection asks the database for."""
+        """The user's login name, as the identity provider stated it; not a database login."""
         return self._login
 
     @property

@@ -35,7 +35,8 @@ from tests.test_postgres_oauth import DISCOVERY, OAuthServer, _bearer
 
 ISSUER = "https://auth.example.test/realms/rey"
 USER_RECORD = {"name": "Rey Apps", "provider": "postgres", "host": "127.0.0.1", "port": 5432,
-               "database": "rey_apps", "authentication": {"type": "signed_in_user"}}
+               "database": "rey_apps", "username": "configured_role",
+               "authentication": {"type": "signed_in_user"}}
 AUTOMATION_RECORD = {"name": "control", "provider": "postgres", "host": "127.0.0.1",
                      "port": 5432, "database": "rey_apps", "username": "rey_loader",
                      "password": "env:REY_LOADER_PASSWORD"}
@@ -178,9 +179,15 @@ class TestTheCredentialKeepsItsToken:
                        if not callable(getattr(credential, name)))
 
     def test_an_incomplete_credential_is_refused(self) -> None:
-        with pytest.raises(ConfigError, match="needs a login"):
-            UserCredential(login="", issuer=ISSUER, client_id="rey_bff", token="t",
+        with pytest.raises(ConfigError, match="needs an issuer, a client and a token"):
+            UserCredential(login="user_a", issuer=ISSUER, client_id="rey_bff", token="",
                             expires_at=time.time() + 60)
+
+    def test_a_credential_needs_no_login_name(self) -> None:
+        credential = UserCredential(login="", issuer=ISSUER, client_id="rey_bff", token="t",
+                                    expires_at=time.time() + 60)
+
+        assert credential.login == ""
 
 
 class TestThePostgresOpener:
@@ -194,21 +201,28 @@ class TestThePostgresOpener:
         assert postgres_utils.get_connection(SimpleNamespace(**USER_RECORD),
                                              credential=lambda: credential) == "handle"
 
-        assert seen["username"] == "user_a" and seen["password"] is None
+        assert seen["username"] == "configured_role" and seen["password"] is None
         assert seen["connect_args"] == {"sslmode": "require", "oauth_issuer": DISCOVERY,
                                         "oauth_client_id": "rey_bff"}
         assert callable(seen["presenting"])
 
-    def test_given_a_credential_it_never_uses_the_saved_login(
+    def test_it_executes_as_the_records_role_never_as_the_person(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: dict[str, Any] = {}
         monkeypatch.setattr("rey_lib.db._sqlalchemy.open_connection",
                             lambda *args, **kwargs: seen.update(kwargs) or "handle")
 
-        postgres_utils.get_connection(SimpleNamespace(**AUTOMATION_RECORD),
-                                      credential=lambda: _credential("user_a"))
+        for person in ("user_a", "user_b"):
+            postgres_utils.get_connection(SimpleNamespace(**USER_RECORD),
+                                          credential=lambda: _credential(person))
+            assert seen["username"] == "configured_role" and seen["password"] is None
 
-        assert seen["username"] == "user_a" and seen["password"] is None
+    def test_a_record_naming_no_role_is_refused(self) -> None:
+        record = {key: value for key, value in USER_RECORD.items() if key != "username"}
+
+        with pytest.raises(ConfigError, match="the governed role it executes as"):
+            postgres_utils.get_connection(SimpleNamespace(**record),
+                                          credential=lambda: _credential("user_a"))
 
     def test_a_provider_that_authenticates_no_user_is_refused_the_credential(self) -> None:
         record = SimpleNamespace(name="local", provider="duckdb", database=":memory:")

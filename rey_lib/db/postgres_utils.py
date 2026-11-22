@@ -109,9 +109,9 @@ def get_connection(db_cfg: Any, *, ctx: Any = None,
     Parameters
     ----------
     db_cfg : Any
-        Connection config Namespace. Required fields: host, database, and --
-        unless a user credential is given -- username. Optional fields: port
-        (default 5432), password.
+        Connection config Namespace. Required fields: host, database, username
+        (with a user credential: the governed role the connection executes as).
+        Optional fields: port (default 5432), password.
     ctx : Any
         Application context, for the env declarations a password reference may
         name. The password is a secret field: empty means none, anything else is
@@ -121,9 +121,10 @@ def get_connection(db_cfg: Any, *, ctx: Any = None,
         signed-in user (#1578): answers the user's current
         :class:`rey_lib.db.user_credential.UserCredential`. PostgreSQL's native
         authentication for it is PostgreSQL 18 OAuth: the connection logs in as
-        the user's login with no password, over TLS, and every physical connect
-        presents the user's access token as the OAuth bearer token. The saved
-        login, if the record names one, is never used then.
+        the governed role the record names, with no password, over TLS, and every
+        physical connect presents the user's access token as the OAuth bearer
+        token -- so PostgreSQL records the person as system_user while the role
+        governs what the connection may do.
 
     Returns
     -------
@@ -184,13 +185,13 @@ def get_connection(db_cfg: Any, *, ctx: Any = None,
 
 
 def _oauth_connection(db_cfg: Any, credential: Callable[[], Any]) -> Any:
-    """Open ``db_cfg`` as the signed-in user its credential names (#1578).
+    """Open ``db_cfg`` as its governed role, authenticated by the signed-in user's token (#1578).
 
-    PostgreSQL 18 OAuth, the native mechanism: no password and no saved login;
-    the login is the credential's, TLS is required, libpq is pointed at the
+    PostgreSQL 18 OAuth, the native mechanism: no password; the role is the one
+    the record names (``username``), TLS is required, libpq is pointed at the
     issuer's discovery document, and the user's access token is presented as the
-    bearer token on every physical connect. Without a credential the connection
-    is refused -- never opened under another login.
+    bearer token on every physical connect. The server maps the token's identity
+    to the role and records the person as system_user.
     """
     from sqlalchemy.exc import SQLAlchemyError  # noqa: PLC0415
 
@@ -201,9 +202,11 @@ def _oauth_connection(db_cfg: Any, credential: Callable[[], Any]) -> Any:
     host = getattr(db_cfg, "host", None)
     port = getattr(db_cfg, "port", 5432)
     database = getattr(db_cfg, "database", None)
-    if not host or not database:
+    role = getattr(db_cfg, "username", None)
+    if not host or not database or not role:
         raise ConfigError(
-            f"postgres_utils: connection '{name}' is missing required fields (host, database)."
+            f"postgres_utils: connection '{name}' is missing required fields "
+            "(host, database, username -- the governed role it executes as)."
         )
     _refuse_unsupported_autocommit(db_cfg)
     current = credential()
@@ -214,7 +217,7 @@ def _oauth_connection(db_cfg: Any, credential: Callable[[], Any]) -> Any:
             host=str(host),
             port=int(port),
             database=str(database),
-            username=current.login,
+            username=str(role),
             password=None,
             # With the full discovery URI libpq asks for the token at once.
             connect_args={"sslmode": "require",
@@ -227,7 +230,7 @@ def _oauth_connection(db_cfg: Any, credential: Callable[[], Any]) -> Any:
     except SQLAlchemyError as exc:
         raise DatabaseError(
             f"postgres_utils: failed to connect to '{database}' on '{host}' as "
-            f"'{current.login}': {_reason(exc)}"
+            f"'{role}': {_reason(exc)}"
         ) from None
 
 

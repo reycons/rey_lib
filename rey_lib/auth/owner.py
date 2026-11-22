@@ -365,15 +365,15 @@ class AuthenticationOwner:
 
         Raises:
             AuthenticationError: When the client declares one and the login was
-                issued no access token, or its ID token names no login.
+                issued no access token.
         """
         if client.database_scope is None:
             return None
         login = str(claims.get(_LOGIN_CLAIM) or "")
-        if grant is None or not login:
+        if grant is None:
             raise AuthenticationError(
                 f"identity provider client '{client.name}': the sign-in was issued no access "
-                f"token or names no {_LOGIN_CLAIM}, so it carries no database login."
+                "token."
             )
         return _HeldGrant(client, login, str(claims["iss"]), grant,
                           self._wall_clock() + grant.expires_in)

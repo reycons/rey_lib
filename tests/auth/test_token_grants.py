@@ -120,9 +120,13 @@ class TestTheSignInAsksForADatabaseLogin:
         assert grant.access_token == "access-1"
         assert grant.expires_at == grants.wall.now + LIFETIME
 
-    def test_a_sign_in_naming_no_login_is_refused(self, grants: Grants) -> None:
-        with pytest.raises(AuthenticationError, match="names no preferred_username"):
-            grants.sign_in(preferred_username="")
+    def test_a_sign_in_naming_no_preferred_username_keeps_its_grant(
+            self, grants: Grants) -> None:
+        session = grants.sign_in(preferred_username="")
+
+        grant = grants.owner.access_grant(session)
+
+        assert grant.access_token == "access-1" and grant.login == ""
 
     def test_a_client_declaring_no_database_scope_keeps_nothing(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
