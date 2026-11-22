@@ -236,8 +236,8 @@ COOPERATIVE = textwrap.dedent("""
 
     bootstrap._terminate_as("ABORTED")
     channel = AttachedApp.attach(8)
-    channel.emit({"event": "ready"})
     try:
+        channel.emit({"event": "ready"})
         for command in channel.commands():
             pass
     finally:
