@@ -80,29 +80,29 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
 class TestEachUserHasTheirOwnConnection:
     def test_two_users_are_held_apart_and_one_user_is_held_once(self, opened: Any) -> None:
         owner = ConnectionOwner()
-        admin = owner.resolve(_ctx("sub-admin"), "Rey Apps")
-        developer = owner.resolve(_ctx("sub-developer"), "Rey Apps")
+        admin = owner.resolve(_ctx("sub-a"), "Rey Apps")
+        developer = owner.resolve(_ctx("sub-b"), "Rey Apps")
 
         assert admin is not developer
-        assert owner.resolve(_ctx("sub-admin"), "Rey Apps") is admin
+        assert owner.resolve(_ctx("sub-a"), "Rey Apps") is admin
 
     def test_each_opens_with_its_own_users_credential(self, opened: Any) -> None:
         owner = ConnectionOwner()
-        owner.present("sub-admin", _credential("rey_admin"))
-        owner.present("sub-developer", _credential("rey_developer"))
+        owner.present("sub-a", _credential("user_a"))
+        owner.present("sub-b", _credential("user_b"))
 
-        owner.resolve(_ctx("sub-admin"), "Rey Apps").handle()
-        owner.resolve(_ctx("sub-developer"), "Rey Apps").handle()
+        owner.resolve(_ctx("sub-a"), "Rey Apps").handle()
+        owner.resolve(_ctx("sub-b"), "Rey Apps").handle()
 
-        assert [source().login for _, source in opened] == ["rey_admin", "rey_developer"]
+        assert [source().login for _, source in opened] == ["user_a", "user_b"]
 
     def test_a_refreshed_credential_is_the_one_answered(self, opened: Any) -> None:
         owner = ConnectionOwner()
-        owner.present("sub-admin", _credential("rey_admin", token="first"))
-        owner.resolve(_ctx("sub-admin"), "Rey Apps").handle()
-        refreshed = _credential("rey_admin", token="second")
+        owner.present("sub-a", _credential("user_a", token="first"))
+        owner.resolve(_ctx("sub-a"), "Rey Apps").handle()
+        refreshed = _credential("user_a", token="second")
 
-        owner.present("sub-admin", refreshed)
+        owner.present("sub-a", refreshed)
 
         ((_, source),) = opened
         assert source() is refreshed
@@ -110,7 +110,7 @@ class TestEachUserHasTheirOwnConnection:
     def test_the_automation_context_is_unchanged(self, opened: Any) -> None:
         owner = ConnectionOwner()
 
-        with_user = owner.resolve(_ctx("sub-admin"), "control")
+        with_user = owner.resolve(_ctx("sub-a"), "control")
         without_user = owner.resolve(_ctx(), "control")
         without_user.handle()
 
@@ -124,7 +124,7 @@ class TestThereIsNoFallback:
             ConnectionOwner().resolve(_ctx(), "Rey Apps")
 
     def test_a_user_with_no_credential_presented_is_refused(self, opened: Any) -> None:
-        connection = ConnectionOwner().resolve(_ctx("sub-admin"), "Rey Apps")
+        connection = ConnectionOwner().resolve(_ctx("sub-a"), "Rey Apps")
 
         with pytest.raises(ConfigError, match="no database credential is presented"):
             connection.handle()
@@ -135,10 +135,10 @@ class TestTheConnectionEndsWithItsCredential:
     def test_a_handle_opened_with_an_expired_token_is_closed_and_reopened(
             self, opened: Any) -> None:
         owner = ConnectionOwner()
-        owner.present("sub-admin", _credential("rey_admin", expires_in=-1))
-        connection = owner.resolve(_ctx("sub-admin"), "Rey Apps")
+        owner.present("sub-a", _credential("user_a", expires_in=-1))
+        connection = owner.resolve(_ctx("sub-a"), "Rey Apps")
         first = connection.handle()
-        owner.present("sub-admin", _credential("rey_admin", token="refreshed"))
+        owner.present("sub-a", _credential("user_a", token="refreshed"))
 
         second = connection.handle()
 
@@ -147,31 +147,31 @@ class TestTheConnectionEndsWithItsCredential:
 
     def test_a_handle_whose_token_is_current_is_reused(self, opened: Any) -> None:
         owner = ConnectionOwner()
-        owner.present("sub-admin", _credential("rey_admin"))
-        connection = owner.resolve(_ctx("sub-admin"), "Rey Apps")
+        owner.present("sub-a", _credential("user_a"))
+        connection = owner.resolve(_ctx("sub-a"), "Rey Apps")
 
         assert connection.handle() is connection.handle()
         assert len(opened) == 1
 
     def test_withdraw_ends_that_users_connections_only(self, opened: Any) -> None:
         owner = ConnectionOwner()
-        owner.present("sub-admin", _credential("rey_admin"))
-        owner.present("sub-developer", _credential("rey_developer"))
-        admin = owner.resolve(_ctx("sub-admin"), "Rey Apps")
-        developer = owner.resolve(_ctx("sub-developer"), "Rey Apps")
+        owner.present("sub-a", _credential("user_a"))
+        owner.present("sub-b", _credential("user_b"))
+        admin = owner.resolve(_ctx("sub-a"), "Rey Apps")
+        developer = owner.resolve(_ctx("sub-b"), "Rey Apps")
         admin_handle, developer_handle = admin.handle(), developer.handle()
 
-        assert owner.withdraw("sub-admin") == 1
+        assert owner.withdraw("sub-a") == 1
 
         assert admin_handle.closed and not developer_handle.closed
         with pytest.raises(ConfigError, match="no database credential is presented"):
-            owner.resolve(_ctx("sub-admin"), "Rey Apps").handle()
+            owner.resolve(_ctx("sub-a"), "Rey Apps").handle()
         assert developer.handle() is developer_handle
 
 
 class TestTheCredentialKeepsItsToken:
     def test_nothing_about_the_token_is_in_the_repr(self) -> None:
-        credential = _credential("rey_admin", token="secret-token-value")
+        credential = _credential("user_a", token="secret-token-value")
 
         assert "secret-token-value" not in repr(credential)
         assert not any("token" in name and not name.startswith("_") for name in dir(credential)
@@ -189,12 +189,12 @@ class TestThePostgresOpener:
         seen: dict[str, Any] = {}
         monkeypatch.setattr("rey_lib.db._sqlalchemy.open_connection",
                             lambda *args, **kwargs: seen.update(kwargs) or "handle")
-        credential = _credential("rey_admin")
+        credential = _credential("user_a")
 
         assert postgres_utils.get_connection(SimpleNamespace(**USER_RECORD),
                                              credential=lambda: credential) == "handle"
 
-        assert seen["username"] == "rey_admin" and seen["password"] is None
+        assert seen["username"] == "user_a" and seen["password"] is None
         assert seen["connect_args"] == {"sslmode": "require", "oauth_issuer": DISCOVERY,
                                         "oauth_client_id": "rey_bff"}
         assert callable(seen["presenting"])
@@ -206,15 +206,15 @@ class TestThePostgresOpener:
                             lambda *args, **kwargs: seen.update(kwargs) or "handle")
 
         postgres_utils.get_connection(SimpleNamespace(**AUTOMATION_RECORD),
-                                      credential=lambda: _credential("rey_admin"))
+                                      credential=lambda: _credential("user_a"))
 
-        assert seen["username"] == "rey_admin" and seen["password"] is None
+        assert seen["username"] == "user_a" and seen["password"] is None
 
     def test_a_provider_that_authenticates_no_user_is_refused_the_credential(self) -> None:
         record = SimpleNamespace(name="local", provider="duckdb", database=":memory:")
 
         with pytest.raises(ConfigError, match="does not authenticate signed-in users"):
-            DBAdapter().get_connection(record, credential=lambda: _credential("rey_admin"))
+            DBAdapter().get_connection(record, credential=lambda: _credential("user_a"))
 
 
 class TestEveryPhysicalConnectPresentsTheCurrentToken:
@@ -237,12 +237,12 @@ class TestEveryPhysicalConnectPresentsTheCurrentToken:
                                 current[0].access_token()))
 
     def test_sqlalchemy_connects_presenting_the_credentials_token(self, server: Any) -> None:
-        current = [_credential("rey_admin", token="token-of-rey-admin")]
+        current = [_credential("user_a", token="token-of-user-a")]
 
         self._open(server, current)
 
         assert [(user, _bearer(answer)) for user, answer in server.answers] == [
-            ("rey_admin", "token-of-rey-admin")]
+            ("user_a", "token-of-user-a")]
 
 
 class TestTheRuleIsDatabaseIndependent:
@@ -250,18 +250,18 @@ class TestTheRuleIsDatabaseIndependent:
 
     def test_the_owner_decides_from_the_records_declaration(self, opened: Any) -> None:
         owner = ConnectionOwner()
-        owner.present("sub-admin", _credential("rey_admin"))
+        owner.present("sub-a", _credential("user_a"))
 
-        assert owner.resolve(_ctx("sub-admin"), "Rey Apps").requires_signed_in_user
-        assert not owner.resolve(_ctx("sub-admin"), "control").requires_signed_in_user
+        assert owner.resolve(_ctx("sub-a"), "Rey Apps").requires_signed_in_user
+        assert not owner.resolve(_ctx("sub-a"), "control").requires_signed_in_user
 
     def test_an_adapter_that_cannot_authenticate_the_user_fails_explicitly(self) -> None:
         record = SimpleNamespace(name="local", provider="duckdb", database=":memory:",
                                  authentication=SimpleNamespace(type="signed_in_user"))
         ctx = SimpleNamespace(config_path="/installations/console/installation.yaml",
-                              connections=[record], database_identity="sub-admin")
+                              connections=[record], database_identity="sub-a")
         owner = ConnectionOwner()
-        owner.present("sub-admin", _credential("rey_admin"))
+        owner.present("sub-a", _credential("user_a"))
         connection = owner.resolve(ctx, "local")
 
         with pytest.raises(ConfigError, match="does not authenticate signed-in users"):
@@ -278,7 +278,7 @@ class TestTheRuleIsDatabaseIndependent:
 class TestTheDatabaseExplorerReadsAsTheSignedInUser:
     def test_a_saved_login_connection_is_refused(self, opened: Any) -> None:
         with pytest.raises(DatabaseError, match="uses a saved login"):
-            connection_snapshot(_ctx("sub-admin"), "control")
+            connection_snapshot(_ctx("sub-a"), "control")
         assert opened == []
 
     def test_the_signed_in_users_connection_is_read(
@@ -286,8 +286,8 @@ class TestTheDatabaseExplorerReadsAsTheSignedInUser:
         monkeypatch.setattr("rey_lib.tree.database.DatabaseSchema.list",
                             lambda handle, named: [])
         monkeypatch.setattr(connection_module, "_OWNER", ConnectionOwner())
-        connection_module._OWNER.present("sub-admin", _credential("rey_admin"))
+        connection_module._OWNER.present("sub-a", _credential("user_a"))
 
-        assert connection_snapshot(_ctx("sub-admin"), "Rey Apps") == {
+        assert connection_snapshot(_ctx("sub-a"), "Rey Apps") == {
             "catalogs": [], "schemas": []}
-        assert [source().login for _, source in opened] == ["rey_admin"]
+        assert [source().login for _, source in opened] == ["user_a"]

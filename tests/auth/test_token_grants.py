@@ -95,7 +95,7 @@ class Grants:
         query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
         self.scope = query["scope"]
         self.provider.id_token = self.provider.sign(
-            **{"nonce": query["nonce"], "preferred_username": "rey_admin", **claims})
+            **{"nonce": query["nonce"], "preferred_username": "user_a", **claims})
         return self.owner.complete_login(self.ctx, "rey_bff", query["state"], "code-1")
 
 
@@ -116,7 +116,7 @@ class TestTheSignInAsksForADatabaseLogin:
         grant = grants.owner.access_grant(session)
 
         assert (grant.login, grant.issuer, grant.client_id) == (
-            "rey_admin", grants.provider.discovery["issuer"], CLIENT_ID)
+            "user_a", grants.provider.discovery["issuer"], CLIENT_ID)
         assert grant.access_token == "access-1"
         assert grant.expires_at == grants.wall.now + LIFETIME
 

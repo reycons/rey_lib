@@ -58,7 +58,7 @@ CHILD = textwrap.dedent("""
 
 
 def _credential(token: str, expires_in: float = 300) -> UserCredential:
-    return UserCredential(login="rey_admin", issuer="https://idp.example.test/realms/rey",
+    return UserCredential(login="user_a", issuer="https://idp.example.test/realms/rey",
                            client_id="rey_bff", token=token, expires_at=time.time() + expires_in)
 
 
@@ -83,7 +83,7 @@ def test_the_credential_arrives_before_the_application_runs(launched: Any) -> No
     assert launched.connected(timeout=WAIT)
     attached = _next(launched.events(timeout=WAIT))
 
-    assert attached["held"] == {"identity": IDENTITY, "role": "rey_admin", "token": "token-one"}
+    assert attached["held"] == {"identity": IDENTITY, "role": "user_a", "token": "token-one"}
     assert attached["token_in_environment"] is False
 
 
