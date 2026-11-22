@@ -505,9 +505,13 @@ def test_workflow_control_totals_are_calculated_for_every_source(
         "0.00",
     )
 
-    totals = onboarding._calculate_control_totals((definition,), classification)
+    sources = tuple(onboarding.DataFile.for_path(
+        path, classification={"ordered_headers": classification.ordered_headers},
+        errors="strict",
+    ) for path in classification.source_paths)
+    totals = definition.calculate(sources)
 
-    assert [item.value for item in totals[0].expected_values] == ["12.50", "2.75"]
+    assert [item.value for item in totals] == ["12.50", "2.75"]
 
 
 def test_materialization_continues_groups_and_returns_aggregate_failure(run_log, 
@@ -616,3 +620,83 @@ def test_identical_rerun_reuses_revision_without_activation(tmp_path: Path) -> N
     assert not generated_path.exists()
     assert captured[0].version == 2
     assert captured[0].approved_by == "data_engine_rule_set_onboarding"
+
+
+@pytest.mark.parametrize("text", [
+    "ID,Amount\n1,10.50\n2,2.00\n",
+    "ID,Amount\n1,10.50\nID,Amount\n2,2.00\n",
+    "ID,Amount\n1,10.50\nID,Amount,\n2,2.00\n",
+    "Report ID and Amount\nID,Amount\n1,10.50\n2,2.00\n",
+    'Report Amount\n"ID","Amount"\n1,10.50\n2,2.00\n',
+    "ID,Amount\nID,10.50\n2,2.00\n",
+])
+def test_trusted_calculation_uses_the_file_header_contract(tmp_path, text):
+    source = tmp_path / "feed.csv"
+    source.write_text(text)
+    original = source.read_bytes()
+    file = onboarding.DataFile.for_path(source, errors="strict",
+        classification={"ordered_headers": ["ID", "Amount"]})
+    definition = onboarding.ControlTotalCalculation("amount", "t", "Amount", "Amount", "0")
+    assert definition.calculate((file,))[0].value == "12.50"
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("text", ["Other,Amount\n1,10\n", "ID,Amount\nOther,Amount\n", "ID,Amount\n1,\n"])
+def test_trusted_calculation_refuses_untrusted_structure_or_values(tmp_path, text):
+    source = tmp_path / "feed.csv"
+    source.write_text(text)
+    file = onboarding.DataFile.for_path(source, errors="strict",
+        classification={"ordered_headers": ["ID", "Amount"]})
+    definition = onboarding.ControlTotalCalculation("amount", "t", "Amount", "Amount", "0")
+    with pytest.raises(onboarding.InputError):
+        definition.calculate((file,))
+
+
+def test_trusted_calculation_applicability_does_not_read_absent_columns(tmp_path, monkeypatch):
+    file = onboarding.DataFile.for_path(tmp_path / "absent.csv",
+        classification={"ordered_headers": ["ID"]})
+    monkeypatch.setattr(file, "read_validated", lambda _: pytest.fail("unexpected physical read"))
+    optional = onboarding.ControlTotalCalculation("amount", "t", "Amount", "Amount", "0", "when_present")
+    assert optional.calculate((file,)) is None
+    required = onboarding.ControlTotalCalculation("amount", "t", "Amount", "Amount", "0")
+    with pytest.raises(onboarding.InputError, match="authoritative header"):
+        required.calculate((file,))
+
+
+def test_preparation_saves_calculated_evidence_and_materialization_never_recalculates(tmp_path, run_log, monkeypatch):
+    source = tmp_path / "feed.csv"
+    source.write_text("Report ID and Amount\nID,Amount\nID,10.50\nID,Amount,\n2,2.00\n")
+    classification = _classification(tmp_path / "classification", (source,))
+    config = _config(tmp_path)
+    evidence = onboarding._write_trusted_total_evidence(
+        _ctx(tmp_path), run_log, config, onboarding._Group("Tran", "tran", (source,)),
+        classification, tmp_path / "trusted.json",
+    )
+    digest = onboarding._sha256(classification.analysis_path)
+    assert json.loads(evidence.read_text()) == {
+        "schema_version": 1, "onboarding_name": config.name, "group_value": "Tran",
+        "file_type": classification.file_type, "analysis_sha256": digest,
+        "controls": [{"name": "amount", "table": "transactions", "column": "Amount",
+                      "source_column": "Amount", "tolerance": "0.00",
+                      "expected_values": [{"source_file": "feed.csv", "value": "12.50"}]}],
+    }
+    source.write_text("ID,Amount\n1,9999\n")
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text("{}")
+    monkeypatch.setattr(onboarding.ControlTotalCalculation, "calculate",
+                        lambda *_: pytest.fail("materialization recalculated source totals"))
+    totals = onboarding._control_totals_from_evidence(
+        evidence, candidate, onboarding_name=config.name, group_value="Tran",
+        file_type=classification.file_type, analysis_sha256=digest, source_files=("feed.csv",),
+    )
+    assert totals[0].expected_values[0].value == "12.50"
+
+
+def test_trusted_calculation_refuses_decoding_errors_without_publishing_values(tmp_path):
+    source = tmp_path / "feed.csv"
+    source.write_bytes(b"ID,Amount\n\xff,10\n")
+    file = onboarding.DataFile.for_path(source, errors="strict",
+        classification={"ordered_headers": ["ID", "Amount"]})
+    calculation = onboarding.ControlTotalCalculation("amount", "t", "Amount", "Amount", "0")
+    with pytest.raises(onboarding.InputError, match="source structure is invalid"):
+        calculation.calculate((file,))

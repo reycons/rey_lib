@@ -100,6 +100,17 @@ class CsvRow:
     is_blank: bool
     is_header_candidate: bool
 
+    @staticmethod
+    def _is_repeated_header(fields: Sequence[str], header: Sequence[str]) -> bool:
+        """Compare the whole header, ignoring spacing and trailing empty fields."""
+        actual = tuple(str(value).strip() for value in fields)
+        expected = tuple(str(value).strip() for value in header)
+        while actual and not actual[-1]:
+            actual = actual[:-1]
+        while expected and not expected[-1]:
+            expected = expected[:-1]
+        return bool(expected) and actual == expected
+
 
 @dataclass(frozen=True)
 class CsvRead:

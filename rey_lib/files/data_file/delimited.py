@@ -1,9 +1,7 @@
-"""Delimited files whose first line names their columns.
+"""Delimited files whose header names their columns.
 
-The header is what makes this format cheap to refuse. It is one line, so a
-file whose shape is wrong can be rejected without parsing a single row --
-which is why ``read_validated`` here validates FIRST and reads after, the
-opposite of a keyed source.
+The format validates its observed header before returning records, using one
+physical stream for discovery, validation and reading.
 
 **Headerless delimited files are its sibling**, in
 ``delimited_no_header.py``. They were deliberately absent while the only
@@ -19,7 +17,7 @@ from typing import Any
 from rey_lib.files.file import file_format
 from rey_lib.data.errors import DataStructureError
 from rey_lib.files.data_file.base import DataFile
-from rey_lib.logs import AppLogger
+from rey_lib.logs import AppLogger, record_file_operation
 
 __all__ = ["DelimitedHeaderFile"]
 
@@ -42,74 +40,81 @@ class DelimitedHeaderFile(DataFile):
         return True
 
     def source_structure(self) -> list[str]:
-        """The header line's fields, in the order it lists them.
+        """Return the observed header using the same bounded discovery as read."""
+        from rey_lib.files.csv import CsvReadError
 
-        Read directly rather than through the reader: this is one line, and
-        the point of having a header is not having to parse the file to learn
-        the shape.
-
-        Returns:
-            The declared columns, or an empty list for a file with no content.
-
-        Raises:
-            DataStructureError: If the file cannot be read.
-        """
         try:
-            with self.path.open(encoding=self.encoding, errors="replace") as fh:
-                for line in fh:
-                    stripped = line.strip()
-                    if stripped:
-                        return stripped.split(self.settings.get("delimiter", ","))
-        except OSError as exc:
-            raise DataStructureError(
-                f"Cannot read '{self.path.name}': {exc}"
-            ) from exc
-        return []
+            columns, _ = self._read_records(structure_only=True)
+        except (CsvReadError, OSError, UnicodeError) as exc:
+            raise DataStructureError(f"Cannot read structure of '{self.path.name}'.") from exc
+        return columns
 
     def read(self) -> list[dict[str, Any]]:
-        """Every row, keyed by the header's column names (#1133: this format's own read).
+        """Read records, excluding blank rows and whole repeated headers."""
+        _, records = self._read_records()
+        return records
 
-        Parsing and header location belong to ``rey_lib.files.csv``; what this
-        format adds is its reading policy -- blank lines and a header repeated
-        mid-file are not data. Which line is the header is one of three format
-        settings, the first that applies:
+    def _read_records(
+        self, *, structure_only: bool = False, validate: bool = False,
+        expected_columns: list[str] | None = None,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Own header policy and consume one physical stream, closing every exit."""
+        from rey_lib.files.csv import CsvRow, _PROLOGUE_LINES, open_csv, parse_delimited_line
 
-            header_line       that exact whole line, or there are no rows
-            required_header   the line holding these column names, wherever
-                              it sits in the opening window
-            neither           the header rey_lib.files.csv locates by its own rule
-
-        A ``delimiter`` setting of None leaves the delimiter to be detected.
-        """
-        from rey_lib.files.csv import open_csv
-
-        delimiter = self.settings.get("delimiter", ",")
         header_line = self.settings.get("header_line")
         required = [header_line] if header_line else list(self.settings.get("required_header") or ())
+        classified = (self.classification or {}).get("ordered_headers") or ()
         stream = open_csv(
-            self.path,
-            encoding=self.encoding,
-            errors="replace",
-            delimiter=delimiter,
-            required_header=required,
-            skip_blank_lines=True,
+            self.path, encoding=self.encoding,
+            errors=self.settings.get("errors", "replace"),
+            delimiter=self.settings.get("delimiter", ","),
+            required_header=required, include_all_rows=True,
         )
-        fieldnames = [name.strip() for name in stream.header_fields]
-        if not fieldnames:
-            return []
-        if header_line is not None and fieldnames != [
-                name.strip() for name in header_line.split(delimiter)]:
-            return []
-        first_column = fieldnames[0]
-        rows: list[dict[str, Any]] = []
-        for row in stream.rows:
-            if not any((value or "").strip() for value in row.fields):
-                continue
-            record = dict(zip(fieldnames, row.fields))
-            if (record.get(first_column, "") or "").strip() == first_column:
-                continue
-            rows.append(record)
-        return rows
+        iterator = stream.rows
+        # Start the generator before any validation so its finally owns closure.
+        first = next(iterator, None)
+        try:
+            columns: list[str] = []
+            row = first
+            while row is not None:
+                if classified:
+                    matched = CsvRow._is_repeated_header(row.fields, classified)
+                else:
+                    matched = row.physical_line_number == stream.header_line_number
+                if matched:
+                    columns = [name.strip() for name in row.fields]
+                    if header_line is not None:
+                        if not CsvRow._is_repeated_header(columns, parse_delimited_line(header_line, stream.delimiter)):
+                            columns = []
+                    break
+                if row.physical_line_number >= _PROLOGUE_LINES:
+                    break
+                row = next(iterator, None)
+            if validate:
+                self._validate_columns(columns, expected_columns)
+            records: list[dict[str, Any]] = []
+            if columns and not structure_only:
+                for row in iterator:
+                    if row.is_blank or CsvRow._is_repeated_header(row.fields, columns):
+                        continue
+                    records.append(dict(zip(columns, row.fields)))
+            record_file_operation("read", source_path=str(self.path))
+            return columns, records
+        finally:
+            iterator.close()
+
+    def _validate_columns(self, actual: list[str], expected: list[str] | None) -> None:
+        """Validate observed structure without projecting expected names onto it."""
+        if not actual:
+            raise DataStructureError(
+                f"'{self.path.name}' has no header matching its declared structure.",
+                validation_name="load_header" if expected is not None else "data_file_structure",
+            )
+        if expected is not None and actual != expected:
+            raise DataStructureError(
+                f"Header mismatch for '{self.path.name}': column names or order differ.",
+                validation_name="load_header",
+            )
 
     def write(self, rows: list[dict[str, Any]]) -> int:
         """Write the rows, header first, through this format's own writer.
@@ -138,50 +143,20 @@ class DelimitedHeaderFile(DataFile):
         return len(rows)
 
     def validate(self, expected_columns: list[str] | None = None) -> None:
-        """Check the header, against the destination or against itself.
-
-        With a destination, the comparison is ORDERED: a header is an ordered
-        artifact, and the column order is what the insert relies on.
-
-        With no destination the header simply has to exist. A delimited file
-        with no header has no internal consistency to check -- every row is
-        read against whatever the first line declared, so there is nothing a
-        later row can contradict.
-        """
-        if expected_columns is None:
-            if not self.source_structure():
-                raise DataStructureError(
-                    f"'{self.path.name}' has no header line, so its columns "
-                    "cannot be established."
-                )
-            return
+        """Validate observed header and optional ordered destination compatibility."""
+        from rey_lib.files.csv import CsvReadError
 
         try:
-            actual = self.source_structure()
-        except DataStructureError as exc:
-            # An unreadable file was recorded as a header failure before this
-            # moved, so it still is. The message says what actually happened;
-            # only the run log's NAME is preserved, because changing recorded
-            # evidence is not this step's business.
+            self._read_records(structure_only=True, validate=True, expected_columns=expected_columns)
+        except (CsvReadError, OSError, UnicodeError) as exc:
             raise DataStructureError(
-                str(exc), validation_name="load_header"
+                f"Cannot read structure of '{self.path.name}'.",
+                validation_name="load_header" if expected_columns is not None else "data_file_structure",
             ) from exc
 
-        if actual == expected_columns:
-            return
-
-        # The diagnosis is failure evidence, so it travels on the error
-        # (rule 79), never in an ERROR log line.
-        raise DataStructureError(
-            f"Header mismatch for '{self.path.name}': expected table columns "
-            f"[{','.join(expected_columns)}], actual file columns [{','.join(actual)}]",
-            validation_name="load_header",
-        )
-
     def read_validated(
-        self,
-        expected_columns: list[str] | None = None,
+        self, expected_columns: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Validate the header, THEN read -- the cheap order for this format."""
-        self.validate(expected_columns)
-        return self.read()
+        """Validate the observed header and read records from one physical stream."""
+        _, records = self._read_records(validate=True, expected_columns=expected_columns)
+        return records

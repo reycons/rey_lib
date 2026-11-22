@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
-from rey_lib.files.csv import render_delimited_line
+from rey_lib.files.csv import CsvRow, render_delimited_line
 from rey_lib.redaction.redactors import redact_delimited
 from rey_lib.redaction.registry import RedactionRegistry
 
@@ -68,7 +68,7 @@ def redacted_csv_text(
     redacted = redact_delimited(mapped, keys, registry)
     lines = [render_delimited_line(columns, delimiter)]
     for position, fields in enumerate(rows):
-        if _is_repeated_header(fields, identity):
+        if CsvRow._is_repeated_header(fields, identity):
             lines.append(render_delimited_line(list(fields), delimiter))
             continue
         lines.append(render_delimited_line(
@@ -76,24 +76,6 @@ def redacted_csv_text(
             delimiter,
         ))
     return "".join(line + "\n" for line in lines)
-
-
-def _is_repeated_header(
-    fields: Sequence[str],
-    identity: tuple[str, ...],
-) -> bool:
-    """Whether one row is the header written again.
-
-    Compared on stripped values so a repeat differing only in spacing is still
-    recognised as the same header.
-    """
-    stripped = tuple(str(value).strip() for value in fields)
-    while stripped and not stripped[-1]:
-        stripped = stripped[:-1]
-    trimmed = identity
-    while trimmed and not trimmed[-1]:
-        trimmed = trimmed[:-1]
-    return bool(trimmed) and stripped == trimmed
 
 
 def _redacted_positional_text(

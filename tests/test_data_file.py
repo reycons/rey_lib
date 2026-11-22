@@ -732,3 +732,74 @@ def test_a_file_states_its_language_with_its_content(
     held = File.for_path(path)
 
     assert held.content(1_000).language == held.language(body) == language
+
+
+@pytest.mark.parametrize("operation", ["source_structure", "read", "validate", "read_validated"])
+def test_classified_csv_observes_the_whole_header(tmp_path, operation):
+    source = _csv(tmp_path, 'Report ID and Amount\n"ID","Amount"\nID,10.50\nID,Amount,\n2,2.00\n')
+    file = DataFile.for_path(source, classification={"ordered_headers": ["ID", "Amount"]})
+    result = getattr(file, operation)()
+    if operation == "source_structure":
+        assert result == ["ID", "Amount"]
+    elif operation != "validate":
+        assert result == [{"ID": "ID", "Amount": "10.50"}, {"ID": "2", "Amount": "2.00"}]
+
+
+def test_csv_read_validated_has_one_physical_read_and_closes(tmp_path, monkeypatch):
+    from rey_lib.files.data_file import delimited
+    source = _csv(tmp_path, "a,b\n1,x\n")
+    original_open = Path.open
+    handles = []
+    events = []
+    def observed_open(path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        if path == source:
+            handles.append(handle)
+        return handle
+    monkeypatch.setattr(Path, "open", observed_open)
+    monkeypatch.setattr(delimited, "record_file_operation", lambda *a, **k: events.append((a,k)))
+    assert DataFile.for_path(source).read_validated() == [{"a": "1", "b": "x"}]
+    assert len(handles) == 1 and handles[0].closed
+    assert events == [(("read",), {"source_path": str(source)})]
+
+
+def test_csv_strict_decode_is_explicit_and_default_remains_replace(tmp_path):
+    source = tmp_path / "feed.csv"
+    source.write_bytes(b"ID,Amount\n\xff,10\n")
+    from rey_lib.files.csv import CsvReadError
+    with pytest.raises(CsvReadError):
+        DataFile.for_path(source, errors="strict").read_validated()
+    assert DataFile.for_path(source).read_validated() == [{"ID": "\ufffd", "Amount": "10"}]
+
+
+@pytest.mark.parametrize("operation", ["source_structure", "validate", "read_validated"])
+def test_csv_metadata_is_bounded_and_failure_closes_the_stream(tmp_path, monkeypatch, operation):
+    source = _csv(tmp_path, "not the expected header\n" * 200 + "ID,Amount\n1,10\n")
+    original_open = Path.open
+    handles = []
+    class BoundedRead:
+        def __init__(self, handle):
+            self.handle = handle
+            self.count = 0
+        def __iter__(self):
+            return self
+        def __next__(self):
+            self.count += 1
+            assert self.count <= 100, "metadata discovery exceeded the existing window"
+            return next(self.handle)
+        def close(self):
+            self.handle.close()
+    def observed_open(path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        if path == source:
+            handles.append(handle)
+            return BoundedRead(handle)
+        return handle
+    monkeypatch.setattr(Path, "open", observed_open)
+    file = DataFile.for_path(source, classification={"ordered_headers": ["ID", "Amount"]})
+    if operation == "source_structure":
+        assert file.source_structure() == []
+    else:
+        with pytest.raises(DataStructureError):
+            getattr(file, operation)()
+    assert len(handles) == 1 and handles[0].closed

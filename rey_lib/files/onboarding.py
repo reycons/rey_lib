@@ -28,7 +28,9 @@ from rey_lib.errors.error_utils import AppError
 from rey_lib.encryption import sha256_file
 from rey_lib.config.applications import allowed_values
 from rey_lib.config.config_utils import parse_yaml
-from rey_lib.files.csv import parse_delimited_line
+from rey_lib.files.data_file import DataFile
+from rey_lib.files.csv import CsvReadError
+from rey_lib.data.errors import DataStructureError
 from rey_lib.files.json import write_json_file
 from rey_lib.files.file_utils import copy_file, move_file, read_text_file, visible_files
 from rey_lib.files.primitive_file_io import atomic_write_text
@@ -88,6 +90,50 @@ class ControlTotalCalculation:
     source_column: str
     tolerance: str
     applicability: str = "required"
+
+    def calculate(self, sources: tuple[DataFile, ...]) -> tuple[ControlTotalExpectation, ...] | None:
+        """Calculate trusted expectations through each source object's validated read."""
+        wanted = normalized_header([self.source_column])[0]
+        present = [wanted in normalized_header((source.classification or {}).get("ordered_headers") or ())
+                   for source in sources]
+        if not all(present):
+            if self.applicability == "when_present":
+                return None
+            raise InputError(
+                f"Configured control-total column '{self.source_column}' "
+                "is absent from the structural group's authoritative header."
+            )
+        expectations = []
+        for source in sources:
+            try:
+                records = source.read_validated(None)
+            except (DataStructureError, CsvReadError, OSError, UnicodeError) as exc:
+                raise InputError(f"Trusted control total '{self.source_column}' cannot be calculated "
+                                 f"for '{source.path.name}': source structure is invalid.") from exc
+            total = Decimal("0")
+            found = False
+            for record in records:
+                raw = next((value for column, value in record.items()
+                            if normalized_header([column])[0] == wanted), "").strip()
+                if not raw:
+                    continue
+                normalized = raw.replace(",", "").replace("$", "").strip()
+                if normalized.startswith("(") and normalized.endswith(")"):
+                    normalized = f"-{normalized[1:-1]}"
+                try:
+                    value = Decimal(normalized)
+                except InvalidOperation as exc:
+                    raise InputError(
+                        f"Trusted control total '{self.source_column}' cannot be calculated for "
+                        f"'{source.path.name}': a value is nonnumeric."
+                    ) from exc
+                total += value
+                found = True
+            if not found:
+                raise InputError(f"Trusted control total '{self.source_column}' has no numeric values "
+                                 f"in '{source.path.name}'.")
+            expectations.append(ControlTotalExpectation(source_file=source.path.name, value=format(total, "f")))
+        return tuple(expectations)
 
 
 #: How a control total is aggregated over its group.
@@ -852,37 +898,28 @@ def _write_trusted_total_evidence(
     classification: _ClassificationResult,
     path: Path,
 ) -> Path:
-    applicable = _applicable_control_totals(
-        config.control_totals,
-        classification,
+    sources = tuple(
+        DataFile.for_path(
+            source, file_type="CSV", encoding=classification.encoding,
+            delimiter=classification.delimiter, errors="strict",
+            classification={"file_type": classification.file_type,
+                            "ordered_headers": classification.ordered_headers},
+        ) for source in classification.source_paths
     )
-    if not applicable:
-        raise InputError(
-            "No configured control-total column applies to the structural group."
-        )
     controls = []
-    for definition in applicable:
-        controls.append(
-            {
-                "name": definition.name,
-                "table": definition.table,
-                "column": definition.column,
-                "source_column": definition.source_column,
-                "tolerance": definition.tolerance,
-                "expected_values": [
-                    {
-                        "source_file": source.name,
-                        "value": _sum_source_column(
-                            source,
-                            definition.source_column,
-                            classification.delimiter,
-                            classification.encoding,
-                        ),
-                    }
-                    for source in classification.source_paths
-                ],
-            }
-        )
+    for definition in config.control_totals:
+        expectations = definition.calculate(sources)
+        if expectations is None:
+            continue
+        controls.append({
+            "name": definition.name, "table": definition.table,
+            "column": definition.column, "source_column": definition.source_column,
+            "tolerance": definition.tolerance,
+            "expected_values": [{"source_file": item.source_file, "value": item.value}
+                                for item in expectations],
+        })
+    if not controls:
+        raise InputError("No configured control-total column applies to the structural group.")
     payload = {
         "schema_version": 1,
         "onboarding_name": config.name,
@@ -1205,65 +1242,6 @@ def _preserve_analyzer_artifacts(
     return _AnalyzerArtifacts(candidate_path=candidate, context_path=context)
 
 
-def _calculate_control_totals(
-    definitions: tuple[ControlTotalCalculation, ...],
-    classification: _ClassificationResult,
-    candidate_path: Path | None = None,
-) -> tuple[ControlTotal, ...]:
-    applicable = _applicable_control_totals(definitions, classification)
-    if not applicable:
-        raise InputError(
-            "No configured control-total column applies to the structural group."
-        )
-    candidate = (
-        _read_json_object(candidate_path, "Analyzer candidate")
-        if candidate_path is not None
-        else None
-    )
-    return tuple(
-        ControlTotal(
-            name=definition.name,
-            table=_control_total_table(definition, candidate),
-            column=definition.column,
-            tolerance=definition.tolerance,
-            expected_values=tuple(
-                ControlTotalExpectation(
-                    source_file=source.name,
-                    value=_sum_source_column(
-                        source,
-                        definition.source_column,
-                        classification.delimiter,
-                        classification.encoding,
-                    ),
-                )
-                for source in classification.source_paths
-            ),
-        )
-        for definition in applicable
-    )
-
-
-def _applicable_control_totals(
-    definitions: tuple[ControlTotalCalculation, ...],
-    classification: _ClassificationResult,
-) -> tuple[ControlTotalCalculation, ...]:
-    headers = set(normalized_header(classification.ordered_headers))
-    applicable: list[ControlTotalCalculation] = []
-    for definition in definitions:
-        present = normalized_header([definition.source_column])[0] in headers
-        if definition.applicability == "when_present":
-            if present:
-                applicable.append(definition)
-            continue
-        if not present:
-            raise InputError(
-                f"Configured control-total column '{definition.source_column}' "
-                "is absent from the structural group's authoritative header."
-            )
-        applicable.append(definition)
-    return tuple(applicable)
-
-
 def _control_total_table(
     definition: ControlTotalCalculation,
     candidate: Mapping[str, Any] | None,
@@ -1297,65 +1275,6 @@ def _control_total_table(
             f"{len(matches)} candidate tables; exactly one is required."
         )
     return matches[0]
-
-
-def _sum_source_column(
-    source: Path,
-    column: str,
-    delimiter: str,
-    encoding: str,
-) -> str:
-    text = read_text_file(source, encoding=encoding)
-    rows = [
-        parse_delimited_line(line, delimiter)
-        for line in text.splitlines()
-    ]
-    wanted = normalized_header([column])[0]
-    header_index = next(
-        (index for index, row in enumerate(rows) if wanted in normalized_header(row)),
-        None,
-    )
-    if header_index is None:
-        raise InputError(
-            f"Configured control-total column '{column}' is absent from "
-            f"'{source.name}'."
-        )
-    header = normalized_header(rows[header_index])
-    column_index = header.index(wanted)
-    total = Decimal("0")
-    found = False
-    for physical_row in rows[header_index + 1 :]:
-        if not any(value.strip() for value in physical_row):
-            continue
-        if normalized_header(physical_row) == header:
-            continue
-        if column_index >= len(physical_row):
-            continue
-        raw = physical_row[column_index].strip()
-        if not raw:
-            continue
-        try:
-            value = _decimal(raw)
-        except InvalidOperation as exc:
-            raise InputError(
-                f"Trusted control total '{column}' cannot be calculated for "
-                f"'{source.name}': a value is nonnumeric."
-            ) from exc
-        total += value
-        found = True
-    if not found:
-        raise InputError(
-            f"Trusted control total '{column}' has no numeric values in "
-            f"'{source.name}'."
-        )
-    return format(total, "f")
-
-
-def _decimal(value: str) -> Decimal:
-    normalized = value.replace(",", "").replace("$", "").strip()
-    if normalized.startswith("(") and normalized.endswith(")"):
-        normalized = f"-{normalized[1:-1]}"
-    return Decimal(normalized)
 
 
 def _materialize_revision(

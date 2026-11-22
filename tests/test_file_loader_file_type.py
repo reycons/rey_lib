@@ -64,14 +64,13 @@ def _load(tmp_path: Path, monkeypatch, transform_cfg, *, spy: list) -> None:
                             supports_provider_capability=lambda *_a, **_k: False),
     )
 
-    def _reader(self):
+    def _reader(self, expected_columns=None):
         spy.append(self.file_type)
         raise _Stop
 
-    # Patched on the format that reads the records (#1133): a delimited file
-    # reads its own rows, so the seam is its read. What is checked is still the
-    # file_type the read was made as.
-    monkeypatch.setattr(DelimitedHeaderFile, "read", _reader)
+    # The loader requests one validated read. Stop at that existing public
+    # boundary without requiring it to perform a second read (#1347).
+    monkeypatch.setattr(DelimitedHeaderFile, "read_validated", _reader)
     monkeypatch.setattr(
         load_operation, "shared_connection",
         lambda _ctx, _name: SimpleNamespace(

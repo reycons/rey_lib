@@ -122,7 +122,11 @@ def test_a_nonnumeric_control_total_is_not_stored(tmp_path: Path) -> None:
     source.write_text(f"Name,Principal Cash\nrow,{SECRET}\n", encoding="utf-8")
 
     with pytest.raises(onboarding.InputError) as raised:
-        onboarding._sum_source_column(source, "Principal Cash", ",", "utf-8")
+        onboarding.ControlTotalCalculation("cash", "transactions", "Principal Cash",
+                                           "Principal Cash", "0").calculate((
+            onboarding.DataFile.for_path(source, errors="strict",
+                classification={"ordered_headers": ["Name", "Principal Cash"]}),
+        ))
 
     stored = _stored(raised.value)
     assert SECRET not in stored and "Principal Cash" in stored and "feed.csv" in stored
@@ -242,3 +246,17 @@ def test_ungoverned_stderr_is_reported_without_its_text(
     assert SECRET not in logged
     assert all(r.exc_info is None or isinstance(r.exc_info[1], AppError)
                for r in caplog.records)
+
+
+def test_a_misidentified_csv_header_is_not_stored(tmp_path: Path) -> None:
+    """A header refusal may contain the filename, never untrusted cell values."""
+    source = tmp_path / "feed.csv"
+    source.write_text(f"{SECRET},Principal Cash\nrow,10\n", encoding="utf-8")
+    file = onboarding.DataFile.for_path(source, errors="strict",
+        classification={"ordered_headers": ["Name", "Principal Cash"]})
+    calculation = onboarding.ControlTotalCalculation("cash", "t", "Principal Cash",
+                                                    "Principal Cash", "0")
+    with pytest.raises(onboarding.InputError) as raised:
+        calculation.calculate((file,))
+    assert SECRET not in _stored(raised.value)
+    assert "feed.csv" in _stored(raised.value)
