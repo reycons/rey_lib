@@ -78,8 +78,9 @@ class MapLayout:
     REQUIRED: ClassVar[frozenset[str]] = frozenset({"elements", "positions", "pan", "zoom"})
     #: ``routes``: the reader's routing of the lines they moved (#1426), by line id --
     #: held by layouts saved before #1456, read and ignored. ``widths``: the width the
-    #: reader dragged a panel to (#1459), by panel id.
-    ALLOWED: ClassVar[frozenset[str]] = REQUIRED | {"viewport", "routes", "widths"}
+    #: reader dragged a panel to (#1459), by panel id. ``placed``: the pills the reader
+    #: placed by hand (#1575), kept at their saved positions.
+    ALLOWED: ClassVar[frozenset[str]] = REQUIRED | {"viewport", "routes", "widths", "placed"}
 
     def __init__(self, control: Any, subject: dict[str, Any]) -> None:
         """The layout of the Map of ``subject``, persisted through ``control``."""

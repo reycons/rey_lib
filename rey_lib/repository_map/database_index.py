@@ -61,6 +61,9 @@ _MEMBER_COLUMNS = (
     "expression",
     # A statement's line in its routine's definition (#1469); NULL where unknown.
     "source_line",
+    # What that expression is written in, as its provider read it (#1577); NULL
+    # where there is no expression.
+    "language",
 )
 _OBSERVATION_COLUMNS = (
     "from_source_key", "from_schema_name", "from_object_name",
@@ -151,7 +154,8 @@ class DatabaseIndexWriter:
         )
         self._stage(
             "db_member_stage",
-            [{"expression": None, "source_line": None, **row, "source_key": source_key}
+            [{"expression": None, "source_line": None, "language": None, **row,
+              "source_key": source_key}
              for row in members],
             _MEMBER_COLUMNS,
         )

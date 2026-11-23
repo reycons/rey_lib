@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +19,7 @@ from rey_lib.files.file_utils import (
 )
 from tests.conftest import make_run_log, start_test_run
 
-from rey_lib.logs import read_run_log_sections
+
 from rey_lib.errors.error_utils import ConfigError
 
 
@@ -70,7 +72,8 @@ def test_move_file_writes_run_log_not_state_file(tmp_path: Path) -> None:
         reason="processed",
     )
 
-    record = read_run_log_sections(run_log.path())["records"][0]
+    observed_records = [json.loads(line) for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines() if line.strip()]
+    record = observed_records[0]
     assert record["record_type"] == "FILE_OPERATION"
     assert record["app"] == "data_engine"
     assert record["operation_id"]

@@ -39,6 +39,7 @@ from typing import Any
 
 __all__ = [
     "RoutineAnalysis", "analyse_routine", "analyse_view", "ANALYZABLE_LANGUAGES",
+    "SQL_FRAGMENT", "TEXT_FRAGMENT",
     "Derivation", "DerivationInput", "derivation_place", "expression_head",
     "CreatedTable", "ALL_COLUMNS", "READ_OPERATIONS", "WRITE_OPERATIONS", "CREATE_OPERATIONS",
 ]
@@ -47,6 +48,16 @@ __all__ = [
 #: ``unsupported`` -- an honest statement that no analyzer applies, never a
 #: silent empty result.
 ANALYZABLE_LANGUAGES = frozenset({"sql", "plpgsql"})
+
+#: What a fragment this module reads is written in, in the shared viewers' language
+#: vocabulary (``rey_lib.viewers.language.APPROVED_TEXT_LANGUAGES``, #1577) -- the
+#: fragment's own, never its routine's. SQL: what libpg_query read as SQL -- a
+#: statement, a condition or value PL/pgSQL evaluates as a SQL expression, an
+#: exception handler's conditions, a transform's expression, a variable's default.
+SQL_FRAGMENT = "sql"
+#: Text no parser read as SQL: a RAISE message, or the keyword that stands for a
+#: statement with no text of its own (RETURN, EXIT).
+TEXT_FRAGMENT = "text"
 
 #: How libpg_query marks a PL/pgSQL fragment. A fragment handed to the wrong
 #: parser fails, and failing quietly is how a reference disappears -- so the
@@ -72,8 +83,10 @@ class Statement:
     ``ordinal`` is its place in the statement order as written; ``operation``
     its type (``if``, ``raise``, ``select``, ``insert``, ``call``, ``execute`` ...);
     ``expression`` its condition or SQL text; ``line`` its line in the routine's
-    definition, ``None`` where the parser states none. What it reads, writes and
-    calls is named as written, and binding is the caller's, as for the routine.
+    definition, ``None`` where the parser states none; ``language`` what that text
+    is written in (``SQL_FRAGMENT``, ``TEXT_FRAGMENT``, #1577) -- the fragment's
+    own, never its routine's. What it reads, writes and calls is named as written,
+    and binding is the caller's, as for the routine.
     """
 
     path: str
@@ -81,6 +94,7 @@ class Statement:
     operation: str
     expression: str
     line: int | None
+    language: str
     reads: set[str] = field(default_factory=set)
     writes: set[str] = field(default_factory=set)
     calls: set[str] = field(default_factory=set)
@@ -604,6 +618,8 @@ def _sql_statements(definition: str, body: str, parse_sql: Any) -> list[Statemen
             path=str(ordinal), ordinal=ordinal, operation=_operation_of_sql(raw.stmt),
             expression=text.strip().rstrip(";").strip(),
             line=(definition[:start + location + lead].count("\n") + 1) if start >= 0 else None,
+            # A SQL-language routine's statement, as libpg_query read it.
+            language=SQL_FRAGMENT,
             reads=found.reads - found.ctes, writes=set(found.writes),
             calls=set(found.calls), creates=set(found.created),
             operations=_without_ctes(found.operations, found.ctes)))
@@ -722,13 +738,16 @@ class _StatementReader:
         """State one statement, its own text and what its own SQL references."""
         fragments = _fragments(_own(node))
         message = node.get("message") if isinstance(node.get("message"), str) else ""
+        sql = text or ", ".join(fragment.strip() for fragment, _ in fragments)
         statement = Statement(
             path=path, ordinal=len(self._statements) + 1, operation=operation,
-            expression=(text or message
-                        or ", ".join(fragment.strip() for fragment, _ in fragments)
-                        or operation.upper().replace("_", " ")),
+            expression=(text or message or sql or operation.upper().replace("_", " ")),
             line=(self._first_line + int(lineno) - 1
-                  if lineno and self._first_line is not None else None))
+                  if lineno and self._first_line is not None else None),
+            # Its text's own language (#1577): a handler's conditions and the SQL
+            # fragments libpg_query reads are SQL; a RAISE message, or the keyword
+            # standing for a statement with no text, is text.
+            language=SQL_FRAGMENT if (text or (sql and not message)) else TEXT_FRAGMENT)
         found = _Found()
         for fragment, mode in fragments:
             if not self._read(fragment, mode, found):

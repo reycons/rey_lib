@@ -8,6 +8,8 @@ and inputs always an ordered collection.
 
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -218,7 +220,7 @@ def test_log_package_module_has_no_canonical_downconvert_adapter() -> None:
 
 # --- Shared record recognition (REQ-006 / TEST-006) --------------------------
 
-def test_llm_contract_and_context_project_into_results_by_type(tmp_path: Path) -> None:
+def test_llm_contract_and_context_project_into_results_by_type(run_log, tmp_path: Path) -> None:
     """LLM_CONTRACT and LLM_CONTEXT are recognized as result evidence by type.
 
     Recognized without a record_group so they are correlatable to their analysis
@@ -226,7 +228,7 @@ def test_llm_contract_and_context_project_into_results_by_type(tmp_path: Path) -
     """
     import json
 
-    from rey_lib.logs.evidence_projection import read_run_log_sections
+
 
     records = [
         {"record_type": "RUN_START", "record_group": "execution",
@@ -242,9 +244,10 @@ def test_llm_contract_and_context_project_into_results_by_type(tmp_path: Path) -
     log = tmp_path / "run.jsonl"
     log.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
 
+    observed_records = [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines() if line.strip()]
     result_types = [
         r["record_type"]
-        for r in read_run_log_sections(log)["sections"]["results"]["records"]
+        for r in run_log._run_log_sections(observed_records)["results"]["records"]
     ]
     assert "LLM_CONTRACT" in result_types
     assert "LLM_CONTEXT" in result_types

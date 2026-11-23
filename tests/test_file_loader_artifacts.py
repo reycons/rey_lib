@@ -18,11 +18,7 @@ from tests.conftest import make_run_log
 from types import SimpleNamespace
 
 import rey_lib
-from rey_lib.logs import (
-    group_artifacts_by_producer,
-    log_artifact_reference,
-    normalize_artifacts,
-)
+from rey_lib.logs import log_artifact_reference
 
 
 def _records(run_log: Path) -> list[dict]:
@@ -45,12 +41,12 @@ def test_transform_outputs_group_under_loader(tmp_path: Path) -> None:
                            artifact_type="transformed_file", source_path=str(source),
                            viewer_type="file", safe_to_preview=True)
 
-    grouped = group_artifacts_by_producer(normalize_artifacts(_records(run_log)))
-    assert set(grouped) == {"loader"}                      # app rey_loader -> loader
-    types = {a["artifact_type"] for a in grouped["loader"]}
+    artifacts = run_log.normalize_artifacts(_records(run_log))
+    assert {a["producer"] for a in artifacts} == {"loader"}                      # app rey_loader -> loader
+    types = {a["artifact_type"] for a in artifacts}
     assert types == {"prepared_file", "transformed_file"}
-    assert all(a["source_path"] == str(source) for a in grouped["loader"])
-    assert all(a["safe_to_preview"] is True for a in grouped["loader"])
+    assert all(a["source_path"] == str(source) for a in artifacts)
+    assert all(a["safe_to_preview"] is True for a in artifacts)
 
 
 def test_file_loader_wires_artifact_emission_at_both_output_points() -> None:

@@ -6,9 +6,8 @@ line number, with optional exact-value row filtering and optional field
 projection (SGC_Shared_Strict_JSONL_File_Reader).
 
 This reader is deliberately strict and is *not* the display-oriented projection
-in ``rey_lib.logs.evidence_projection.read_jsonl_records``. That one is supplied
-file content by its caller, tolerates malformed lines by collecting them, and
-truncates to a record limit — all correct for a viewer. This one opens the file
+on ``JsonlFile.read_jsonl_records``. That context operation tolerates malformed
+lines and retains the raw text with a limited selection of parsed values. This one opens the file
 itself, fails on the first malformed line, returns no partial result, and has no
 record limit, because its callers use the result for control flow rather than
 display.

@@ -535,10 +535,8 @@ class AppExecute:
     def state(self) -> dict[str, Any]:
         """Return this run's durable state, in the shape a reader polls for.
 
-        The durable facts only. Progress, current step and metrics belong to a
-        live run and are derived from its evidence by ``rey_lib.run.state``;
-        a finished run reports what the manifest holds, which is what tells a
-        reader the run is over.
+        The durable facts only. Workflow owns its progress, current step and
+        step metrics. A finished run reports what its manifest holds.
         """
         return {
             "run_id":        self.run_id,

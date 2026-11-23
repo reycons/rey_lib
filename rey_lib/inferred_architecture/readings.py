@@ -2372,7 +2372,8 @@ class SchemaReading(ReadingCommon):
             self.map.hold_member(owner.member(
                 str(node), str(kind), str(name), data_type=str(one.get("data_type") or ""),
                 ordinal=one.get("ordinal"), mode=str(mode or ""),
-                expression=str(one.get("expression") or "")))
+                expression=str(one.get("expression") or ""),
+                language=str(one.get("language") or "")))
 
     def derivation_paths(self, read: dict[str, Any], ends: dict[str, Any],
                          columns: dict[str, Any], transforms: dict[str, Any],

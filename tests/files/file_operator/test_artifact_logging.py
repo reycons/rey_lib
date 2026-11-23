@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from rey_lib.files.layouts.common import write_outputs
-from rey_lib.logs import group_artifacts_by_producer, normalize_artifacts
+
 
 
 def _run_ctx(tmp_path: Path) -> SimpleNamespace:
@@ -68,11 +68,11 @@ def test_redactor_artifacts_group_under_redactor_via_normalizer(run_log, tmp_pat
 
     records = [json.loads(line) for line in Path(run_log.path()).read_text().splitlines()
                if line.strip()]
-    grouped = group_artifacts_by_producer(normalize_artifacts(records))
-    assert "redactor" in grouped
-    labels = {a["label"] for a in grouped["redactor"]}
+    artifacts = run_log.normalize_artifacts(records)
+    assert {a["producer"] for a in artifacts} == {"redactor"}
+    labels = {a["label"] for a in artifacts}
     assert any("redacted.sample" in label for label in labels)
     # The redacted sample references the original source for lineage/preference.
-    sample = next(a for a in grouped["redactor"] if "redacted.sample" in a["label"])
+    sample = next(a for a in artifacts if "redacted.sample" in a["label"])
     assert sample["source_path"] == str(source)
     assert sample["artifact_type"] == "redacted_file"

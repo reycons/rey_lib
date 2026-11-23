@@ -29,7 +29,6 @@ import threading
 from typing import Any, Mapping, Optional
 
 from rey_lib.ai.errors import AIRequestError
-from rey_lib.run.state import status_of
 from rey_lib.artifacts import ARTIFACT_MEDIA_TYPES
 from rey_lib.formatting import markdown_to_html
 
@@ -43,7 +42,7 @@ _USER, _ASSISTANT = _ROLES
 _STATUSES = ("active", "archived")
 _ACTIVE, _ARCHIVED = _STATUSES
 
-#: The run states (rey_lib.run.state.SUPPORTED_STATES) in which a run ended without
+#: The recorded run statuses in which an exchange ended without
 #: an answer: its prompt is a failed exchange, not an unanswered one.
 _ENDED_UNANSWERED = frozenset({"failed", "aborted"})
 
@@ -165,7 +164,7 @@ class AIConversation:
         for message in history:
             shown = {**message, "media_type": "text/plain"}
             if message.get("role") == _USER:
-                shown["outcome"] = _outcome(message, history)
+                shown["outcome"] = self._outcome(message, history)
             elif message.get("run_id") in presentations:
                 shown["artifact"] = presentations[message["run_id"]]
                 shown["media_type"] = shown["artifact"].get("media_type") or "text/plain"
@@ -235,12 +234,18 @@ class AIConversation:
         with self._guard:
             history = [dict(one) for one in self._messages]
         offered = history if limit is None else history[-limit:]
+        messages = []
+        for message in offered:
+            entry = {key: message.get(key) for key in ("sequence", "role", "content", "run_id")}
+            if message.get("role") == _USER:
+                entry["outcome"] = self._outcome(message, history)
+            messages.append(entry)
         return {
             "conversation_id": self.conversation_id,
             "message_count": len(history),
             "message_limit": limit,
             "omitted": len(history) - len(offered),
-            "messages": [_offered(one, history) for one in offered],
+            "messages": messages,
         }
 
     def _message_limit(self, installation: str, task_key: str) -> Optional[int]:
@@ -251,28 +256,11 @@ class AIConversation:
                 return None if value is None else int(value)
         return None
 
-
-def _offered(message: Mapping[str, Any], history: list[dict[str, Any]]) -> dict[str, Any]:
-    """One message as the context offers it: a user message says what became of it."""
-    offered = {
-        "sequence": message.get("sequence"),
-        "role": message.get("role"),
-        "content": message.get("content"),
-        "run_id": message.get("run_id"),
-    }
-    if message.get("role") == _USER:
-        offered["outcome"] = _outcome(message, history)
-    return offered
-
-
-def _outcome(message: Mapping[str, Any], history: list[dict[str, Any]]) -> str:
-    """Answered when its run gave an answer; failed when its run ended without one."""
-    run_id = message.get("run_id")
-    answered = any(
-        one.get("role") == _ASSISTANT and one.get("run_id") == run_id
-        for one in history
-    )
-    if answered:
-        return _ANSWERED
-    status = status_of(str(message.get("run_status") or ""))
-    return _FAILED if status in _ENDED_UNANSWERED else _UNANSWERED
+    def _outcome(self, message: Mapping[str, Any], history: list[dict[str, Any]]) -> str:
+        """Classify this conversation's exchange without changing run state."""
+        run_id = message.get("run_id")
+        if any(one.get("role") == _ASSISTANT and one.get("run_id") == run_id
+               for one in history):
+            return _ANSWERED
+        status = str(message.get("run_status") or "").lower()
+        return _FAILED if status in _ENDED_UNANSWERED else _UNANSWERED

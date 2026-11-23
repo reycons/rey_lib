@@ -14,11 +14,7 @@ from pathlib import Path
 
 from tests.conftest import make_run_log
 
-from rey_lib.logs import (
-    group_artifacts_by_producer,
-    log_artifact_reference,
-    normalize_artifacts,
-)
+from rey_lib.logs import log_artifact_reference
 
 
 def _artifact(path: str, **fields):
@@ -32,7 +28,7 @@ def _move(source: str, target: str):
             "source_path": source, "target_path": target, "status": "success"}
 
 
-def test_parses_and_groups_by_producer() -> None:
+def test_parses_and_groups_by_producer(run_log, ) -> None:
     """Artifacts are parsed and grouped by their observed producer."""
     records = [
         _artifact("/a/customers.redacted.csv", producer="redactor",
@@ -40,25 +36,25 @@ def test_parses_and_groups_by_producer() -> None:
         _artifact("/a/llm_result.md", producer="llm"),
         _artifact("/a/load_summary.json", producer="loader"),
     ]
-    groups = group_artifacts_by_producer(normalize_artifacts(records))
-    assert set(groups) == {"redactor", "llm", "loader"}
-    assert [a["label"] for a in groups["redactor"]] == ["customers.redacted.csv"]
-    assert groups["llm"][0]["path"] == "/a/llm_result.md"
+    artifacts = run_log.normalize_artifacts(records)
+    assert {artifact["producer"] for artifact in artifacts} == {"redactor", "llm", "loader"}
+    assert [a["label"] for a in artifacts if a["producer"] == "redactor"] == ["customers.redacted.csv"]
+    assert next(a for a in artifacts if a["producer"] == "llm")["path"] == "/a/llm_result.md"
 
 
-def test_movement_events_update_current_path() -> None:
+def test_movement_events_update_current_path(run_log, ) -> None:
     """A moved artifact resolves to its final known location."""
     records = [
         _artifact("/inbox/a.csv", producer="loader"),
         _move("/inbox/a.csv", "/processing/a.csv"),
         _move("/processing/a.csv", "/done/a.csv"),
     ]
-    artifact = normalize_artifacts(records)[0]
+    artifact = run_log.normalize_artifacts(records)[0]
     assert artifact["path"] == "/inbox/a.csv"          # original creation path
     assert artifact["current_path"] == "/done/a.csv"   # final location via lineage
 
 
-def test_destination_path_updates_current_path() -> None:
+def test_destination_path_updates_current_path(run_log, ) -> None:
     """Lineage can use destination_path when target_path is not present."""
     records = [
         _artifact("/inbox/a.csv", producer="loader"),
@@ -70,11 +66,11 @@ def test_destination_path_updates_current_path() -> None:
             "status": "success",
         },
     ]
-    artifact = normalize_artifacts(records)[0]
+    artifact = run_log.normalize_artifacts(records)[0]
     assert artifact["current_path"] == "/archive/a.csv"
 
 
-def test_related_records_match_by_path_and_correlation_id() -> None:
+def test_related_records_match_by_path_and_correlation_id(run_log, ) -> None:
     """Related records are grounded by path and correlation id, with source lines."""
     records = [
         _artifact("/a/out.csv", producer="loader", correlation_id="c1"),   # line 1
@@ -82,41 +78,41 @@ def test_related_records_match_by_path_and_correlation_id() -> None:
         {"record_type": "STEP_END", "correlation_id": "c1"},               # line 3 (corr id)
         {"record_type": "STEP_END", "correlation_id": "other"},            # line 4 (no match)
     ]
-    artifact = normalize_artifacts(records)[0]
+    artifact = run_log.normalize_artifacts(records)[0]
     assert artifact["related_source_lines"] == [1, 2, 3]   # 1-based, line 4 excluded
     assert "c1" in artifact["related_log_record_ids"]
 
 
-def test_duplicate_artifact_evidence_is_deduplicated() -> None:
+def test_duplicate_artifact_evidence_is_deduplicated(run_log, ) -> None:
     """Two records for the same file collapse into one merged artifact."""
     records = [
         _artifact("/a/report.json", producer="analyzer"),
         _artifact("/a/report.json", producer="analyzer", artifact_type="analysis_result"),
     ]
-    artifacts = normalize_artifacts(records)
+    artifacts = run_log.normalize_artifacts(records)
     assert len(artifacts) == 1
     assert artifacts[0]["artifact_type"] == "analysis_result"   # richer field merged in
 
 
-def test_secrets_are_redacted_in_metadata() -> None:
+def test_secrets_are_redacted_in_metadata(run_log, ) -> None:
     """Secret-like metadata values are masked in the outward package."""
     records = [_artifact("/a/x.json", producer="loader", metadata={
         "rows": 10, "api_key": "AKIA-XYZ", "nested": {"password": "hunter2"}},
     )]
-    meta = normalize_artifacts(records)[0]["metadata"]
+    meta = run_log.normalize_artifacts(records)[0]["metadata"]
     assert meta["rows"] == 10
     assert meta["api_key"] == "***redacted***"
     assert meta["nested"]["password"] == "***redacted***"
 
 
-def test_redacted_output_is_preferred_over_original() -> None:
+def test_redacted_output_is_preferred_over_original(run_log, ) -> None:
     """A redacted output demotes the original it was produced from."""
     records = [
         _artifact("/processing/customers.csv", producer="loader"),
         _artifact("/artifacts/customers.redacted.csv", producer="redactor",
                   artifact_type="redacted_file", source_path="/processing/customers.csv"),
     ]
-    by_path = {a["path"]: a for a in normalize_artifacts(records)}
+    by_path = {a["path"]: a for a in run_log.normalize_artifacts(records)}
     original = by_path["/processing/customers.csv"]
     redacted = by_path["/artifacts/customers.redacted.csv"]
     assert original["preferred"] is False
@@ -124,58 +120,58 @@ def test_redacted_output_is_preferred_over_original() -> None:
     assert redacted["preferred"] is True
 
 
-def test_producer_falls_back_to_app_then_unknown() -> None:
+def test_producer_falls_back_to_app_then_unknown(run_log, ) -> None:
     """Producer comes from the explicit tag, else the app, else 'unknown'."""
     records = [
         _artifact("/a/1.json", app="rey_analyzer"),       # app -> analyzer
         _artifact("/a/2.json"),                            # neither -> unknown
         _artifact("/a/3.json", producer="messaging", app="data_engine"),  # explicit wins
     ]
-    producers = {a["path"]: a["producer"] for a in normalize_artifacts(records)}
+    producers = {a["path"]: a["producer"] for a in run_log.normalize_artifacts(records)}
     assert producers["/a/1.json"] == "analyzer"
     assert producers["/a/2.json"] == "unknown"
     assert producers["/a/3.json"] == "messaging"
 
 
-def test_safe_to_preview_defaults_true_and_honors_explicit_false() -> None:
+def test_safe_to_preview_defaults_true_and_honors_explicit_false(run_log, ) -> None:
     """safe_to_preview defaults True and is respected when explicitly false."""
     records = [
         _artifact("/a/ok.csv", producer="loader"),
         _artifact("/a/blob.bin", producer="loader", safe_to_preview=False),
     ]
-    flags = {a["path"]: a["safe_to_preview"] for a in normalize_artifacts(records)}
+    flags = {a["path"]: a["safe_to_preview"] for a in run_log.normalize_artifacts(records)}
     assert flags["/a/ok.csv"] is True
     assert flags["/a/blob.bin"] is False
 
 
-def test_producing_step_is_recovered_from_created_by_step() -> None:
+def test_producing_step_is_recovered_from_created_by_step(run_log, ) -> None:
     """producing_step is surfaced from the typed created_by_step evidence field."""
     records = [_artifact("/a/staging.sql", producer="analyzer",
                          created_by_step="generate_trade_staging_tables")]
-    artifact = normalize_artifacts(records)[0]
+    artifact = run_log.normalize_artifacts(records)[0]
     assert artifact["producing_step"] == "generate_trade_staging_tables"
 
 
-def test_producing_step_falls_back_to_step_name() -> None:
+def test_producing_step_falls_back_to_step_name(run_log, ) -> None:
     """When created_by_step is absent, step_name on the record is the fallback."""
     records = [_artifact("/a/out.csv", producer="loader", step_name="prepare_trade_files")]
-    assert normalize_artifacts(records)[0]["producing_step"] == "prepare_trade_files"
+    assert run_log.normalize_artifacts(records)[0]["producing_step"] == "prepare_trade_files"
 
 
-def test_producing_step_absent_renders_empty_not_inferred() -> None:
+def test_producing_step_absent_renders_empty_not_inferred(run_log, ) -> None:
     """With no step evidence, producing_step is empty — never inferred from the path."""
     records = [_artifact("/a/prepare_trade_files.ctx.json", producer="loader")]
-    assert normalize_artifacts(records)[0]["producing_step"] == ""
+    assert run_log.normalize_artifacts(records)[0]["producing_step"] == ""
 
 
-def test_producing_step_is_preserved_across_artifact_merge() -> None:
+def test_producing_step_is_preserved_across_artifact_merge(run_log, ) -> None:
     """A step-tagged record's producing_step survives dedupe/merge with a bare record."""
     records = [
         _artifact("/a/report.json", producer="analyzer"),
         _artifact("/a/report.json", producer="analyzer",
                   created_by_step="generate_trade_final_tables"),
     ]
-    artifacts = normalize_artifacts(records)
+    artifacts = run_log.normalize_artifacts(records)
     assert len(artifacts) == 1
     assert artifacts[0]["producing_step"] == "generate_trade_final_tables"
 
@@ -200,7 +196,7 @@ def test_log_artifact_reference_tags_producer_fields(tmp_path: Path) -> None:
     assert record["safe_to_preview"] is True
 
     # And the normalizer reads those fields straight back.
-    artifact = normalize_artifacts([record])[0]
+    artifact = run_log.normalize_artifacts([record])[0]
     assert artifact["producer"] == "redactor"
     assert artifact["artifact_type"] == "redacted_file"
 
@@ -223,6 +219,6 @@ def test_log_artifact_reference_records_direct_file_metadata(tmp_path: Path) -> 
     assert record["exists"] is True
     assert record["size_bytes"] == artifact_path.stat().st_size
     assert record["modified_at"]
-    artifact = normalize_artifacts([record])[0]
+    artifact = run_log.normalize_artifacts([record])[0]
     assert artifact["exists"] is True
     assert artifact["size_bytes"] == artifact_path.stat().st_size

@@ -157,7 +157,7 @@ def test_results_summary_uses_active_workflow_parentage(tmp_path: Path) -> None:
     assert summary["parent_run_log_id"] == app_record_id
 
 
-def test_durable_result_record_matrix_preserves_hierarchy_invariant(run_log, 
+def test_durable_result_record_matrix_preserves_hierarchy_invariant(run_log,
     tmp_path: Path,
 ) -> None:
     run_log, log = _completed_run(tmp_path, semantic_level="pipeline")
@@ -204,7 +204,6 @@ def test_close_without_jsonl_keeps_database_output_and_skips_summary(tmp_path):
 @pytest.mark.parametrize("broken", ["read", "write"])
 def test_close_persistence_failure_is_reported_and_finishes_timeline(
         tmp_path, monkeypatch, broken):
-    from rey_lib.logs import evidence_projection
     from rey_lib.errors.error_utils import AppError
 
     log, path = _completed_run(tmp_path)
@@ -215,7 +214,14 @@ def test_close_persistence_failure_is_reported_and_finishes_timeline(
         raise OSError("storage failure")
 
     if broken == "read":
-        monkeypatch.setattr(evidence_projection, "read_run_log_sections", refuse)
+        original_read = Path.read_text
+
+        def read(source, *args, **kwargs):
+            if source == path and not log.is_closed:
+                refuse()
+            return original_read(source, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read)
     else:
         original = log.append
 
@@ -232,3 +238,42 @@ def test_close_persistence_failure_is_reported_and_finishes_timeline(
     assert len(reported) == 1
     assert isinstance(reported[0].__cause__, OSError)
     assert [r["record_type"] for r in _records(path)][-1] == "RUN_PHASES"
+
+
+def test_completion_does_not_record_its_own_read_or_reinterpret_artifacts_in_the_builder(tmp_path, monkeypatch):
+    log, path = _completed_run(tmp_path)
+    before = _records(path)
+    original = log.normalize_artifacts
+    seen = []
+    def normalize(records):
+        seen.append(records)
+        return original(records)
+    monkeypatch.setattr(log, "normalize_artifacts", normalize)
+    log.close()
+    after = _records(path)
+    assert len(seen) == 1 and seen[0] == before
+    assert [r for r in after if r["record_type"] == "FILE_OPERATION"] == [
+        r for r in before if r["record_type"] == "FILE_OPERATION"]
+    assert [r["record_type"] for r in after[len(before):]] == ["RESULTS_SUMMARY", "RUN_PHASES"]
+
+
+def test_summary_builder_requires_owner_supplied_normalized_artifacts():
+    import inspect
+    from rey_lib.logs.results_summary import build_results_summary
+
+    parameter = inspect.signature(build_results_summary).parameters["normalized_artifacts"]
+    assert parameter.kind == inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
+
+
+def test_completion_honors_the_declared_jsonl_output_even_with_a_nonstandard_suffix(tmp_path):
+    from tests.conftest import make_run_log
+    from rey_lib.logs.record_enrichment import log_run_record
+
+    path = tmp_path / "declared-jsonl.data"
+    log = make_run_log(tmp_path, path=path)
+    log_run_record(log, "RUN_START")
+    log_run_record(log, "RUN_COMPLETE", status="success")
+    log.close()
+    types = [record["record_type"] for record in _records(path)]
+    assert types[-2:] == ["RESULTS_SUMMARY", "RUN_PHASES"]

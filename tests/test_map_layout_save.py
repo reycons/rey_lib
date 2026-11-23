@@ -132,6 +132,17 @@ def test_a_lines_routing_is_layout_saved_and_restored_with_the_positions():
     assert workflow.map_layout_projection()["geometry"] == routed
 
 
+def test_the_pills_the_reader_placed_are_layout_saved_and_restored() -> None:
+    """Which pills the reader placed (#1575) is geometry: saved with the layout, read back."""
+    store = Store()
+    held = mapped(store)
+    scope = held.layout_projection()["actions"][0]["command"]["scope"]
+    placed = {**GEOMETRY, "placed": ["pill:reference:7"]}
+    held.edit_layout(placed, scope)
+    held.save(scope)
+    assert mapped(store).layout_projection()["geometry"] == placed
+
+
 def test_a_panels_width_is_layout_saved_and_restored_with_the_positions() -> None:
     """A panel the reader widened (#1459) is geometry: its width saved with the layout,
     read back; a layout without one is unchanged."""

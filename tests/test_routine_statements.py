@@ -20,7 +20,10 @@ pytest.importorskip(
     reason="routine-body analysis needs the rey_lib[db_references] extra",
 )
 
-from rey_lib.db.postgres_references import Statement, analyse_routine  # noqa: E402
+from rey_lib.db.postgres_references import (  # noqa: E402
+    SQL_FRAGMENT, TEXT_FRAGMENT, Statement, analyse_routine,
+)
+from rey_lib.viewers.language import APPROVED_TEXT_LANGUAGES  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures" / "routine_statements"
 PROCEDURE = (FIXTURES / "settle_procedure.sql").read_text()
@@ -78,6 +81,22 @@ def test_each_statement_states_its_text() -> None:
     assert statements["1.elsif.1.1"].expression == "RETURN"
 
 
+def test_each_statement_states_the_language_of_its_own_text() -> None:
+    """#1577: the provider names each fragment's own language -- never its routine's
+    (this one is plpgsql): what libpg_query read as SQL, and a handler's conditions,
+    are SQL; a RAISE message and a bare keyword are text."""
+    statements = _statements()
+    for path in ("1", "1.elsif.1", "1.else.1", "2.loop.1", "exception.1"):
+        assert statements[path].language == SQL_FRAGMENT, path
+    for path in ("1.then.1", "1.elsif.1.1"):
+        assert statements[path].language == TEXT_FRAGMENT, path
+
+
+def test_the_fragment_languages_are_the_shared_viewers() -> None:
+    """#1577: what the provider names is a language the shared viewers draw."""
+    assert {SQL_FRAGMENT, TEXT_FRAGMENT} <= APPROVED_TEXT_LANGUAGES
+
+
 def test_each_statement_states_what_it_reads_writes_and_calls() -> None:
     statements = _statements()
     assert statements["1.else.1"].reads == {"app.trade"}
@@ -107,6 +126,8 @@ def test_a_sql_routine_states_its_statements_in_order() -> None:
     assert statements["1"].writes == {"app.position"}
     assert statements["2"].reads == {"app.position"}
     assert statements["2"].expression == _line(FUNCTION, 6)
+    # A SQL-language routine's statements are SQL (#1577).
+    assert {one.language for one in statements.values()} == {SQL_FRAGMENT}
 
 
 def test_statements_are_staged_as_members_of_their_routine_with_their_own_references() -> None:
@@ -120,6 +141,10 @@ def test_statements_are_staged_as_members_of_their_routine_with_their_own_refere
     selected = next(row for row in members if row["member_name"] == "1.else.1")
     assert (selected["member_kind"], selected["ordinal"], selected["member_mode"],
             selected["source_line"]) == ("statement", 5, "select", 12)
+    # Each staged with the language of its own text (#1577).
+    assert selected["language"] == SQL_FRAGMENT
+    assert next(row for row in members
+                if row["member_name"] == "1.then.1")["language"] == TEXT_FRAGMENT
     assert next(row for row in members
                 if row["member_name"] == "exception.1")["source_line"] is None
     read = next(row for row in observations if row["observed_target"] == "app.trade")

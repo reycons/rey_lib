@@ -39,8 +39,6 @@ from rey_lib.logs import (
     log_step_failure,
     log_step_start,
     log_validation_result,
-    project_run_log,
-    read_run_log_sections,
     sanitize_command_arguments,
     sanitize_log_value,
 )
@@ -438,41 +436,10 @@ def test_new_event_helpers_emit_approved_record_types(tmp_path: Path) -> None:
     assert types == ["SQL_EXECUTION", "ROW_COUNT", "VALIDATION_RESULT"]
 
 
-def test_discover_runs_lists_newest_first_without_raw_data(tmp_path: Path) -> None:
-    """discover_runs returns per-run summaries, newest first, with no raw records."""
-    from rey_lib.logs import discover_runs
-
-    for ts, status in [("20260706_090000", "success"), ("20260706_100000", "failed")]:
-        (tmp_path / f"daily.{ts}.jsonl").write_text(
-            "\n".join(json.dumps(record) for record in [
-                {"record_type": "RUN_START", "run_id": f"r-{ts}", "run_timestamp": ts,
-                 "timestamp": "2026-07-06T00:00:00+00:00", "app": "data_engine"},
-                {"record_type": "WARNING", "run_id": f"r-{ts}", "run_timestamp": ts},
-                {"record_type": "RUN_COMPLETE", "run_id": f"r-{ts}", "run_timestamp": ts,
-                 "timestamp": "2026-07-06T00:05:00+00:00", "status": status},
-            ]),
-            encoding="utf-8",
-        )
-
-    runs = discover_runs(tmp_path)
-
-    assert [r["run_timestamp"] for r in runs] == ["20260706_100000", "20260706_090000"]
-    newest = runs[0]
-    assert newest["status"] == "failed"
-    assert newest["warning_count"] == 1
-    assert newest["error_count"] == 0
-    assert newest["run_log_path"].endswith("daily.20260706_100000.jsonl")
-    # A discovery summary carries no raw log data.
-    assert "records" not in newest
-    assert "sections" not in newest
 
 
-def test_discover_runs_missing_or_empty_dir_yields_nothing(tmp_path: Path) -> None:
-    """Missing or empty directories yield no runs rather than raising."""
-    from rey_lib.logs import discover_runs
 
-    assert discover_runs(tmp_path / "missing") == []
-    assert discover_runs(tmp_path) == []
+
 
 
 def _write_run_log(
@@ -494,106 +461,25 @@ def _write_run_log(
     return path
 
 
-def test_discover_runs_finds_jsonl_and_log_by_extension(tmp_path: Path) -> None:
-    """Discovery finds *.jsonl and *.log run logs by extension, not by filename prefix."""
-    from rey_lib.logs import discover_runs
-
-    _write_run_log(tmp_path / "trade_analyzer.20260707_090000.jsonl", "20260707_090000")
-    _write_run_log(tmp_path / "redact_trade_inbox.20260707_100000.log", "20260707_100000")
-
-    names = {Path(run["run_log_path"]).name for run in discover_runs(tmp_path)}
-    assert names == {
-        "trade_analyzer.20260707_090000.jsonl",
-        "redact_trade_inbox.20260707_100000.log",
-    }
 
 
-def test_discover_runs_includes_legacy_run_log_prefixed_files(tmp_path: Path) -> None:
-    """Legacy run_log* files are discovered as ordinary *.jsonl/*.log files."""
-    from rey_lib.logs import discover_runs
-
-    _write_run_log(tmp_path / "run_log.20260707_120000.jsonl", "20260707_120000")
-
-    runs = discover_runs(tmp_path)
-    assert [Path(run["run_log_path"]).name for run in runs] == ["run_log.20260707_120000.jsonl"]
 
 
-def test_discover_runs_searches_recursively(tmp_path: Path) -> None:
-    """Discovery finds run logs nested beneath the scope's log folder."""
-    from rey_lib.logs import discover_runs
-
-    _write_run_log(tmp_path / "top.20260707_080000.jsonl", "20260707_080000")
-    _write_run_log(tmp_path / "nested" / "deep.20260707_130000.jsonl", "20260707_130000")
-
-    timestamps = {run["run_timestamp"] for run in discover_runs(tmp_path)}
-    assert timestamps == {"20260707_080000", "20260707_130000"}
 
 
-def test_discover_runs_skips_unparseable_and_untyped_logs(tmp_path: Path) -> None:
-    """Files that cannot prove they are typed run logs never appear in discovery."""
-    from rey_lib.logs import discover_runs
-
-    _write_run_log(tmp_path / "valid.20260707_140000.jsonl", "20260707_140000")
-    (tmp_path / "plain.20260707_150000.log").write_text("not json at all\n", encoding="utf-8")
-    (tmp_path / "untyped.20260707_160000.jsonl").write_text(
-        json.dumps({"note": "no record_type or run identity"}) + "\n", encoding="utf-8",
-    )
-
-    timestamps = [run["run_timestamp"] for run in discover_runs(tmp_path)]
-    assert timestamps == ["20260707_140000"]
 
 
-def test_discover_runs_derives_ownership_from_records_not_filename(tmp_path: Path) -> None:
-    """Ownership/identity come from parsed log metadata, never the filename or path."""
-    from rey_lib.logs import discover_runs
-
-    _write_run_log(
-        tmp_path / "misleading_name.20260707_170000.log", "20260707_170000",
-        metadata={"app": "pipeline_coordinator", "pipeline": "trade_analyzer_generate_apply_ddl"},
-    )
-
-    run = discover_runs(tmp_path)[0]
-    assert run["app"] == "pipeline_coordinator"
-    assert run["pipeline"] == "trade_analyzer_generate_apply_ddl"
-    assert run["workflow"] == ""
-    assert run["run_id"] == "r-20260707_170000"
 
 
-def test_get_run_section_and_file_reference(tmp_path: Path) -> None:
-    """get_run_section returns one section; get_run_file_reference resolves a run file."""
-    from rey_lib.logs import get_run_file_reference, get_run_section
-
-    ctx = _ctx(tmp_path)
-    run_log = _log(ctx, tmp_path)
-    report = tmp_path / "report.json"
-    log_run_start(run_log)
-    log_config_file_reference(run_log, str(tmp_path / "workflow.yaml"),
-                              file_role="workflow_definition")
-    log_artifact_reference(run_log, str(report), role="report", event="written")
-    log_file_operation(run_log, "move", source_path=str(tmp_path / "a.csv"),
-                       target_path=str(tmp_path / "b.csv"))
-    log_run_complete(run_log, "success")
-    path = ctx.run_log_path
-
-    artifacts = get_run_section(path, "artifacts")
-    assert artifacts["section"] == "artifacts"
-    assert [Path(f["path"]).name for f in artifacts["files"]] == ["report.json"]
-
-    config = get_run_section(path, "config_files")
-    assert [Path(f["path"]).name for f in config["files"]] == ["workflow.yaml"]
-
-    # A referenced artifact resolves to its log entry; an unknown path does not.
-    ref = get_run_file_reference(path, str(report))
-    assert ref is not None
-    assert ref["section"] == "artifacts"
-    assert ref["file_role"] == "report"
-    assert get_run_file_reference(path, str(tmp_path / "nope.txt")) is None
-
-    with pytest.raises(ConfigError):
-        get_run_section(path, "bogus")
 
 
-def test_run_log_sections_project_execution_files_and_results(tmp_path: Path) -> None:
+
+
+
+
+
+
+def test_run_log_sections_project_execution_files_and_results(run_log, tmp_path: Path) -> None:
     """Run logs are projected into execution/files/results without exposing file content."""
     log_path = tmp_path / "postgres_version_lint_comment.20260706_091845.jsonl"
     records = [
@@ -640,7 +526,8 @@ def test_run_log_sections_project_execution_files_and_results(tmp_path: Path) ->
     ]
     log_path.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
 
-    files = read_run_log_sections(log_path)["sections"]
+    observed_records = [json.loads(line) for line in Path(log_path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    files = run_log._run_log_sections(observed_records)
 
     assert files["execution"]["count"] == 2
     assert files["files"]["config_files"]["files"][0]["display_name"] == "workflow.yaml"
@@ -650,26 +537,7 @@ def test_run_log_sections_project_execution_files_and_results(tmp_path: Path) ->
     assert "content" not in files["files"]["config_files"]["files"][0]
 
 
-def test_run_log_projection_ignores_moved_or_read_artifact_references(tmp_path: Path) -> None:
-    """Only created/generated/written/exported/reported references become artifact files."""
-    log_path = tmp_path / "transform_load.20260706_091845.jsonl"
-    records = [
-        {"record_type": "RUN_START", "run_id": "run-1", "run_timestamp": "20260706_091845"},
-        {"record_type": "ARTIFACT_REFERENCE", "event": "read", "artifact_path": str(tmp_path / "input.csv")},
-        {"record_type": "ARTIFACT_REFERENCE", "event": "moved", "artifact_path": str(tmp_path / "moved.csv")},
-        {"record_type": "ARTIFACT_REFERENCE", "event": "written", "artifact_path": str(tmp_path / "out.csv")},
-    ]
-    log_path.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
 
-    projection = project_run_log(log_path)
-
-    artifacts = projection["sections"]["files"]["artifacts"]["files"]
-    assert [Path(item["path"]).name for item in artifacts] == ["out.csv"]
-    files_node = projection["tree"]["children"][1]
-    assert files_node["label"] == "Files"
-    artifacts_node = files_node["children"][2]
-    assert artifacts_node["label"] == "Artifacts"
-    assert artifacts_node["count"] == 1
 
 
 def test_writer_helpers_group_records_by_view(tmp_path: Path) -> None:
@@ -713,7 +581,8 @@ def test_writer_helpers_group_records_by_view(tmp_path: Path) -> None:
     assert by_type["RUN_SUMMARY"]["record_group"] == "results"
 
     # And the projection routes each into the right operator section.
-    sections = read_run_log_sections(Path(ctx.run_log_path))["sections"]
+    observed_records = [json.loads(line) for line in Path(Path(ctx.run_log_path)).read_text(encoding="utf-8").splitlines() if line.strip()]
+    sections = run_log._run_log_sections(observed_records)
     assert sections["files"]["input_files"]["files"][0]["display_name"] == "file.csv"
     assert sections["files"]["config_files"]["files"][0]["display_name"] == "workflow.yaml"
     assert sections["files"]["artifacts"]["files"][0]["display_name"] == "report.json"

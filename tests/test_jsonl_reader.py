@@ -362,8 +362,78 @@ def test_records_are_immutable(tmp_path: Path) -> None:
         item.line_number = 5  # type: ignore[misc]
 
 
-def test_the_display_reader_is_untouched() -> None:
-    """The strict reader is distinct from the tolerant projection."""
-    from rey_lib.logs import read_jsonl_records
+def test_strict_and_tolerant_file_reads_preserve_their_distinct_contracts(tmp_path: Path) -> None:
+    from rey_lib.files.data_file.base import DataFile
 
-    assert read_jsonl_records is not read_jsonl_file
+    text = '{"a": 1}\nmalformed\n{"a": 2}\n'
+    path = tmp_path / "context.jsonl"
+    path.write_text(text, encoding="utf-8")
+    source = DataFile.for_path(path, file_type="JSONL")
+    assert source.read_jsonl_records() == (text, [{"a": 1}, {"a": 2}])
+    with pytest.raises(JsonlReadError):
+        source.read()
+
+
+@pytest.mark.parametrize("limit, expected", [(None, 4), (0, 4), (-1, 4), (1, 1), (2, 2)])
+def test_tolerant_file_records_retain_raw_text_order_and_existing_value_types(tmp_path, limit, expected):
+    from rey_lib.files.data_file.base import DataFile
+
+    text = '{"a":1}\n\nmalformed\n[2]\nnull\ntrue\n'
+    path = tmp_path / "context.jsonl"
+    path.write_text(text, encoding="utf-8")
+    before = path.read_bytes()
+    raw, records = DataFile.for_path(path).read_jsonl_records(max_records=limit)
+    assert raw == text
+    assert records == [{"a": 1}, [2], None, True][:expected]
+    assert path.read_bytes() == before
+
+
+def test_tolerant_supplied_text_performs_no_physical_read(tmp_path, monkeypatch):
+    from rey_lib.files.data_file.base import DataFile
+
+    source = DataFile.for_path(tmp_path / "absent.jsonl")
+    def refuse(*args, **kwargs):
+        pytest.fail("supplied text caused a physical read")
+    monkeypatch.setattr(Path, "open", refuse)
+    assert source.read_jsonl_records('{"a":1}\n') == ('{"a":1}\n', [{"a": 1}])
+
+
+def test_tolerant_owned_read_has_one_physical_read_and_one_read_record(tmp_path, monkeypatch):
+    from rey_lib.files.data_file.base import DataFile
+    from rey_lib.files import file_utils
+
+    text = '{"a":1}\n'
+    path = tmp_path / "context.jsonl"
+    path.write_text(text, encoding="utf-8")
+    original = Path.open
+    handles, events = [], []
+    def opened(source, *args, **kwargs):
+        handle = original(source, *args, **kwargs)
+        if source == path:
+            handles.append(handle)
+        return handle
+    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(file_utils, "record_file_operation", lambda *a, **kw: events.append((a, kw)))
+    assert DataFile.for_path(path).read_jsonl_records() == (text, [{"a": 1}])
+    assert len(handles) == 1 and handles[0].closed
+    assert events == [(("read",), {"source_path": str(path)})]
+
+
+def test_tolerant_read_preserves_context_suffix_and_decoding_policy(tmp_path):
+    from rey_lib.files.data_file.base import DataFile
+
+    path = tmp_path / "context.log"
+    path.write_text('{"a":1}\n')
+    assert DataFile.for_path(path, file_type="JSONL").read_jsonl_records() == ('{"a":1}\n', [])
+    path = tmp_path / "context.jsonl"
+    path.write_bytes(b'{"a":"\xff"}\n')
+    with pytest.raises(UnicodeError):
+        DataFile.for_path(path).read_jsonl_records()
+    assert DataFile.for_path(path, errors="replace").read_jsonl_records()[1] == [{"a": "\ufffd"}]
+
+
+def test_supplied_completed_log_text_is_parsed_independently_of_its_filename(tmp_path):
+    from rey_lib.files.data_file.base import DataFile
+
+    file = DataFile.for_path(tmp_path / "declared-jsonl.data", file_type="JSONL")
+    assert file.read_jsonl_records('{"run_id": 1}\n') == ('{"run_id": 1}\n', [{"run_id": 1}])

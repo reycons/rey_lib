@@ -92,12 +92,13 @@ def test_an_indexed_member_is_its_objects_and_its_node_is_its_identity() -> None
     """The index's published member (#1491 Q6): owned by its indexed object, identified
     by its published node, its details what the index publishes of it."""
     owner = IndexedDatabaseObject("risk", "exposure", "view")
-    member = owner.member("db:31", "transform", "book_name", expression="b.name")
+    member = owner.member("db:31", "transform", "book_name", expression="b.name",
+                          language="sql")
     assert member.owner is owner and member.identity == "db:31"
     assert member.details() == {"member_kind": "transform", "name": "book_name",
                                 "object": "risk.exposure", "object_type": "view",
                                 "data_type": "", "ordinal": None, "mode": "",
-                                "expression": "b.name"}
+                                "expression": "b.name", "language": "sql"}
 
 
 def test_the_map_retains_one_member_per_node() -> None:

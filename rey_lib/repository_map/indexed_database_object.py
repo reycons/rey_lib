@@ -71,11 +71,11 @@ class IndexedDatabaseObject:
 
     def member(self, node: str, member_kind: str, name: str, *, data_type: str = "",
                ordinal: int | None = None, mode: str = "",
-               expression: str = "") -> IndexedDatabaseMember:
+               expression: str = "", language: str = "") -> IndexedDatabaseMember:
         """One of its members as the index publishes it (#1491 Q6), owned by it."""
         return IndexedDatabaseMember(owner=self, node=node, member_kind=member_kind,
                                      name=name, data_type=data_type, ordinal=ordinal,
-                                     mode=mode, expression=expression)
+                                     mode=mode, expression=expression, language=language)
 
     def is_indexed(self, control: Any) -> bool:
         """Whether the index has ever seen this object.
@@ -150,6 +150,8 @@ class IndexedDatabaseMember:
     mode: str = ""
     #: A transform's published expression.
     expression: str = ""
+    #: What that expression is written in, as its provider read it (#1577).
+    language: str = ""
 
     @property
     def identity(self) -> str:
@@ -161,7 +163,7 @@ class IndexedDatabaseMember:
         return {"member_kind": self.member_kind, "name": self.name,
                 "object": self.owner.label, "object_type": self.owner.object_type,
                 "data_type": self.data_type, "ordinal": self.ordinal, "mode": self.mode,
-                "expression": self.expression}
+                "expression": self.expression, "language": self.language}
 
 
 def _text(row: dict[str, Any], column: str) -> str:

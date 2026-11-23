@@ -10,11 +10,7 @@ from tests.conftest import recorded_run  # noqa: F401  (fixture)
 
 from rey_lib.config.bootstrap import build_ctx_for_app
 
-from rey_lib.logs.log_utils import (
-    log_file_metadata,
-    read_jsonl_file_record_page,
-    read_jsonl_records,
-)
+
 
 
 def test_log_utils_public_api_includes_package_facade_exports() -> None:
@@ -169,113 +165,22 @@ def test_the_database_mode_writes_no_jsonl(
     assert hello[0]["info"] == {"logger": "sample"}
 
 
-def test_log_file_metadata_marks_jsonl_as_authoritative(tmp_path) -> None:
-    """JSONL logs are authoritative; text logs are derived views."""
-    jsonl_path = tmp_path / "app.run.jsonl"
-    text_path = tmp_path / "app.run.log"
-    stems = {jsonl_path.with_suffix("").as_posix()}
-
-    assert log_file_metadata(jsonl_path, stems)["authoritative"] is True
-    text_meta = log_file_metadata(text_path, stems)
-    assert text_meta["derived"] is True
-    assert text_meta["derived_from"] == str(jsonl_path)
 
 
-def test_read_jsonl_records_filters_errors(tmp_path) -> None:
-    """JSONL record parsing and filtering lives in rey_lib logging utilities."""
-    path = tmp_path / "app.run.jsonl"
-    content = (
-        '{"level": "INFO", "message": "ok"}\n'
-        '{"level": "ERROR", "message": "failed"}\n'
-    )
-
-    result = read_jsonl_records(path, content, filters={"errors_only": "true"})
-
-    assert result["authoritative"] is True
-    assert result["records_matched"] == 1
-    assert result["records"][0]["message"] == "failed"
-    assert "ERROR" in result["rendered_text"]
-    assert "failed" in result["rendered_text"]
 
 
-def test_read_jsonl_records_returns_requested_page(
-    tmp_path,
-) -> None:
-    path = tmp_path / "app.run.jsonl"
-    content = "".join(
-        json.dumps({"record_id": record_id}) + "\n"
-        for record_id in range(1, 301)
-    )
-
-    result = read_jsonl_records(path, content, max_records=50, offset=250)
-
-    assert result["records_matched"] == 300
-    assert result["records_returned"] == 50
-    assert result["offset"] == 250
-    assert result["limit"] == 50
-    assert result["has_more"] is False
-    assert result["next_offset"] is None
-    assert [record["record_id"] for record in result["records"]] == list(
-        range(251, 301)
-    )
 
 
-def test_streamed_jsonl_page_sorts_before_slicing(tmp_path) -> None:
-    path = tmp_path / "app.run.jsonl"
-    path.write_text(
-        "".join(
-            json.dumps({"record_id": record_id, "name": f"item-{record_id:03d}"})
-            + "\n"
-            for record_id in range(1, 301)
-        ),
-        encoding="utf-8",
-    )
-
-    result = read_jsonl_file_record_page(
-        path,
-        max_records=25,
-        offset=0,
-        sort_field="record_id",
-        sort_direction="desc",
-    )
-
-    assert result["records_matched"] == 300
-    assert result["records_returned"] == 25
-    assert result["has_more"] is True
-    assert [record["record_id"] for record in result["records"]] == list(
-        range(300, 275, -1)
-    )
-    assert result["record_line_numbers"] == list(range(300, 275, -1))
 
 
-def test_streamed_jsonl_page_has_no_byte_window_limit(tmp_path) -> None:
-    path = tmp_path / "large.run.jsonl"
-    padding = "x" * 20_000
-    path.write_text(
-        "".join(
-            json.dumps({"record_id": record_id, "padding": padding}) + "\n"
-            for record_id in range(1, 80)
-        ),
-        encoding="utf-8",
-    )
-
-    result = read_jsonl_file_record_page(path, max_records=10, offset=70)
-
-    assert path.stat().st_size > 1_000_000
-    assert result["records_matched"] == 79
-    assert [record["record_id"] for record in result["records"]] == list(
-        range(71, 80)
-    )
-    assert result["truncated_file"] is False
 
 
-def test_read_jsonl_records_rejects_text_logs(tmp_path) -> None:
-    """Text logs are not parsed as structured records."""
-    result = read_jsonl_records(tmp_path / "app.run.log", "ERROR failed\n")
 
-    assert result["records"] == []
-    assert result["authoritative"] is False
-    assert "JSONL" in result["error"]
+
+
+
+
+
 
 
 # ---------------------------------------------------------------------------

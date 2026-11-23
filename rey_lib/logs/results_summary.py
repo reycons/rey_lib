@@ -68,14 +68,16 @@ def build_results_summary(
     execution_details: dict[str, Any] | None,
     *,
     timestamp: str,
+    normalized_artifacts: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Return the canonical RESULTS_SUMMARY document (deterministic; no LLM).
 
     Parameters
     ----------
     sections, identity, records
-        The ``read_run_log_sections`` / ``_run_log_identity`` projections and raw
-        records of one completed run log.
+        Completion evidence and raw records supplied by the owning RunLog.
+    normalized_artifacts
+        Artifact evidence already interpreted by that same RunLog.
     execution_details
         Execution-layer facts (workflow/pipeline domain), used to enrich step_results.
     timestamp
@@ -92,7 +94,7 @@ def build_results_summary(
     items = _item_results(records)
     warnings, item_warnings = _partition_warnings(records)
     _attach_item_warnings(items, item_warnings)
-    artifacts = _artifact_groups(records, items)
+    artifacts = _artifact_groups(records, items, normalized_artifacts)
     # Partial success is detected at step OR item level: a failed step whose items
     # (or sibling steps) include a success is a partial failure, not a total failure.
     item_succeeded = any(str(i.get("status")) == "success" for i in items)
@@ -805,14 +807,14 @@ def _attach_item_warnings(
 def _artifact_groups(
     records: list[dict[str, Any]],
     items: list[dict[str, Any]],
+    normalized_artifacts: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    from rey_lib.logs.evidence_projection import normalize_artifacts
 
     created: list[dict[str, Any]] = []
     execution_context: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
 
-    for artifact in normalize_artifacts(records):
+    for artifact in normalized_artifacts:
         entry = _artifact_entry(artifact)
         atype = str(artifact.get("artifact_type") or "").lower()
 

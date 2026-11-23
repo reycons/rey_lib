@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Final
 
+from rey_lib.content import Content
 from rey_lib.db.database_objects import data_type_category, parameter_role
 from rey_lib.db.postgres_references import (
     CREATE_OPERATIONS, VALUE, carries_forward, derivation_place, expression_head,
@@ -196,6 +197,16 @@ class MapPresentation:
         the panel kind it creates."""
         word = operation.replace("_", " ").upper()
         return f"{word} {created.upper()}" if operation in CREATE_OPERATIONS and created else word
+
+    @staticmethod
+    def _code(name: str, text: Any, language: Any) -> Any:
+        """A code fragment as its details row's value (#1577): Content in the language
+        its owner states -- the provider's for database code, the file's for source
+        code -- which the shared viewer draws. A fragment whose owner states no
+        language stays its text: nothing here decides one."""
+        if not text or not language:
+            return text
+        return Content(name=name, text=str(text), language=str(language)).projection()["content"]
 
     @staticmethod
     def _evidence_rows(edge: dict[str, Any]) -> list[list[Any]]:
@@ -488,9 +499,28 @@ class MapPresentation:
                          ["Indexed transitions", row.get("transition_evidence") or [row]],
                          ["Evidence", "Static possible path, not a runtime trace"]]}
 
-    @staticmethod
-    def flow_element_details(element: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
-        """A selected flow-chart node, as rows of what its evidence row states, by kind."""
+    def _expression(self, name: str, node: str) -> Any:
+        """A held transform's expression (#1577): Content in the language its provider
+        read it in, as the member the map holds publishes both."""
+        held = self.map.member(node)
+        if held is None:
+            return None
+        return self._code(name, held.expression, held.language)
+
+    def _source_code(self, name: str, row: dict[str, Any]) -> Any:
+        """An indexed source file's code fragment (#1577): Content in its file's own
+        language -- the map's file's, File.language -- where the row names its file."""
+        if not row.get("repository_key") or not row.get("relative_path"):
+            return row.get("text")
+        from rey_lib.inferred_architecture.map_objects import MapFile
+
+        held = self.map.hold_file(MapFile(f"{row['repository_key']}/{row['relative_path']}"))
+        return self._code(name, row.get("text"), held.language())
+
+    def flow_element_details(self, element: dict[str, Any], row: dict[str, Any]
+                             ) -> dict[str, Any]:
+        """A selected flow-chart node, as rows of what its evidence row states, by kind;
+        its code as its file's Content (#1577)."""
         if element["kind"] == "participant":
             return {"rows": [["Declared input", row["receiver"]],
                              ["Declared type", row["annotation"]],
@@ -502,7 +532,8 @@ class MapPresentation:
                              ["Operation", row.get("target_identity")],
                              ["Declared description", row.get("target_label")],
                              ["Object evidence", element.get("owner_keys")],
-                             ["Caller", row.get("dotted_identity")], ["Call site", row.get("text")],
+                             ["Caller", row.get("dotted_identity")],
+                             ["Call site", self._source_code("Call site", row)],
                              ["File", row.get("relative_path")], ["Line", row.get("source_line")],
                              ["Column", row.get("source_column")],
                              ["Resolution", row.get("resolution")],
@@ -527,7 +558,7 @@ class MapPresentation:
                              ["Repository", row.get("entry_repository_key")]]}
         if element["kind"] == "boundary" and "coverage_status" not in row:
             return {"rows": [["Boundary", element["label"]], ["Resolution", row.get("resolution")]]}
-        return {"rows": [["Code", row.get("text")], ["Kind", row.get("kind")],
+        return {"rows": [["Code", self._source_code("Code", row)], ["Kind", row.get("kind")],
                          ["Function", row.get("dotted_identity")],
                          ["Repository", row.get("repository_key")],
                          ["File", row.get("relative_path")], ["Line", row.get("source_line")],
@@ -817,10 +848,11 @@ class MapPresentation:
         created = next((str(node.get("kind") or "") for node in nodes
                         if node["id"] == edge["target"]), "")
         for one in statements:
-            rows.append([f"Statement {one['path']} · line {one.get('line') or '?'}",
-                         f"{self._operation_label(one.get('operation') or one['statement'],
-                                                  created)}: "
-                         f"{one.get('text') or ''}"])
+            # Its operation in its name, and its text as Content in the language its
+            # provider read it in (#1577).
+            name = (f"Statement {one['path']} · line {one.get('line') or '?'} · "
+                    f"{self._operation_label(one.get('operation') or one['statement'], created)}")
+            rows.append([name, self._code(name, one.get("text"), one.get("language"))])
         if not statements:
             rows.append(["Statements", "none published for this relationship"])
         return {"rows": rows}
@@ -1056,7 +1088,8 @@ class MapPresentation:
                 rows.append(["Keys", ", ".join(keys)])
         elif selected in transforms:
             rows = [["Transform", member["name"]], ["Role", member["mode"]],
-                    ["Expression", member["expression"]], ["Object", member["object"]]]
+                    ["Expression", self._expression("Expression", selected)],
+                    ["Object", member["object"]]]
         else:
             edge = drawn["lines"][selected]
             names = drawn["names"]
@@ -1068,9 +1101,9 @@ class MapPresentation:
             if edge["kind"] == "foreign_key":
                 rows.append(["Constraint", edge["constraint"]])
                 return {"rows": rows}
-            if edge.get("via"):
-                rows.append(["Through", "; ".join(transforms[one]["expression"]
-                                                  for one in edge["via"] if one in transforms)])
+            # Each transform it passes through, its expression its own Content (#1577).
+            rows.extend(["Through", self._expression("Through", one)]
+                        for one in edge.get("via") or () if one in transforms)
             rows.extend(self._evidence_rows(edge))
         reached_on_map = set(drawn["display"]) | drawn["used"]
         for direction in ("upstream", "downstream"):
@@ -1099,7 +1132,8 @@ class MapPresentation:
                                      ["Object", member["object"]], ["Depth", column["depth"]]]
         elif selected in transforms:
             one = transforms[selected]
-            rows = [["Transform", one["label"]], ["Expression", member["expression"]],
+            rows = [["Transform", one["label"]],
+                    ["Expression", self._expression("Expression", selected)],
                     ["Object", member["object"]], ["Depth", one["depth"]]]
             for line in edges:
                 if selected in (line["source"], line["target"]):
@@ -1108,7 +1142,7 @@ class MapPresentation:
             rows = [["Relationship", edge.get("reference_kind") or edge["kind"]],
                     ["Source", names.get(edge["source"], edge["source"])],
                     ["Target", names.get(edge["target"], edge["target"])]]
-            rows.extend(["Expression", transforms[end]["expression"]]
+            rows.extend(["Expression", self._expression("Expression", end)]
                         for end in (edge["source"], edge["target"]) if end in transforms)
             rows.extend(self._evidence_rows(edge))
         else:

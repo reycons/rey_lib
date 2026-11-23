@@ -267,7 +267,7 @@ def test_execute_message_set_uses_log_and_recipient_group(run_log, tmp_path: Pat
 
 def test_execute_message_set_logs_archive_as_messaging_artifact(run_log, tmp_path: Path) -> None:
     """The message archive is recorded as a messaging-producer artifact."""
-    from rey_lib.logs import group_artifacts_by_producer, normalize_artifacts
+
 
     log_file = tmp_path / "pipeline.jsonl"
     log_file.write_text(json.dumps({"level": "INFO", "message": "done"}), encoding="utf-8")
@@ -311,8 +311,8 @@ def test_execute_message_set_logs_archive_as_messaging_artifact(run_log, tmp_pat
     assert artifact["source_path"] == str(log_file)
     assert artifact["safe_to_preview"] is True
 
-    groups = group_artifacts_by_producer(normalize_artifacts(records))
-    assert "messaging" in groups
+    artifacts = run_log.normalize_artifacts(records)
+    assert "messaging" in {a["producer"] for a in artifacts}
 
 
 def test_external_audience_requires_approval_before_send(tmp_path: Path) -> None:

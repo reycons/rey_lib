@@ -264,3 +264,31 @@ def test_conversation_renders_markdown_with_the_existing_safe_formatter_and_form
     conversation.present_answer(2, {"text": '{"a":1}', "media_type": "application/json",
                                      "value": {"artifact_type": "json", "content": '{"a":1}'}})
     assert conversation.projection()["messages"][-1]["artifact"]["content"]["text"] == '{\n  "a": 1\n}'
+
+
+@pytest.mark.parametrize("status, expected", [
+    ("FAILED", "failed"), ("AbOrTeD", "failed"), ("running", "unanswered"),
+    ("SUCCEEDED", "unanswered"), ("unavailable", "unanswered"),
+    ("other", "unanswered"), (None, "unanswered"), ("", "unanswered"),
+])
+def test_projection_and_context_share_the_conversations_exchange_outcome(status, expected):
+    control = _Control(run_statuses={1: status})
+    conversation = _restored(control)
+    conversation.record_exchange(prompt="one", run_id=1, answer=None)
+    before = conversation.messages()
+    assert conversation.projection()["messages"][0]["outcome"] == expected
+    assert conversation.context("local", "task")["messages"][0]["outcome"] == expected
+    assert conversation.messages() == before
+
+
+def test_answer_outside_context_window_still_wins_over_failed_status():
+    control = _Control(limits={"task": 1})
+    conversation = AIConversation(control, 1, 7, _SUBJECT, messages=[
+        {"sequence": 1, "role": "assistant", "run_id": 1, "content": "answer"},
+        {"sequence": 2, "role": "user", "run_id": 1, "run_status": "FAILED", "content": "prompt"},
+    ])
+    offered = conversation.context("local", "task")
+    assert offered["omitted"] == 1
+    assert offered["messages"] == [{"sequence": 2, "role": "user", "run_id": 1,
+                                    "content": "prompt", "outcome": "answered"}]
+    assert conversation.projection()["messages"][1]["outcome"] == "answered"

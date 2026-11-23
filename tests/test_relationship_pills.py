@@ -14,6 +14,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from rey_lib.content import Content
 from tests.test_object_map_column_lineage import CONTEXT, _Control, _map, _node
 
 SETTLE = {"id": "db:5", "kind": "code", "label": "risk.p_settle",
@@ -108,10 +109,30 @@ def test_clicking_a_pill_or_its_line_shows_the_statements_responsible() -> None:
     rows = held.projection()["details"]["rows"]
     assert rows[:3] == [["Relationship", "INSERT · UPDATE"], ["Source", "risk.p_settle"],
                         ["Target", "risk.books"]]
-    assert rows[3:] == [["Statement 2 · line 12", f"INSERT: {WRITE_STATEMENTS[0]['text']}"],
-                        ["Statement 3.then.1 · line 15", f"UPDATE: {WRITE_STATEMENTS[1]['text']}"]]
+    # Its operation in its name (#1577); a statement whose provider states no language
+    # stays its text -- nothing here decides one.
+    assert rows[3:] == [["Statement 2 · line 12 · INSERT", WRITE_STATEMENTS[0]["text"]],
+                        ["Statement 3.then.1 · line 15 · UPDATE", WRITE_STATEMENTS[1]["text"]]]
     held.click("reference:70:from-pill")
     assert held._selected == "pill:reference:70"
+
+
+def test_a_statement_is_content_in_the_language_its_provider_read_it_in(monkeypatch) -> None:
+    """#1577: a statement's text is Content in the language the read states for it --
+    the provider's, never decided here -- for the shared viewer to draw."""
+    for one, language in zip(WRITE_STATEMENTS, ("sql", "text")):
+        monkeypatch.setitem(one, "language", language)
+    held, _ = _projected()
+
+    held.click("pill:reference:70")
+    rows = held.projection()["details"]["rows"]
+    assert rows[3:] == [
+        ["Statement 2 · line 12 · INSERT",
+         Content("Statement 2 · line 12 · INSERT", WRITE_STATEMENTS[0]["text"], "sql")
+         .projection()["content"]],
+        ["Statement 3.then.1 · line 15 · UPDATE",
+         Content("Statement 3.then.1 · line 15 · UPDATE", WRITE_STATEMENTS[1]["text"], "text")
+         .projection()["content"]]]
 
 
 def test_a_pill_hides_with_its_objects_relationships() -> None:

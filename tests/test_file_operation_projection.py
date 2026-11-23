@@ -4,17 +4,18 @@ Tests for the enriched file-operation evidence projection
 
 The files.file_operations projection derives, from typed records only: a stable
 operation id, the lineage-resolved current path across chained moves, related log
-record refs / source lines, viewer/open/copy capability flags (with capability-gated
-actions), execution ownership metadata, and deterministic dedup. Nothing is inferred
+record refs / source lines, execution ownership metadata, and deterministic dedup. Nothing is inferred
 from filenames or paths.
 """
 
 from __future__ import annotations
 
+from tests.conftest import make_run_log
+
 import json
 from pathlib import Path
 
-from rey_lib.logs import normalize_artifacts, read_run_log_sections
+
 
 
 def _fileop(**fields) -> dict:
@@ -23,10 +24,8 @@ def _fileop(**fields) -> dict:
 
 
 def _file_ops(records: list[dict], tmp_path: Path) -> list[dict]:
-    """Project records through the real run-log reader; return file-operation rows."""
-    log = tmp_path / "run.20260710_000000.jsonl"
-    log.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
-    return read_run_log_sections(str(log))["sections"]["files"]["file_operations"]["files"]
+    """Interpret completion evidence through its owning RunLog."""
+    return make_run_log(tmp_path)._run_log_sections(records)["files"]["file_operations"]["files"]
 
 
 def test_stable_id_is_deterministic_across_projections(tmp_path) -> None:
@@ -76,16 +75,11 @@ def test_related_records_and_source_lines_are_preserved(tmp_path) -> None:
     assert "c1" in entry["related_log_record_ids"]
 
 
-def test_capabilities_and_gated_actions_require_a_path(tmp_path) -> None:
-    """can_open/can_copy_path (and actions) are true only with a usable path."""
-    with_path = _file_ops([_fileop(operation="move", source_path="/a/x.csv",
-                                    target_path="/b/x.csv", step_name="s")], tmp_path)[0]
-    assert with_path["capabilities"] == {"can_open": True, "can_copy_path": True}
-    assert set(with_path["actions"]) == {"view", "open_external", "copy_path"}
-
-    no_path = _file_ops([_fileop(operation="noop", step_name="s")], tmp_path)[0]
-    assert no_path["capabilities"] == {"can_open": False, "can_copy_path": False}
-    assert no_path["actions"] == []
+def test_completion_evidence_does_not_create_presentation_actions(tmp_path) -> None:
+    entry = _file_ops([_fileop(operation="move", source_path="/a/x.csv",
+                               target_path="/b/x.csv", step_name="s")], tmp_path)[0]
+    assert "capabilities" not in entry
+    assert "actions" not in entry
 
 
 def test_duplicate_evidence_collapses_but_distinct_ops_remain(tmp_path) -> None:
@@ -125,9 +119,9 @@ def test_missing_optional_metadata_is_empty_not_fabricated(tmp_path) -> None:
     assert entry["step_sequence"] is None
 
 
-def test_artifact_projection_behaviour_unchanged(tmp_path) -> None:
+def test_artifact_projection_behaviour_unchanged(run_log, tmp_path) -> None:
     """The artifact projection is untouched: created artifacts still normalize."""
     records = [{"record_type": "ARTIFACT_REFERENCE", "event": "created",
                 "path": "/a/report.json", "producer": "analyzer"}]
-    arts = normalize_artifacts(records)
+    arts = run_log.normalize_artifacts(records)
     assert len(arts) == 1 and arts[0]["producer"] == "analyzer"

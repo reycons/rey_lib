@@ -77,6 +77,34 @@ def test_the_database_index_is_promoted_through_the_code_map(monkeypatch) -> Non
     assert adapter.staged == ["db_source_stage"]
 
 
+def test_each_member_is_staged_with_its_fragments_language(monkeypatch) -> None:  # #1577
+    """A member carrying a fragment is staged with the language its provider read it in;
+    one carrying none (a column) with none, as it is staged with no expression."""
+    _routed(monkeypatch, database_index)
+    staged: dict[str, tuple[list, list]] = {}
+
+    class _Rows(_Recording):
+        def bulk_insert(self, _conn: Any, _schema: str, table: str, rows: list,
+                        columns: list) -> int:
+            staged[table] = (rows, list(columns))
+            return len(rows)
+
+    owner = {"schema_name": "ai", "object_name": "p_publish", "object_type": "procedure",
+             "signature": "", "ordinal": 1, "data_type": "", "member_mode": "",
+             "provider_member_id": "", "has_default": False}
+    database_index.DatabaseIndexWriter(_Rows(), None, object(), object()).replace_index(
+        source_key="rey_apps", provider="postgres", catalog_name="rey_apps",
+        generator_version="1", objects=[],
+        members=[{**owner, "member_kind": "statement", "member_name": "1",
+                  "expression": "SELECT 1", "language": "sql"},
+                 {**owner, "member_kind": "column", "member_name": "id"}],
+        observations=[], parent_batch_step_id=_PARENT)
+
+    rows, columns = staged["db_member_stage"]
+    assert "language" in columns
+    assert [(row["member_name"], row["language"]) for row in rows] == [("1", "sql"), ("id", None)]
+
+
 def test_the_bridge_is_promoted_through_the_code_map(monkeypatch) -> None:
     calls = _routed(monkeypatch, bridge_index)
     adapter, run_log = _Recording(), object()

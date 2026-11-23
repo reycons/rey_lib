@@ -1848,6 +1848,8 @@ def _statement_rows(
             "ordinal": statement.ordinal, "data_type": "",
             "member_mode": statement.operation, "provider_member_id": "",
             "has_default": False, "expression": statement.expression,
+            # What its text is written in, as the analysis read it (#1577).
+            "language": statement.language,
             "source_line": statement.line,
         })
         for kind, names in (("read", statement.reads), ("write", statement.writes),
@@ -2250,6 +2252,8 @@ class _DerivationBinder:
              parameters: list[dict[str, Any]] | None = None,
              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
         """Members, observations and the number of gaps for one object's derivations."""
+        from rey_lib.db.postgres_references import SQL_FRAGMENT
+
         origin = (owner["schema"], owner["name"], owner["object_type"],
                   owner.get("signature", ""))
         self._origin, self._hash, self._evidence = origin, owner["definition_hash"], evidence
@@ -2272,6 +2276,8 @@ class _DerivationBinder:
                 "ordinal": derivation.ordinal, "data_type": data_type,
                 "member_mode": derivation.role, "provider_member_id": derivation.key,
                 "has_default": False, "expression": derivation.expression,
+                # A transform's expression is SQL, as libpg_query read it (#1577).
+                "language": SQL_FRAGMENT,
             })
             for one in derivation.inputs:
                 for row in self._input(transform, derivation, one):

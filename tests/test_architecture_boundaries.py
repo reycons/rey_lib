@@ -411,3 +411,45 @@ def test_the_database_rule_catches_a_bypass_and_spares_the_owners(tmp_path: Path
     assert {"self._adapter.bulk_insert", "DBAdapter", "duckdb_utils.get_connection"} <= caught
     assert "rey_lib.db.db_adapter.DBAdapter" in caught
     assert not {"DatabaseTable.bulk_insert", "self._registry.provider"} & caught
+
+
+def test_obsolete_run_state_and_evidence_modules_cannot_be_imported():
+    import importlib
+    import pytest
+
+    for name in ("rey_lib.run.state", "rey_lib.logs.evidence_projection"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(name)
+
+
+def test_obsolete_run_report_exports_have_no_callable_compatibility_path():
+    import importlib
+
+    evidence = {
+        "log_file_metadata", "read_jsonl_records", "read_jsonl_file_record_page",
+        "build_jsonl_event_table", "normalize_artifacts", "build_artifact_manifest_entries",
+        "group_artifacts_by_producer", "read_run_log_sections", "project_run_log",
+        "run_summary", "runs_in_run_log", "discover_runs", "get_run_section",
+        "get_run_file_reference", "render_execution_view", "render_files_view",
+        "render_results_view", "render_summary_view", "render_error_warning_view",
+        "render_run_view", "format_jsonl_records",
+    }
+    for module in (importlib.import_module("rey_lib.logs"), importlib.import_module("rey_lib.logs.log_utils")):
+        for name in evidence:
+            assert name not in module.__all__
+            assert not callable(getattr(module, name, None))
+    module = importlib.import_module("rey_lib.run")
+    for name in ("SUPPORTED_STATES", "run_sections", "execution_records", "plan_app", "plan_index",
+                 "scoped_plan", "progress", "current_step", "metrics", "execution_state",
+                 "log_reference", "status_of"):
+        assert name not in module.__all__
+        assert not hasattr(module, name)
+
+
+def test_old_run_summary_function_call_fails_instead_of_using_an_alias(tmp_path):
+    import pytest
+    from rey_lib.logs import run_summary
+
+    # The still-required summary primitives module is not the retired function.
+    with pytest.raises(TypeError):
+        run_summary(tmp_path / "run.jsonl")

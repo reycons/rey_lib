@@ -19,7 +19,7 @@ from tests.conftest import make_run_log
 
 from rey_lib.config.config_utils import record_config_file_references
 from rey_lib.config.provenance import ConfigMetadata
-from rey_lib.logs import read_run_log_sections
+
 
 
 def _config_refs(log_path: Path) -> list[dict]:
@@ -133,7 +133,8 @@ def test_log_inspector_config_files_populated(tmp_path: Path) -> None:
     ctx = _ctx_with_metadata(tmp_path, _two_layer_metadata())
     run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
     record_config_file_references(ctx, run_log)
-    sections = read_run_log_sections(Path(run_log.path()))["sections"]
+    observed_records = [json.loads(line) for line in Path(Path(run_log.path())).read_text(encoding="utf-8").splitlines() if line.strip()]
+    sections = run_log._run_log_sections(observed_records)
     config_files = sections["files"]["config_files"]
     assert config_files["count"] == 2
     roles = {entry["file_role"] for entry in config_files["files"]}

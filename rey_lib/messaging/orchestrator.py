@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from rey_lib.files.file_utils import read_text_file
+from rey_lib.files.data_file.base import DataFile
 from rey_lib.logs import (
     AppLogger,
     log_artifact_reference,
@@ -13,7 +14,6 @@ from rey_lib.logs import (
     log_input_file_reference,
     log_row_count,
     log_validation_result,
-    read_jsonl_records,
 )
 from rey_lib.messaging.body_builder import build_body
 from rey_lib.messaging.config import (
@@ -111,7 +111,11 @@ def execute_message_set(
         },
     )
 
-    raw_text, records = _load_context_file(path, context_type)
+    if context_type == "jsonl_log":
+        source = DataFile.for_path(path, file_type="JSONL", encoding="utf-8", errors="replace")
+        raw_text, records = source.read_jsonl_records(max_records=_JSONL_READ_LIMIT)
+    else:
+        raw_text, records = read_text_file(path, errors="replace"), []
     if context_type == "jsonl_log":
         log_row_count(run_log,
             count_name="messaging_context_records",
@@ -170,19 +174,6 @@ def execute_message_set(
         )
 
     return results
-
-
-def _load_context_file(
-    path: Path,
-    context_type: str,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Load raw text and parsed records from the context file."""
-    raw_text = read_text_file(path, errors="replace")
-    records: list[dict[str, Any]] = []
-    if context_type == "jsonl_log":
-        parsed = read_jsonl_records(path, raw_text, max_records=_JSONL_READ_LIMIT)
-        records = parsed.get("records", [])
-    return raw_text, records
 
 
 def _execute_one(

@@ -38,6 +38,9 @@ would be a behaviour change hidden in a refactor. The recorded xfail in
 from __future__ import annotations
 
 import time
+import hashlib
+import json
+import re
 
 from rey_lib.logs.jsonl_handler import SENSITIVE_FIELD
 from rey_lib.logs.phase_timeline import PhaseTimeline
@@ -45,7 +48,11 @@ from rey_lib.logs import results_summary
 
 from pathlib import Path
 from typing import Any, Mapping, Optional
-from rey_lib.errors.error_utils import ConfigError
+from rey_lib.errors.error_utils import AppError, ConfigError
+
+from rey_lib.logs.record_enrichment import (
+    EXECUTION_RECORD_TYPES, RUN_RESULT_RECORD_TYPES,
+)
 
 __all__ = ["RunLog", "RunLogRecord"]
 
@@ -220,6 +227,99 @@ DOMAIN_FIELDS: tuple[str, ...] = (
     "pipeline_run_id", "workflow_run_id", "pipeline_id", "workflow_id",
 )
 
+
+
+_SECRET_KEY_RE = re.compile(
+    r"(secret|password|passwd|token|api[_-]?key|access[_-]?key|"
+    r"credential|connection[_-]?string|private[_-]?key)",
+    re.IGNORECASE,
+)
+
+_RUN_EXECUTION_TYPES = {
+    "RUN_START",
+    "STEP_START",
+    "STEP_END",
+    "INFO",
+    "WARNING",
+    "ERROR",
+    "RUN_COMPLETE",
+    # Moving a file is something the run did, so it belongs to the audit trail
+    # of what happened as much as to the file-centric view of what was touched.
+    # It is named here because its record_group is `files`: the group says
+    # which kind of evidence a record is, and this set says what execution is,
+    # so a record that is both is in both. Named by type rather than given a
+    # second group -- one record has one group.
+    "FILE_OPERATION",
+}
+
+_RUN_RESULT_TYPES = {
+    "RUN_SUMMARY",
+    "EMAIL_SUMMARY",
+    "LLM_ANALYSIS_PACKAGE",
+    "LLM_ANALYSIS_RESULT",
+    # Per-analysis LLM evidence, recognized by type so it is projected into the
+    # results section and correlatable to its analysis even when a caller does not
+    # set record_group (SGC_Rey_Lib_Canonical_LLM_Package_And_Contract_Evidence).
+    "LLM_CONTRACT",
+    "LLM_CONTEXT",
+}
+
+_ARTIFACT_CREATE_EVENTS = {
+    "created",
+    "generated",
+    "written",
+    "exported",
+    "reported",
+}
+
+_ARTIFACT_IGNORE_EVENTS = {
+    "moved",
+    "copied",
+    "renamed",
+    "read",
+    "touched",
+    "deleted",
+}
+
+_MOVE_OPERATIONS = {
+    "move", "moved", "copy", "copied", "rename", "renamed",
+    "archive", "archived", "redact", "redacted",
+}
+
+_APP_TO_PRODUCER = {
+    # A record data_engine wrote with no producer of its own; one it declared,
+    # redactor included, is kept as declared.
+    "data_engine": "loader",
+    # Read-only, for persisted logs the retired applications wrote (history).
+    "file_operator": "redactor",
+    # Read-only compatibility for persisted logs written before the app rename.
+    "file_redactor": "redactor",
+    "rey_loader": "loader",
+    "rey_analyzer": "analyzer",
+    "rey_messaging": "messaging",
+    "rey_console": "console",
+    "pipeline_coordinator": "pipeline_coordinator",
+}
+
+_LINK_FIELDS = (
+    "path", "source_path", "target_path", "destination_path",
+    "current_path", "artifact_id", "correlation_id",
+)
+
+class RunLogIdentityError(AppError):
+    """A run log cannot be identified because a record carries no run identity.
+
+    Every durable run record carries a ``run_id``. One that does not is
+    malformed, and is reported rather than tolerated: reading it as history from
+    before identity was stamped would let a broken writer pass silently for as
+    long as nobody noticed the runs were missing from the tree.
+    """
+
+_FILE_OP_ACTION_SPECS: tuple[tuple[str, str], ...] = (
+    ("view", "can_open"),
+    ("open_external", "can_open"),
+    ("copy_path", "can_copy_path"),
+)
 
 class RunLog:
     """One run's durable record writer, and the owner of its state."""
@@ -524,24 +624,26 @@ class RunLog:
             return
         from datetime import datetime, timezone
         from rey_lib.errors.error_utils import AppError
-        from rey_lib.logs.evidence_projection import (
-            _run_log_identity, _run_log_sections, read_run_log_sections,
-        )
+        from rey_lib.files.data_file.base import DataFile
 
         try:
             if self.phases.active_phase() is not None:
                 self.enter_phase("summarize")
             path = self.path()
             if path is not None and Path(path).exists():
-                payload = read_run_log_sections(path)
-                records = payload["records"]
+                # Keep the completion read out of this log's own evidence.
+                content = Path(path).read_text(encoding="utf-8")
+                source = DataFile.for_path(path, file_type="JSONL", encoding="utf-8")
+                _, values = source.read_jsonl_records(content, max_records=None)
+                records = [record for record in values if isinstance(record, dict)]
                 types = [RunLogRecord(record).record_type for record in records]
                 if "RUN_COMPLETE" in types and "RESULTS_SUMMARY" not in types:
-                    sections = _run_log_sections(records)
-                    identity = _run_log_identity(Path(payload["path"]), records, sections)
+                    sections = self._run_log_sections(records)
+                    identity = self._run_log_identity(Path(path), records, sections)
                     summary = results_summary.build_results_summary(
                         sections, identity, records, {"kind": "app"},
                         timestamp=datetime.now(timezone.utc).isoformat(),
+                        normalized_artifacts=self.normalize_artifacts(records),
                     )
                     fields = dict(summary)
                     fields.pop("record_type", None)
@@ -761,3 +863,512 @@ class RunLog:
         # outside a step with no parent at all, and f_batch_step_begin refuses
         # when it is given neither a batch nor a parent.
         control.batch_step_id = control.batch_root_step_id
+
+    def _redact_secret_metadata(self, value: Any) -> Any:
+        """Return metadata with secret-like values masked (recurses dicts/lists)."""
+        if isinstance(value, dict):
+            return {
+                key: ("***redacted***" if _SECRET_KEY_RE.search(str(key))
+                      else self._redact_secret_metadata(val))
+                for key, val in value.items()
+            }
+        if isinstance(value, list):
+            return [self._redact_secret_metadata(item) for item in value]
+        return value
+
+    def _artifact_lineage(self, records: list[dict[str, Any]]) -> dict[str, str]:
+        """Return a source_path -> target_path map from FILE_OPERATION move events."""
+        moves: dict[str, str] = {}
+        for record in records:
+            if str(record.get("record_type") or "").upper() != "FILE_OPERATION":
+                continue
+            if str(record.get("operation") or "").lower() not in _MOVE_OPERATIONS:
+                continue
+            source = str(record.get("source_path") or "")
+            target = str(record.get("target_path") or record.get("destination_path")
+                         or record.get("current_path") or "")
+            if source and target:
+                moves[source] = target
+        return moves
+
+    def _resolve_current_path(self, path: str, moves: dict[str, str]) -> str:
+        """Follow the movement chain from ``path`` to its final known location."""
+        current = path
+        seen: set[str] = set()
+        while current in moves and current not in seen:
+            seen.add(current)
+            current = moves[current]
+        return current
+
+    def _related_records(self,
+        records: list[dict[str, Any]], keys: set[str],
+    ) -> tuple[list[str], list[int]]:
+        """Return (record ids, 1-based source lines) of records grounded to ``keys``."""
+        ids: list[str] = []
+        lines: list[int] = []
+        for line, record in enumerate(records, start=1):
+            values = {str(record.get(field) or "") for field in _LINK_FIELDS}
+            values.discard("")
+            if not values & keys:
+                continue
+            lines.append(line)
+            record_id = (record.get("run_log_id") or record.get("artifact_id")
+                         or record.get("correlation_id"))
+            if record_id:
+                ids.append(str(record_id))
+        return ids, lines
+
+    def _producer_for(self, record: dict[str, Any]) -> str:
+        """Return the artifact's producer from its explicit tag, else its app, else unknown."""
+        producer = str(record.get("producer") or "").strip()
+        if producer:
+            return producer
+        return _APP_TO_PRODUCER.get(str(record.get("app") or "").strip(), "unknown")
+
+    def _artifact_source_records(self, records: list[dict[str, Any]]):
+        """Yield the records that create artifacts (references + manifest entries)."""
+        for record in records:
+            record_type = str(record.get("record_type") or "").upper()
+            if record_type == "ARTIFACT_REFERENCE":
+                event = str(record.get("event") or "").lower()
+                if event and event not in _ARTIFACT_CREATE_EVENTS:
+                    continue
+                yield record
+            elif record_type in ("ARTIFACT_MANIFEST", "RELEVANT_FILE_MANIFEST"):
+                for entry in self._manifest_files(record):
+                    yield {**entry, "record_type": "ARTIFACT_MANIFEST",
+                           "producer": record.get("producer"), "app": record.get("app")}
+
+    def _merge_artifact(self, into: dict[str, Any], other: dict[str, Any]) -> None:
+        """Merge a duplicate artifact for the same file into an existing entry."""
+        for field in (
+            "source_path", "artifact_type", "producer", "producing_step", "metadata", "id",
+            "exists", "size_bytes", "modified_at", "hash", "sha256",
+        ):
+            if not into.get(field) and other.get(field):
+                into[field] = other[field]
+        if other.get("safe_to_preview") is False:
+            into["safe_to_preview"] = False
+        # Sensitivity narrows the other way: a record combined with a sensitive one
+        # is sensitive. Classification can only ever become more restrictive, so a
+        # merge cannot lose the fact that something in here must be protected.
+        if other.get(SENSITIVE_FIELD) is True:
+            into[SENSITIVE_FIELD] = True
+        for field in ("related_log_record_ids", "related_source_lines"):
+            merged = list(dict.fromkeys(into[field] + other[field]))
+            into[field] = merged
+
+    def _apply_redacted_preference(self, artifacts: list[dict[str, Any]]) -> None:
+        """Prefer redacted outputs over the originals they were produced from."""
+        by_path: dict[str, dict[str, Any]] = {}
+        for artifact in artifacts:
+            by_path.setdefault(artifact["path"], artifact)
+            by_path.setdefault(artifact["current_path"], artifact)
+        for artifact in artifacts:
+            is_redacted = (artifact.get("artifact_type") == "redacted_file"
+                           or artifact.get("producer") == "redactor")
+            source = artifact.get("source_path") or ""
+            if not is_redacted or not source:
+                continue
+            original = by_path.get(source)
+            if original is not None and original is not artifact:
+                original["preferred"] = False
+                original["redacted_by"] = artifact["path"]
+
+    def normalize_artifacts(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Normalize run-log records into grounded, producer-tagged artifacts.
+
+        Reads artifact-creating records (ARTIFACT_REFERENCE / manifest entries) and
+        FILE_OPERATION movement events; returns one entry per artifact with its
+        producer, type, movement-resolved ``current_path``, related log record
+        ids/source lines, and secret-redacted metadata. Duplicate evidence for the
+        same file is merged, and redacted outputs are preferred over their originals.
+        The input is this log's completion-local parsed evidence; no files
+        are read and no alternate record store is retained.
+
+        Parameters
+        ----------
+        records : list[dict[str, Any]]
+            Parsed, ordered run-log records.
+
+        Returns
+        -------
+        list[dict[str, Any]]
+            Normalized artifact entries, in first-seen order.
+        """
+        records = list(records or [])
+        moves = self._artifact_lineage(records)
+        by_key: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+
+        for record in self._artifact_source_records(records):
+            path = str(record.get("path") or "")
+            if not path:
+                continue
+            current = self._resolve_current_path(path, moves)
+            keys = {path, current}
+            for field in ("source_path", "artifact_id", "correlation_id"):
+                value = str(record.get(field) or "")
+                if value:
+                    keys.add(value)
+            ids, lines = self._related_records(records, keys)
+            artifact = {
+                "id": str(record.get("artifact_id") or path),
+                "label": str(record.get("display_name") or record.get("name")
+                             or Path(path).name),
+                "producer": self._producer_for(record),
+                # Producing step is typed evidence: ARTIFACT_REFERENCE records carry
+                # created_by_step (step_name as a fallback where present). It is recovered
+                # from the record here — never inferred from filenames, paths, or grouping.
+                "producing_step": str(record.get("created_by_step")
+                                      or record.get("step_name") or ""),
+                "artifact_type": str(record.get("artifact_type")
+                                     or record.get("artifact_role")
+                                     or record.get("file_role") or ""),
+                "path": path,
+                "source_path": str(record.get("source_path") or ""),
+                "current_path": current,
+                "viewer_type": str(record.get("viewer_type") or "file"),
+                "safe_to_preview": bool(record.get("safe_to_preview", True)),
+                "preferred": True,
+                "related_log_record_ids": ids,
+                "related_source_lines": lines,
+                "metadata": self._redact_secret_metadata(record.get("metadata") or {}),
+            }
+            for field in ("exists", "size_bytes", "modified_at", "hash", "sha256"):
+                if field in record:
+                    artifact[field] = record[field]
+            key = current or path
+            if key in by_key:
+                self._merge_artifact(by_key[key], artifact)
+            else:
+                by_key[key] = artifact
+                order.append(key)
+
+        artifacts = [by_key[key] for key in order]
+        self._apply_redacted_preference(artifacts)
+        return artifacts
+
+    def _empty_run_sections(self) -> dict[str, Any]:
+        """Return the empty three-group projection (SGC_Rey_Log_Writer_Run_View_Groups)."""
+        return {
+            "execution": {"records": [], "count": 0},
+            "files": {
+                "input_files": {"records": [], "files": [], "count": 0},
+                "config_files": {"records": [], "files": [], "count": 0},
+                "file_operations": {"records": [], "files": [], "count": 0},
+                "artifacts": {"records": [], "files": [], "count": 0},
+                "count": 0,
+            },
+            "results": {"records": [], "count": 0},
+        }
+
+    def _run_log_sections(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        """Project typed run-log records into execution/files/results groups.
+
+        File movement (FILE_OPERATION) stays in execution and is additionally surfaced
+        as a file-centric ``files.file_operations`` view. Only created/generated files
+        become artifacts; moved/copied/read files never do.
+        """
+        sections = self._empty_run_sections()
+        files = sections["files"]
+        # One canonical movement map for the whole run, reused for file-operation lineage
+        # (never a second lineage algorithm).
+        moves = self._artifact_lineage(records)
+        for record in records:
+            record_type = str(record.get("record_type") or record.get("event_type") or "").upper()
+            record_group = str(record.get("record_group") or "").lower()
+
+            if record_type in _RUN_EXECUTION_TYPES or record_group == "execution":
+                sections["execution"]["records"].append(record)
+
+            if record_type in _RUN_RESULT_TYPES or record_group in ("results", "run_result"):
+                sections["results"]["records"].append(record)
+
+            if record_type == "INPUT_FILE_REFERENCE":
+                files["input_files"]["records"].append(record)
+                entry = self._file_entry_from_record(record, "input")
+                if entry:
+                    files["input_files"]["files"].append(entry)
+            elif record_type in ("CONFIG_FILE_MANIFEST", "RELEVANT_FILE_MANIFEST"):
+                files["config_files"]["records"].append(record)
+                files["config_files"]["files"].extend(self._manifest_files(record))
+            elif record_type in ("CONFIG_FILE_REFERENCE", "RELEVANT_FILE"):
+                files["config_files"]["records"].append(record)
+                entry = self._file_entry_from_record(record, "config")
+                if entry:
+                    files["config_files"]["files"].append(entry)
+            elif record_type == "FILE_OPERATION":
+                files["file_operations"]["records"].append(record)
+                files["file_operations"]["files"].append(
+                    self._file_operation_entry(record, records, moves)
+                )
+            elif record_type == "ARTIFACT_MANIFEST":
+                files["artifacts"]["records"].append(record)
+                files["artifacts"]["files"].extend(self._manifest_files(record))
+            elif record_type == "ARTIFACT_REFERENCE":
+                event = str(record.get("event") or "").lower()
+                if event in _ARTIFACT_IGNORE_EVENTS:
+                    continue
+                if event and event not in _ARTIFACT_CREATE_EVENTS:
+                    continue
+                files["artifacts"]["records"].append(record)
+                entry = self._file_entry_from_record(record, "artifact")
+                if entry:
+                    files["artifacts"]["files"].append(entry)
+
+        sections["execution"]["count"] = len(sections["execution"]["records"])
+        sections["results"]["count"] = len(sections["results"]["records"])
+        total_files = 0
+        for key in ("input_files", "config_files", "artifacts"):
+            subgroup = files[key]
+            subgroup["files"] = self._dedupe_file_entries(subgroup["files"])
+            subgroup["count"] = len(subgroup["files"])
+            total_files += subgroup["count"]
+        # File operations are deduped by stable evidence identity (repeated evidence for
+        # the same operation collapses; genuinely distinct operations are preserved).
+        files["file_operations"]["files"] = self._dedupe_file_operations(
+            files["file_operations"]["files"]
+        )
+        files["file_operations"]["count"] = len(files["file_operations"]["files"])
+        total_files += len(files["file_operations"]["files"])
+        files["count"] = total_files
+        return sections
+
+    def _file_operation_id(self, record: dict[str, Any]) -> str:
+        """Return a deterministic, stable id for a projected file operation.
+
+        Derived from the operation's own typed evidence — run identity, step, operation
+        type, and the RAW source/target/destination paths (never the lineage-resolved
+        current path, so distinct moves in a chain stay distinct). The same source
+        evidence always yields the same id; genuinely distinct operations differ. Never
+        uses object identity, randomness, filenames, or position.
+        """
+        parts = [
+            str(record.get("run_id") or ""),
+            str(record.get("run_timestamp") or ""),
+            str(record.get("step_name") or record.get("step_id") or ""),
+            str(record.get("step_sequence") or ""),
+            str(record.get("operation") or ""),
+            str(record.get("source_path") or ""),
+            str(record.get("target_path") or ""),
+            str(record.get("destination_path") or ""),
+        ]
+        digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
+        ts = str(record.get("run_timestamp") or "")
+        step = str(record.get("step_name") or record.get("step_id") or "step")
+        seq = str(record.get("step_sequence") or "0")
+        return f"fileop-{ts}-{step}-{seq}-{digest}"
+
+
+    def _file_operation_entry(self,
+        record: dict[str, Any],
+        records: list[dict[str, Any]],
+        moves: dict[str, str],
+    ) -> dict[str, Any]:
+        """Return an enriched, file-centric row for a FILE_OPERATION execution record.
+
+        Adds, from typed evidence only (SGC_Rey_Lib_File_Operation_Evidence_Backend_Projection):
+        a stable operation id, the lineage-resolved current path across chained moves,
+        related log record ids / source lines, viewer/open/copy capability flags (with
+        capability-gated actions), and execution ownership metadata. Missing optional
+        fields render as empty/None — never fabricated from filenames or paths.
+        """
+        source_path = str(record.get("source_path") or "")
+        target_path = str(record.get("target_path") or "")
+        destination_path = str(record.get("destination_path") or "")
+        raw_path = target_path or source_path or str(record.get("path") or "")
+        # Best current path: start from where this operation put the file (current ->
+        # destination -> target -> source) then follow the movement chain to its end.
+        endpoint = (str(record.get("current_path") or "") or destination_path
+                    or target_path or source_path)
+        current_path = self._resolve_current_path(endpoint, moves) if endpoint else ""
+
+        keys = {source_path, target_path, destination_path, raw_path, endpoint, current_path}
+        # Also ground related records by this operation's own correlation/artifact ids,
+        # so correlated non-path records (e.g. STEP_END) are linked as evidence.
+        for field in ("correlation_id", "artifact_id"):
+            keys.add(str(record.get(field) or ""))
+        keys.discard("")
+        related_ids, related_lines = self._related_records(records, keys)
+
+        display_source = current_path or raw_path
+        return {
+            "id": self._file_operation_id(record),
+            "path": raw_path,
+            "display_name": Path(display_source).name if display_source else "",
+            "operation": str(record.get("operation") or ""),
+            "source_path": source_path,
+            "target_path": target_path,
+            "destination_path": destination_path,
+            "current_path": current_path,
+            "status": str(record.get("status") or ""),
+            "viewer_type": str(record.get("viewer_type") or "file"),
+            "producing_app": str(record.get("producer") or record.get("app") or ""),
+            "pipeline_name": str(record.get("pipeline_name") or ""),
+            "run_id": str(record.get("run_id") or ""),
+            "run_timestamp": str(record.get("run_timestamp") or ""),
+            "step_id": str(record.get("step_id") or ""),
+            "step_name": str(record.get("step_name") or ""),
+            "step_sequence": record.get("step_sequence"),
+            "related_log_record_ids": related_ids,
+            "related_source_lines": related_lines,
+            "exists": record.get("exists"),
+            "size_bytes": record.get("size_bytes"),
+            "modified_at": str(record.get("modified_at") or ""),
+        }
+
+    def _dedupe_file_operations(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Collapse repeated evidence for the same operation by stable id, keeping order.
+
+        Deduplicates on the deterministic operation id (stable evidence identity), so
+        duplicate rows for the same operation collapse while genuinely distinct
+        operations — different type or source/target — are preserved.
+        """
+        seen: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        for entry in entries:
+            entry_id = str(entry.get("id") or "")
+            if entry_id in seen:
+                continue
+            seen.add(entry_id)
+            deduped.append(entry)
+        return deduped
+
+    def _manifest_files(self, record: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = record.get("files") or record.get("artifacts") or []
+        files = raw.values() if isinstance(raw, dict) else raw
+        result: list[dict[str, Any]] = []
+        for item in files:
+            if isinstance(item, str):
+                result.append({"path": item, "display_name": Path(item).name})
+            elif isinstance(item, dict):
+                path = str(item.get("path") or item.get("artifact_path") or "")
+                if not path:
+                    continue
+                entry = {
+                    "path": path,
+                    "display_name": str(item.get("display_name") or item.get("name") or Path(path).name),
+                    "file_role": str(item.get("file_role") or item.get("role") or ""),
+                    "status": str(item.get("status") or ""),
+                }
+                for key in (
+                    "config_name", "config_type", "source", "exists", "hash",
+                    "config_hash", "safe_to_preview", "size_bytes", "modified_at",
+                    "sha256", "artifact_group", "producing_app", "producing_step",
+                    "preferred_viewer", "viewer_type", "source_path", "operation",
+                    "mime_type", "extension", "checksum", "lineage_resolved",
+                    "temporary", "retention", "metadata",
+                ):
+                    if key in item:
+                        entry[key] = item[key]
+                result.append(entry)
+        return result
+
+    def _file_entry_from_record(self, record: dict[str, Any], default_role: str) -> dict[str, Any] | None:
+        path = str(record.get("path") or record.get("file_path") or record.get("artifact_path") or "")
+        if not path:
+            return None
+        entry = {
+            "path": path,
+            "display_name": str(record.get("display_name") or record.get("name") or Path(path).name),
+            "file_role": str(record.get("file_role") or record.get("role")
+                             or record.get("artifact_role") or default_role),
+            "step_name": str(record.get("step_name") or ""),
+            "status": str(record.get("status") or ""),
+        }
+        for key in (
+            "config_name", "config_type", "source", "exists", "hash",
+            "config_hash", "safe_to_preview", "size_bytes", "modified_at",
+            "sha256",
+        ):
+            if key in record:
+                entry[key] = record[key]
+        return entry
+
+    def _dedupe_file_entries(self, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        rows: dict[str, dict[str, Any]] = {}
+        for file in files:
+            path = str(file.get("path") or "")
+            if path:
+                rows[path] = file
+        return sorted(rows.values(), key=lambda row: str(row.get("display_name") or row.get("path") or "").lower())
+
+    def _run_log_identity(self, path: Path, records: list[dict[str, Any]], sections: dict[str, Any]) -> dict[str, Any]:
+        """Return the identity of the **top-level execution** this log is the artifact of.
+
+        One run log is one top-level execution artifact, not one run. A pipeline and
+        every step it spawns share a log: the child inherits ``run_log_path`` and
+        mints its own ``run_id``, so several runs appear in one file, linked by
+        ``parent_run_id``.
+
+        So ``run_id`` here is the top-level run -- the one the parent opened the log
+        with, taken from the first record -- and never "the only run in this file".
+        This completion operation describes one artifact and must not be
+        overloaded to reconstruct a run tree.
+
+        ``warning_count`` and ``error_count`` are **tree-wide aggregates**: every
+        warning and error written to this log, by the top-level run and by every
+        child beneath it. That is the count for the execution as a whole, which is
+        what a reader of a run artifact is asking for, and it is not the top-level
+        run's own count.
+        """
+        if not records:
+            raise RunLogIdentityError(f"Run log holds no records: {path}")
+        first = records[0]
+        # Kept as the record holds it -- the identity is the manifest's integer key
+        # and the projection reports it, so a string copy here would be a second
+        # representation reaching every reader of a run artifact. Matching below
+        # still compares as text, which costs nothing and tolerates either.
+        top_level_run_id = first.get("run_id")
+        if top_level_run_id in (None, ""):
+            raise RunLogIdentityError(
+                f"Run log's first record carries no run_id: {path}. Every durable run "
+                "record carries one; a record without it is malformed, not legacy."
+            )
+        # The completion belonging to the top-level run, matched by id rather than
+        # taken as the last one written. Children write their own RUN_COMPLETE, and
+        # relying on the parent finishing last made the reported status depend on
+        # completion ordering rather than on identity.
+        complete = next(
+            (
+                record for record in reversed(records)
+                if str(record.get("record_type") or "").upper() == "RUN_COMPLETE"
+                and str(record.get("run_id") or "") == str(top_level_run_id)
+            ),
+            {},
+        )
+        warning_count = sum(
+            1 for record in records
+            if str(record.get("record_type") or "").upper() == "WARNING"
+        )
+        error_count = sum(
+            1 for record in records
+            if str(record.get("record_type") or "").upper() == "ERROR"
+        )
+        return {
+            # The top-level run this artifact belongs to. See the docstring above.
+            "run_id": top_level_run_id,
+            "run_timestamp": str(first.get("run_timestamp") or self._timestamp_from_run_log_name(path)),
+            "run_started_at": str(first.get("run_started_at") or first.get("timestamp") or ""),
+            "run_completed_at": str(complete.get("timestamp") or ""),
+            "status": str(complete.get("status") or ""),
+            "warning_count": warning_count,
+            "error_count": error_count,
+            "app": str(first.get("app") or ""),
+            "workflow": str(first.get("workflow") or first.get("workflow_name") or ""),
+            "pipeline": str(first.get("pipeline") or first.get("pipeline_name") or ""),
+            "log_path": str(path),
+            "log_display_name": path.name,
+            "execution_count": sections["execution"]["count"],
+            "input_file_count": sections["files"]["input_files"]["count"],
+            "config_file_count": sections["files"]["config_files"]["count"],
+            "file_operation_count": sections["files"]["file_operations"]["count"],
+            "artifact_count": sections["files"]["artifacts"]["count"],
+            "file_count": sections["files"]["count"],
+            "result_count": sections["results"]["count"],
+        }
+
+    def _timestamp_from_run_log_name(self, path: Path) -> str:
+        match = re.search(r"\.(\d{8}_\d{6})\.jsonl$", path.name)
+        return match.group(1) if match else ""

@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 import pytest
 
+from rey_lib.content import Content
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.inferred_architecture import object_map as module
 from rey_lib.inferred_architecture.readings import FlowReading
@@ -643,7 +644,8 @@ def test_step_inspection_exposes_actual_code_source_and_coverage():
     held=_with_flows();held.focus(reading="flow",flow="example",detail=True)
     held.click("control:100:call")
     rows=held.projection()["details"]["rows"]
-    assert ["Code","next_task(arg)"] in rows
+    # Its code is Content in its file's own language (#1577): File.language of main.py.
+    assert ["Code",Content("Code","next_task(arg)","python").projection()["content"]] in rows
     assert ["Call target","other.next_task"] in rows
     assert ["File","example/main.py"] in rows
     assert ["Line",10] in rows
@@ -877,7 +879,8 @@ def test_overview_retains_construction_decision_and_explicit_refusal():
     # A refusal on the process route is named so (#1453); its code stays in its details.
     assert labels["control:100:refuse"] == "Refused"
     held.click("control:100:refuse")
-    assert ["Code", "raise AppError('No selection')"] in held.projection()["details"]["rows"]
+    assert ["Code", Content("Code", "raise AppError('No selection')", "python")
+            .projection()["content"]] in held.projection()["details"]["rows"]
     assert labels["control:100:error"] == "Failed / refused"
     assert {(e["label"], e["target"]) for e in projection["edges"]
             if e["source"]=="control:100:test"} == {

@@ -222,6 +222,41 @@ class JsonlFile(KeyedFile):
 
         return [dict(line.record) for line in read_jsonl_file(self.path, encoding=self.encoding)]
 
+    def read_jsonl_records(
+        self, content: str | None = None, *, max_records: int | None = 250,
+    ) -> tuple[str, list[Any]]:
+        """Read tolerant JSONL context, retaining its raw text and source order.
+
+        This is the former log-context operation, distinct from strict read().
+        Supplied text is interpreted without IO. Otherwise this File reads once
+        through the canonical primitive, with its supplied decoding policy.
+        """
+        import json
+        from rey_lib.files.file_utils import read_text_file
+
+        supplied = content is not None
+        if content is None:
+            content = read_text_file(
+                self.path, encoding=self.encoding,
+                errors=self.settings.get("errors", "strict"),
+            )
+        # Supplied text is already identified as JSONL by its owner (close).
+        # Physical messaging contexts retain their original suffix policy.
+        if not supplied and self.path.suffix != ".jsonl":
+            return content, []
+        records: list[Any] = []
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            records.append(record)
+        if max_records is not None and max_records > 0:
+            records = records[:max_records]
+        return content, records
+
     def write(self, records: list[dict[str, Any]]) -> int:
         """Write one record per line, through this format's own writer.
 
