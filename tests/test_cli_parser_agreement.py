@@ -90,7 +90,6 @@ _KNOWN_DRIFT: set[tuple[str, str, str, str]] = {
     ('rey_messaging', 'shared', 'connection-alias', 'parser'),
     ('rey_messaging', 'shared', 'log-level', 'parser'),
     ('rey_messaging', 'shared', 'run-id', 'parser'),
-    ('rey_repository_map', 'commands', 'check-bindings', 'parser'),
     # workflow_app and ai_app share the estate-wide drift of the three shared
     # flags rey_lib's parser adds (#1027); the declarations are fixed across
     # every application together under #945.

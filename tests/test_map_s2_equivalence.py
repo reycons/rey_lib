@@ -138,7 +138,58 @@ def _scenarios(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
 def test_the_map_behaves_as_before_s2(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Same inputs, same outputs, same interactions (#1552)."""
     golden = json.loads(GOLDEN.read_text())
-    assert _scenarios(monkeypatch)[name] == golden[name]
+    expected = golden[name]
+    # Approved post-S2 changes are stated here; the historical file is immutable.
+    if name == "flows":  # #1577: call-site text is canonical Content.
+        from rey_lib.content import Content
+        for step in expected:
+            for row in (step["projection"].get("details") or {}).get("rows", []):
+                if row[0] == "Call site":
+                    row[1] = Content("Call site", row[1], "python").projection()["content"]
+    if name == "context":  # #1560/#1561: published members and their own connections.
+        from tests.test_table_map_context import _python_context
+        facts = {member["id"]: member for node in _python_context()[0]["nodes"]
+                 for member in node.get("members", [])}
+        pending = [expected]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, dict):
+                for member in item.get("members", []):
+                    published = facts[member["id"]]
+                    assert all(published[key] == value for key, value in member.items())
+                    member.update(published)
+                pending.extend(item.values())
+        for step in expected[2:]:
+            nodes = step["projection"]["nodes"]
+            for ordinal, (identity, label) in enumerate([
+                ("symbol:11", "ai_instructions"), ("symbol:12", "ai_settings"),
+            ], 1):
+                row = {"highlight": [], "id": identity, "kind": "column", "label": label,
+                       "member_kind": "method", "ordinal": ordinal,
+                       "parent": "symbol:10", "role": "member"}
+                at = next((i for i, node in enumerate(nodes) if node["id"] == identity), None)
+                if at is None:
+                    at = next(i for i, node in enumerate(nodes) if node["kind"] == "transform")
+                    nodes.insert(at, row)
+                else:
+                    row["highlight"] = nodes[at]["highlight"]
+                    assert nodes[at] == row
+                nodes.insert(at + 1, {
+                    "action_id": "toggle_immediate_relations", "beside": identity,
+                    "highlight": [], "id": "neighbours:" + identity, "kind": "neighbours",
+                    "label": "", "ordinal": 0, "parent": "symbol:10", "pressed": False,
+                })
+            if step["step"] == "generations":
+                for edge in step["projection"]["edges"]:
+                    if edge["id"] == "bridge:1:2:to-pill":
+                        assert edge["source"] == "symbol:10"
+                        edge["source"] = "symbol:11"
+                    if edge["id"] == "call:1":
+                        assert edge["target"] == "symbol:10"
+                        edge["target"] = "symbol:12"
+    assert _scenarios(monkeypatch)[name] == expected
 
 
 if __name__ == "__main__":

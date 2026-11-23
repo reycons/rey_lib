@@ -72,7 +72,7 @@ class _Adapter(DBAdapter):
 
 
 def _run(tmp_path, monkeypatch, run_log, conn, source, *, declared=None,
-         adapter=None, transform=None, captured=None, loader=None):
+         adapter=None, transform=None, captured=None, loader=None, source_settings=None):
     """Run _load_one_file against a real connection.
 
     ``captured`` receives whatever validation the load recorded, patched the
@@ -91,7 +91,7 @@ def _run(tmp_path, monkeypatch, run_log, conn, source, *, declared=None,
         lambda _ctx, _name: SimpleNamespace(handle=lambda: conn),
     )
     return load_operation._load_one_file(
-        data_file_for(source, file_type="CSV", encoding="utf-8"),
+        data_file_for(source, file_type="CSV", encoding="utf-8", **(source_settings or {})),
         IdentityTransform(columns=declared) if transform is None else transform,
         _TARGET,
         ctx=SimpleNamespace(), run_log=run_log,
@@ -259,7 +259,8 @@ class TestAnEmptySourceIsStillRefused:
         captured: dict = {}
 
         assert _run(tmp_path, monkeypatch, run_log, conn, source,
-                    captured=captured) == 0
+                    captured=captured,
+                    source_settings={"required_header": ["asset_id,name"]}) == 0
         assert captured["validation_name"] == "load_rows"
 
 

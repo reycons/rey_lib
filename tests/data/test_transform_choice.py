@@ -29,7 +29,7 @@ class TestEveryChoiceIsOne:
         assert set(TRANSFORM_CHOICES) == {
             "constant", "context", "date", "datetime", "time", "numeric", "boolean",
             "regex_extract", "regex_date", "prefix_map", "strip_parens_suffix",
-            "file_hash", "not_blank", "hash", "passthrough", "encrypt",
+            "file_hash", "not_blank", "hash", "passthrough", "encrypt", "value_map",
         }
 
     def test_the_starters_are_the_authorable_choices_declarations(self) -> None:
