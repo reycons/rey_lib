@@ -866,3 +866,50 @@ class TestTheMutationChoicesAreKeptAsReturned:
 
     def test_a_read_without_them_holds_none(self, source) -> None:
         assert source.mutation_choices == []
+
+
+class TestExactValueMapHydration:
+    def test_same_governed_read_supplies_maps_without_declaration_copy(self) -> None:
+        maps = [{"transform_value_map_id": 1, "column_name": "Action",
+                 "column_value": "BUY", "replacement_value": "Buy"},
+                {"transform_value_map_id": 2, "column_name": "Action",
+                 "column_value": "NULL", "replacement_value": None}]
+        row = _row(column_name="action", source_column="Action", column_datatype="text",
+                   transform_type="value_map", value_maps=maps + maps)
+        reader = CountingReader([row, dict(row)])
+        source = ManifestSource.create(reader, file_manifest_id=10, file_type_id=4)
+        held = source.column_transform()
+        assert held.transform([{"Action": "BUY"}, {"Action": "NULL"}]) == [
+            {"action": "Buy"}, {"action": None}]
+        assert held.declaration["columns"][0]["transform"] == {"type": "value_map"}
+        held.value_maps["Action"]["BUY"] = "local"
+        source.select_transform(20)
+        assert source.column_transform().transform([{"Action": "BUY"}]) == [{"action": "Buy"}]
+        assert len(reader.calls) == 1
+        assert maps[0]["replacement_value"] == "Buy"
+        ungoverned = ManifestSource.create(CountingReader([row]), file_manifest_id=10)
+        assert ungoverned.column_transform() is None
+
+    def test_missing_publication_is_not_an_empty_mapping(self) -> None:
+        source = ManifestSource.create(CountingReader([_row(transform_type="value_map")]),
+                                       file_manifest_id=10, file_type_id=4)
+        with pytest.raises(DataStructureError, match="not published"):
+            source.column_transform()
+
+    def test_explicit_empty_publication_preserves_input(self) -> None:
+        source = ManifestSource.create(CountingReader([_row(
+            transform_type="value_map", value_maps=None)]), file_manifest_id=10, file_type_id=4)
+        assert source.column_transform().transform([{"asset_id": " BUY "}]) == [
+            {"asset_id": " BUY "}]
+
+    def test_conflicting_mappings_are_refused(self) -> None:
+        maps = [{"column_name": "Action", "column_value": "BUY", "replacement_value": None},
+                {"column_name": "Action", "column_value": "BUY", "replacement_value": "Buy"}]
+        with pytest.raises(DataStructureError, match="conflicting"):
+            ManifestSource.create(CountingReader([_row(value_maps=maps)]),
+                                  file_manifest_id=10, file_type_id=4)
+
+    def test_inconsistent_joined_publications_are_refused(self) -> None:
+        with pytest.raises(DataStructureError, match="inconsistent"):
+            ManifestSource.create(CountingReader([_row(value_maps=[]), _row(value_maps=None)]),
+                                  file_manifest_id=10, file_type_id=4)

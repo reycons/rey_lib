@@ -58,6 +58,7 @@ class RuleCall:
     row_num: int = 0
     ctx: Any = None
     source: Any = None
+    value_map: dict[str, str | None] | None = None
 
 
 @dataclass(frozen=True)

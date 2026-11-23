@@ -187,6 +187,25 @@ class ManifestSource:
             name: first[name] for name in _FILE_FACTS if name in first
         }
 
+        # Type-scoped facts from the same governed read, never declaration data.
+        self._value_maps: Optional[dict[str, dict[str, Optional[str]]]] = None
+        if "value_maps" in first:
+            published = first["value_maps"]
+            if any(row.get("value_maps") != published for row in self._rows):
+                raise DataStructureError("ManifestSource: inconsistent value-map publication.")
+            self._value_maps = {}
+            for mapping in published or ():
+                column = mapping["column_name"]
+                value = mapping["column_value"]
+                replacement = mapping["replacement_value"]
+                if (not isinstance(column, str) or not isinstance(value, str)
+                        or replacement is not None and not isinstance(replacement, str)):
+                    raise DataStructureError("ManifestSource: invalid value-map publication.")
+                values = self._value_maps.setdefault(column, {})
+                if value in values and values[value] != replacement:
+                    raise DataStructureError("ManifestSource: conflicting exact value mappings.")
+                values[value] = replacement
+
         self._profile_fields = _dedupe(self._rows, "data_profile_field_id")
         self.data_profile_id: Optional[int] = _as_int(first["data_profile_id"])
         self._profile_header: str = first["profile_header_definition"] or ""
@@ -671,6 +690,11 @@ class ManifestSource:
             columns.append(_column_declaration(row))
             column_ids.append(_as_int(row["transform_column_id"]))
 
+        if self._value_maps is None and any(
+            column["transform"]["type"] == "value_map" for column in columns
+        ):
+            raise DataStructureError("ManifestSource: governed value_maps were not published.")
+
         declaration: dict[str, Any] = {"columns": columns}
         if self._row_filter:
             declaration["row_filter"] = self._row_filter
@@ -679,6 +703,7 @@ class ManifestSource:
             declaration,
             context=context,
             secrets=secrets,
+            value_maps=self._value_maps,
             # THE IDENTITIES TRAVEL WITH IT. transform_id names the definition,
             # each transform_column_id names one column rule, and file_type_id
             # is the scope an edit persists against. Dropped here, they could

@@ -230,6 +230,7 @@ class ColumnTransform(DeclaredTransform):
         secrets: dict[str, str] | None = None,
         persistence: Optional[TransformPersistence] = None,
         source: Any = None,
+        value_maps: dict[str, dict[str, str | None]] | None = None,
     ) -> None:
         """Hold the rules, and the trusted things applying them needs.
 
@@ -251,6 +252,8 @@ class ColumnTransform(DeclaredTransform):
                 state; absent for a declaration read from YAML, which has no
                 stored identity to carry. **Nothing about applying the rules
                 reads it** -- see :class:`TransformPersistence`.
+            value_maps: Governed exact source-column replacements, supplied separately
+                from the declaration. No mapping leaves the original value unchanged.
             source: The canonical Source the records come from, for ``context``
                 values that reference it as ``source.<name>`` -- read through
                 its own ``governed_context``. None where there is none.
@@ -300,6 +303,7 @@ class ColumnTransform(DeclaredTransform):
         self.declaration = declaration
         self.context = context
         self.secrets = secrets or {}
+        self.value_maps = {name: dict(values) for name, values in (value_maps or {}).items()}
         #: Which stored definition this is, or None where it is not one.
         self.persistence = persistence
         #: The canonical Source, for ``source.*`` context values, or None.
@@ -440,6 +444,7 @@ class ColumnTransform(DeclaredTransform):
                 row_num=self._row_num,
                 ctx=self.context,
                 source=self.source,
+                value_map=self.value_maps.get(str(col_cfg.get("source"))),
             )
 
         for col_cfg in deferred:
@@ -508,6 +513,7 @@ def _apply_transform_v2(
     row_num: int = 0,
     ctx: Any = None,
     source: Any = None,
+    value_map: dict[str, str | None] | None = None,
 ) -> Any:
     """Transform dispatcher for the new list-based column shape."""
     if not transform_cfg:
@@ -534,6 +540,13 @@ def _apply_transform_v2(
     # to match would write that trim into the explicit vocabulary.
     if transform_type == "passthrough":
         return value
+
+    # Exact normalization must see the original value, before coercion.
+    if transform_type == "value_map":
+        return TRANSFORM_CHOICES[transform_type].execute(RuleCall(
+            db_col=db_col, value=value, rule=transform_cfg, out=out,
+            raw_row=raw_row, secrets=secrets, value_map=value_map,
+        ))
 
     # ALREADY THE THING THE RULE WAS GOING TO PARSE FOR.
     #
@@ -1373,6 +1386,11 @@ def _setting(name: str, label: str, key: Optional[str] = None) -> ChoiceSetting:
 #: authors exactly what a stored mapping already holds. It returns before any
 #: choice executes.
 TRANSFORM_CHOICES: dict[str, TransformChoice] = {one.name: one for one in (
+    TransformChoice(
+        "value_map", False, {"type": "value_map"},
+        lambda call: (call.value_map or {}).get(call.value, call.value)
+        if isinstance(call.value, str) else call.value,
+    ),
     TransformChoice(
         "constant", True, {"type": "constant", "value": ""},
         lambda call: _resolve_constant_value(call.rule.get("value"), ctx=call.ctx),

@@ -830,3 +830,40 @@ class TestBoolean:
 
     def test_it_is_an_authorable_starter(self) -> None:
         assert authorable_starters()["boolean"] == {"type": "boolean"}
+
+
+class TestExactValueNormalization:
+    @pytest.mark.parametrize("given,expected", [
+        ("BUY", "Buy"), ("buy", "buy"), ("BUYER", "BUYER"),
+        (" BUY ", " BUY "), ("", "empty"), ("NULL", None),
+        ("EMPTY", ""), (None, None), (123, 123), (["BUY"], ["BUY"]),
+    ])
+    def test_exact_mapping_preserves_unmatched_values(self, given, expected) -> None:
+        declaration = _declaration({"name": "action", "source": "Action",
+                                    "transform": {"type": "value_map"}})
+        held = ColumnTransform(declaration, value_maps={"Action": {
+            "BUY": "Buy", "": "empty", "NULL": None, "EMPTY": "", "123": "text",
+        }})
+        raw = {"Action": given}
+        assert held.transform([raw]) == [{"action": expected}]
+        assert raw == {"Action": given}
+        assert declaration == _declaration({"name": "action", "source": "Action",
+                                           "transform": {"type": "value_map"}})
+
+    def test_maps_are_supplied_and_isolated_not_declared(self) -> None:
+        declaration = _declaration({"name": "out", "source": "in",
+                                    "transform": {"type": "value_map"}})
+        maps = {"in": {"BUY": "Buy"}, "out": {"BUY": "wrong column"}}
+        held = ColumnTransform(declaration, value_maps=maps)
+        other = ColumnTransform(declaration)
+        maps["in"]["BUY"] = "changed"
+        assert held.transform([{"in": "BUY"}]) == [{"out": "Buy"}]
+        assert other.transform([{"in": "BUY"}]) == [{"out": "BUY"}]
+        assert "value_map" not in authorable_starters()
+
+    def test_mapping_does_not_implicitly_change_other_operators(self) -> None:
+        held = ColumnTransform(_declaration(
+            {"name": "raw", "source": "Action", "transform": {"type": "passthrough"}},
+            {"name": "normalized", "source": "Action", "transform": {"type": "value_map"}},
+        ), value_maps={"Action": {"BUY": "Buy"}})
+        assert held.transform([{"Action": "BUY"}]) == [{"raw": "BUY", "normalized": "Buy"}]
