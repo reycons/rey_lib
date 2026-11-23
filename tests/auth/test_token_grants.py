@@ -191,6 +191,26 @@ class TestTheTokenIsRefreshedBeforeItExpires:
         with pytest.raises(AuthenticationError):
             grants.owner.validate_session(session.id)
 
+    def test_a_refused_refresh_records_the_revocation_once_and_no_token(
+        self, grants: Grants, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        session = grants.sign_in()
+        held = grants.owner._grants[session.id].grant
+        grants.provider.refused_refresh = True
+        grants.wall.now += LIFETIME
+        caplog.set_level("DEBUG")
+
+        with pytest.raises(AuthenticationError):
+            grants.owner.access_grant(session)
+
+        revoked = [r.getMessage() for r in caplog.records if "session revoked" in r.getMessage()]
+        assert len(revoked) == 1
+        assert "identity provider dev:" in revoked[0]
+        assert f"subject={session.subject}" in revoked[0]
+        assert "the sign-in could not be renewed" in revoked[0]
+        for secret in (session.id, held.access_token, held.refresh_token):
+            assert secret not in caplog.text
+
 
 class TestTheGrantEndsWithItsSession:
     def test_a_revoked_session_has_no_grant(self, grants: Grants) -> None:

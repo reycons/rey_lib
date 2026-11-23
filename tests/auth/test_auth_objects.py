@@ -714,6 +714,40 @@ class TestNothingIsLogged:
             assert value not in logged
 
 
+class TestAuthenticationEventsAreRecorded:
+    """Each event once, where it occurs, with the user and provider (#1531)."""
+
+    @staticmethod
+    def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[str]:
+        return [r.getMessage() for r in caplog.records
+                if r.name == "rey_lib.auth.owner" and event in r.getMessage()]
+
+    def test_a_sign_in_is_recorded_once_with_its_user_and_provider(
+        self, login: Login, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level("INFO")
+        session = login.complete(login.begin())
+
+        assert self._events(caplog, "signed in") == [
+            f"identity provider dev: signed in subject=user-1 issuer={ISSUER} client=rey_bff"]
+        assert session.id not in caplog.text
+
+    def test_an_expired_session_is_recorded_once_with_its_user_and_provider(
+        self, login: Login, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        session = login.complete(login.begin())
+        caplog.set_level("INFO")
+        login.clock.now += 43200
+        for _ in range(2):
+            with pytest.raises(AuthenticationError):
+                login.owner.validate_session(session.id)
+
+        assert self._events(caplog, "session expired") == [
+            f"identity provider dev: session expired subject=user-1 issuer={ISSUER} "
+            "client=rey_bff"]
+        assert session.id not in caplog.text
+
+
 # -- The browser-facing contract: fail closed (#1529) -------------------------------
 
 

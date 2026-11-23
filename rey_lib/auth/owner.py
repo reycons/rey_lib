@@ -62,9 +62,12 @@ from rey_lib.auth.identity_provider_client import (
 from rey_lib.auth.session_cookie import SessionCookie
 from rey_lib.db.connection import _config_identity, connection_owner
 from rey_lib.errors.error_utils import AuthenticationError, ConfigError
+from rey_lib.logs import AppLogger
 from rey_lib.secrets import SecretReference, SecretResolver
 
 __all__ = ["AccessGrant", "AuthenticationOwner", "authentication_owner"]
+
+_logger = AppLogger(__name__)
 
 #: The ID-token claim naming the user's login. It identifies the person and is not a
 #: database login: the role a connection requests comes from its record, and the
@@ -362,6 +365,8 @@ class AuthenticationOwner:
             self._sessions[session.id] = session
             if held is not None:
                 self._grants[session.id] = held
+        _logger.info("identity provider %s: signed in subject=%s issuer=%s client=%s",
+                     session.provider, session.subject, session.issuer, session.client)
         return session
 
     def _held_grant(self, client: IdentityProviderClient, claims: dict[str, Any],
@@ -408,6 +413,10 @@ class AuthenticationOwner:
                     held.grant = held.client.refresh(held.grant.refresh_token)
                 except AuthenticationError:
                     self.revoke_session(session.id)
+                    _logger.info(
+                        "identity provider %s: session revoked, the sign-in could not be "
+                        "renewed subject=%s issuer=%s client=%s",
+                        session.provider, session.subject, session.issuer, session.client)
                     raise AuthenticationError(
                         "The sign-in could not be renewed; sign in again.") from None
                 held.expires_at = self._wall_clock() + held.grant.expires_in
@@ -476,8 +485,10 @@ class AuthenticationOwner:
     def _sweep(self, now: float) -> None:
         """Drop expired sessions and timed-out logins. Called under the state guard."""
         for sid in [sid for sid, one in self._sessions.items() if one.expired(now)]:
-            del self._sessions[sid]
+            ended = self._sessions.pop(sid)
             self._grants.pop(sid, None)
+            _logger.info("identity provider %s: session expired subject=%s issuer=%s client=%s",
+                         ended.provider, ended.subject, ended.issuer, ended.client)
         stale = [state for state, one in self._pending.items()
                  if now - one.began >= self._login_timeout(one.client_key)]
         for state in stale:
