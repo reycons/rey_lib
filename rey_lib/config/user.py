@@ -139,6 +139,31 @@ class User:
             raise ConfigError("User settings are updated with a mapping of values.")
         return User(control.update_user_settings(connection, self.user_id, values))
 
+    def update(self, control: Any, connection: Any, *, username: str,
+               display_name: Optional[str], email: Optional[str], is_active: bool,
+               settings: Mapping[str, Any]) -> "User":
+        """This user with all of its values saved as given; the stored user.
+
+        Every value is sent and stored: the record's username, display name, email and
+        active status, and the whole settings object -- each setting as the JSON value
+        it is. An empty display name or email is stored as none.
+
+        Raises:
+            ConfigError: When the username is empty, the active status is not a
+                boolean, or the settings are not a mapping.
+        """
+        if not str(username or "").strip():
+            raise ConfigError("A Rey user needs a username.")
+        if not isinstance(is_active, bool):
+            raise ConfigError("A Rey user's active status is true or false.")
+        if not isinstance(settings, Mapping):
+            raise ConfigError("User settings are saved as a mapping of values.")
+        return User(control.update_user(
+            connection, self.user_id, str(username).strip(),
+            str(display_name).strip() or None if display_name is not None else None,
+            str(email).strip() or None if email is not None else None,
+            is_active, dict(settings)))
+
     # -- the record ---------------------------------------------------------------
 
     @property

@@ -155,6 +155,20 @@ class StandInControl:
         self.settings[user_id] = {**self.settings.get(user_id, {}), **dict(settings)}
         return self._user_vw(user_id)
 
+    def update_user(self, connection: Any, user_id: int, username: str,
+                    display_name: Optional[str], email: Optional[str], is_active: bool,
+                    settings: Mapping[str, Any]) -> dict[str, Any]:
+        """config.p_user_upd's contract: every value saved as sent; the stored row."""
+        connection.handle()
+        self.asked.append("update_user")
+        if user_id not in self.users:
+            raise DatabaseError("No such Rey user")
+        self.users[user_id] = {**self.users[user_id], "username": username,
+                               "display_name": display_name, "email": email,
+                               "is_active": is_active}
+        self.settings[user_id] = dict(settings)
+        return self._user_vw(user_id)
+
     # -- config.connection_vw ------------------------------------------------------
     def config_connection_row(self, connection: Any,
                               connection_id: int) -> Optional[dict[str, Any]]:
@@ -304,6 +318,34 @@ class TestUser:
         assert User.get(control, ADMIN, user.user_id).settings == {"theme": "dark", "page": 100}
         with pytest.raises(ConfigError):
             user.update_settings(control, ADMIN, ["not", "a", "mapping"])  # type: ignore[arg-type]
+
+    def test_a_save_stores_every_value_with_settings_types_kept(
+            self, control: StandInControl) -> None:
+        user = _user(control, "sub-admin").update_settings(control, ADMIN, {"old": 1})
+        settings = {"page": 50, "wrap": True, "tabs": ["a", "b"], "grid": {"rows": 20},
+                    "theme": "dark"}
+
+        saved = user.update(control, ADMIN, username=" rey_admin_2 ", display_name="Admin",
+                            email="", is_active=False, settings=settings)
+
+        assert (saved.username, saved.display_name, saved.email, saved.is_active) == (
+            "rey_admin_2", "Admin", None, False)
+        # The whole object, as sent: each value keeps its JSON type; nothing is merged.
+        assert saved.settings == settings
+        assert User.get(control, ADMIN, user.user_id) == saved
+        assert [one["external_user_id"] for one in saved.identities] == ["sub-admin"]
+
+    @pytest.mark.parametrize("values", [
+        {"username": " ", "display_name": None, "email": None, "is_active": True, "settings": {}},
+        {"username": "a", "display_name": None, "email": None, "is_active": "yes", "settings": {}},
+        {"username": "a", "display_name": None, "email": None, "is_active": True, "settings": []},
+    ], ids=["empty-username", "active-not-boolean", "settings-not-a-mapping"])
+    def test_a_save_refuses_what_the_user_cannot_be(self, control: StandInControl,
+                                                    values: dict[str, Any]) -> None:
+        user = _user(control, "sub-admin")
+        with pytest.raises(ConfigError):
+            user.update(control, ADMIN, **values)
+        assert "update_user" not in control.asked
 
     def test_referential_integrity_is_the_database_s(self, control: StandInControl) -> None:
         stray = User({"user_id": 424242, "username": "nobody"})

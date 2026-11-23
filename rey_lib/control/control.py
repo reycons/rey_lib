@@ -2054,6 +2054,15 @@ class Control:
             "user_id": int(user_id), "settings": dict(settings),
         }, "user_id")
 
+    def update_user(self, connection: Any, user_id: int, username: str,
+                    display_name: Optional[str], email: Optional[str], is_active: bool,
+                    settings: Mapping[str, Any]) -> dict[str, Any]:
+        """config.p_user_upd: the user's record and whole settings, saved as sent; its stored row."""
+        return self._signed_in_stored(connection, "update_user", {
+            "user_id": int(user_id), "username": username, "display_name": display_name,
+            "email": email, "is_active": bool(is_active), "settings": dict(settings),
+        }, "user_id")
+
     def config_connection_row(self, connection: Any,
                               connection_id: int) -> Optional[dict[str, Any]]:
         """config.f_connection_get: the connection, where the signed-in user may see it."""
