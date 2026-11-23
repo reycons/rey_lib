@@ -221,7 +221,9 @@ class StandInControl:
     def update_config_connection(self, connection: Any,
                                  values: Mapping[str, Any]) -> dict[str, Any]:
         row = self._owned(connection, values["connection_id"])
-        row.update({key: value for key, value in values.items() if key != "connection_id"})
+        # p_connection_upd's contract (#1615): llm NULL keeps the stored value.
+        row.update({key: value for key, value in values.items()
+                    if key != "connection_id" and not (key == "llm" and value is None)})
         return dict(row)
 
     def delete_config_connection(self, connection: Any, connection_id: int) -> dict[str, Any]:
@@ -466,6 +468,33 @@ class TestConnectionDefinitions:
         assert not hasattr(signed_in, "password")
         assert (saved.username, saved.password) == ("reader", "env.WAREHOUSE_PASSWORD")
         assert not hasattr(saved, "port") and not hasattr(saved, "authentication")
+
+    def test_llm_is_false_at_creation_unless_stated_and_an_update_keeps_it(
+            self, control: StandInControl) -> None:
+        """#1615: an update that states no llm never changes who a model may query through."""
+        _user(control, "sub-admin")
+        plain = _defined(control, ADMIN, "warehouse")
+        offered = _defined(control, ADMIN, "reader", llm=True)
+        assert (plain["llm"], offered["llm"]) == (False, True)
+
+        unrelated = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
+                     "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER,
+                     "is_public": True}
+        kept = Connection.update(control, ADMIN, offered["connection_id"], **unrelated)
+        assert kept["llm"] is True
+        cleared = Connection.update(control, ADMIN, offered["connection_id"], **unrelated,
+                                    llm=False)
+        assert cleared["llm"] is False
+
+    def test_a_record_carries_the_definition_s_llm(self) -> None:
+        """#1615: Connection.llm asks a database-backed record what it asks a declared one."""
+        row = {"name": "w", "provider": "postgres", "host": "h", "port": 5432,
+               "database_name": "d", "auth_mode": "saved_credentials", "username": "reader",
+               "credential_ref": "env.WAREHOUSE_PASSWORD"}
+
+        assert Connection.record_of({**row, "llm": True}).llm is True
+        assert Connection.record_of({**row, "llm": False}).llm is False
+        assert Connection.record_of(row).llm is False
 
     def test_a_projection_carries_no_credential_reference(self) -> None:
         projected = Connection.projection_of({"name": "w", "credential_ref": "env.SECRET_REF"})
@@ -785,6 +814,22 @@ class TestAvailable:
         assert "list_config_connections" in control.asked
         assert opened == []
         assert owner.resolve(_ctx(control), "reporting") is listed["reporting"]
+
+    def test_a_definition_stating_llm_is_offered_to_a_model_as_a_declared_one_is(
+            self, control: StandInControl, opened: list,
+            monkeypatch: pytest.MonkeyPatch) -> None:
+        """#1615: ai_connections asks every connection the owner enumerates one question."""
+        from rey_lib.config.bootstrap import ai_connections
+
+        _user(control, "sub-admin")
+        self._saved(control, ADMIN, "reader", is_public=True, llm=True)
+        self._saved(control, ADMIN, "reporting", is_public=True)
+        self._saved(control, ADMIN, "private_reader", llm=True)
+        monkeypatch.setattr(connection_module, "_OWNER", ConnectionOwner())
+
+        # The declared rey_apps states no llm; the private definition is not listed unsigned.
+        assert ai_connections(_ctx(control)) == ("reader",)
+        assert opened == []
 
     def test_signed_in_lists_its_own_and_the_public(self, control: StandInControl,
                                                    opened: list) -> None:

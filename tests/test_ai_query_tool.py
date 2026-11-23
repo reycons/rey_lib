@@ -28,6 +28,7 @@ from rey_lib.ai.errors import AIConfigurationError, AIToolError
 from rey_lib.ai.task import AITask
 from rey_lib.ai.tools import AITool, AIToolSet
 from rey_lib.config import bootstrap
+from rey_lib.db import connection as connection_module
 from rey_lib.db import database_query
 from rey_lib.db.database_query import StatementResult
 from rey_lib.errors.error_utils import ConfigError
@@ -88,7 +89,8 @@ def ran(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
 @pytest.fixture
 def operations(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
     """Bootstrap's composition over two configured connections, one offered."""
-    monkeypatch.setattr(bootstrap, "build_connections", lambda ctx: {
+    # ConnectionOwner's enumeration the composition reads (#1615).
+    monkeypatch.setattr(connection_module, "available_connections", lambda ctx: {
         "llm_reader": _Connection("llm_reader"), "warehouse": _Connection("warehouse"),
     })
     return bootstrap.ai_query_operations(object(), ("llm_reader",))

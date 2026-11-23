@@ -308,11 +308,11 @@ class Connection:
     def create(control: Any, connection: Any, *, name: str, provider: str, host: str,
                database_name: str, auth_mode: str, port: Optional[int] = None,
                is_public: bool = False, username: Optional[str] = None,
-               credential_ref: Optional[str] = None) -> dict[str, Any]:
+               credential_ref: Optional[str] = None, llm: bool = False) -> dict[str, Any]:
         """A new definition in Control's installation, owned by the signed-in user.
 
         The owner is the user the database knows ``connection`` as. Answers the
-        stored row.
+        stored row. ``llm`` is false unless stated (#1615).
 
         Raises:
             ConfigError: When the authentication mode is not one a definition may declare.
@@ -322,6 +322,7 @@ class Connection:
             "name": name, "is_public": bool(is_public),
             "provider": provider, "host": host, "port": port, "database_name": database_name,
             "auth_mode": auth_mode, "username": username, "credential_ref": credential_ref,
+            "llm": bool(llm),
         })
 
     @staticmethod
@@ -329,11 +330,12 @@ class Connection:
                provider: str, host: str, database_name: str, auth_mode: str,
                port: Optional[int] = None, is_public: bool = False,
                username: Optional[str] = None,
-               credential_ref: Optional[str] = None) -> dict[str, Any]:
+               credential_ref: Optional[str] = None,
+               llm: Optional[bool] = None) -> dict[str, Any]:
         """The owner's change to a definition, its authentication and its visibility.
 
         The database refuses anyone but the owner -- the user it knows
-        ``connection`` as.
+        ``connection`` as. ``llm`` None keeps the definition's current value (#1615).
 
         Raises:
             ConfigError: When the authentication mode is not one a definition may declare.
@@ -344,6 +346,7 @@ class Connection:
             "name": name, "is_public": bool(is_public), "provider": provider, "host": host,
             "port": port, "database_name": database_name, "auth_mode": auth_mode,
             "username": username, "credential_ref": credential_ref,
+            "llm": None if llm is None else bool(llm),
         })
 
     @staticmethod
@@ -371,6 +374,9 @@ class Connection:
             "name": row["name"], "provider": row["provider"], "host": row["host"],
             "database": row["database_name"],
             **({"port": row["port"]} if row.get("port") is not None else {}),
+            # The definition's own llm (#1615): Connection.llm reads it as it reads a
+            # declared connection's.
+            "llm": row.get("llm") is True,
         }
         if mode == SIGNED_IN_USER:
             fields["authentication"] = SimpleNamespace(type=SIGNED_IN_USER)

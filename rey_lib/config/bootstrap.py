@@ -466,11 +466,15 @@ def ai_connections(ctx: Any) -> tuple[str, ...]:
 
     A configuration that declares none is the ordinary state -- most
     installations give a model no database at all.
+
+    Every connection this context may use is asked (#1615): the declared ones and
+    the database-backed definitions, through ConnectionOwner's one enumeration
+    (``available_connections``) -- the same ``llm`` question either way.
     """
-    from rey_lib.db.connection import build_connections  # noqa: PLC0415
+    from rey_lib.db.connection import available_connections  # noqa: PLC0415
 
     try:
-        built = build_connections(ctx)
+        built = available_connections(ctx)
     except Exception:  # noqa: BLE001 - no usable connections is "none offered"
         _logger.debug("No connections could be built for AI use")
         return ()
@@ -503,8 +507,10 @@ def ai_query_operations(
     from rey_lib.db.database_query import DatabaseQuery  # noqa: PLC0415
     from rey_lib.files.json import json_value  # noqa: PLC0415
     from rey_lib.db.catalog import schema_operations  # noqa: PLC0415
+    from rey_lib.db.connection import available_connections  # noqa: PLC0415
 
-    built = build_connections(ctx)
+    # The same enumeration ai_connections offered from (#1615).
+    built = available_connections(ctx)
 
     def query_on(connection: Any) -> Any:
         def query(arguments: dict[str, Any], tool: Any) -> dict[str, Any]:
