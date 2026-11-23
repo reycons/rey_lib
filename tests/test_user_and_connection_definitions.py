@@ -846,3 +846,96 @@ class TestTheSubjectIsCarried:
         form = {"login": "rey_admin", "issuer": ISSUER, "client_id": "rey_bff", "token": "t",
                 "expires_at": 9e9}
         assert UserCredential.from_channel_form(form).subject == ""
+
+
+# -- a changed definition, without a restart (#1611) -----------------------------------
+
+def _changed(control: StandInControl, row: dict[str, Any], **values: Any) -> dict[str, Any]:
+    """The owner's update of ``row`` through Connection.update: every value sent."""
+    fields = {key: row[key] for key in ("name", "provider", "host", "database_name", "auth_mode",
+                                        "port", "is_public", "username", "credential_ref")}
+    return Connection.update(control, ADMIN, row["connection_id"], **{**fields, **values})
+
+
+class TestAChangedDefinitionIsServedWithoutARestart:
+    def test_a_changed_login_is_opened_next_and_the_old_connection_keeps_its_work(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        row = _defined(control, ADMIN, "reporting", auth_mode="saved_credentials",
+                       username="reader", credential_ref="env.REPORTING_PASSWORD")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        ctx = _ctx(control, "identity-a")
+        before = owner.resolve(ctx, "reporting")
+        before.handle()
+        assert owner.resolve(ctx, "reporting") is before
+
+        _changed(control, row, username="writer", credential_ref="env.WRITER_PASSWORD")
+        after = owner.resolve(ctx, "reporting")
+        after.handle()
+
+        assert after is not before
+        assert [(call[0].username, call[0].password) for call in _opened_as(opened, "reporting")] == [
+            ("reader", "env.REPORTING_PASSWORD"), ("writer", "env.WRITER_PASSWORD")]
+        # Not closed: whoever was working through it still holds its handle.
+        assert before.is_open
+        assert owner.resolve(ctx, "reporting") is after
+        assert owner.available(ctx)["reporting"] is after
+
+    def test_a_changed_signed_in_role_is_requested_next_with_the_user_s_own_credential(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        row = _defined(control, ADMIN, "warehouse", username="rey_admin")
+        owner = ConnectionOwner()
+        credential = _present(owner, "identity-a", "sub-admin")
+        ctx = _ctx(control, "identity-a")
+        before = owner.resolve(ctx, "warehouse")
+        before.handle()
+
+        _changed(control, row, username="rey_reader")
+        after = owner.resolve(ctx, "warehouse")
+        after.handle()
+
+        assert after is not before
+        opened_as = _opened_as(opened, "warehouse")
+        assert [call[0].username for call in opened_as] == ["rey_admin", "rey_reader"]
+        assert opened_as[-1][1]() is credential
+        assert owner.resolve(ctx, "warehouse") is after
+
+    def test_a_deleted_definition_is_no_longer_served(self, control: StandInControl,
+                                                       opened: list) -> None:
+        _user(control, "sub-admin")
+        row = _defined(control, ADMIN, "warehouse")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        ctx = _ctx(control, "identity-a")
+        owner.resolve(ctx, "warehouse")
+
+        Connection.delete(control, ADMIN, row["connection_id"])
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(ctx, "warehouse")
+        assert "warehouse" not in owner.available(ctx)
+
+    def test_a_created_definition_is_served_at_once(self, control: StandInControl,
+                                                     opened: list) -> None:
+        _user(control, "sub-admin")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        ctx = _ctx(control, "identity-a")
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(ctx, "warehouse")
+
+        _defined(control, ADMIN, "warehouse")
+
+        assert owner.resolve(ctx, "warehouse") is owner.available(ctx)["warehouse"]
+
+    def test_a_declared_connection_is_held_as_before(self, control: StandInControl,
+                                                     opened: list) -> None:
+        _user(control, "sub-admin")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        first = owner.resolve(_ctx(control, "identity-a"), "rey_apps")
+
+        # Another context over the same installation names it: the one held answers.
+        assert owner.resolve(_ctx(control, "identity-a"), "rey_apps") is first

@@ -521,10 +521,9 @@ class ConnectionOwner:
                     f"connection: '{name}' is not configured. Known connections: "
                     f"{', '.join(sorted(definitions)) or 'none'}."
                 )
+            # The definition was just read; what is held for it is answered only while
+            # it was built from that same definition (_held, #1611).
             record, key = defined
-            held = self._owned.get(key)
-            if held is not None and role is None:
-                return held
         return self._held(ctx, key, str(name), identity, record, role=role)
 
     def present(self, identity: str, credential: Any) -> None:
@@ -713,6 +712,9 @@ class ConnectionOwner:
         record per user, an HTTP endpoint as an HttpConnection, any other as a
         Connection.
 
+        A held object built from a different record -- a user-managed definition
+        changed since (#1611) -- is replaced (``_replaced``).
+
         Raises:
             ConfigError: When a role is requested for a record that is not signed-in.
         """
@@ -722,7 +724,7 @@ class ConnectionOwner:
             raise ConfigError("A requested database role applies only to a "
                               "signed-in-user database connection.")
         held = self._owned.get(key)
-        if held is not None:
+        if held is not None and _built_from(held, key, record):
             return held
         # AN HTTP ENDPOINT IS A CONNECTION TOO, declared in the same list and
         # held by the same owner -- only the object differs. Imported here so
@@ -734,6 +736,7 @@ class ConnectionOwner:
         else:
             built = Connection(record, ctx=ctx)
         self._owned[key] = built
+        _replaced(held)
         return built
 
     def _configuration_connection(self, ctx: Any) -> Optional[Connection]:
@@ -778,8 +781,12 @@ class ConnectionOwner:
         built = Connection(record, ctx=ctx, credential=lambda: self._credential(identity),
                            requested_role=role)
         with self._guard:
-            held = self._owned.setdefault(user_key, built)
-        return held
+            held = self._owned.get(user_key)
+            if held is not None and _built_from(held, user_key, record):
+                return held
+            self._owned[user_key] = built
+        _replaced(held)
+        return built
 
     def _governed(self, ctx: Any, name: str, definition: dict[str, Any]) -> Any:
         """The held HttpConnection for one governed connection definition."""
@@ -860,6 +867,30 @@ def _check_auth_mode(auth_mode: Any) -> None:
 
 
 _OWNER = ConnectionOwner()
+
+
+def _built_from(held: Any, key: tuple[str, ...], record: Any) -> bool:
+    """Whether ``held`` still answers for ``record`` (#1611).
+
+    A declared connection's record is the installation's, fixed for the process:
+    what is held answers. A user-managed definition (``config.connection:<id>``) is
+    read again on every resolution; what is held answers only while it was built
+    from that same definition.
+    """
+    if len(key) < 2 or not str(key[1]).startswith(f"{_DEFINED_NAMESPACE}:"):
+        return True
+    return getattr(held, "config", None) == record
+
+
+def _replaced(held: Any) -> None:
+    """Let go of a connection a changed definition replaced (#1611).
+
+    Not closed: whoever is working through it keeps it until done. Only the
+    session it holds idle is ended; it is no longer handed out.
+    """
+    releaser = getattr(held, "release_idle", None)
+    if callable(releaser):
+        releaser()
 
 
 def connection_owner() -> ConnectionOwner:
