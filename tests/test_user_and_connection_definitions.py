@@ -172,6 +172,16 @@ class StandInControl:
                 if row["installation_id"] == INSTALLATION_ID
                 and (row["owner_user_id"] == user_id or row["is_public"])]
 
+    # -- config.f_connection_list: the bootstrap read on Control's own connection (#1605) --
+    def config_connection_list(self) -> list[dict[str, Any]]:
+        """Every definition in the installation: no session, no requesting user."""
+        self.asked.append("list_config_connections")
+        if self.during_lookup is not None:
+            self.during_lookup()
+        return [dict(row) for row in sorted(self.connections.values(),
+                                            key=lambda one: (one["name"], one["connection_id"]))
+                if row["installation_id"] == INSTALLATION_ID]
+
     def create_config_connection(self, connection: Any,
                                  values: Mapping[str, Any]) -> dict[str, Any]:
         owner_user_id = self._requesting(connection)
@@ -553,7 +563,9 @@ class TestResolution:
     def test_without_a_user_bindings_or_configuration_connection_nothing_is_looked_up(
             self, opened: list) -> None:
         unbound = StandInControl(bindings=frozenset())
-        bound = StandInControl()
+        # The user read bound, the bootstrap read not: without a user or a configuration
+        # connection, nothing is read.
+        bound = StandInControl(bindings=frozenset({"get_available_connections"}))
         owner = ConnectionOwner()
         _present(owner, "identity-a", "sub-admin")
 
@@ -610,6 +622,173 @@ class TestResolution:
 
 
 # -- the credential carries the validated subject ---------------------------------------
+
+class TestBootstrapResolution:
+    """#1605: before anyone signs in, definitions are read on Control's own connection.
+
+    Only public definitions resolve there; a signed-in user keeps the user read.
+    """
+
+    def test_a_public_definition_resolves_without_a_signed_in_user(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "reporting", is_public=True, auth_mode="saved_credentials",
+                 username="reader", credential_ref="env.REPORTING_PASSWORD")
+        owner = ConnectionOwner()
+
+        connection = owner.resolve(_ctx(control), "reporting")
+        connection.handle()
+        (record, source, _role), = _opened_as(opened, "reporting")
+        assert (record.username, record.password, source) == (
+            "reader", "env.REPORTING_PASSWORD", None)
+        assert "list_config_connections" in control.asked
+        assert "get_available_connections" not in control.asked
+        # Read on Control's own connection, never the signed-in configuration connection.
+        assert _opened_as(opened, "rey_apps_signed_in") == []
+        # Held, as any resolved connection is.
+        assert owner.resolve(_ctx(control), "reporting") is connection
+
+    def test_a_private_definition_is_not_served_without_its_user(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "mine", auth_mode="saved_credentials",
+                 username="reader", credential_ref="env.MINE_PASSWORD")
+        owner = ConnectionOwner()
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(control), "mine")
+        assert _opened_as(opened, "mine") == []
+
+    def test_a_public_signed_in_definition_still_needs_a_signed_in_user(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "shared", is_public=True)
+        owner = ConnectionOwner()
+
+        with pytest.raises(ConfigError, match="names no signed-in user"):
+            owner.resolve(_ctx(control), "shared")
+        assert _opened_as(opened, "shared") == []
+
+    def test_an_ambiguous_public_name_is_refused_never_chosen(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        _defined(control, ADMIN, "shared", is_public=True, auth_mode="saved_credentials",
+                 username="a", credential_ref="env.A_PASSWORD")
+        _defined(control, DEVELOPER, "shared", is_public=True, auth_mode="saved_credentials",
+                 username="b", credential_ref="env.B_PASSWORD")
+        owner = ConnectionOwner()
+
+        with pytest.raises(ConfigError, match="more than one"):
+            owner.resolve(_ctx(control), "shared")
+        assert _opened_as(opened, "shared") == []
+
+    def test_a_signed_in_user_keeps_the_user_read(self, control: StandInControl,
+                                                  opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "mine")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
+        owner.resolve(_ctx(control, "identity-a"), "mine")
+        assert "get_available_connections" in control.asked
+        assert "list_config_connections" not in control.asked
+
+    def test_without_the_bootstrap_binding_nothing_is_read(self, opened: list) -> None:
+        unbound = StandInControl(bindings=frozenset({"get_available_connections"}))
+        owner = ConnectionOwner()
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(unbound), "reporting")
+        assert unbound.asked == []
+
+    def test_the_bootstrap_read_never_resolves_through_itself(
+            self, control: StandInControl, opened: list) -> None:
+        owner = ConnectionOwner()
+        nested: list[Any] = []
+        control.during_lookup = lambda: nested.append(owner._defined(
+            _ctx(control), "control", ""))
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(control), "reporting")
+        assert nested == [None]
+
+
+class TestAvailable:
+    """#1605: ConnectionOwner lists every connection a context may use -- declared, then
+    user-managed by the same visibility resolve applies -- opening none of them."""
+
+    @staticmethod
+    def _saved(control: StandInControl, session: Session, name: str, **values: Any) -> None:
+        _defined(control, session, name, auth_mode="saved_credentials", username="reader",
+                 credential_ref="env.READER_PASSWORD", **values)
+
+    def test_with_no_control_only_the_declared_connections_are_listed(self, opened: list) -> None:
+        owner = ConnectionOwner()
+        listed = owner.available(_ctx(None))
+        # The signed-in record needs a user, as build_connections leaves it out.
+        assert list(listed) == ["rey_apps"]
+        assert opened == []
+
+    def test_unsigned_lists_the_public_definitions_only(self, control: StandInControl,
+                                                       opened: list) -> None:
+        _user(control, "sub-admin")
+        self._saved(control, ADMIN, "reporting", is_public=True)
+        self._saved(control, ADMIN, "mine")
+        _defined(control, ADMIN, "shared", is_public=True)  # signed-in: needs a user
+        owner = ConnectionOwner()
+
+        listed = owner.available(_ctx(control))
+
+        assert sorted(listed) == ["reporting", "rey_apps"]
+        assert "list_config_connections" in control.asked
+        assert opened == []
+        assert owner.resolve(_ctx(control), "reporting") is listed["reporting"]
+
+    def test_signed_in_lists_its_own_and_the_public(self, control: StandInControl,
+                                                   opened: list) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        self._saved(control, ADMIN, "admins_private")
+        self._saved(control, DEVELOPER, "developers_private")
+        self._saved(control, DEVELOPER, "public_one", is_public=True)
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
+        listed = owner.available(_ctx(control, "identity-a"))
+
+        assert sorted(listed) == ["admins_private", "public_one", "rey_apps",
+                                  "rey_apps_signed_in"]
+        assert "get_available_connections" in control.asked
+        assert "list_config_connections" not in control.asked
+        # Only the configuration connection the read ran on is a handle; nothing listed opens.
+        assert [call[0].name for call in opened] == ["rey_apps_signed_in"]
+
+    def test_a_declared_name_wins_and_an_ambiguous_one_is_listed_as_none(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        self._saved(control, ADMIN, "rey_apps", is_public=True, host="elsewhere")
+        self._saved(control, ADMIN, "twice", is_public=True)
+        self._saved(control, DEVELOPER, "twice", is_public=True)
+        owner = ConnectionOwner()
+
+        listed = owner.available(_ctx(control))
+
+        assert sorted(listed) == ["rey_apps"]
+        assert listed["rey_apps"].config is DECLARED
+
+    def test_build_connections_never_reads_the_configuration_database(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        self._saved(control, ADMIN, "reporting", is_public=True)
+        asked = list(control.asked)
+        monkeypatched = connection_module._OWNER
+        try:
+            connection_module._OWNER = ConnectionOwner()
+            assert list(connection_module.build_connections(_ctx(control))) == ["rey_apps"]
+            assert "reporting" in connection_module.available_connections(_ctx(control))
+        finally:
+            connection_module._OWNER = monkeypatched
+        assert control.asked[len(asked):] == ["list_config_connections"]
+
 
 class TestTheSubjectIsCarried:
     def test_through_the_channel_form(self) -> None:

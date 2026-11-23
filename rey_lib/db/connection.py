@@ -63,6 +63,7 @@ __all__ = [
     "CONNECTION_ALIASES_ATTR",
     "DATABASE_IDENTITY_ATTR",
     "SIGNED_IN_USER",
+    "available_connections",
     "build_connections",
     "connection_owner",
     "call_routine",
@@ -105,6 +106,9 @@ _DEFINED_NAMESPACE = "config.connection"
 #: The Control binding a user-managed definition is resolved through. An
 #: installation without it has no user-managed connections to resolve.
 _AVAILABLE_BINDING = "get_available_connections"
+#: The Control binding the installation's definitions are read through on Control's
+#: own connection, before anyone signs in (#1605: the bootstrap read).
+_LIST_BINDING = "list_config_connections"
 
 _db = DBAdapter()
 
@@ -290,6 +294,15 @@ class Connection:
         Its own and the public ones, read on the user's own ``connection``.
         """
         return control.config_connection_rows(connection)
+
+    @staticmethod
+    def listed(control: Any) -> list[dict[str, Any]]:
+        """Every definition in Control's installation, read on Control's own connection.
+
+        The bootstrap read (#1605): no signed-in user is involved, so nothing here
+        says who may use a row -- the caller applies visibility.
+        """
+        return control.config_connection_list()
 
     @staticmethod
     def create(control: Any, connection: Any, *, name: str, provider: str, host: str,
@@ -512,22 +525,7 @@ class ConnectionOwner:
             held = self._owned.get(key)
             if held is not None and role is None:
                 return held
-        if _requires_signed_in_user(record):
-            return self._user_connection(ctx, key, str(name), identity, record, role=role)
-        if role is not None:
-            raise ConfigError("A requested database role applies only to a "
-                              "signed-in-user database connection.")
-        # AN HTTP ENDPOINT IS A CONNECTION TOO, declared in the same list and
-        # held by the same owner -- only the object differs. Imported here so
-        # rey_lib.web_utils is never an import-time dependency of rey_lib.db.
-        if _provider_of(record) == _HTTP_PROVIDER:
-            from rey_lib.web_utils import HttpConnection  # noqa: PLC0415
-
-            built: Any = HttpConnection(record, ctx=ctx)
-        else:
-            built = Connection(record, ctx=ctx)
-        self._owned[key] = built
-        return built
+        return self._held(ctx, key, str(name), identity, record, role=role)
 
     def present(self, identity: str, credential: Any) -> None:
         """Hold ``credential`` as the signed-in user ``identity``'s, replacing any before.
@@ -610,33 +608,29 @@ class ConnectionOwner:
 
     def _defined(self, ctx: Any, name: str,
                  identity: str) -> Optional[tuple[Any, tuple[str, ...]]]:
-        """The user-managed definition ``name`` names for the signed-in user, and its key.
+        """The user-managed definition ``name`` names, and its key.
 
-        Read through the context's shared Control on the signed-in user's own
-        configuration connection (``_configuration_connection``), so the database
-        knows the requesting user from that session; a lookup already in progress
-        on this thread answers nothing. The definitions are the ones the user may
-        use in this installation: its own and the public. None where there is no
-        signed-in user, no such Control binding, no configuration connection or no
-        definition of that name.
+        Two reads, never mixed; a lookup already in progress on this thread answers
+        nothing.
+
+        - A signed-in user, where the installation binds the user read and declares
+          its signed-in configuration connection: read on that connection
+          (``_configuration_connection``), so the database knows the requesting user
+          from the session. The definitions are the ones the user may use in this
+          installation: its own and the public. Unchanged by #1605.
+        - Otherwise -- startup, before anyone signs in (#1605): read on the shared
+          Control's own connection through the bootstrap binding. Only public
+          definitions resolve here; a private one belongs to its owner and is never
+          served without that user.
+
+        None where neither read is bound or no definition of that name answers.
 
         Raises:
-            ConfigError: When more than one definition the user may use has that
-                name -- refused, never one owner's chosen; its id is unambiguous.
+            ConfigError: When more than one definition has that name -- refused,
+                never one owner's chosen; its id is unambiguous.
         """
-        control = getattr(ctx, "shared_control", None)
-        binds = getattr(control, "binds", None)
-        if not identity or not callable(binds) or getattr(_RESOLVING, "active", False):
-            return None
-        if not binds(_AVAILABLE_BINDING):
-            return None
-        _RESOLVING.active = True
-        try:
-            configuration = self._configuration_connection(ctx)
-            named = ([row for row in Connection.available(control, configuration)
-                      if row.get("name") == name] if configuration is not None else [])
-        finally:
-            _RESOLVING.active = False
+        named = [row for row in self._visible_definitions(ctx, identity)
+                 if row.get("name") == name]
         if not named:
             return None
         if len(named) > 1:
@@ -648,6 +642,99 @@ class ConnectionOwner:
         row = named[0]
         return (Connection.record_of(row),
                 (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}"))
+
+    def _visible_definitions(self, ctx: Any, identity: str) -> list[dict[str, Any]]:
+        """The user-managed definitions this context may use, as rows of config.connection_vw.
+
+        The one place the two reads ``_defined`` describes are made, and their
+        visibility applied: a signed-in user's own and the public, read on the user's
+        configuration connection; otherwise the public, read on the shared Control's
+        own connection. Empty where neither read is bound, or while a read is already
+        in progress on this thread.
+        """
+        control = getattr(ctx, "shared_control", None)
+        binds = getattr(control, "binds", None)
+        if not callable(binds) or getattr(_RESOLVING, "active", False):
+            return []
+        _RESOLVING.active = True
+        try:
+            configuration = (self._configuration_connection(ctx)
+                             if identity and binds(_AVAILABLE_BINDING) else None)
+            if configuration is not None:
+                return list(Connection.available(control, configuration))
+            if binds(_LIST_BINDING):
+                return [row for row in Connection.listed(control) if row.get("is_public") is True]
+            return []
+        finally:
+            _RESOLVING.active = False
+
+    def available(self, ctx: Any) -> dict[str, Any]:
+        """Every connection this context may use, by name, none of them opened (#1605).
+
+        The installation's declared connections first -- the YAML is authoritative for
+        what it declares, bootstrap and system connections among them -- exactly as
+        ``build_connections`` holds them: a signed-in-user record only where the
+        context names a user. Then the user-managed definitions this context may use
+        (``_visible_definitions``: the signed-in user's own and the public, or the
+        public with no one signed in), each under its name where that name is not
+        declared and no other usable definition shares it -- an ambiguous name
+        resolves to none, so it is listed as none. Each is the same object
+        ``resolve`` answers for it, held by this owner; nothing opens until used.
+
+        Raises:
+            ConfigError: As ``resolve`` does for a declared connection.
+        """
+        identity = _database_identity(ctx)
+        found: dict[str, Any] = {
+            name: self.resolve(ctx, name)
+            for name, record in _connection_definitions(ctx).items()
+            if identity or not _requires_signed_in_user(record)
+        }
+        rows = self._visible_definitions(ctx, identity)
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[str(row.get("name") or "")] = counts.get(str(row.get("name") or ""), 0) + 1
+        for row in rows:
+            name = str(row.get("name") or "")
+            if not name or name in found or counts[name] != 1:
+                continue
+            record = Connection.record_of(row)
+            if not identity and _requires_signed_in_user(record):
+                continue
+            key = (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}")
+            found[name] = self._held(ctx, key, name, identity, record)
+        return found
+
+    def _held(self, ctx: Any, key: tuple[str, ...], name: str, identity: str,
+              record: Any, *, role: Optional[str] = None) -> Any:
+        """The object held under ``key`` for ``record``, built on first use and never opened.
+
+        The one construction ``resolve`` and ``available`` share: a signed-in-user
+        record per user, an HTTP endpoint as an HttpConnection, any other as a
+        Connection.
+
+        Raises:
+            ConfigError: When a role is requested for a record that is not signed-in.
+        """
+        if _requires_signed_in_user(record):
+            return self._user_connection(ctx, key, name, identity, record, role=role)
+        if role is not None:
+            raise ConfigError("A requested database role applies only to a "
+                              "signed-in-user database connection.")
+        held = self._owned.get(key)
+        if held is not None:
+            return held
+        # AN HTTP ENDPOINT IS A CONNECTION TOO, declared in the same list and
+        # held by the same owner -- only the object differs. Imported here so
+        # rey_lib.web_utils is never an import-time dependency of rey_lib.db.
+        if _provider_of(record) == _HTTP_PROVIDER:
+            from rey_lib.web_utils import HttpConnection  # noqa: PLC0415
+
+            built: Any = HttpConnection(record, ctx=ctx)
+        else:
+            built = Connection(record, ctx=ctx)
+        self._owned[key] = built
+        return built
 
     def _configuration_connection(self, ctx: Any) -> Optional[Connection]:
         """The signed-in user's own connection a definition is looked up on.
@@ -979,6 +1066,18 @@ def build_connections(ctx: Any) -> dict[str, Connection]:
         for name, record in _connection_definitions(ctx).items()
         if identity or not _requires_signed_in_user(record)
     }
+
+
+def available_connections(ctx: Any) -> dict[str, Any]:
+    """Every connection ``ctx`` may use, by name: declared and user-managed (#1605).
+
+    What a surface lists connections from. ``build_connections`` stays what startup
+    runs -- the declared connections only, before Control exists; this is the same
+    owner's answer once Control is there: the declared connections, then the
+    user-managed definitions this context may use (``ConnectionOwner.available``).
+    Nothing is opened.
+    """
+    return _OWNER.available(ctx)
 
 
 def requires_signed_in_user(ctx: Any, name: str) -> bool:

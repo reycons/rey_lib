@@ -1961,7 +1961,9 @@ class Control:
     # rows of config.user_vw / config.connection_vw; config.p_* return the stored row
     # as jsonb. Each runs on the signed-in user's own connection, handed in, never on
     # this Control's system connection: the database derives the requesting Rey user
-    # from that session's authenticated identity and authorizes it by its grants. This
+    # from that session's authenticated identity and authorizes it by its grants. The
+    # one exception is config_connection_list, the bootstrap read (#1605), which runs
+    # on this Control's own connection and carries no user. This
     # Control's map names the routines. User (rey_lib.config.user) and Connection
     # (rey_lib.db.connection) are the only readers; nothing here decides what a row means.
 
@@ -2066,6 +2068,17 @@ class Control:
         The installation is this Control's (``installation_id``, bound by the map).
         """
         return self._signed_in_rows(connection, "get_available_connections", {})
+
+    def config_connection_list(self) -> list[dict[str, Any]]:
+        """config.f_connection_list: every connection definition in this installation.
+
+        The one config read on this Control's own connection (#1605): startup reads
+        it before anyone signs in, as the control login, whose bootstrap role grants
+        the read. It says nothing about who may use a row; ConnectionOwner applies
+        visibility. The installation is this Control's (``installation_id``, bound by
+        the map).
+        """
+        return [dict(row) for row in self._call_rows("list_config_connections", {}, required=True)]
 
     def create_config_connection(self, connection: Any,
                                  values: Mapping[str, Any]) -> dict[str, Any]:

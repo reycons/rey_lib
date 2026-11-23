@@ -99,9 +99,14 @@ class TestConnectionIsTheRuntimePath:
         # set it, ConnectionOwner reads it, as with CONNECTION_ALIASES_ATTR.
         # SIGNED_IN_USER is the authentication.type a record declares when it must
         # authenticate as that user -- ConnectionOwner's rule, database-independent.
+        #
+        # available_connections is the same owner's list once Control exists (#1605):
+        # the declared connections and the user-managed definitions the context may
+        # use, what a surface lists connections from; build_connections stays what
+        # startup runs.
         assert set(connection.__all__) == {
             "Connection", "ConnectionOwner", "CONNECTION_ALIASES_ATTR", "DATABASE_IDENTITY_ATTR",
-            "SIGNED_IN_USER", "requires_signed_in_user",
+            "SIGNED_IN_USER", "requires_signed_in_user", "available_connections",
             "build_connections", "call_routine", "connection_owner",
             "is_database_connection", "is_http_connection", "shared_connection",
             "validate_connection_aliases"}
