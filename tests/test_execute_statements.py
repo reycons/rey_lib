@@ -57,7 +57,8 @@ class _Advancing(_Cursor):
 
 
 class _Conn:
-    provider = "duckdb"
+    # SQL Server uses the generic DBAPI cursor path under test here.
+    provider = "sqlserver"
 
     def __init__(self, cursor: _Cursor) -> None:
         self._cursor = cursor
@@ -154,7 +155,7 @@ class TestDispatch:
     """One result generically; several only where a provider claims them."""
 
     def test_a_cursor_that_cannot_advance_yields_one(self) -> None:
-        # DuckDB's real shape: no nextset on the cursor at all.
+        # A DBAPI cursor without optional result-set advancement.
         assert len(_executed(_Cursor([(["a"], [(1,)])]))) == 1
 
     def test_a_cursor_that_will_not_advance_yields_one(self) -> None:
