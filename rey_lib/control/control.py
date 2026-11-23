@@ -78,6 +78,19 @@ _FILE_MANIFEST_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _stored_row(answer: Any, key: str, action_name: str) -> dict[str, Any]:
+    """The stored row a config procedure answered (its jsonb), checked for its key.
+
+    Raises:
+        ConfigError: When the procedure answered no row carrying a positive ``key``.
+    """
+    if isinstance(answer, str):
+        answer = json.loads(answer)
+    if not isinstance(answer, Mapping) or not isinstance(answer.get(key), int) or answer[key] <= 0:
+        raise ConfigError(f"control: '{action_name}' did not answer its stored row.")
+    return dict(answer)
+
+
 def _name_of(record: Any) -> str:
     """Return a config record's name, namespace or mapping."""
     value = getattr(record, "name", None)
@@ -1941,6 +1954,132 @@ class Control:
                 "row_limit": row_limit,
             }, required=required) or [])
         ]
+
+    # -- Rey users and user-managed connections (config.user_and_connection_domain_objects)
+    #
+    # The governed reads and writes of the five config tables: config.f_* return the
+    # rows of config.user_vw / config.connection_vw; config.p_* return the stored row
+    # as jsonb. Each runs on the signed-in user's own connection, handed in, never on
+    # this Control's system connection: the database derives the requesting Rey user
+    # from that session's authenticated identity and authorizes it by its grants. This
+    # Control's map names the routines. User (rey_lib.config.user) and Connection
+    # (rey_lib.db.connection) are the only readers; nothing here decides what a row means.
+
+    def binds(self, action_name: str) -> bool:
+        """Whether this Control's procedure map declares ``action_name``.
+
+        An installation carries a binding only where it has a caller (rule
+        an_installation_gets_only_the_capabilities_it_uses); an optional reader
+        asks first rather than calling a binding its map does not declare.
+        """
+        try:
+            resolve_routine_binding(self._map, self._map_name, str(action_name))
+        except ConfigError:
+            return False
+        return True
+
+    def _signed_in_call(self, connection: Any, action_name: str,
+                        variables: dict[str, Any]) -> dict[str, Any]:
+        """Execute one mapped config routine on the signed-in user's ``connection``.
+
+        Raises:
+            ConfigError: When the routine is not mapped or the connection cannot open.
+            DatabaseError: When the database refuses or fails the routine.
+        """
+        handle = connection.handle()
+        return self._procedure(action_name, handle).call(
+            handle, variables, self.run_log, run_ctx=self,
+        )
+
+    def _signed_in_rows(self, connection: Any, action_name: str,
+                        variables: dict[str, Any]) -> list[dict[str, Any]]:
+        """The rows a mapped config read answers on the signed-in user's ``connection``."""
+        result = self._signed_in_call(connection, action_name, variables)
+        return [dict(row) for row in (result.get("rows") or [])]
+
+    def _signed_in_stored(self, connection: Any, action_name: str,
+                          variables: dict[str, Any], key: str) -> dict[str, Any]:
+        """The stored row a mapped config procedure answers on ``connection``."""
+        outputs = self._signed_in_call(connection, action_name, variables).get("outputs") or {}
+        return _stored_row(next(iter(outputs.values()), None), key, action_name)
+
+    def user_row(self, connection: Any, user_id: int) -> Optional[dict[str, Any]]:
+        """config.f_user_get: the user ``user_id``, or None."""
+        rows = self._signed_in_rows(connection, "get_user", {"user_id": int(user_id)})
+        return rows[0] if rows else None
+
+    def user_row_for_identity(self, connection: Any, identity_provider: str,
+                              external_user_id: str) -> Optional[dict[str, Any]]:
+        """config.f_user_find: the user an external identity belongs to, or None."""
+        rows = self._signed_in_rows(connection, "find_user", {
+            "identity_provider": str(identity_provider),
+            "external_user_id": str(external_user_id),
+        })
+        return rows[0] if rows else None
+
+    def create_user(self, connection: Any, username: str, display_name: Optional[str],
+                    email: Optional[str], identity_provider: str,
+                    external_user_id: str) -> dict[str, Any]:
+        """config.p_user_ins: a user with its first external identity; its stored row."""
+        return self._signed_in_stored(connection, "create_user", {
+            "username": username, "display_name": display_name, "email": email,
+            "identity_provider": identity_provider, "external_user_id": external_user_id,
+        }, "user_id")
+
+    def add_user_identity(self, connection: Any, user_id: int, identity_provider: str,
+                          external_user_id: str) -> dict[str, Any]:
+        """config.p_user_identity_ins: another external identity; the user's stored row."""
+        return self._signed_in_stored(connection, "add_user_identity", {
+            "user_id": int(user_id), "identity_provider": identity_provider,
+            "external_user_id": external_user_id,
+        }, "user_id")
+
+    def remove_user_identity(self, connection: Any, user_id: int,
+                             user_identity_id: int) -> dict[str, Any]:
+        """config.p_user_identity_del: one external identity removed; the user's stored row."""
+        return self._signed_in_stored(connection, "remove_user_identity", {
+            "user_id": int(user_id), "user_identity_id": int(user_identity_id),
+        }, "user_id")
+
+    def update_user_settings(self, connection: Any, user_id: int,
+                             settings: Mapping[str, Any]) -> dict[str, Any]:
+        """config.p_user_settings_upd: ``settings`` merged in; the user's stored row."""
+        return self._signed_in_stored(connection, "update_user_settings", {
+            "user_id": int(user_id), "settings": json.dumps(dict(settings)),
+        }, "user_id")
+
+    def config_connection_row(self, connection: Any,
+                              connection_id: int) -> Optional[dict[str, Any]]:
+        """config.f_connection_get: the connection, where the signed-in user may see it."""
+        rows = self._signed_in_rows(connection, "get_config_connection", {
+            "connection_id": int(connection_id),
+        })
+        return rows[0] if rows else None
+
+    def config_connection_rows(self, connection: Any) -> list[dict[str, Any]]:
+        """config.f_connection_available: the installation's connections the user may use.
+
+        The installation is this Control's (``installation_id``, bound by the map).
+        """
+        return self._signed_in_rows(connection, "get_available_connections", {})
+
+    def create_config_connection(self, connection: Any,
+                                 values: Mapping[str, Any]) -> dict[str, Any]:
+        """config.p_connection_ins: a connection the signed-in user owns; its stored row."""
+        return self._signed_in_stored(connection, "create_config_connection", dict(values),
+                                      "connection_id")
+
+    def update_config_connection(self, connection: Any,
+                                 values: Mapping[str, Any]) -> dict[str, Any]:
+        """config.p_connection_upd: the owner's change to a connection; its stored row."""
+        return self._signed_in_stored(connection, "update_config_connection", dict(values),
+                                      "connection_id")
+
+    def delete_config_connection(self, connection: Any, connection_id: int) -> dict[str, Any]:
+        """config.p_connection_del: the owner's deletion; the deleted connection's row."""
+        return self._signed_in_stored(connection, "delete_config_connection", {
+            "connection_id": int(connection_id),
+        }, "connection_id")
 
     def data_profile_for_key(self, data_profile_key: str,
                              required: bool = True) -> Optional[int]:

@@ -120,6 +120,12 @@ class TestTheSignInAsksForADatabaseLogin:
         assert grant.access_token == "access-1"
         assert grant.expires_at == grants.wall.now + LIFETIME
 
+    def test_the_grant_carries_the_validated_subject(self, grants: Grants) -> None:
+        """The sub the ID token was validated with: with the issuer, the external identity."""
+        session = grants.sign_in()
+
+        assert grants.owner.access_grant(session).subject == session.subject
+
     def test_a_sign_in_naming_no_preferred_username_keeps_its_grant(
             self, grants: Grants) -> None:
         session = grants.sign_in(preferred_username="")

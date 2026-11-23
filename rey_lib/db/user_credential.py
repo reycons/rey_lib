@@ -36,15 +36,18 @@ class UserCredential:
         client_id: The identity provider client the token was issued to.
         token: The access token.
         expires_at: When the token expires, in seconds since the epoch.
+        subject: The stable subject (``sub``) of the validated identity -- with the
+            issuer, the external identity a Rey user is found by. Empty where the
+            holder was not told it.
 
     Raises:
         ConfigError: When the issuer, client or token is empty.
     """
 
-    __slots__ = ("_login", "_issuer", "_client_id", "_token", "_expires_at")
+    __slots__ = ("_login", "_issuer", "_client_id", "_token", "_expires_at", "_subject")
 
     def __init__(self, *, login: str, issuer: str, client_id: str, token: str,
-                 expires_at: float) -> None:
+                 expires_at: float, subject: str = "") -> None:
         if not issuer or not client_id or not token:
             raise ConfigError("A user credential needs an issuer, a client and a token.")
         self._login = str(login)
@@ -52,6 +55,7 @@ class UserCredential:
         self._client_id = str(client_id)
         self._token = str(token)
         self._expires_at = float(expires_at)
+        self._subject = str(subject or "")
 
     def __repr__(self) -> str:
         return f"<UserCredential login={self._login}>"
@@ -70,6 +74,11 @@ class UserCredential:
     def client_id(self) -> str:
         """The client the token was issued to."""
         return self._client_id
+
+    @property
+    def subject(self) -> str:
+        """The validated identity's stable subject (``sub``); empty when not told."""
+        return self._subject
 
     @property
     def expires_at(self) -> float:
@@ -95,7 +104,8 @@ class UserCredential:
         consumes (:meth:`from_channel_form`).
         """
         return {"login": self._login, "issuer": self._issuer, "client_id": self._client_id,
-                "token": self._token, "expires_at": self._expires_at}
+                "token": self._token, "expires_at": self._expires_at,
+                "subject": self._subject}
 
     @classmethod
     def from_channel_form(cls, form: Any) -> "UserCredential":
@@ -109,4 +119,5 @@ class UserCredential:
         return cls(login=str(form.get("login") or ""), issuer=str(form.get("issuer") or ""),
                    client_id=str(form.get("client_id") or ""),
                    token=str(form.get("token") or ""),
-                   expires_at=float(form.get("expires_at") or 0))
+                   expires_at=float(form.get("expires_at") or 0),
+                   subject=str(form.get("subject") or ""))

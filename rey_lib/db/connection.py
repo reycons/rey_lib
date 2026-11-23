@@ -96,6 +96,15 @@ DATABASE_IDENTITY_ATTR = "database_identity"
 SIGNED_IN_USER = "signed_in_user"
 #: The namespace a user-context connection is held under, beside its identity.
 _USER_NAMESPACE = "user"
+#: The authentication a user-managed definition may declare (config.connection_auth):
+#: the signed-in user's own credential, or a saved login whose secret stays outside.
+_SAVED_CREDENTIALS = "saved_credentials"
+_DEFINITION_AUTH_MODES = (SIGNED_IN_USER, _SAVED_CREDENTIALS)
+#: What a user-managed definition is held under: its id, the unambiguous identity.
+_DEFINED_NAMESPACE = "config.connection"
+#: The Control binding a user-managed definition is resolved through. An
+#: installation without it has no user-managed connections to resolve.
+_AVAILABLE_BINDING = "get_available_connections"
 
 _db = DBAdapter()
 
@@ -254,6 +263,116 @@ class Connection:
         """Execute parameter-bound SQL text through the provider backend."""
         return _db.execute_sql(self.handle(), sql_text, named_params, result_mode)
 
+    # -- user-managed definitions (config.user_and_connection_domain_objects) -----
+    #
+    # A user-managed connection is a definition in config.connection with its
+    # authentication in config.connection_auth, belonging to an installation and
+    # owned by a Rey user; private (its owner only) or public (every user of the
+    # installation). Read and written through the shared Control's named methods,
+    # never directly. A definition is a row of config.connection_vw; record_of turns
+    # it into the connection record ConnectionOwner opens, exactly as a declared one.
+    # credential_ref is a reference the shared SecretResolver resolves -- never a
+    # password -- and no projection of a definition carries it.
+
+    @staticmethod
+    def definition(control: Any, connection: Any,
+                   connection_id: int) -> Optional[dict[str, Any]]:
+        """The definition ``connection_id``, where the signed-in user may see it; else None.
+
+        ``connection`` is the signed-in user's own: the database knows the user from it.
+        """
+        return control.config_connection_row(connection, int(connection_id))
+
+    @staticmethod
+    def available(control: Any, connection: Any) -> list[dict[str, Any]]:
+        """The definitions in Control's installation the signed-in user may use.
+
+        Its own and the public ones, read on the user's own ``connection``.
+        """
+        return control.config_connection_rows(connection)
+
+    @staticmethod
+    def create(control: Any, connection: Any, *, name: str, provider: str, host: str,
+               database_name: str, auth_mode: str, port: Optional[int] = None,
+               is_public: bool = False, username: Optional[str] = None,
+               credential_ref: Optional[str] = None) -> dict[str, Any]:
+        """A new definition in Control's installation, owned by the signed-in user.
+
+        The owner is the user the database knows ``connection`` as. Answers the
+        stored row.
+
+        Raises:
+            ConfigError: When the authentication mode is not one a definition may declare.
+        """
+        _check_auth_mode(auth_mode)
+        return control.create_config_connection(connection, {
+            "name": name, "is_public": bool(is_public),
+            "provider": provider, "host": host, "port": port, "database_name": database_name,
+            "auth_mode": auth_mode, "username": username, "credential_ref": credential_ref,
+        })
+
+    @staticmethod
+    def update(control: Any, connection: Any, connection_id: int, *, name: str,
+               provider: str, host: str, database_name: str, auth_mode: str,
+               port: Optional[int] = None, is_public: bool = False,
+               username: Optional[str] = None,
+               credential_ref: Optional[str] = None) -> dict[str, Any]:
+        """The owner's change to a definition, its authentication and its visibility.
+
+        The database refuses anyone but the owner -- the user it knows
+        ``connection`` as.
+
+        Raises:
+            ConfigError: When the authentication mode is not one a definition may declare.
+        """
+        _check_auth_mode(auth_mode)
+        return control.update_config_connection(connection, {
+            "connection_id": int(connection_id),
+            "name": name, "is_public": bool(is_public), "provider": provider, "host": host,
+            "port": port, "database_name": database_name, "auth_mode": auth_mode,
+            "username": username, "credential_ref": credential_ref,
+        })
+
+    @staticmethod
+    def delete(control: Any, connection: Any, connection_id: int) -> dict[str, Any]:
+        """The owner's deletion of a definition and its authentication; the deleted row."""
+        return control.delete_config_connection(connection, int(connection_id))
+
+    @staticmethod
+    def record_of(definition: Any) -> Any:
+        """The connection record a definition opens as -- the shape a declared one has.
+
+        signed_in_user: the signed-in user's own credential, requesting the
+        definition's ``username`` as its role where it names one. saved_credentials:
+        the configured login, its ``password`` the credential reference.
+
+        Raises:
+            ConfigError: When the definition declares no known authentication mode.
+        """
+        from types import SimpleNamespace  # noqa: PLC0415
+
+        row = dict(definition)
+        mode = row.get("auth_mode")
+        _check_auth_mode(mode)
+        fields: dict[str, Any] = {
+            "name": row["name"], "provider": row["provider"], "host": row["host"],
+            "database": row["database_name"],
+            **({"port": row["port"]} if row.get("port") is not None else {}),
+        }
+        if mode == SIGNED_IN_USER:
+            fields["authentication"] = SimpleNamespace(type=SIGNED_IN_USER)
+            if row.get("username"):
+                fields["username"] = row["username"]
+        else:
+            fields["username"] = row["username"]
+            fields["password"] = row["credential_ref"]
+        return SimpleNamespace(**fields)
+
+    @staticmethod
+    def projection_of(definition: Any) -> dict[str, Any]:
+        """A definition as a surface draws it: everything but its credential reference."""
+        return {key: value for key, value in dict(definition).items() if key != "credential_ref"}
+
 
 class ConnectionOwner:
     """Holds one Connection per configured connection, for the runtime.
@@ -379,10 +498,20 @@ class ConnectionOwner:
         definitions = _connection_definitions(ctx)
         record = definitions.get(str(name))
         if record is None:
-            raise ConfigError(
-                f"connection: '{name}' is not configured. Known connections: "
-                f"{', '.join(sorted(definitions)) or 'none'}."
-            )
+            # Declared first: the installation's connections (system connections)
+            # answer before anything else. Only a name they do not declare is looked
+            # for among the signed-in user's user-managed definitions -- held under
+            # the definition's id, its unambiguous identity.
+            defined = self._defined(ctx, str(name), identity)
+            if defined is None:
+                raise ConfigError(
+                    f"connection: '{name}' is not configured. Known connections: "
+                    f"{', '.join(sorted(definitions)) or 'none'}."
+                )
+            record, key = defined
+            held = self._owned.get(key)
+            if held is not None and role is None:
+                return held
         if _requires_signed_in_user(record):
             return self._user_connection(ctx, key, str(name), identity, record, role=role)
         if role is not None:
@@ -479,6 +608,76 @@ class ConnectionOwner:
             )
         return credential
 
+    def _defined(self, ctx: Any, name: str,
+                 identity: str) -> Optional[tuple[Any, tuple[str, ...]]]:
+        """The user-managed definition ``name`` names for the signed-in user, and its key.
+
+        Read through the context's shared Control on the signed-in user's own
+        configuration connection (``_configuration_connection``), so the database
+        knows the requesting user from that session; a lookup already in progress
+        on this thread answers nothing. The definitions are the ones the user may
+        use in this installation: its own and the public. None where there is no
+        signed-in user, no such Control binding, no configuration connection or no
+        definition of that name.
+
+        Raises:
+            ConfigError: When more than one definition the user may use has that
+                name -- refused, never one owner's chosen; its id is unambiguous.
+        """
+        control = getattr(ctx, "shared_control", None)
+        binds = getattr(control, "binds", None)
+        if not identity or not callable(binds) or getattr(_RESOLVING, "active", False):
+            return None
+        if not binds(_AVAILABLE_BINDING):
+            return None
+        _RESOLVING.active = True
+        try:
+            configuration = self._configuration_connection(ctx, control)
+            named = ([row for row in Connection.available(control, configuration)
+                      if row.get("name") == name] if configuration is not None else [])
+        finally:
+            _RESOLVING.active = False
+        if not named:
+            return None
+        if len(named) > 1:
+            ids = ", ".join(str(row.get("connection_id")) for row in named)
+            raise ConfigError(
+                f"connection: '{name}' names more than one connection you may use "
+                f"(connection ids {ids}); name it by its id."
+            )
+        row = named[0]
+        return (Connection.record_of(row),
+                (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}"))
+
+    def _configuration_connection(self, ctx: Any, control: Any) -> Optional[Connection]:
+        """The signed-in user's own connection to the database Control's config lives in.
+
+        The declared signed-in-user connection whose host, port and database are
+        those of Control's connection, resolved for the context's signed-in user.
+        None where Control has no connection or none is declared.
+
+        Raises:
+            ConfigError: When more than one declared signed-in-user connection
+                reaches that database -- refused, never one chosen.
+        """
+        system = getattr(getattr(control, "connection", None), "config", None)
+        if system is None:
+            return None
+        place = tuple(_declared(system, field) for field in _PLACE_FIELDS)
+        names = sorted(
+            declared for declared, record in _connection_definitions(ctx).items()
+            if _requires_signed_in_user(record)
+            and tuple(_declared(record, field) for field in _PLACE_FIELDS) == place
+        )
+        if not names:
+            return None
+        if len(names) > 1:
+            raise ConfigError(
+                "connection: more than one signed-in-user connection reaches the "
+                f"configuration database ({', '.join(names)}); none is chosen."
+            )
+        return self.resolve(ctx, names[0])
+
     def _user_connection(self, ctx: Any, key: tuple[str, ...], name: str, identity: str,
                          record: Any, *, role: Optional[str] = None) -> Connection:
         """The connection ``identity`` holds for the user-authenticated ``record``."""
@@ -557,6 +756,25 @@ class ConnectionOwner:
             if callable(releaser) and releaser():
                 released += 1
         return released
+
+
+#: Set while a user-managed definition is being read on this thread: the read goes
+#: through the signed-in user's configuration connection, and a name that
+#: connection's own resolution misses must not start a second lookup inside the first.
+_RESOLVING = threading.local()
+
+
+def _check_auth_mode(auth_mode: Any) -> None:
+    """Refuse an authentication mode a user-managed definition may not declare.
+
+    Raises:
+        ConfigError: When ``auth_mode`` is not signed_in_user or saved_credentials.
+    """
+    if auth_mode not in _DEFINITION_AUTH_MODES:
+        raise ConfigError(
+            f"A connection definition authenticates as one of {', '.join(_DEFINITION_AUTH_MODES)}; "
+            f"not {auth_mode!r}."
+        )
 
 
 _OWNER = ConnectionOwner()
@@ -707,6 +925,18 @@ def _provider_of(record: Any) -> str:
     if provider is None and isinstance(record, dict):
         provider = record.get("provider")
     return str(provider or "")
+
+
+#: What places a declared connection: the database it reaches.
+_PLACE_FIELDS = ("host", "port", "database")
+
+
+def _declared(record: Any, field: str) -> str:
+    """A field a connections[] record declares, whether a Namespace or a dict; "" for none."""
+    value = getattr(record, field, None)
+    if value is None and isinstance(record, dict):
+        value = record.get(field)
+    return "" if value is None else str(value)
 
 
 def is_database_connection(item: Any) -> bool:

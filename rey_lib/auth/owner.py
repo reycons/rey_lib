@@ -78,7 +78,9 @@ class AccessGrant:
 
     ``login`` is the user's login name, ``issuer`` and ``client_id`` say who issued
     the token to whom, ``expires_at`` is when it expires in seconds since the
-    epoch. The token is never in the repr.
+    epoch, ``subject`` is the validated identity's stable ``sub`` -- with the
+    issuer, the external identity a Rey user is found by. The token is never in
+    the repr.
     """
 
     login: str
@@ -86,6 +88,7 @@ class AccessGrant:
     client_id: str
     access_token: str = field(repr=False)
     expires_at: float
+    subject: str = ""
 
 _Built = TypeVar("_Built")
 
@@ -141,13 +144,15 @@ def _groups(client: IdentityProviderClient, claims: dict[str, Any]) -> tuple[str
 class _HeldGrant:
     """One session's token grant: the client that refreshes it, and when it expires."""
 
-    __slots__ = ("client", "login", "issuer", "grant", "expires_at", "refreshing")
+    __slots__ = ("client", "login", "issuer", "subject", "grant", "expires_at", "refreshing")
 
     def __init__(self, client: IdentityProviderClient, login: str, issuer: str,
-                 grant: TokenGrant, expires_at: float) -> None:
+                 grant: TokenGrant, expires_at: float, subject: str = "") -> None:
         self.client = client
         self.login = login
         self.issuer = issuer
+        # The validated identity's stable sub: with the issuer, its external identity.
+        self.subject = subject
         self.grant = grant
         self.expires_at = expires_at
         # One refresh at a time per session: a refresh token is spent by its use.
@@ -376,7 +381,7 @@ class AuthenticationOwner:
                 "token."
             )
         return _HeldGrant(client, login, str(claims["iss"]), grant,
-                          self._wall_clock() + grant.expires_in)
+                          self._wall_clock() + grant.expires_in, str(claims["sub"]))
 
     def access_grant(self, session: AuthenticatedSession) -> AccessGrant | None:
         """The session's current access token, refreshed first when it is near expiry (#1578).
@@ -409,7 +414,7 @@ class AuthenticationOwner:
             return AccessGrant(login=held.login, issuer=held.issuer,
                                client_id=held.client.client_id,
                                access_token=held.grant.access_token,
-                               expires_at=held.expires_at)
+                               expires_at=held.expires_at, subject=held.subject)
 
     # -- sessions -------------------------------------------------------------
 

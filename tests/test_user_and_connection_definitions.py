@@ -1,0 +1,615 @@
+"""User and the user-managed Connection definitions (config.user_and_connection_domain_objects).
+
+The governed routines (config.f_* / config.p_*) are not deployed yet, so Control is
+a stand-in answering exactly their contract: rows of config.user_vw and
+config.connection_vw, the procedures' stored rows, one Rey user per external
+identity, merged settings, own-or-public visibility and owner-only changes. Every
+routine runs on the signed-in user's own connection, handed in; the stand-in knows
+the requesting user only from that session, as the database knows it from
+system_user ('oauth:<sub>') -- never from a caller-supplied id. What is proved is
+the objects and the resolution through ConnectionOwner, not the SQL -- the owner
+script's gates and the live sessions prove that.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any, Mapping, Optional
+
+import pytest
+
+from rey_lib.config.user import User
+from rey_lib.db import connection as connection_module
+from rey_lib.db.connection import (
+    DATABASE_IDENTITY_ATTR, SIGNED_IN_USER, Connection, ConnectionOwner,
+)
+from rey_lib.db.user_credential import UserCredential
+from rey_lib.errors.error_utils import ConfigError, DatabaseError
+
+ISSUER = "https://127.0.0.1/realms/rey"
+INSTALLATION_ID = 7
+_IDENTITY_UNIQUE = "unique violation: uq_user_identity_identity_provider_external_user_id"
+
+#: The installation's system connection (a saved login) and Control's.
+DECLARED = SimpleNamespace(name="rey_apps", provider="postgres", host="localhost", port=5432,
+                           database="rey_apps", username="rey_user",
+                           password="env.REY_APPS_PASSWORD")
+#: The declared signed-in-user connection to the same database: the configuration
+#: connection a user-managed definition is looked up on.
+SIGNED_IN = SimpleNamespace(name="rey_apps_signed_in", provider="postgres", host="localhost",
+                            port=5432, database="rey_apps", username="rey_admin",
+                            authentication=SimpleNamespace(type=SIGNED_IN_USER))
+
+
+class Session:
+    """A signed-in PostgreSQL session stand-in: its handle names the authenticated subject."""
+
+    def __init__(self, subject: str) -> None:
+        self._subject = subject
+
+    def handle(self) -> SimpleNamespace:
+        return SimpleNamespace(subject=self._subject)
+
+
+class StandInControl:
+    """The config routines' contract, in memory. Nothing is printed or emitted."""
+
+    def __init__(self, bindings: frozenset[str] | None = None) -> None:
+        self.users: dict[int, dict[str, Any]] = {}
+        self.identities: dict[int, dict[str, Any]] = {}
+        self.settings: dict[int, dict[str, Any]] = {}
+        self.connections: dict[int, dict[str, Any]] = {}
+        self.ids = iter(range(1, 10_000))
+        self.bindings = bindings
+        self.asked: list[str] = []
+        self.during_lookup: Any = None
+        self.connection = SimpleNamespace(config=DECLARED)
+
+    # -- the map ----------------------------------------------------------------
+    def binds(self, action_name: str) -> bool:
+        return self.bindings is None or action_name in self.bindings
+
+    # -- config.f_requesting_user_id: the session's authenticated identity -------
+    def _requesting(self, connection: Any) -> int:
+        subject = str(getattr(connection.handle(), "subject", "") or "")
+        if not subject:
+            raise DatabaseError("User configuration is reached only by a signed-in (OAuth) session")
+        users = {one["user_id"] for one in self.identities.values()
+                 if one["external_user_id"] == subject}
+        if not users:
+            raise DatabaseError("No Rey user holds the signed-in identity")
+        if len(users) > 1:
+            raise DatabaseError("The signed-in identity belongs to more than one Rey user")
+        return next(iter(users))
+
+    # -- config.user_vw -----------------------------------------------------------
+    def _user_vw(self, user_id: int) -> dict[str, Any]:
+        return {**self.users[user_id], "settings": dict(self.settings.get(user_id, {})),
+                "identities": [dict(one) for one in self.identities.values()
+                               if one["user_id"] == user_id]}
+
+    def user_row(self, connection: Any, user_id: int) -> Optional[dict[str, Any]]:
+        connection.handle()
+        self.asked.append("get_user")
+        return self._user_vw(user_id) if user_id in self.users else None
+
+    def user_row_for_identity(self, connection: Any, identity_provider: str,
+                              external_user_id: str) -> Optional[dict[str, Any]]:
+        connection.handle()
+        self.asked.append("find_user")
+        for one in self.identities.values():
+            pair = (one["identity_provider"], one["external_user_id"])
+            if pair == (identity_provider, external_user_id):
+                return self._user_vw(one["user_id"])
+        return None
+
+    def _identity(self, user_id: int, provider: str, external: str) -> None:
+        if user_id not in self.users:
+            raise DatabaseError("foreign key violation: no such user")
+        if any((one["identity_provider"], one["external_user_id"]) == (provider, external)
+               for one in self.identities.values()):
+            raise DatabaseError(_IDENTITY_UNIQUE)
+        identity_id = next(self.ids)
+        self.identities[identity_id] = {"user_identity_id": identity_id, "user_id": user_id,
+                                        "identity_provider": provider, "external_user_id": external}
+
+    def create_user(self, connection: Any, username: str, display_name: Optional[str],
+                    email: Optional[str], identity_provider: str,
+                    external_user_id: str) -> dict[str, Any]:
+        connection.handle()
+        self.asked.append("create_user")
+        wanted = (identity_provider, external_user_id)
+        if any((one["identity_provider"], one["external_user_id"]) == wanted
+               for one in self.identities.values()):
+            raise DatabaseError(_IDENTITY_UNIQUE)
+        user_id = next(self.ids)
+        self.users[user_id] = {"user_id": user_id, "username": username,
+                               "display_name": display_name, "email": email, "is_active": True}
+        self._identity(user_id, identity_provider, external_user_id)
+        self.settings[user_id] = {}
+        return self._user_vw(user_id)
+
+    def add_user_identity(self, connection: Any, user_id: int, identity_provider: str,
+                          external_user_id: str) -> dict[str, Any]:
+        connection.handle()
+        self._identity(user_id, identity_provider, external_user_id)
+        return self._user_vw(user_id)
+
+    def remove_user_identity(self, connection: Any, user_id: int,
+                             user_identity_id: int) -> dict[str, Any]:
+        connection.handle()
+        one = self.identities.get(user_identity_id)
+        if one is None or one["user_id"] != user_id:
+            raise DatabaseError("The user holds no such external identity")
+        del self.identities[user_identity_id]
+        return self._user_vw(user_id)
+
+    def update_user_settings(self, connection: Any, user_id: int,
+                             settings: Mapping[str, Any]) -> dict[str, Any]:
+        connection.handle()
+        self.settings[user_id] = {**self.settings.get(user_id, {}), **dict(settings)}
+        return self._user_vw(user_id)
+
+    # -- config.connection_vw ------------------------------------------------------
+    def config_connection_row(self, connection: Any,
+                              connection_id: int) -> Optional[dict[str, Any]]:
+        user_id = self._requesting(connection)
+        row = self.connections.get(connection_id)
+        return dict(row) if row and (row["owner_user_id"] == user_id or row["is_public"]) else None
+
+    def config_connection_rows(self, connection: Any) -> list[dict[str, Any]]:
+        self.asked.append("get_available_connections")
+        if self.during_lookup is not None:
+            self.during_lookup()
+        user_id = self._requesting(connection)
+        return [dict(row) for row in sorted(self.connections.values(),
+                                            key=lambda one: (one["name"], one["connection_id"]))
+                if row["installation_id"] == INSTALLATION_ID
+                and (row["owner_user_id"] == user_id or row["is_public"])]
+
+    def create_config_connection(self, connection: Any,
+                                 values: Mapping[str, Any]) -> dict[str, Any]:
+        owner_user_id = self._requesting(connection)
+        if any(row["installation_id"] == INSTALLATION_ID
+               and row["owner_user_id"] == owner_user_id
+               and row["name"] == values["name"] for row in self.connections.values()):
+            raise DatabaseError("unique violation: uq_connection_installation_owner_name")
+        connection_id = next(self.ids)
+        self.connections[connection_id] = {"connection_id": connection_id,
+                                           "installation_id": INSTALLATION_ID,
+                                           "owner_user_id": owner_user_id, **dict(values)}
+        return dict(self.connections[connection_id])
+
+    def _owned(self, connection: Any, connection_id: int) -> dict[str, Any]:
+        requesting = self._requesting(connection)
+        row = self.connections.get(connection_id)
+        if row is None:
+            raise DatabaseError("No such connection")
+        if row["owner_user_id"] != requesting:
+            raise DatabaseError("Only the connection's owner can change it")
+        return row
+
+    def update_config_connection(self, connection: Any,
+                                 values: Mapping[str, Any]) -> dict[str, Any]:
+        row = self._owned(connection, values["connection_id"])
+        row.update({key: value for key, value in values.items() if key != "connection_id"})
+        return dict(row)
+
+    def delete_config_connection(self, connection: Any, connection_id: int) -> dict[str, Any]:
+        self._owned(connection, connection_id)
+        return self.connections.pop(connection_id)
+
+
+@pytest.fixture
+def control() -> StandInControl:
+    return StandInControl()
+
+
+ADMIN = Session("sub-admin")
+DEVELOPER = Session("sub-dev")
+
+
+def _user(control: StandInControl, subject: str, username: str = "rey_admin") -> User:
+    return User.create(control, ADMIN, username=username, identity_provider=ISSUER,
+                       external_user_id=subject)
+
+
+# -- User -------------------------------------------------------------------------------
+
+class TestUser:
+    def test_creation_and_reading_by_id(self, control: StandInControl) -> None:
+        created = User.create(control, ADMIN, username="rey_admin",
+                              display_name="Rey Administrator",
+                              identity_provider=ISSUER, external_user_id="sub-admin")
+
+        assert created.username == "rey_admin" and created.display_name == "Rey Administrator"
+        assert created.settings == {} and created.is_active
+        assert User.get(control, ADMIN, created.user_id) == created
+        assert User.get(control, ADMIN, 999_999) is None
+
+    def test_resolution_by_external_identity(self, control: StandInControl) -> None:
+        created = _user(control, "sub-admin")
+
+        assert User.find(control, ADMIN, ISSUER, "sub-admin") == created
+        assert User.find(control, ADMIN, ISSUER, "sub-nobody") is None
+        # The login name is never the external id: only the stable subject finds the user.
+        assert User.find(control, ADMIN, ISSUER, "rey_admin") is None
+
+    def test_one_user_may_hold_more_than_one_external_identity(
+            self, control: StandInControl) -> None:
+        user = _user(control, "sub-admin").associate_identity(
+            control, ADMIN, "https://other/issuer", "sub-x")
+
+        assert len(user.identities) == 2
+        assert User.find(control, ADMIN, "https://other/issuer", "sub-x") == user
+        assert user.has_identity(ISSUER, "sub-admin")
+
+    def test_an_external_identity_belongs_to_one_user_only(self, control: StandInControl) -> None:
+        first = _user(control, "sub-admin")
+        with pytest.raises(DatabaseError, match="unique"):
+            _user(control, "sub-admin", username="someone_else")
+        with pytest.raises(DatabaseError, match="unique"):
+            _user(control, "sub-dev", username="rey_developer").associate_identity(
+                control, ADMIN, ISSUER, "sub-admin")
+        assert User.find(control, ADMIN, ISSUER, "sub-admin") == first
+
+    def test_for_identity_finds_before_it_creates(self, control: StandInControl) -> None:
+        first = User.for_identity(control, ADMIN, identity_provider=ISSUER,
+                                  external_user_id="sub-admin", username="rey_admin")
+        again = User.for_identity(control, ADMIN, identity_provider=ISSUER,
+                                  external_user_id="sub-admin", username="rey_admin")
+
+        assert again == first
+        assert control.asked.count("create_user") == 1
+
+    def test_identity_associations_are_maintained(self, control: StandInControl) -> None:
+        user = _user(control, "sub-admin").associate_identity(
+            control, ADMIN, "https://other/issuer", "sub-x")
+        other = next(one for one in user.identities if one["external_user_id"] == "sub-x")
+
+        kept = user.remove_identity(control, ADMIN, other["user_identity_id"])
+        assert [one["external_user_id"] for one in kept.identities] == ["sub-admin"]
+        with pytest.raises(DatabaseError):
+            kept.remove_identity(control, ADMIN, other["user_identity_id"])
+
+    def test_settings_are_read_and_merged_keeping_what_is_not_named(
+            self, control: StandInControl) -> None:
+        user = _user(control, "sub-admin").update_settings(
+            control, ADMIN, {"theme": "dark", "page": 50})
+        user = user.update_settings(control, ADMIN, {"page": 100})
+
+        assert user.settings == {"theme": "dark", "page": 100}
+        assert User.get(control, ADMIN, user.user_id).settings == {"theme": "dark", "page": 100}
+        with pytest.raises(ConfigError):
+            user.update_settings(control, ADMIN, ["not", "a", "mapping"])  # type: ignore[arg-type]
+
+    def test_referential_integrity_is_the_database_s(self, control: StandInControl) -> None:
+        stray = User({"user_id": 424242, "username": "nobody"})
+        with pytest.raises(DatabaseError, match="foreign key"):
+            stray.associate_identity(control, ADMIN, ISSUER, "sub-stray")
+
+    def test_an_identity_needs_both_parts_and_a_user_needs_a_name(
+            self, control: StandInControl) -> None:
+        with pytest.raises(ConfigError):
+            User.find(control, ADMIN, "", "sub")
+        with pytest.raises(ConfigError):
+            User.create(control, ADMIN, username=" ", identity_provider=ISSUER,
+                        external_user_id="s")
+
+    def test_user_does_not_authenticate(self) -> None:
+        names = {name for name in dir(User) if not name.startswith("_")}
+        assert not names & {"login", "authenticate", "validate_token", "refresh", "sign_in"}
+
+
+# -- Connection definitions ------------------------------------------------------------
+
+def _defined(control: StandInControl, session: Session, name: str,
+             **values: Any) -> dict[str, Any]:
+    fields = {"provider": "postgres", "host": "127.0.0.1", "database_name": "rey_apps",
+              "auth_mode": SIGNED_IN_USER, **values}
+    return Connection.create(control, session, name=name, **fields)
+
+
+class TestConnectionDefinitions:
+    def test_creation_and_reading_by_id(self, control: StandInControl) -> None:
+        owner = _user(control, "sub-admin")
+        row = _defined(control, ADMIN, "warehouse", port=5432, username="rey_admin")
+
+        assert row["owner_user_id"] == owner.user_id
+        found = Connection.definition(control, ADMIN, row["connection_id"])
+        assert found["name"] == "warehouse"
+
+    def test_the_owner_is_the_session_s_user_never_a_supplied_id(
+            self, control: StandInControl) -> None:
+        _user(control, "sub-admin")
+        developer = _user(control, "sub-dev", "rey_developer")
+
+        row = _defined(control, DEVELOPER, "mine")
+        assert row["owner_user_id"] == developer.user_id
+        supplied: dict[str, Any] = {"owner_user_id": 1}
+        with pytest.raises(TypeError):
+            Connection.create(control, DEVELOPER, name="x", provider="postgres", host="h",
+                              database_name="d", auth_mode=SIGNED_IN_USER, **supplied)
+
+    def test_a_session_without_a_rey_user_or_oauth_identity_is_refused(
+            self, control: StandInControl) -> None:
+        _user(control, "sub-admin")
+        with pytest.raises(DatabaseError, match="No Rey user"):
+            Connection.available(control, Session("sub-unknown"))
+        with pytest.raises(DatabaseError, match="signed-in"):
+            Connection.available(control, Session(""))
+
+    def test_a_subject_held_by_more_than_one_user_is_refused(
+            self, control: StandInControl) -> None:
+        _user(control, "sub-admin")
+        User.create(control, ADMIN, username="elsewhere", identity_provider="https://other/issuer",
+                    external_user_id="sub-admin")
+        with pytest.raises(DatabaseError, match="more than one"):
+            Connection.available(control, ADMIN)
+
+    def test_private_is_its_owner_s_and_public_is_everyone_s(self, control: StandInControl) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        private = _defined(control, ADMIN, "mine")
+        public = _defined(control, ADMIN, "shared", is_public=True)
+
+        owned = Connection.available(control, ADMIN)
+        assert [row["name"] for row in owned] == ["mine", "shared"]
+        assert [row["name"] for row in Connection.available(control, DEVELOPER)] == ["shared"]
+        assert Connection.definition(control, DEVELOPER, private["connection_id"]) is None
+        assert Connection.definition(control, DEVELOPER, public["connection_id"]) is not None
+
+    def test_the_owner_updates_authentication_and_visibility(self, control: StandInControl) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        row = _defined(control, ADMIN, "warehouse")
+
+        changed = Connection.update(control, ADMIN, row["connection_id"],
+                                    name="warehouse", provider="postgres", host="127.0.0.1",
+                                    database_name="rey_apps", auth_mode="saved_credentials",
+                                    username="reader", credential_ref="env.WAREHOUSE_PASSWORD",
+                                    is_public=True)
+        assert (changed["auth_mode"], changed["is_public"]) == ("saved_credentials", True)
+        with pytest.raises(DatabaseError, match="owner"):
+            Connection.update(control, DEVELOPER, row["connection_id"],
+                              name="x", provider="postgres", host="h", database_name="d",
+                              auth_mode=SIGNED_IN_USER)
+
+    def test_only_the_owner_deletes(self, control: StandInControl) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        row = _defined(control, ADMIN, "warehouse", is_public=True)
+
+        with pytest.raises(DatabaseError, match="owner"):
+            Connection.delete(control, DEVELOPER, row["connection_id"])
+        deleted = Connection.delete(control, ADMIN, row["connection_id"])
+        assert deleted["name"] == "warehouse"
+        assert Connection.available(control, ADMIN) == []
+
+    def test_an_unknown_authentication_mode_is_refused(self, control: StandInControl) -> None:
+        _user(control, "sub-admin")
+        with pytest.raises(ConfigError, match="signed_in_user"):
+            _defined(control, ADMIN, "warehouse", auth_mode="password")
+
+    def test_records_have_a_declared_connection_s_shape(self) -> None:
+        signed_in = Connection.record_of({"name": "w", "provider": "postgres", "host": "h",
+                                          "port": 5432, "database_name": "d",
+                                          "auth_mode": SIGNED_IN_USER, "username": "rey_admin"})
+        saved = Connection.record_of({"name": "w", "provider": "postgres", "host": "h",
+                                      "port": None, "database_name": "d",
+                                      "auth_mode": "saved_credentials", "username": "reader",
+                                      "credential_ref": "env.WAREHOUSE_PASSWORD"})
+
+        assert (signed_in.authentication.type, signed_in.username, signed_in.database) == (
+            SIGNED_IN_USER, "rey_admin", "d")
+        assert not hasattr(signed_in, "password")
+        assert (saved.username, saved.password) == ("reader", "env.WAREHOUSE_PASSWORD")
+        assert not hasattr(saved, "port") and not hasattr(saved, "authentication")
+
+    def test_a_projection_carries_no_credential_reference(self) -> None:
+        projected = Connection.projection_of({"name": "w", "credential_ref": "env.SECRET_REF"})
+        assert "credential_ref" not in projected and projected["name"] == "w"
+
+
+# -- resolution through ConnectionOwner ------------------------------------------------
+
+def _ctx(control: Any, identity: str = "",
+         connections: tuple[Any, ...] = (DECLARED, SIGNED_IN)) -> SimpleNamespace:
+    ctx = SimpleNamespace(config_path="installation-under-test", connections=list(connections),
+                          shared_control=control)
+    if identity:
+        setattr(ctx, DATABASE_IDENTITY_ATTR, identity)
+    return ctx
+
+
+def _present(owner: ConnectionOwner, identity: str, subject: str) -> UserCredential:
+    credential = UserCredential(login="whoever", issuer=ISSUER, client_id="rey_bff",
+                                token="opaque-token-not-for-display", expires_at=9e9,
+                                subject=subject)
+    owner.present(identity, credential)
+    return credential
+
+
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, Any, Any]]:
+    """Every handle asked for: its record, the credential source and the requested role.
+
+    A handle opened with a user's credential names that credential's subject, as
+    PostgreSQL's system_user names the session's authenticated identity.
+    """
+    calls: list[tuple[Any, Any, Any]] = []
+
+    def get_connection(config: Any, *, ctx: Any = None, credential: Any = None,
+                       role: Any = None) -> object:
+        calls.append((config, credential, role))
+        return SimpleNamespace(subject=credential().subject if credential else "")
+
+    monkeypatch.setattr(connection_module._db, "get_connection", get_connection)
+    return calls
+
+
+def _opened_as(opened: list, name: str) -> list[tuple[Any, Any, Any]]:
+    return [call for call in opened if call[0].name == name]
+
+
+class TestResolution:
+    def test_a_declared_system_connection_answers_first_and_unchanged(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "rey_apps")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
+        held = owner.resolve(_ctx(control, "identity-a"), "rey_apps")
+        held.handle()
+        assert opened[0][0] is DECLARED
+        assert "get_available_connections" not in control.asked
+
+    def test_the_lookup_runs_on_the_user_s_own_configuration_connection(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "warehouse")
+        owner = ConnectionOwner()
+        credential = _present(owner, "identity-a", "sub-admin")
+
+        owner.resolve(_ctx(control, "identity-a"), "warehouse")
+        (record, source, _role), = _opened_as(opened, "rey_apps_signed_in")
+        assert record is SIGNED_IN and source() is credential
+        assert _opened_as(opened, "rey_apps") == []
+
+    def test_a_signed_in_definition_opens_with_the_user_s_own_credential(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "warehouse", username="rey_admin")
+        owner = ConnectionOwner()
+        credential = _present(owner, "identity-a", "sub-admin")
+
+        connection = owner.resolve(_ctx(control, "identity-a"), "warehouse")
+        connection.handle()
+        (record, source, _role), = _opened_as(opened, "warehouse")
+        assert record.authentication.type == SIGNED_IN_USER and record.username == "rey_admin"
+        assert source() is credential
+        # Held: the same user naming it again gets the same connection.
+        assert owner.resolve(_ctx(control, "identity-a"), "warehouse") is connection
+
+    def test_a_public_signed_in_definition_serves_each_user_independently(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        _defined(control, ADMIN, "shared", is_public=True)
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        _present(owner, "identity-b", "sub-dev")
+
+        mine = owner.resolve(_ctx(control, "identity-a"), "shared")
+        theirs = owner.resolve(_ctx(control, "identity-b"), "shared")
+        assert mine is not theirs
+
+    def test_a_saved_credentials_definition_opens_its_configured_login(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "reporting", auth_mode="saved_credentials",
+                 username="reader", credential_ref="env.REPORTING_PASSWORD")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
+        connection = owner.resolve(_ctx(control, "identity-a"), "reporting")
+        connection.handle()
+        (record, source, _role), = _opened_as(opened, "reporting")
+        assert (record.username, record.password, source) == (
+            "reader", "env.REPORTING_PASSWORD", None)
+        assert owner.resolve(_ctx(control, "identity-a"), "reporting") is connection
+
+    def test_a_private_definition_is_not_another_user_s(self, control: StandInControl,
+                                                        opened: list) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        _defined(control, ADMIN, "mine")
+        owner = ConnectionOwner()
+        _present(owner, "identity-b", "sub-dev")
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(control, "identity-b"), "mine")
+
+    def test_an_ambiguous_name_is_refused_never_chosen(self, control: StandInControl,
+                                                      opened: list) -> None:
+        _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
+        _defined(control, ADMIN, "shared", is_public=True)
+        _defined(control, DEVELOPER, "shared", is_public=True)
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
+        with pytest.raises(ConfigError, match="more than one"):
+            owner.resolve(_ctx(control, "identity-a"), "shared")
+        assert _opened_as(opened, "shared") == []
+
+    def test_without_a_user_bindings_or_configuration_connection_nothing_is_looked_up(
+            self, opened: list) -> None:
+        unbound = StandInControl(bindings=frozenset())
+        bound = StandInControl()
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(unbound, "identity-a"), "warehouse")
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(bound), "warehouse")
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(bound, "identity-a", connections=(DECLARED,)), "warehouse")
+        assert unbound.asked == [] and bound.asked == []
+
+    def test_two_configuration_connections_are_refused_never_chosen(
+            self, control: StandInControl, opened: list) -> None:
+        second = SimpleNamespace(**{**vars(SIGNED_IN), "name": "rey_apps_signed_in_2"})
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
+        with pytest.raises(ConfigError, match="more than one signed-in-user connection"):
+            owner.resolve(_ctx(control, "identity-a",
+                               connections=(DECLARED, SIGNED_IN, second)), "warehouse")
+        assert control.asked == []
+
+    def test_a_lookup_never_resolves_through_itself(self, control: StandInControl,
+                                                   opened: list) -> None:
+        _user(control, "sub-admin")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        nested: list[Any] = []
+        control.during_lookup = lambda: nested.append(owner._defined(
+            _ctx(control, "identity-a"), "control", "identity-a"))
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(control, "identity-a"), "warehouse")
+        assert nested == [None]
+
+    def test_aliases_still_translate_first(self, control: StandInControl, opened: list) -> None:
+        owner = ConnectionOwner()
+        ctx = _ctx(control)
+        setattr(ctx, connection_module.CONNECTION_ALIASES_ATTR, {"control": "rey_apps"})
+
+        owner.resolve(ctx, "control").handle()
+        assert opened[0][0] is DECLARED
+
+    def test_withdrawal_ends_the_user_s_signed_in_connections(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "warehouse")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        owner.resolve(_ctx(control, "identity-a"), "warehouse")
+
+        # The configuration connection the lookup ran on, and the definition's.
+        assert owner.withdraw("identity-a") == 2
+
+
+# -- the credential carries the validated subject ---------------------------------------
+
+class TestTheSubjectIsCarried:
+    def test_through_the_channel_form(self) -> None:
+        credential = UserCredential(login="rey_admin", issuer=ISSUER, client_id="rey_bff",
+                                    token="opaque", expires_at=9e9, subject="sub-admin")
+        carried = UserCredential.from_channel_form(credential.channel_form())
+
+        assert (carried.subject, carried.login, carried.issuer) == (
+            "sub-admin", "rey_admin", ISSUER)
+        assert "opaque" not in repr(carried)
+
+    def test_an_older_form_without_it_is_still_read(self) -> None:
+        form = {"login": "rey_admin", "issuer": ISSUER, "client_id": "rey_bff", "token": "t",
+                "expires_at": 9e9}
+        assert UserCredential.from_channel_form(form).subject == ""
