@@ -60,8 +60,10 @@ def run_app_operation(
     run_log.set_nest_level("app")
     # Recorded BEFORE the body runs, so a command that refuses its own
     # arguments still says what those arguments were.
+    requested_by = _requested_by(ctx)
     log_run_start(run_log, operation=operation,
-                  **({"settings": dict(settings)} if settings else {}))
+                  **({"settings": dict(settings)} if settings else {}),
+                  **({"requested_by": requested_by} if requested_by else {}))
     bind_run(run_log)
     record_config_file_references(ctx, run_log)
     try:
@@ -129,6 +131,28 @@ def run_app_operation(
         # A nested operation does not close its shared log. RunLog.close owns
         # the automatic summary at the outer runtime's completion boundary.
         clear_run()
+
+
+def _requested_by(ctx: Any) -> dict[str, str] | None:
+    """The signed-in human who requested this run, as RUN_START records it (#1587 R9).
+
+    The login and issuer of the credential the connection owner holds for the
+    context's database identity -- the one the BFF presents for a session and a
+    launched application receives over its channel. The application that executes
+    the run is the run's own app; the requester is recorded beside it, never in
+    its place. None where the context names no signed-in user or none is held.
+    """
+    from rey_lib.db.connection import DATABASE_IDENTITY_ATTR, connection_owner
+
+    identity = str(getattr(ctx, DATABASE_IDENTITY_ATTR, "") or "")
+    if not identity:
+        return None
+    held: list[Any] = []
+    connection_owner().watch(identity, held.append)()
+    credential = held[0] if held else None
+    if credential is None:
+        return None
+    return {"login": credential.login, "issuer": credential.issuer}
 
 
 def _is_failed_result(result: Any) -> bool:

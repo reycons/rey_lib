@@ -66,9 +66,9 @@ from rey_lib.secrets import SecretReference, SecretResolver
 
 __all__ = ["AccessGrant", "AuthenticationOwner", "authentication_owner"]
 
-#: The ID-token claim naming the user's login, which a database login is asked for as.
-#: The database binds the token's subject to the login it may use, so this is a
-#: request the server checks, never a trust decision.
+#: The ID-token claim naming the user's login. It identifies the person and is not a
+#: database login: the role a connection requests comes from its record, and the
+#: database decides from the token whether this user may use it.
 _LOGIN_CLAIM = "preferred_username"
 
 

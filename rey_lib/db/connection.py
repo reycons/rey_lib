@@ -281,10 +281,13 @@ class ConnectionOwner:
     the database adapter's native implementation, given the user's credential; an
     adapter that implements none refuses it, so the connection fails -- it is
     never opened with saved credentials instead. This owner names no database
-    mechanism. Such a connection logs in as the signed-in user, never as a saved
-    login. It resolves only for a context naming that user
-    (``DATABASE_IDENTITY_ATTR``), is held per user -- two users never share one --
-    and opens with the credential presented for that user (``present``). A
+    mechanism. Such a connection authenticates with the signed-in user's own
+    credential, never a saved login, and requests the role its record names
+    (``username``) or the caller passes (``role``); the database decides whether
+    that user may use it. It resolves only for a context naming that user
+    (``DATABASE_IDENTITY_ATTR``), is held per user and requested role -- two users
+    never share one -- and opens with the credential presented for that user
+    (``present``). A
     context naming no user, or a user with no credential presented, is refused:
     there is no fallback to another login. ``withdraw`` ends the user's
     connections and forgets the credential. Every other record -- the automation
@@ -481,8 +484,8 @@ class ConnectionOwner:
         """The connection ``identity`` holds for the user-authenticated ``record``."""
         if not identity:
             raise ConfigError(
-                f"connection: '{name}' logs in as the signed-in user, and this context "
-                "names no signed-in user. It is never opened under another login."
+                f"connection: '{name}' authenticates as the signed-in user, and this "
+                "context names no signed-in user. It is never opened under another login."
             )
         requested = role if role is not None else (
             record.get("username") if isinstance(record, dict)

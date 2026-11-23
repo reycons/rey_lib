@@ -212,6 +212,36 @@ def test_run_app_operation_records_no_settings_when_given_none(
 
     start = _read(Path(run_log.path()))[0]
     assert "settings" not in start
+    assert "requested_by" not in start
+
+
+def test_run_app_operation_records_the_signed_in_requester(tmp_path: Path) -> None:
+    """RUN_START names the human who requested the run (#1587 R9), beside the app.
+
+    The requester is the credential the connection owner holds for the context's
+    database identity; the token itself is never recorded.
+    """
+    from rey_lib.db.connection import DATABASE_IDENTITY_ATTR, connection_owner
+    from rey_lib.db.user_credential import UserCredential
+
+    ctx = SimpleNamespace(log_file=str(tmp_path / "app.log"), app_name="data_engine")
+    start_test_run(ctx)
+    identity = "opaque-identity-r9"
+    connection_owner().present(identity, UserCredential(
+        login="rey_admin", issuer="https://127.0.0.1/realms/rey", client_id="rey_bff",
+        token="opaque-token-r9", expires_at=9e9))
+    setattr(ctx, DATABASE_IDENTITY_ATTR, identity)
+    run_log = _log(ctx, tmp_path)
+    try:
+        lifecycle_run_app_operation(ctx, run_log, "transform", lambda: 0)
+    finally:
+        connection_owner().withdraw(identity)
+
+    start = _read(Path(run_log.path()))[0]
+    assert start["record_type"] == "RUN_START"
+    assert start["requested_by"] == {"login": "rey_admin",
+                                     "issuer": "https://127.0.0.1/realms/rey"}
+    assert "opaque-token-r9" not in json.dumps(start)
 
 
 def test_process_failure_payload_sanitizes_and_summarizes_stderr() -> None:
