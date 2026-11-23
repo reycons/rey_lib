@@ -63,6 +63,11 @@ class User:
         return cls(row) if row else None
 
     @classmethod
+    def list(cls, control: Any, connection: Any) -> tuple["User", ...]:
+        """Every Rey user, by username."""
+        return tuple(cls(row) for row in control.user_rows(connection))
+
+    @classmethod
     def find(cls, control: Any, connection: Any, identity_provider: str,
              external_user_id: str) -> Optional["User"]:
         """The user a validated external identity belongs to, or None.

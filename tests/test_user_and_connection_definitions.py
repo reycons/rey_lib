@@ -34,9 +34,9 @@ _IDENTITY_UNIQUE = "unique violation: uq_user_identity_identity_provider_externa
 DECLARED = SimpleNamespace(name="rey_apps", provider="postgres", host="localhost", port=5432,
                            database="rey_apps", username="rey_user",
                            password="env.REY_APPS_PASSWORD")
-#: The declared signed-in-user connection to the same database: the configuration
-#: connection a user-managed definition is looked up on.
-SIGNED_IN = SimpleNamespace(name="rey_apps_signed_in", provider="postgres", host="localhost",
+#: The installation's one declared signed-in-user connection: the connection a
+#: user-managed definition is looked up on, named by its declaration.
+SIGNED_IN = SimpleNamespace(name="rey_apps_signed_in", provider="postgres", host="127.0.0.1",
                             port=5432, database="rey_apps", username="rey_admin",
                             authentication=SimpleNamespace(type=SIGNED_IN_USER))
 
@@ -63,7 +63,6 @@ class StandInControl:
         self.bindings = bindings
         self.asked: list[str] = []
         self.during_lookup: Any = None
-        self.connection = SimpleNamespace(config=DECLARED)
 
     # -- the map ----------------------------------------------------------------
     def binds(self, action_name: str) -> bool:
@@ -92,6 +91,12 @@ class StandInControl:
         connection.handle()
         self.asked.append("get_user")
         return self._user_vw(user_id) if user_id in self.users else None
+
+    def user_rows(self, connection: Any) -> list[dict[str, Any]]:
+        connection.handle()
+        self.asked.append("list_users")
+        return [self._user_vw(user_id) for user_id in sorted(
+            self.users, key=lambda one: (self.users[one]["username"], one))]
 
     def user_row_for_identity(self, connection: Any, identity_provider: str,
                               external_user_id: str) -> Optional[dict[str, Any]]:
@@ -226,6 +231,13 @@ class TestUser:
         assert created.settings == {} and created.is_active
         assert User.get(control, ADMIN, created.user_id) == created
         assert User.get(control, ADMIN, 999_999) is None
+
+    def test_every_user_is_listed_by_username(self, control: StandInControl) -> None:
+        admin = _user(control, "sub-admin")
+        developer = _user(control, "sub-dev", "rey_developer")
+
+        assert User.list(control, ADMIN) == (admin, developer)
+        assert User.list(StandInControl(), ADMIN) == ()
 
     def test_resolution_by_external_identity(self, control: StandInControl) -> None:
         created = _user(control, "sub-admin")

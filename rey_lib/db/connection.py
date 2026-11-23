@@ -632,7 +632,7 @@ class ConnectionOwner:
             return None
         _RESOLVING.active = True
         try:
-            configuration = self._configuration_connection(ctx, control)
+            configuration = self._configuration_connection(ctx)
             named = ([row for row in Connection.available(control, configuration)
                       if row.get("name") == name] if configuration is not None else [])
         finally:
@@ -649,32 +649,27 @@ class ConnectionOwner:
         return (Connection.record_of(row),
                 (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}"))
 
-    def _configuration_connection(self, ctx: Any, control: Any) -> Optional[Connection]:
-        """The signed-in user's own connection to the database Control's config lives in.
+    def _configuration_connection(self, ctx: Any) -> Optional[Connection]:
+        """The signed-in user's own connection a definition is looked up on.
 
-        The declared signed-in-user connection whose host, port and database are
-        those of Control's connection, resolved for the context's signed-in user.
-        None where Control has no connection or none is declared.
+        The installation's declared signed-in-user connection, named by its
+        declaration -- a connection's unambiguous identity -- and resolved for the
+        context's signed-in user. No server or database is compared. None where
+        the installation declares none.
 
         Raises:
-            ConfigError: When more than one declared signed-in-user connection
-                reaches that database -- refused, never one chosen.
+            ConfigError: When the installation declares more than one -- refused,
+                never one chosen.
         """
-        system = getattr(getattr(control, "connection", None), "config", None)
-        if system is None:
-            return None
-        place = tuple(_declared(system, field) for field in _PLACE_FIELDS)
-        names = sorted(
-            declared for declared, record in _connection_definitions(ctx).items()
-            if _requires_signed_in_user(record)
-            and tuple(_declared(record, field) for field in _PLACE_FIELDS) == place
-        )
+        names = sorted(declared for declared, record in _connection_definitions(ctx).items()
+                       if _requires_signed_in_user(record))
         if not names:
             return None
         if len(names) > 1:
             raise ConfigError(
-                "connection: more than one signed-in-user connection reaches the "
-                f"configuration database ({', '.join(names)}); none is chosen."
+                "connection: the installation declares more than one signed-in-user "
+                f"connection ({', '.join(names)}); none is chosen to look up a "
+                "user-managed connection."
             )
         return self.resolve(ctx, names[0])
 
@@ -925,18 +920,6 @@ def _provider_of(record: Any) -> str:
     if provider is None and isinstance(record, dict):
         provider = record.get("provider")
     return str(provider or "")
-
-
-#: What places a declared connection: the database it reaches.
-_PLACE_FIELDS = ("host", "port", "database")
-
-
-def _declared(record: Any, field: str) -> str:
-    """A field a connections[] record declares, whether a Namespace or a dict; "" for none."""
-    value = getattr(record, field, None)
-    if value is None and isinstance(record, dict):
-        value = record.get(field)
-    return "" if value is None else str(value)
 
 
 def is_database_connection(item: Any) -> bool:

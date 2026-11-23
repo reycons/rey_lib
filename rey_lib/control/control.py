@@ -2008,6 +2008,10 @@ class Control:
         rows = self._signed_in_rows(connection, "get_user", {"user_id": int(user_id)})
         return rows[0] if rows else None
 
+    def user_rows(self, connection: Any) -> list[dict[str, Any]]:
+        """config.f_user_list: every Rey user, by username."""
+        return self._signed_in_rows(connection, "list_users", {})
+
     def user_row_for_identity(self, connection: Any, identity_provider: str,
                               external_user_id: str) -> Optional[dict[str, Any]]:
         """config.f_user_find: the user an external identity belongs to, or None."""
@@ -2045,7 +2049,7 @@ class Control:
                              settings: Mapping[str, Any]) -> dict[str, Any]:
         """config.p_user_settings_upd: ``settings`` merged in; the user's stored row."""
         return self._signed_in_stored(connection, "update_user_settings", {
-            "user_id": int(user_id), "settings": json.dumps(dict(settings)),
+            "user_id": int(user_id), "settings": dict(settings),
         }, "user_id")
 
     def config_connection_row(self, connection: Any,
