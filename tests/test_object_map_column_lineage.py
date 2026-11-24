@@ -926,3 +926,164 @@ def test_the_read_is_the_governed_binding() -> None:
         "names": ["trades"], "object_types": ["table"], "selected": 7})]
     assert answer == {"columns": [], "transforms": [], "edges": [], "upstream": [],
                       "downstream": []}
+
+
+@pytest.mark.parametrize("kind,ordinals,definition,site,expected", [
+    ("variable", [4], "version", 33, {"db:11"}),
+    ("parameter", [4], "version", 33, {"db:11"}),
+    ("variable", [8], "version", 33, {"db:12"}),
+    ("variable", [4, 8], "version", 33, {"db:11", "db:12"}),
+    ("variable", [0], "version", 33, set()),
+    ("variable", [None], "version", 33, set()),
+    ("variable", [4], None, 33, set()),
+    ("variable", [4], "other-version", 33, set()),
+    ("variable", [4], "version", None, set()),
+])
+def test_paths_preserve_the_published_assignment_choice(
+        kind: str, ordinals: list[int | None], definition: str | None,
+        site: int | None, expected: set[str]) -> None:
+    """#1479: the same native variable cannot join an unrelated assignment/use."""
+    held, _ = _map()
+    read = {"nodes": [
+        *[_member(n, "column", name, "books", 2, 0, False, False)
+          for n, name in [(11, "a"), (12, "b"), (51, "result")]],
+        *[{**_member(n, k, name, "book_total", 4, 1, False, True),
+           "object_type": "function", "signature": "bigint", "role": mode}
+          for n, k, name, mode in [(30, kind, "v_count", "INOUT"),
+                                   (31, "statement", "1", "select"),
+                                   (32, "statement", "2", "assign"),
+                                   (33, "statement", "3", "insert")]]],
+        "edges": [
+            *[{"id": f"reference:{i}", "source": f"db:{a}", "target": f"db:{b}",
+               "kind": relation}
+              for i, a, b, relation in [(1, 11, 31, "derivation_input"),
+                                         (2, 12, 32, "derivation_input"),
+                                         (6, 33, 51, "derivation_output")]],
+            *[{"id": f"reference:{i}", "source": f"db:{a}", "target": f"db:{b}",
+               "kind": relation, "evidence": [{"observed_in_node_id": observed,
+                   "observed_definition_hash": version, "statement_ordinal": ordinal}
+                   for ordinal in choices]}
+              for i, a, b, relation, observed, version, choices in [
+                  (3, 31, 30, "derivation_output", 31, "version", [4]),
+                  (4, 32, 30, "derivation_output", 32, "version", [8]),
+                  (5, 30, 33, "derivation_input", site, definition, ordinals)]]]}
+    held._reading._hold_members(read)
+    ends = {node: node for node in ("db:11", "db:12", "db:51")}
+    paths = held._reading.derivation_paths(
+        read, ends, ends, {f"db:{n}": {} for n in (30, 31, 32, 33)})
+    assert {(path[0], path[-1]) for path, _ in paths} == {(n, "db:51") for n in expected}
+    assert held.member("db:30").member_kind == kind
+    assert held.member("db:30").owner.signature == "bigint"
+    assert all(hop is held.relationship(hop.identity) for _, hops in paths for hop in hops)
+    assert len(held.relationship(("derivation", "reference:5")).evidence) == len(ordinals)
+
+
+def test_loop_paths_revisit_a_native_variable_under_another_published_assignment() -> None:
+    held, _ = _map()
+    owner = IndexedDatabaseObject("risk", "book_total", "function", "bigint")
+    for n, kind in [(11, "column"), (51, "column"), (30, "variable"),
+                    (31, "statement"), (32, "statement"), (33, "statement")]:
+        held.hold_member(owner.member(f"db:{n}", kind, f"member{n}"))
+    read = {"edges": [
+        {"id": "reference:1", "source": "db:11", "target": "db:31",
+         "kind": "derivation_input"},
+        *[{"id": f"reference:{i}", "source": f"db:{a}", "target": f"db:{b}",
+           "kind": kind, "evidence": [{"observed_in_node_id": site,
+               "observed_definition_hash": "version", "statement_ordinal": ordinal}
+               for ordinal in ordinals]}
+          for i, a, b, kind, site, ordinals in [
+              (2, 31, 30, "derivation_output", 31, [4]),
+              (3, 30, 32, "derivation_input", 32, [4, 8]),
+              (4, 32, 30, "derivation_output", 32, [8]),
+              (5, 30, 33, "derivation_input", 33, [8])]],
+        {"id": "reference:6", "source": "db:33", "target": "db:51",
+         "kind": "derivation_output"}]}
+    ends = {node: node for node in ("db:11", "db:51")}
+    paths = held._reading.derivation_paths(read, ends, ends,
+                                          {f"db:{n}": {} for n in (30, 31, 32, 33)})
+    assert 0 < len(paths) < 5
+    assert all(path.count("db:30") >= 2 for path, _ in paths)
+    assert all(path[:3] == ("db:11", "db:31", "db:30") for path, _ in paths)
+    assert all(path[-2:] == ("db:33", "db:51") for path, _ in paths)
+    assert len(held.relationship(("derivation", "reference:3")).evidence) == 2
+
+
+def test_published_intermediates_use_the_existing_column_zoom_presentation() -> None:
+    held, control = _map()
+    read = {"nodes": [
+        _member(22, "column", "name", "books", 2, 0, False, False, ordinal=2),
+        *[{**_member(n, kind, name, "book_total", 4, 1, False, True,
+                    expression="select b.name"),
+           "object_type": "function", "signature": "bigint", "role": mode}
+          for n, kind, name, mode in [(31, "statement", "1.then.1", "select"),
+                                       (30, "variable", "v_name", ""),
+                                       (33, "statement", "2", "insert")]],
+        _member(51, "column", "book_name", "exposure", 3, 4, False, True, ordinal=1)],
+        "edges": [{"id": f"reference:{i}", "source": f"db:{a}", "target": f"db:{b}",
+                   "kind": kind, "evidence": [{"observed_in_node_id": site,
+                       "observed_definition_hash": "version", "statement_ordinal": 4}]}
+                  for i, a, b, kind, site in [
+                      (1, 22, 31, "derivation_input", 31),
+                      (2, 31, 30, "derivation_output", 31),
+                      (3, 30, 33, "derivation_input", 33),
+                      (4, 33, 51, "derivation_output", 33)]]}
+    control.object_map_column_focus = lambda *_: read
+    held.focus(table="books", column="db:22")
+    projected = held.projection()
+    assert _node(projected, "db:30")["label"] == "v_name"
+    assert _node(projected, "db:31")["label"] == "1.then.1 · select"
+    assert _node(projected, "db:33")["label"] == "2 · insert"
+    assert {n["id"] for n in projected["nodes"] if n["kind"] in ("table", "view")} == {
+        "db:2", "db:3"}
+    assert held.member("db:30").member_kind == "variable"
+    assert held.member("db:31").member_kind == "statement"
+
+
+@pytest.mark.parametrize("use_ordinal,site_signature,expected", [
+    (0, "bigint", True), (4, "bigint", False), (0, "text", False),
+])
+def test_a_published_caller_input_supplies_only_the_callee_initial_parameter(
+        use_ordinal: int, site_signature: str, expected: bool) -> None:
+    """#1479: caller ordinals are not callee assignments; overload identity matters."""
+    held, _ = _map()
+    caller = IndexedDatabaseObject("risk", "caller", "function", "bigint")
+    callee = IndexedDatabaseObject("risk", "callee", "function", "bigint")
+    use_owner = IndexedDatabaseObject("risk", "callee", "function", site_signature)
+    for owner, n, kind in [(caller, 11, "column"), (caller, 31, "statement"),
+                            (callee, 30, "parameter"), (use_owner, 33, "statement"),
+                            (callee, 51, "column")]:
+        held.hold_member(owner.member(f"db:{n}", kind, f"member{n}"))
+    read = {"edges": [
+        {"id": f"reference:{i}", "source": f"db:{a}", "target": f"db:{b}",
+         "kind": kind, "evidence": [{"observed_in_node_id": site,
+             "observed_definition_hash": definition, "statement_ordinal": ordinal}]}
+        for i, a, b, kind, site, definition, ordinal in [
+            (1, 11, 31, "derivation_input", 31, "caller-version", 4),
+            (2, 31, 30, "derivation_output", 31, "caller-version", 4),
+            (3, 30, 33, "derivation_input", 33, "callee-version", use_ordinal),
+            (4, 33, 51, "derivation_output", 33, "callee-version", 8)]]}
+    ends = {node: node for node in ("db:11", "db:51")}
+    paths = held._reading.derivation_paths(read, ends, ends,
+                                          {f"db:{n}": {} for n in (30, 31, 33)})
+    assert bool(paths) is expected
+
+
+def test_lineage_intermediates_keep_the_published_kind_and_retained_identity() -> None:
+    held, _ = _map()
+    read = {"transforms": [
+        {"id": f"db:{n}", "key": name, "role": mode, "member_kind": kind,
+         "schema": "risk", "name": "book_total", "object_type": "function",
+         "signature": "bigint", "expression": expression, "language": "sql"}
+        for n, name, mode, kind, expression in [
+            (30, "v_count", "", "variable", "0"),
+            (31, "1.then.1", "select", "statement", "SELECT count(*) FROM risk.books")]]}
+    held._reading._hold_members(read)
+    variable = held.member("db:30")
+    statement = held.member("db:31")
+    held._reading._hold_members(read)
+    assert held.member("db:30") is variable
+    assert held.member("db:31") is statement
+    assert (variable.member_kind, variable.name) == ("variable", "v_count")
+    assert (statement.member_kind, statement.mode) == ("statement", "select")
+    assert variable.owner == statement.owner == IndexedDatabaseObject(
+        "risk", "book_total", "function", "bigint")

@@ -2361,7 +2361,8 @@ class SchemaReading(ReadingCommon):
         members += [(IndexedDatabaseObject(str(one["schema"]), str(one["name"]),
                                            str(one["object_type"]),
                                            str(one.get("signature") or "")),
-                     one["id"], "transform", one["key"], one.get("role"), one)
+                     one["id"], one.get("member_kind") or "transform",
+                     one["key"], one.get("role"), one)
                     for one in read.get("transforms") or []]
         members += [(IndexedDatabaseObject(str(one["schema"]), str(one["object"]),
                                            str(one["object_type"]),
@@ -2379,26 +2380,76 @@ class SchemaReading(ReadingCommon):
                          columns: dict[str, Any], transforms: dict[str, Any],
                          ) -> list[tuple[tuple[str, ...], tuple[Derivation, ...]]]:
         """Each derivation path between two of ``ends`` that the lineage ``read`` states:
-        from every end, its derivations followed through transforms to the first end
-        reached (#1425); a path counts when either end is a column row. Each step is
+        from every end, its derivations followed through published intermediates to
+        the first end reached (#1425); a path counts when either end is a column row. Each step is
         the map's derivation relationship (#1491), held by its identity."""
         onward: dict[str, list[Derivation]] = {}
         for edge in read.get("edges") or []:
             step = self.map.hold_relationship(Derivation.read(edge))
             onward.setdefault(step.source, []).append(step)
         paths: list[tuple[tuple[str, ...], tuple[Derivation, ...]]] = []
+        emitted: set[tuple[str, ...]] = set()
         for start in ends:
-            stack: list[tuple[str, tuple[str, ...], tuple[Derivation, ...]]] = [
-                (start, (start,), ())]
+            # Evidence choices belong to this walk, never to the retained relationship.
+            stack = [(start, (start,), (), None, (), frozenset())]
             while stack:
-                node, path, hops = stack.pop()
+                node, path, hops, previous, value_context, visited = stack.pop()
+                member = self.map.member(node)
                 for step in onward.get(node, ()):
-                    target = step.target
-                    if target in ends:
-                        if start in columns or target in columns:
-                            paths.append((path + (target,), hops + (step,)))
-                    elif target in transforms and target not in path:
-                        stack.append((target, path + (target,), hops + (step,)))
+                    for observation in step.evidence or (None,):
+                        if (hops and member is not None
+                                and member.member_kind in ("variable", "parameter")
+                                and hops[-1].reference_kind == "derivation_output"
+                                and step.reference_kind == "derivation_input"):
+                            # The index has already decided which assignment reaches
+                            # this use. Preserve that choice; do not analyse statements.
+                            if previous is None or observation is None:
+                                continue
+                            assignment_site = self.map.member(
+                                f"db:{previous.get('observed_in_node_id')}")
+                            use_site = self.map.member(
+                                f"db:{observation.get('observed_in_node_id')}")
+                            if (assignment_site is None or use_site is None
+                                    or use_site.owner != member.owner
+                                    or not previous.get("observed_definition_hash")
+                                    or not observation.get("observed_definition_hash")
+                                    or previous.get("statement_ordinal") is None
+                                    or observation.get("statement_ordinal") is None):
+                                continue
+                            if assignment_site.owner == member.owner:
+                                if (previous["observed_definition_hash"]
+                                        != observation["observed_definition_hash"]
+                                        or previous["statement_ordinal"]
+                                        != observation["statement_ordinal"]):
+                                    continue
+                            elif (member.member_kind != "parameter"
+                                  or observation["statement_ordinal"] != 0):
+                                # A published caller input supplies the callee's initial
+                                # parameter value, not an internal callee assignment.
+                                continue
+                        target = step.target
+                        arrival = self.map.member(target)
+                        next_value = value_context
+                        if (arrival is not None
+                                and arrival.member_kind in ("variable", "parameter")):
+                            site = (self.map.member(f"db:{observation.get('observed_in_node_id')}")
+                                    if observation else None)
+                            next_value = (target, site.owner if site else None,
+                                          (observation.get("observed_definition_hash")
+                                           if observation else None),
+                                          (observation.get("statement_ordinal")
+                                           if observation else None))
+                        context = (target, next_value)
+                        if context in visited:
+                            continue
+                        if target in ends:
+                            identity = tuple(hop.reference_id for hop in hops + (step,))
+                            if (start in columns or target in columns) and identity not in emitted:
+                                emitted.add(identity)
+                                paths.append((path + (target,), hops + (step,)))
+                        elif target in transforms:
+                            stack.append((target, path + (target,), hops + (step,),
+                                          observation, next_value, visited | {context}))
         return paths
 
     def _read_column_focus(self, column: str, depth: int | None = COLUMN_FOCUS_DEPTH,
@@ -2567,8 +2618,9 @@ class SchemaReading(ReadingCommon):
         drawn = presentation.derivation_edges(
             self.derivation_paths(read, ends, columns, transforms), ends,
             {key for key in transforms
-             if MapPresentation.transforms_anything(self.map.member(key).mode,
-                                                    self.map.member(key).expression)})
+             if (self.map.member(key).member_kind != "transform"
+                 or MapPresentation.transforms_anything(self.map.member(key).mode,
+                                                       self.map.member(key).expression))})
         edges = [{key: value for key, value in edge.items() if key not in ("from", "to")}
                  for edge in drawn.values()]
         used = {end for edge in edges for end in (edge["source"], edge["target"])}

@@ -770,7 +770,11 @@ class MapPresentation:
                 member = self.map.member(one["id"])
                 transforms[one["id"]] = {
                     "id": one["id"], "kind": "transform", "role": member.mode,
-                    "label": self.transform_label(member.mode, member.expression, member.name),
+                    "label": (self.transform_label(member.mode, member.expression, member.name)
+                              if member.member_kind == "transform" else
+                              f"{member.name} · {member.mode}"
+                              if member.member_kind == "statement" and member.mode
+                              else member.name),
                     "expression": member.expression, **reach}
                 continue
             column = known[one["id"]]
