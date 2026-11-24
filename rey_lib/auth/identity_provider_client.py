@@ -13,6 +13,9 @@ party performs:
                               client authentication and the request's PKCE
                               verifier; the ID token validated by the provider
                               against the request's nonce
+    client_credentials()      an access token for the client itself (#1617),
+                              requested with its own credential and its
+                              database scope; no user takes part
 
 It owns no browser interaction and no transaction storage. The authentication
 owner (:class:`rey_lib.auth.owner.AuthenticationOwner`) holds the returned
@@ -343,6 +346,36 @@ class IdentityProviderClient:
         if grant is None:
             raise AuthenticationError(
                 f"identity provider client '{self._name}': the refresh answered no access token."
+            )
+        return grant
+
+    def client_credentials(self) -> TokenGrant:
+        """An access token for this client itself: the client credentials grant (#1617).
+
+        RFC 6749 section 4.4: the client authenticates with its own credential and
+        no user takes part. The client's database scope is requested where it
+        declares one. No refresh token is issued; a new grant is requested whenever
+        a token is needed.
+
+        Raises:
+            AuthenticationError: When the provider refuses the grant or answers no
+                access token.
+            ConfigError: When the credential's variable is unset.
+        """
+        body = prepare_token_request("client_credentials", scope=self._database_scope)
+        token_endpoint = self._provider.endpoint("token_endpoint")
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        }
+        _uri, headers, body = ClientAuth(
+            self._client_id, self._secrets.resolve(self._secret), "client_secret_basic",
+        ).prepare("POST", token_endpoint, headers, body)
+        grant = self._grant(self._provider.request_tokens(headers, body))
+        if grant is None:
+            raise AuthenticationError(
+                f"identity provider client '{self._name}': the client credentials grant "
+                "answered no access token."
             )
         return grant
 

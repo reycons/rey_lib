@@ -36,6 +36,7 @@ class TokenProvider(Provider):
         super().__init__()
         self.issued = 0
         self.refused_refresh = False
+        self.refused_client_credentials = False
         self.grant_types: list[str] = []
 
     def answer(self, request: httpx.Request) -> httpx.Response:
@@ -46,6 +47,8 @@ class TokenProvider(Provider):
         self.grant_types.append(form.get("grant_type", ""))
         if form.get("grant_type") == "refresh_token" and self.refused_refresh:
             return httpx.Response(400, json={"error": "invalid_grant"})
+        if form.get("grant_type") == "client_credentials" and self.refused_client_credentials:
+            return httpx.Response(401, json={"error": "unauthorized_client"})
         self.issued += 1
         body: dict[str, Any] = {"access_token": f"access-{self.issued}", "token_type": "Bearer",
                                 "expires_in": LIFETIME, "refresh_token": f"refresh-{self.issued}"}
@@ -227,3 +230,32 @@ class TestTheGrantEndsWithItsSession:
 
         for shown in (repr(session), repr(grant), repr(grants.owner)):
             assert "access-1" not in shown and "refresh-1" not in shown
+
+
+class TestTheClientCredentialsGrant:
+    """#1617: a client's own access token, requested with its credential; no user."""
+
+    def test_the_grant_is_requested_with_the_database_scope(self, grants: Grants) -> None:
+        client = grants.owner.client(grants.ctx, "rey_bff")
+
+        grant = client.client_credentials()
+
+        form = dict(urllib.parse.parse_qsl(grants.provider.requests[-1].content.decode()))
+        assert form == {"grant_type": "client_credentials", "scope": "rey_database"}
+        assert grants.provider.requests[-1].headers["Authorization"].startswith("Basic ")
+        assert (grant.access_token, grant.expires_in) == ("access-1", LIFETIME)
+
+    def test_each_grant_is_a_new_token(self, grants: Grants) -> None:
+        client = grants.owner.client(grants.ctx, "rey_bff")
+
+        first, second = client.client_credentials(), client.client_credentials()
+
+        assert (first.access_token, second.access_token) == ("access-1", "access-2")
+        assert grants.provider.grant_types == ["client_credentials", "client_credentials"]
+
+    def test_a_refused_grant_is_an_authentication_error(self, grants: Grants) -> None:
+        client = grants.owner.client(grants.ctx, "rey_bff")
+        grants.provider.refused_client_credentials = True
+
+        with pytest.raises(AuthenticationError, match="unauthorized_client"):
+            client.client_credentials()
