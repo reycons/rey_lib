@@ -513,6 +513,119 @@ def test_a_catalog_parent_produces_the_configuration_it_always_did() -> None:
     ]
 
 
+class TestTheConnectionsRootGroupsConnectionsByProvider:
+    """#1624: Connections > provider > connection > the expansion it always had.
+
+    Which connections exist is ConnectionOwner's answer; the Explorer's own rule
+    (#1578) admits only those signing in as the user. Nothing is named here.
+    """
+
+    ROOT = {"node_key": "2:14", "tree_object_key": "database", "tree_configuration": {}}
+
+    @pytest.fixture(autouse=True)
+    def owner(self, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+        """A stand-in ConnectionOwner whose available() answers these connections."""
+        from types import SimpleNamespace
+
+        def connection(name: str, provider: str, signed_in: bool,
+                       display_name: str | None = None) -> SimpleNamespace:
+            return SimpleNamespace(name=name, provider=provider, display_name=display_name,
+                                   requires_signed_in_user=signed_in)
+
+        held = [
+            connection("rey_apps_signed_in", "postgres", True, "Rey Apps"),
+            connection("tree", "postgres", True),
+            connection("warehouse", "bigquery", True),
+            connection("rey_apps", "postgres", False),
+            connection("bigquery_public", "bigquery", False, "BigQuery Public Data"),
+            connection("file_reader", "duckdb", False),
+        ]
+        self.asked: list[Any] = []
+        stand_in = SimpleNamespace(available=lambda ctx: (
+            self.asked.append(ctx) or {one.name: one for one in held}))
+        monkeypatch.setattr("rey_lib.tree.database.connection_owner", lambda: stand_in)
+        return held
+
+    def test_the_root_answers_the_providers_of_browsable_connections(self) -> None:
+        ctx = object()
+        made = DatabaseDataObject().children(ctx, self.ROOT, None)
+
+        assert [record["label"] for record in made] == ["bigquery", "postgres"]
+        assert {record["node_type"] for record in made} == {"database_provider"}
+        assert made[1]["tree_configuration"] == {"provider": "postgres"}
+        assert all(record["has_children"] for record in made)
+        assert self.asked == [ctx]
+
+    def test_a_provider_answers_its_browsable_connections_as_database_nodes(self) -> None:
+        provider = {**self.ROOT, "tree_configuration": {"provider": "postgres"}}
+
+        made = DatabaseDataObject().children(object(), provider, None)
+
+        assert [record["label"] for record in made] == ["Rey Apps", "tree"]
+        assert {record["node_type"] for record in made} == {"database"}
+        assert made[0]["tree_configuration"] == {
+            "provider": "postgres", "connection": "rey_apps_signed_in"}
+
+    def test_a_connection_reads_as_its_display_name_and_is_addressed_by_its_name(
+            self) -> None:
+        provider = {**self.ROOT, "tree_configuration": {"provider": "postgres"}}
+
+        shown = DatabaseDataObject().children(object(), provider, None)[0]
+
+        assert shown["label"] == "Rey Apps"
+        assert shown["tree_configuration"]["connection"] == "rey_apps_signed_in"
+
+    def test_a_connection_that_does_not_sign_in_as_the_user_is_not_offered(self) -> None:
+        provider = {**self.ROOT, "tree_configuration": {"provider": "duckdb"}}
+
+        made = DatabaseDataObject().children(object(), self.ROOT, None)
+
+        assert "duckdb" not in [record["label"] for record in made]
+        assert DatabaseDataObject().children(object(), provider, None) == []
+
+    def test_a_connection_with_one_catalog_answers_its_schemas(self) -> None:
+        """The single catalog would hold exactly one thing: the level is removed."""
+        connection = {**CONNECTION, "tree_configuration": {
+            "provider": "postgres", "connection": "rey_apps"}}
+        one = {"catalogs": [{"name": "rey_apps"}],
+               "schemas": [{"name": "ai", "catalog": "rey_apps"},
+                           {"name": "tree", "catalog": "rey_apps"}]}
+
+        made = DatabaseDataObject().children(object(), connection, one)
+
+        assert [record["label"] for record in made] == ["ai", "tree"]
+        assert {record["node_type"] for record in made} == {"schema"}
+        assert made[0]["tree_configuration"] == {
+            "provider": "postgres", "connection": "rey_apps",
+            "catalog": "rey_apps", "schema": "ai"}
+
+    def test_a_connection_with_several_catalogs_answers_them_as_before(self) -> None:
+        connection = {**CONNECTION, "tree_configuration": {
+            "provider": "bigquery", "connection": "warehouse"}}
+        several = {"catalogs": [{"name": "one"}, {"name": "two"}],
+                   "schemas": [{"name": "a", "catalog": "one"}, {"name": "b", "catalog": "two"}]}
+
+        made = DatabaseDataObject().children(object(), connection, several)
+
+        assert [record["label"] for record in made] == ["one", "two"]
+        assert {record["node_type"] for record in made} == {"catalog"}
+
+    def test_a_connection_outside_connections_keeps_its_catalog_level(self) -> None:
+        """Only the Connections hierarchy removes it: every other root is unchanged."""
+        made = DatabaseDataObject().children(object(), CONNECTION, SNAPSHOT)
+
+        assert [record["node_type"] for record in made] == ["catalog"]
+
+    def test_the_levels_above_a_connection_read_no_state(self) -> None:
+        feeder = DatabaseDataObject()
+
+        assert feeder.state_key(self.ROOT) is None
+        provider = {**self.ROOT, "tree_configuration": {"provider": "postgres"}}
+
+        assert feeder.state_key(provider) is None
+        assert feeder.exposes(object(), self.ROOT) is True
+
+
 class TestAnObjectOpensIntoWhatItIsMadeOf:
     """Backlog 572: structural collections beneath an object, from its schema's read."""
 

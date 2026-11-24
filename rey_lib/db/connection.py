@@ -165,6 +165,18 @@ class Connection:
         return str(value) if value else None
 
     @property
+    def display_name(self) -> Optional[str]:
+        """What the connection is shown as (#1624), or None when it declares none.
+
+        Declared by the connection -- the YAML ``display_name`` property, or the
+        definition's config.connection.display_name -- and read the way ``provider`` is.
+        """
+        value = getattr(self._config, "display_name", None)
+        if value is None and isinstance(self._config, dict):
+            value = self._config.get("display_name")
+        return str(value) if value else None
+
+    @property
     def llm(self) -> bool:
         """Whether a language model may be given this connection to query.
 
@@ -314,14 +326,15 @@ class Connection:
              database_name: str, auth_mode: str, connection_id: Optional[int] = None,
              port: Optional[int] = None, is_public: bool = False,
              username: Optional[str] = None, credential_ref: Optional[str] = None,
-             llm: Optional[bool] = None) -> dict[str, Any]:
+             llm: Optional[bool] = None,
+             display_name: Optional[str] = None) -> dict[str, Any]:
         """A definition saved through config.p_connection_save (#1617); the stored row.
 
         ``connection_id`` None: a new definition in Control's installation, owned by the
         user the database knows ``connection`` as; ``llm`` false unless stated (#1615).
         Otherwise the owner's change to that definition, its authentication and its
         visibility -- the database refuses anyone but the owner; ``llm`` None keeps the
-        current value.
+        current value, and so does ``display_name`` None (#1624).
 
         Raises:
             ConfigError: When the authentication mode is not one a definition may declare.
@@ -333,6 +346,7 @@ class Connection:
             "port": port, "database_name": database_name, "auth_mode": auth_mode,
             "username": username, "credential_ref": credential_ref,
             "llm": None if llm is None else bool(llm),
+            "display_name": display_name,
         })
 
     @staticmethod
@@ -363,6 +377,9 @@ class Connection:
             # The definition's own llm (#1615): Connection.llm reads it as it reads a
             # declared connection's.
             "llm": row.get("llm") is True,
+            # What it is shown as (#1624): Connection.display_name reads it as it reads
+            # a declared connection's.
+            **({"display_name": row["display_name"]} if row.get("display_name") else {}),
         }
         if mode == SIGNED_IN_USER:
             fields["authentication"] = SimpleNamespace(type=SIGNED_IN_USER)

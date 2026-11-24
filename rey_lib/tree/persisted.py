@@ -47,10 +47,11 @@ __all__ = [
     "TREE_VIEW_NAME",
 ]
 
-#: The logical connection the tree is read through. Its own identity, not
-#: control's: the two happen to reach one physical database today, and that is a
-#: deployment fact rather than a reason to share a name.
-TREE_CONNECTION = "tree"
+#: The connection the tree is read through: the signed-in user's connection to
+#: rey_apps (#1624). It replaced the separate ``tree`` definition, which reached the
+#: same database with the same authentication and role, so the tree's rows are read
+#: as the signed-in user exactly as the Database Explorer reads.
+TREE_CONNECTION = "rey_apps_signed_in"
 
 #: Where the projection lives. The loader compares against these to decide
 #: which view specializes; nothing else parses a name to find the tree.

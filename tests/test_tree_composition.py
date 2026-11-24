@@ -104,7 +104,7 @@ def test_groups_are_the_routines_answer_for_the_installation_and_placement(monke
 
     assert asked["ctx"] is ctx
     # Read on the signed-in user's tree connection, resolved for this context (#1617).
-    assert asked["connection"] == ("resolved", "tree", ctx)
+    assert asked["connection"] == ("resolved", "rey_apps_signed_in", ctx)
     assert (asked["installation"], asked["placement"]) == ("local", "explorer")
     assert found == [{"tree_group_id": 7, "tree_group_key": "development",
                       "label": "Development", "icon": "tree", "panel_key": "explorer",

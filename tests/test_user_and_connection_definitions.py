@@ -200,9 +200,9 @@ class StandInControl:
         connection_id = values.pop("connection_id")
         if connection_id is not None:
             row = self._owned(connection, connection_id)
-            # llm NULL keeps the stored value (#1615).
+            # llm and display_name NULL keep the stored value (#1615, #1624).
             row.update({key: value for key, value in values.items()
-                        if not (key == "llm" and value is None)})
+                        if not (key in ("llm", "display_name") and value is None)})
             return dict(row)
         if any(row["installation_id"] == INSTALLATION_ID
                and row["owner_user_id"] == requesting
@@ -497,6 +497,37 @@ class TestConnectionDefinitions:
         assert Connection.record_of({**row, "llm": True}).llm is True
         assert Connection.record_of({**row, "llm": False}).llm is False
         assert Connection.record_of(row).llm is False
+
+    def test_a_display_name_is_saved_kept_by_an_update_that_states_none_and_changed(
+            self, control: StandInControl) -> None:
+        """#1624: display_name travels through the save as llm does."""
+        _user(control, "sub-admin")
+        values = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
+                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "is_public": True}
+        made = Connection.save(control, ADMIN, **values, display_name="Reader")
+        assert made["display_name"] == "Reader"
+
+        kept = Connection.save(control, ADMIN, connection_id=made["connection_id"], **values)
+        assert kept["display_name"] == "Reader"
+        changed = Connection.save(control, ADMIN, connection_id=made["connection_id"],
+                                  **values, display_name="Rey Reader")
+        assert changed["display_name"] == "Rey Reader"
+
+    def test_a_record_carries_the_definition_s_display_name(self) -> None:
+        """#1624: Connection.display_name asks a definition what it asks a declared record."""
+        from types import SimpleNamespace
+
+        row = {"name": "w", "provider": "postgres", "host": "h", "port": 5432,
+               "database_name": "d", "auth_mode": "saved_credentials", "username": "reader",
+               "credential_ref": "env.WAREHOUSE_PASSWORD"}
+
+        assert Connection(Connection.record_of(
+            {**row, "display_name": "Warehouse"})).display_name == "Warehouse"
+        assert Connection(Connection.record_of(row)).display_name is None
+        declared = SimpleNamespace(name="rey_apps_signed_in", provider="postgres",
+                                   display_name="Rey Apps")
+        assert Connection(declared).display_name == "Rey Apps"
+        assert Connection({"name": "plain", "provider": "postgres"}).display_name is None
 
     def test_a_projection_carries_no_credential_reference(self) -> None:
         projected = Connection.projection_of({"name": "w", "credential_ref": "env.SECRET_REF"})

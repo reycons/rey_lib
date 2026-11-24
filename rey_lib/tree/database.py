@@ -18,6 +18,8 @@ action is named here.
 
 The levels are the record's own configuration, never a guess:
 
+    {}                              providers of the browsable connections (#1624)
+    {provider}                      that provider's connections
     {connection}                    catalogs
     {connection, catalog}           schemas
     {connection, catalog, schema}   the collections the schema holds
@@ -39,7 +41,7 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from typing import Any
 
-from rey_lib.db.connection import requires_signed_in_user, shared_connection
+from rey_lib.db.connection import connection_owner, requires_signed_in_user, shared_connection
 from rey_lib.db.database_objects import (
     DatabaseFunction,
     DatabaseProcedure,
@@ -264,6 +266,16 @@ class DatabaseDataObject:
         schema = str(configured.get("schema") or "")
         catalog = str(configured.get("catalog") or "")
 
+        # THE CONNECTIONS LEVELS (#1624): a record naming no connection stands above
+        # every connection -- the providers of the connections this context may
+        # browse, then one provider's connections. Each connection is answered
+        # below exactly as a record naming it always was.
+        if not configured.get("connection"):
+            provider = str(configured.get("provider") or "")
+            if provider:
+                return self._connections(ctx, configured, provider)
+            return self._providers(ctx, configured)
+
         # Object levels first: they are named by keys the levels below do not
         # carry, and testing them last would hand an object to _collections.
         if configured.get("object"):
@@ -297,13 +309,61 @@ class DatabaseDataObject:
             return self._collections(configured, state)
         if catalog:
             return self._schemas(configured, state, catalog)
-        if beneath_schema:
+        # A connection beneath Connections > provider that reports one catalog
+        # (#1624): that level would hold exactly one thing, so it is removed as the
+        # alternate shape removes it. Several catalogs are each drawn as before.
+        one_catalog = (bool(configured.get("provider"))
+                       and len((state or {}).get("catalogs") or []) == 1)
+        if beneath_schema or one_catalog:
             # Every schema the connection reported, which is its one catalog's:
             # the level is removed, not summarized.
             return self._schemas(configured, state)
         return self._catalogs(configured, state)
 
     # -- one level each ---------------------------------------------------------
+
+    def _browsable(self, ctx: Any) -> list[Any]:
+        """The connections this context may browse (#1624).
+
+        Every connection ``ConnectionOwner.available`` answers for the context --
+        which ones exist and may be used is that owner's answer, never read here --
+        admitted by the Explorer's own rule (#1578): only a connection that
+        authenticates as the signed-in user, as ``_explorer_connection`` requires
+        before it reads one.
+        """
+        return [
+            connection for connection in connection_owner().available(ctx).values()
+            if getattr(connection, "requires_signed_in_user", False)
+        ]
+
+    def _providers(self, ctx: Any, configured: dict[str, Any]) -> list[dict[str, Any]]:
+        """One heading per provider of the browsable connections, by name.
+
+        A connection declaring no provider names no heading to stand under.
+        """
+        providers = {str(connection.provider or "") for connection in self._browsable(ctx)}
+        return [
+            self._branch(provider, {**configured, "provider": provider}, _PROVIDER_TYPE)
+            for provider in sorted(providers - {""}, key=lambda one: (one.casefold(), one))
+        ]
+
+    def _connections(
+        self, ctx: Any, configured: dict[str, Any], provider: str,
+    ) -> list[dict[str, Any]]:
+        """The browsable connections of one provider, each standing at itself.
+
+        Each reads as its declared display name (#1624), or its name where it declares
+        none, and is listed in that order; it is addressed by its name.
+        """
+        labelled = [
+            (connection.display_name or connection.name, connection.name)
+            for connection in self._browsable(ctx)
+            if str(connection.provider or "") == provider
+        ]
+        return [
+            self._branch(label, {**configured, "connection": name}, _CONNECTION_TYPE)
+            for label, name in sorted(labelled, key=lambda one: (one[0].casefold(), one))
+        ]
 
     def _catalogs(self, configured: dict[str, Any], state: Any) -> list[dict[str, Any]]:
         """The catalogs the connection reported."""
@@ -973,7 +1033,10 @@ _COLLECTION_OF = {
 }
 
 #: What each level *is*. The plural names the heading, the singular one of its
-#: members -- the convention the collection keys already follow.
+#: members -- the convention the collection keys already follow. A provider heading
+#: and the connections beneath it stand above the catalogs (#1624).
+_PROVIDER_TYPE = "database_provider"
+_CONNECTION_TYPE = "database"
 _CATALOG_TYPE = "catalog"
 _SCHEMA_TYPE = "schema"
 _MEMBER_TYPE = {

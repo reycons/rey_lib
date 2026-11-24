@@ -110,7 +110,7 @@ def test_it_reads_through_the_runtimes_shared_control(spy: Spy) -> None:
 
     assert spy.contexts == [ctx]
     # On the signed-in user's tree connection, resolved for this context (#1617).
-    assert spy.connections == [("resolved", "tree", ctx)]
+    assert spy.connections == [("resolved", "rey_apps_signed_in", ctx)]
     assert len(spy.params) == 1
 
 
