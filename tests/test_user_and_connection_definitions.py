@@ -512,10 +512,12 @@ def _ctx(control: Any, identity: str = "",
     return ctx
 
 
-def _present(owner: ConnectionOwner, identity: str, subject: str) -> UserCredential:
+def _present(owner: ConnectionOwner, identity: str, subject: str,
+             database_roles: tuple[str, ...] = ("rey_admin",)) -> UserCredential:
+    # The user's authorized database role travels with the credential (#1617).
     credential = UserCredential(login="whoever", issuer=ISSUER, client_id="rey_bff",
                                 token="opaque-token-not-for-display", expires_at=9e9,
-                                subject=subject)
+                                subject=subject, database_roles=database_roles)
     owner.present(identity, credential)
     return credential
 

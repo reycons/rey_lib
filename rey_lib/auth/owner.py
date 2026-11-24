@@ -48,6 +48,7 @@ Nothing about any of them is logged.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from dataclasses import dataclass, field
@@ -70,8 +71,9 @@ __all__ = ["AccessGrant", "AuthenticationOwner", "authentication_owner"]
 _logger = AppLogger(__name__)
 
 #: The ID-token claim naming the user's login. It identifies the person and is not a
-#: database login: the role a connection requests comes from its record, and the
-#: database decides from the token whether this user may use it.
+#: database login: a signed-in connection logs in as the user's authorized database
+#: role -- the access token's database_roles_claim (#1617) -- and the database decides
+#: from the token whether this user may use it.
 _LOGIN_CLAIM = "preferred_username"
 
 
@@ -92,6 +94,9 @@ class AccessGrant:
     access_token: str = field(repr=False)
     expires_at: float
     subject: str = ""
+    #: The user's authorized database roles, as the access token carries them in the
+    #: client's database_roles_claim (#1617); empty where none is declared or carried.
+    database_roles: tuple[str, ...] = ()
 
 _Built = TypeVar("_Built")
 
@@ -123,6 +128,39 @@ def _declared(ctx: Any, collection: str, name: str) -> Any:
     if len(records) > 1:
         raise ConfigError(f"{collection} declares '{name}' more than once.")
     return records[0]
+
+
+def _database_roles(client: IdentityProviderClient, access_token: str) -> tuple[str, ...]:
+    """The database roles the access token carries in the client's declared claim (#1617).
+
+    Read from the token Keycloak just issued to this client over its own TLS
+    connection; which role a session may use is still PostgreSQL's decision, whose
+    validator verifies the token and this same claim. Empty where the client
+    declares no claim or the token carries none.
+
+    Raises:
+        AuthenticationError: When the token cannot be read, or the claim is present
+            but is not a list of role names.
+    """
+    if client.database_roles_claim is None:
+        return ()
+    from joserfc import jws  # noqa: PLC0415
+
+    try:
+        claims = json.loads(jws.extract_compact(access_token.encode("ascii")).payload)
+    except (ValueError, UnicodeError) as unreadable:
+        raise AuthenticationError(
+            f"identity provider client '{client.name}': the access token cannot be read."
+        ) from unreadable
+    value = claims.get(client.database_roles_claim) if isinstance(claims, dict) else None
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(one, str) and one for one in value):
+        raise AuthenticationError(
+            f"identity provider client '{client.name}': the access token's "
+            f"'{client.database_roles_claim}' claim is not a list of role names."
+        )
+    return tuple(value)
 
 
 def _groups(client: IdentityProviderClient, claims: dict[str, Any]) -> tuple[str, ...]:
@@ -262,6 +300,7 @@ class AuthenticationOwner:
             groups_claim=_field(record, "groups_claim"),
             post_logout_redirect_uri=_field(record, "post_logout_redirect_uri"),
             database_scope=_field(record, "database_scope"),
+            database_roles_claim=_field(record, "database_roles_claim"),
         )
         if client.database_scope is not None and client.policy.token_refresh_seconds is None:
             raise ConfigError(
@@ -423,7 +462,9 @@ class AuthenticationOwner:
             return AccessGrant(login=held.login, issuer=held.issuer,
                                client_id=held.client.client_id,
                                access_token=held.grant.access_token,
-                               expires_at=held.expires_at, subject=held.subject)
+                               expires_at=held.expires_at, subject=held.subject,
+                               database_roles=_database_roles(held.client,
+                                                              held.grant.access_token))
 
     # -- sessions -------------------------------------------------------------
 

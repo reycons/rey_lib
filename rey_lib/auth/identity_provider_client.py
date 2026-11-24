@@ -116,6 +116,9 @@ class IdentityProviderClient:
             signed-in user's login (#1578), requested at sign-in; None where the
             client declares none -- then a session made through it has no database
             credential.
+        database_roles_claim: The access-token claim the provider carries the user's
+            authorized database roles in (#1617) -- the role a signed-in database
+            connection logs in as; None where the client declares none.
 
     Raises:
         ConfigError: When the name or client_id is blank, or the redirect URI is
@@ -135,6 +138,7 @@ class IdentityProviderClient:
         groups_claim: str | None = None,
         post_logout_redirect_uri: str | None = None,
         database_scope: str | None = None,
+        database_roles_claim: str | None = None,
     ) -> None:
         self._name = str(name or "").strip()
         if not self._name:
@@ -156,6 +160,7 @@ class IdentityProviderClient:
         self._redirect_uri = uri
         self._groups_claim = str(groups_claim or "").strip() or None
         self._database_scope = str(database_scope or "").strip() or None
+        self._database_roles_claim = str(database_roles_claim or "").strip() or None
         after = str(post_logout_redirect_uri or "").strip() or None
         if after is not None and "*" in after:
             raise ConfigError(
@@ -209,6 +214,11 @@ class IdentityProviderClient:
     def database_scope(self) -> str | None:
         """The scope requested so the access token is a database login (#1578); None for none."""
         return self._database_scope
+
+    @property
+    def database_roles_claim(self) -> str | None:
+        """The access-token claim carrying the user's authorized database roles (#1617)."""
+        return self._database_roles_claim
 
     # -- protocol -----------------------------------------------------------
 

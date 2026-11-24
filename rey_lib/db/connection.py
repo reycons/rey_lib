@@ -219,9 +219,12 @@ class Connection:
                 and time.time() >= self._opened_until:
             self.close()
         if self._handle is None:
+            # The login is the requested role, or the user's own authorized database role
+            # (#1617) -- never the record's username.
             self._handle = _db.get_connection(
                 self._config, ctx=self._ctx, credential=self._credential,
-                **({"role": self._requested_role} if self._requested_role is not None else {}),
+                role=(self._requested_role if self._requested_role is not None
+                      else _authorized_role(self._name, current)),
             )
             self._opened_until = current.expires_at
         return self._handle
@@ -771,19 +774,28 @@ class ConnectionOwner:
 
     def _user_connection(self, ctx: Any, key: tuple[str, ...], name: str, identity: str,
                          record: Any, *, role: Optional[str] = None) -> Connection:
-        """The connection ``identity`` holds for the user-authenticated ``record``."""
+        """The connection ``identity`` holds for the user-authenticated ``record``.
+
+        The record identifies the database endpoint; the login is the signed-in user's
+        own authorized database role (#1617) -- the one role Keycloak assigned the user,
+        as their credential carries it, chosen as the connection opens -- unless the
+        caller requests one. The record's username is never the login of a signed-in
+        connection.
+
+        Raises:
+            ConfigError: When the context names no signed-in user, or a requested role
+                is not a role name.
+        """
         if not identity:
             raise ConfigError(
                 f"connection: '{name}' authenticates as the signed-in user, and this "
                 "context names no signed-in user. It is never opened under another login."
             )
-        requested = role if role is not None else (
-            record.get("username") if isinstance(record, dict)
-            else getattr(record, "username", None)
-        )
-        if requested is not None and (not isinstance(requested, str) or not requested):
+        if role is not None and (not isinstance(role, str) or not role):
             raise ConfigError("A requested database role must be a nonempty role name.")
-        user_key = key + (_USER_NAMESPACE, identity, requested or "")
+        # Without a requested role the login is the user's own authorized role, read from
+        # their current credential as the connection opens (Connection.handle).
+        user_key = key + (_USER_NAMESPACE, identity, role or "")
         built = Connection(record, ctx=ctx, credential=lambda: self._credential(identity),
                            requested_role=role)
         with self._guard:
@@ -857,6 +869,30 @@ class ConnectionOwner:
 #: through the signed-in user's configuration connection, and a name that
 #: connection's own resolution misses must not start a second lookup inside the first.
 _RESOLVING = threading.local()
+
+
+def _authorized_role(name: str, credential: Any) -> str:
+    """The one database role the signed-in user is authorized for, as their credential carries it.
+
+    Keycloak assigns it (#1587) and the access token carries it; PostgreSQL's validator
+    admits the login only where the token does (#1617).
+
+    Raises:
+        ConfigError: When the user holds no authorized database role, or more than one --
+            one is never chosen for them.
+    """
+    authorized = tuple(getattr(credential, "database_roles", ()) or ())
+    if not authorized:
+        raise ConfigError(
+            f"connection: '{name}' logs in as the signed-in user's database role, and the "
+            "signed-in user holds none."
+        )
+    if len(authorized) > 1:
+        raise ConfigError(
+            f"connection: '{name}': the signed-in user holds {len(authorized)} database "
+            "roles and none is requested; one is never chosen for them."
+        )
+    return str(authorized[0])
 
 
 def _check_auth_mode(auth_mode: Any) -> None:

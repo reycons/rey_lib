@@ -51,8 +51,10 @@ def _ctx(identity: str = "") -> SimpleNamespace:
 
 
 def _credential(role: str, *, token: str = "", expires_in: float = 300) -> UserCredential:
+    # The user's authorized database role travels with the credential (#1617).
     return UserCredential(login=role, issuer=ISSUER, client_id="rey_bff",
-                           token=token or f"token-of-{role}", expires_at=time.time() + expires_in)
+                           token=token or f"token-of-{role}", expires_at=time.time() + expires_in,
+                           database_roles=(role,))
 
 
 class _Handle:
@@ -118,12 +120,17 @@ class TestEachUserHasTheirOwnConnection:
         first = owner.resolve(_ctx("sub-a"), "Rey Apps", role="configured_role")
         second = owner.resolve(_ctx("sub-a"), "Rey Apps", role="rey_loader")
 
+        # Unrequested, the login is the user's own authorized role (#1617) -- never the
+        # record's username, so it is neither connection requested above.
+        own = owner.resolve(_ctx("sub-a"), "Rey Apps")
+
         assert first is not second
-        assert first is owner.resolve(_ctx("sub-a"), "Rey Apps")
+        assert own is not first and own is not second
         assert second is owner.resolve(_ctx("sub-a"), "Rey Apps", role="rey_loader")
         assert first.handle().role == "configured_role"
         assert second.handle().role == "rey_loader"
-        assert [source() for _, source in opened] == [credential, credential]
+        assert own.handle().role == "user_a"
+        assert [source() for _, source in opened] == [credential, credential, credential]
         assert USER_RECORD["username"] == "configured_role"
 
     def test_refresh_and_withdraw_cover_every_requested_role(self, opened: Any) -> None:
@@ -395,3 +402,34 @@ class TestStartupChecksEveryOtherConnection:
         built = connection_module.build_connections(_ctx("sub-a"))
 
         assert sorted(built) == ["Rey Apps", "control"]
+
+
+class TestTheLoginIsTheUsersAuthorizedRole:
+    """#1617: a signed-in connection logs in as the user's own authorized database role."""
+
+    def test_the_users_one_role_is_the_login_not_the_records_username(self, opened: Any) -> None:
+        owner = ConnectionOwner()
+        owner.present("sub-a", _credential("rey_llm_developer"))
+
+        assert owner.resolve(_ctx("sub-a"), "Rey Apps").handle().role == "rey_llm_developer"
+        assert USER_RECORD["username"] != "rey_llm_developer"
+
+    @pytest.mark.parametrize("roles", [(), ("rey_admin", "rey_developer")],
+                             ids=["none", "several"])
+    def test_no_role_or_several_is_refused_and_none_chosen(self, opened: Any,
+                                                          roles: tuple[str, ...]) -> None:
+        owner = ConnectionOwner()
+        owner.present("sub-a", UserCredential(login="u", issuer=ISSUER, client_id="rey_bff",
+                                              token="t", expires_at=time.time() + 300,
+                                              database_roles=roles))
+        connection = owner.resolve(_ctx("sub-a"), "Rey Apps")
+
+        with pytest.raises(ConfigError, match="database role"):
+            connection.handle()
+        assert opened == []
+
+    def test_the_roles_travel_to_a_launched_application(self) -> None:
+        carried = UserCredential.from_channel_form(
+            _credential("rey_llm_developer").channel_form())
+
+        assert carried.database_roles == ("rey_llm_developer",)

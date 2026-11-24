@@ -9,6 +9,7 @@ other way.
 from __future__ import annotations
 
 import base64
+import json
 import time
 import urllib.parse
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from rey_lib.auth import (
     IdentityProviderClient,
     SessionCookie,
 )
+from rey_lib.auth import owner as owner_module
 from rey_lib.errors.error_utils import AuthenticationError, ConfigError
 from rey_lib.secrets import SecretReference, SecretResolver
 from rey_lib.web_utils import HttpConnection
@@ -931,6 +933,45 @@ class TestGroupMembership:
 
     def test_a_client_declaring_no_claim_holds_none(self) -> None:
         assert _client(Provider()).groups_claim is None
+
+
+# -- the user's authorized database roles (#1617) --------------------------------------
+
+
+def _access_token(claims: dict[str, Any]) -> str:
+    """A compact access token carrying ``claims``; its signature is the database's to verify."""
+    def part(value: dict[str, Any]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+    return f"{part({'alg': 'RS256', 'typ': 'at+jwt'})}.{part(claims)}.c2lnbmF0dXJl"
+
+
+def _roles_client(claim: str | None) -> IdentityProviderClient:
+    client = _client(Provider())
+    return IdentityProviderClient(
+        name=client.name, client_id=client.client_id, client_secret=client.client_secret,
+        secrets=SecretResolver.for_context(_ctx()), provider=client.provider,
+        policy=client.policy, redirect_uri=client.redirect_uri, database_roles_claim=claim)
+
+
+class TestDatabaseRoles:
+    def test_the_roles_are_the_access_tokens_declared_claim(self) -> None:
+        token = _access_token({"rey_database_roles": ["rey_llm_developer"], "sub": "s"})
+
+        assert owner_module._database_roles(
+            _roles_client("rey_database_roles"), token) == ("rey_llm_developer",)
+
+    def test_no_declared_claim_or_no_carried_claim_is_no_role(self) -> None:
+        token = _access_token({"sub": "s"})
+
+        assert owner_module._database_roles(_roles_client(None), token) == ()
+        assert owner_module._database_roles(_roles_client("rey_database_roles"), token) == ()
+
+    @pytest.mark.parametrize("value", ["rey_admin", [1], [""]])
+    def test_a_claim_that_is_not_a_list_of_role_names_is_refused(self, value: Any) -> None:
+        token = _access_token({"rey_database_roles": value})
+
+        with pytest.raises(AuthenticationError, match="not a list of role names"):
+            owner_module._database_roles(_roles_client("rey_database_roles"), token)
 
 
 # -- ending the provider's session (#1572) ------------------------------------------------

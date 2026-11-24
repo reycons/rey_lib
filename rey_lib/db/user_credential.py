@@ -30,8 +30,9 @@ class UserCredential:
 
     Args:
         login: The user's login name, as the identity provider stated it. It is
-            not a database login: a connection executes as the governed role its
-            record names, and the database records the person from the token.
+            not a database login: a signed-in connection executes as the user's
+            authorized database role (``database_roles``), and the database records
+            the person from the token.
         issuer: The issuer that signed the token.
         client_id: The identity provider client the token was issued to.
         token: The access token.
@@ -39,15 +40,20 @@ class UserCredential:
         subject: The stable subject (``sub``) of the validated identity -- with the
             issuer, the external identity a Rey user is found by. Empty where the
             holder was not told it.
+        database_roles: The user's authorized database roles, as Keycloak assigned
+            them (#1617): the role a signed-in connection logs in as. Empty where
+            none was carried.
 
     Raises:
         ConfigError: When the issuer, client or token is empty.
     """
 
-    __slots__ = ("_login", "_issuer", "_client_id", "_token", "_expires_at", "_subject")
+    __slots__ = ("_login", "_issuer", "_client_id", "_token", "_expires_at", "_subject",
+                 "_database_roles")
 
     def __init__(self, *, login: str, issuer: str, client_id: str, token: str,
-                 expires_at: float, subject: str = "") -> None:
+                 expires_at: float, subject: str = "",
+                 database_roles: tuple[str, ...] = ()) -> None:
         if not issuer or not client_id or not token:
             raise ConfigError("A user credential needs an issuer, a client and a token.")
         self._login = str(login)
@@ -56,6 +62,7 @@ class UserCredential:
         self._token = str(token)
         self._expires_at = float(expires_at)
         self._subject = str(subject or "")
+        self._database_roles = tuple(str(role) for role in database_roles if role)
 
     def __repr__(self) -> str:
         return f"<UserCredential login={self._login}>"
@@ -79,6 +86,11 @@ class UserCredential:
     def subject(self) -> str:
         """The validated identity's stable subject (``sub``); empty when not told."""
         return self._subject
+
+    @property
+    def database_roles(self) -> tuple[str, ...]:
+        """The user's authorized database roles, as Keycloak assigned them (#1617)."""
+        return self._database_roles
 
     @property
     def expires_at(self) -> float:
@@ -105,7 +117,7 @@ class UserCredential:
         """
         return {"login": self._login, "issuer": self._issuer, "client_id": self._client_id,
                 "token": self._token, "expires_at": self._expires_at,
-                "subject": self._subject}
+                "subject": self._subject, "database_roles": list(self._database_roles)}
 
     @classmethod
     def from_channel_form(cls, form: Any) -> "UserCredential":
@@ -120,4 +132,5 @@ class UserCredential:
                    client_id=str(form.get("client_id") or ""),
                    token=str(form.get("token") or ""),
                    expires_at=float(form.get("expires_at") or 0),
-                   subject=str(form.get("subject") or ""))
+                   subject=str(form.get("subject") or ""),
+                   database_roles=tuple(str(role) for role in (form.get("database_roles") or ())))
