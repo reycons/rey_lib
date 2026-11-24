@@ -200,9 +200,10 @@ class StandInControl:
         connection_id = values.pop("connection_id")
         if connection_id is not None:
             row = self._owned(connection, connection_id)
-            # llm and display_name NULL keep the stored value (#1615, #1624).
+            # llm, display_name and show_in_tree NULL keep the stored value (#1615, #1624,
+            # #1627).
             row.update({key: value for key, value in values.items()
-                        if not (key in ("llm", "display_name") and value is None)})
+                        if not (key in ("llm", "display_name", "show_in_tree") and value is None)})
             return dict(row)
         if any(row["installation_id"] == INSTALLATION_ID
                and row["owner_user_id"] == requesting
@@ -212,7 +213,8 @@ class StandInControl:
         self.connections[connection_id] = {"connection_id": connection_id,
                                            "installation_id": INSTALLATION_ID,
                                            "owner_user_id": requesting,
-                                           **values, "llm": bool(values.get("llm"))}
+                                           **values, "llm": bool(values.get("llm")),
+                                           "show_in_tree": bool(values.get("show_in_tree"))}
         return dict(self.connections[connection_id])
 
     def _owned(self, connection: Any, connection_id: int) -> dict[str, Any]:
@@ -528,6 +530,36 @@ class TestConnectionDefinitions:
                                    display_name="Rey Apps")
         assert Connection(declared).display_name == "Rey Apps"
         assert Connection({"name": "plain", "provider": "postgres"}).display_name is None
+
+    def test_show_in_tree_is_false_at_creation_unless_stated_and_an_update_keeps_it(
+            self, control: StandInControl) -> None:
+        """#1627: show_in_tree travels through the save as llm does."""
+        _user(control, "sub-admin")
+        values = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
+                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "is_public": True}
+        internal = Connection.save(control, ADMIN, **values)
+        assert internal["show_in_tree"] is False
+
+        shown = Connection.save(control, ADMIN, connection_id=internal["connection_id"],
+                                **values, show_in_tree=True)
+        assert shown["show_in_tree"] is True
+        kept = Connection.save(control, ADMIN, connection_id=internal["connection_id"], **values)
+        assert kept["show_in_tree"] is True
+
+    def test_a_record_carries_the_definition_s_show_in_tree(self) -> None:
+        """#1627: Connection.show_in_tree asks a definition what it asks a declared record."""
+        from types import SimpleNamespace
+
+        row = {"name": "w", "provider": "postgres", "host": "h", "port": 5432,
+               "database_name": "d", "auth_mode": "saved_credentials", "username": "reader",
+               "credential_ref": "env.WAREHOUSE_PASSWORD"}
+
+        assert Connection(Connection.record_of({**row, "show_in_tree": True})).show_in_tree is True
+        assert Connection(Connection.record_of(row)).show_in_tree is False
+        declared = SimpleNamespace(name="rey_apps_signed_in", provider="postgres",
+                                   show_in_tree=True)
+        assert Connection(declared).show_in_tree is True
+        assert Connection({"name": "control", "provider": "postgres"}).show_in_tree is False
 
     def test_a_projection_carries_no_credential_reference(self) -> None:
         projected = Connection.projection_of({"name": "w", "credential_ref": "env.SECRET_REF"})

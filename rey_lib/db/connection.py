@@ -194,6 +194,19 @@ class Connection:
         return bool(value)
 
     @property
+    def show_in_tree(self) -> bool:
+        """Whether the Connections tree shows this connection (#1627).
+
+        Declared by the connection -- the YAML ``show_in_tree`` property, or the
+        definition's config.connection.show_in_tree -- and read the way ``llm`` is.
+        Absent means no: an internal connection, still available to its applications.
+        """
+        value = getattr(self._config, "show_in_tree", None)
+        if value is None and isinstance(self._config, dict):
+            value = self._config.get("show_in_tree")
+        return bool(value)
+
+    @property
     def config(self) -> Any:
         """The resolved configuration this connection was built from."""
         return self._config
@@ -327,14 +340,16 @@ class Connection:
              port: Optional[int] = None, is_public: bool = False,
              username: Optional[str] = None, credential_ref: Optional[str] = None,
              llm: Optional[bool] = None,
-             display_name: Optional[str] = None) -> dict[str, Any]:
+             display_name: Optional[str] = None,
+             show_in_tree: Optional[bool] = None) -> dict[str, Any]:
         """A definition saved through config.p_connection_save (#1617); the stored row.
 
         ``connection_id`` None: a new definition in Control's installation, owned by the
-        user the database knows ``connection`` as; ``llm`` false unless stated (#1615).
-        Otherwise the owner's change to that definition, its authentication and its
-        visibility -- the database refuses anyone but the owner; ``llm`` None keeps the
-        current value, and so does ``display_name`` None (#1624).
+        user the database knows ``connection`` as; ``llm`` and ``show_in_tree`` false
+        unless stated (#1615, #1627). Otherwise the owner's change to that definition, its
+        authentication and its visibility -- the database refuses anyone but the owner;
+        ``llm`` None keeps the current value, and so do ``display_name`` None (#1624) and
+        ``show_in_tree`` None (#1627).
 
         Raises:
             ConfigError: When the authentication mode is not one a definition may declare.
@@ -347,6 +362,7 @@ class Connection:
             "username": username, "credential_ref": credential_ref,
             "llm": None if llm is None else bool(llm),
             "display_name": display_name,
+            "show_in_tree": None if show_in_tree is None else bool(show_in_tree),
         })
 
     @staticmethod
@@ -380,6 +396,9 @@ class Connection:
             # What it is shown as (#1624): Connection.display_name reads it as it reads
             # a declared connection's.
             **({"display_name": row["display_name"]} if row.get("display_name") else {}),
+            # Whether the Connections tree shows it (#1627): Connection.show_in_tree reads it
+            # as it reads a declared connection's.
+            "show_in_tree": row.get("show_in_tree") is True,
         }
         if mode == SIGNED_IN_USER:
             fields["authentication"] = SimpleNamespace(type=SIGNED_IN_USER)

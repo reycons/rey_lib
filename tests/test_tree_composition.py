@@ -253,8 +253,8 @@ def _connections_ctx() -> SimpleNamespace:
     return ctx
 
 
-def test_the_explorer_shows_only_connections_that_sign_in_as_the_user(monkeypatch) -> None:
-    """#1578: a database root naming a saved-login connection is not advertised."""
+def test_no_root_is_filtered_by_its_connection_s_authentication(monkeypatch) -> None:
+    """#1626: a database root is shown whatever its connection authenticates with."""
     _roots(monkeypatch, [
         {"node_key": "mine", "is_enabled": True, "tree_object_key": "database",
          "tree_configuration": {"connection": "interactive"}},
@@ -268,16 +268,16 @@ def test_the_explorer_shows_only_connections_that_sign_in_as_the_user(monkeypatc
 
     found = tree_roots(_connections_ctx(), 7)
 
-    assert [root["node_key"] for root in found] == ["mine", "folder"]
+    assert [root["node_key"] for root in found] == ["mine", "saved", "unknown", "folder"]
 
 
-def test_a_bound_connection_is_judged_as_it_resolves(monkeypatch) -> None:
-    """#1578: a runtime-bound connection is shown only when what it binds to signs in as you."""
+def test_a_bound_connection_is_shown_whatever_it_binds_to(monkeypatch) -> None:
+    """#1626: a runtime-bound connection root is shown for a saved login and a signed-in one."""
     _roots(monkeypatch, [{"node_key": "tables", "is_enabled": True,
                           "tree_object_key": "database",
                           "tree_configuration": {"connection": "{connection}"}}])
 
-    assert tree_roots(_connections_ctx(), 7, {"connection": "rey_apps"}) == []
-    assert [root["node_key"] for root in
-            tree_roots(_connections_ctx(), 7, {"connection": "interactive"})] == ["tables"]
+    for bound in ("rey_apps", "interactive"):
+        assert [root["node_key"] for root in
+                tree_roots(_connections_ctx(), 7, {"connection": bound})] == ["tables"]
 

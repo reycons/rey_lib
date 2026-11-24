@@ -516,8 +516,8 @@ def test_a_catalog_parent_produces_the_configuration_it_always_did() -> None:
 class TestTheConnectionsRootGroupsConnectionsByProvider:
     """#1624: Connections > provider > connection > the expansion it always had.
 
-    Which connections exist is ConnectionOwner's answer; the Explorer's own rule
-    (#1578) admits only those signing in as the user. Nothing is named here.
+    Which connections exist is ConnectionOwner's answer, presented as it answers them:
+    the Explorer filters on no authentication mode (#1626). Nothing is named here.
     """
 
     ROOT = {"node_key": "2:14", "tree_object_key": "database", "tree_configuration": {}}
@@ -527,18 +527,19 @@ class TestTheConnectionsRootGroupsConnectionsByProvider:
         """A stand-in ConnectionOwner whose available() answers these connections."""
         from types import SimpleNamespace
 
-        def connection(name: str, provider: str, signed_in: bool,
+        def connection(name: str, provider: str, signed_in: bool, shown: bool,
                        display_name: str | None = None) -> SimpleNamespace:
             return SimpleNamespace(name=name, provider=provider, display_name=display_name,
-                                   requires_signed_in_user=signed_in)
+                                   requires_signed_in_user=signed_in, show_in_tree=shown)
 
+        # Shown and internal connections in both authentication modes (#1627).
         held = [
-            connection("rey_apps_signed_in", "postgres", True, "Rey Apps"),
-            connection("tree", "postgres", True),
-            connection("warehouse", "bigquery", True),
-            connection("rey_apps", "postgres", False),
-            connection("bigquery_public", "bigquery", False, "BigQuery Public Data"),
-            connection("file_reader", "duckdb", False),
+            connection("rey_apps_signed_in", "postgres", True, True, "Rey Apps"),
+            connection("tree", "postgres", True, False),
+            connection("warehouse", "bigquery", True, True),
+            connection("rey_apps", "postgres", False, False),
+            connection("bigquery_public", "bigquery", False, True, "BigQuery Public Data"),
+            connection("file_reader", "duckdb", False, False),
         ]
         self.asked: list[Any] = []
         stand_in = SimpleNamespace(available=lambda ctx: (
@@ -546,22 +547,25 @@ class TestTheConnectionsRootGroupsConnectionsByProvider:
         monkeypatch.setattr("rey_lib.tree.database.connection_owner", lambda: stand_in)
         return held
 
-    def test_the_root_answers_the_providers_of_browsable_connections(self) -> None:
+    def test_the_root_answers_the_providers_of_the_shown_connections(self) -> None:
         ctx = object()
         made = DatabaseDataObject().children(ctx, self.ROOT, None)
 
+        # duckdb holds only an internal connection: no heading (#1627).
         assert [record["label"] for record in made] == ["bigquery", "postgres"]
         assert {record["node_type"] for record in made} == {"database_provider"}
         assert made[1]["tree_configuration"] == {"provider": "postgres"}
         assert all(record["has_children"] for record in made)
         assert self.asked == [ctx]
 
-    def test_a_provider_answers_its_browsable_connections_as_database_nodes(self) -> None:
+    def test_a_provider_answers_its_shown_connections_only(self) -> None:
+        """#1627: an internal connection (show_in_tree false) is not shown, whatever its
+        authentication -- tree signs in as the user, rey_apps uses a saved login."""
         provider = {**self.ROOT, "tree_configuration": {"provider": "postgres"}}
 
         made = DatabaseDataObject().children(object(), provider, None)
 
-        assert [record["label"] for record in made] == ["Rey Apps", "tree"]
+        assert [record["label"] for record in made] == ["Rey Apps"]
         assert {record["node_type"] for record in made} == {"database"}
         assert made[0]["tree_configuration"] == {
             "provider": "postgres", "connection": "rey_apps_signed_in"}
@@ -575,13 +579,15 @@ class TestTheConnectionsRootGroupsConnectionsByProvider:
         assert shown["label"] == "Rey Apps"
         assert shown["tree_configuration"]["connection"] == "rey_apps_signed_in"
 
-    def test_a_connection_that_does_not_sign_in_as_the_user_is_not_offered(self) -> None:
-        provider = {**self.ROOT, "tree_configuration": {"provider": "duckdb"}}
+    def test_a_saved_credentials_connection_is_offered_as_any_other(self) -> None:
+        """#1626: an explicitly configured saved login is valid authentication, not a fallback."""
+        bigquery = {**self.ROOT, "tree_configuration": {"provider": "bigquery"}}
 
-        made = DatabaseDataObject().children(object(), self.ROOT, None)
+        made = DatabaseDataObject().children(object(), bigquery, None)
 
-        assert "duckdb" not in [record["label"] for record in made]
-        assert DatabaseDataObject().children(object(), provider, None) == []
+        assert [record["label"] for record in made] == ["BigQuery Public Data", "warehouse"]
+        assert made[0]["tree_configuration"] == {
+            "provider": "bigquery", "connection": "bigquery_public"}
 
     def test_a_connection_with_one_catalog_answers_its_schemas(self) -> None:
         """The single catalog would hold exactly one thing: the level is removed."""
@@ -623,7 +629,10 @@ class TestTheConnectionsRootGroupsConnectionsByProvider:
         provider = {**self.ROOT, "tree_configuration": {"provider": "postgres"}}
 
         assert feeder.state_key(provider) is None
-        assert feeder.exposes(object(), self.ROOT) is True
+
+    def test_no_root_is_hidden_by_its_connection_s_authentication(self) -> None:
+        """#1626: the Explorer has no exposes() filter; composition shows every root."""
+        assert not hasattr(DatabaseDataObject(), "exposes")
 
 
 class TestAnObjectOpensIntoWhatItIsMadeOf:

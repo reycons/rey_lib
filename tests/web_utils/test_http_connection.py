@@ -155,6 +155,12 @@ class TestResolvedLikeAnyConnection:
 
         assert isinstance(owner.resolve(ctx, "control"), Connection)
 
+    def test_it_answers_show_in_tree_from_its_declaration(self) -> None:
+        """#1627: the Connections tree asks every available connection, HTTP ones included."""
+        assert HttpConnection(_record()).show_in_tree is False
+        assert HttpConnection(SimpleNamespace(**{**vars(_record()), "show_in_tree": True})
+                              ).show_in_tree is True
+
 
 class TestTheRecordContract:
     @pytest.mark.parametrize("missing", ["base_url", "timeout_seconds"])

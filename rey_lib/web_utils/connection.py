@@ -340,6 +340,15 @@ class HttpConnection:
         return False
 
     @property
+    def show_in_tree(self) -> bool:
+        """Whether the Connections tree shows this connection (#1627).
+
+        Its declaration's ``show_in_tree``, as a database connection's is read; absent
+        means no -- an internal connection, still available to its applications.
+        """
+        return bool(_field(self._config, "show_in_tree"))
+
+    @property
     def config(self) -> Any:
         """The resolved configuration this connection was built from."""
         return self._config

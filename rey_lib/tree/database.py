@@ -41,7 +41,7 @@ from __future__ import annotations
 from dataclasses import fields, replace
 from typing import Any
 
-from rey_lib.db.connection import connection_owner, requires_signed_in_user, shared_connection
+from rey_lib.db.connection import connection_owner, shared_connection
 from rey_lib.db.database_objects import (
     DatabaseFunction,
     DatabaseProcedure,
@@ -187,18 +187,12 @@ def _objects_under_schema(configured: dict[str, Any]) -> str | None:
 
 
 class DatabaseDataObject:
-    """The children of a record that stands at a connection, or within one."""
+    """The children of a record that stands at a connection, or within one.
 
-    def exposes(self, ctx: Any, record: dict[str, Any]) -> bool:
-        """Whether a record standing at a connection is shown at all (#1578).
-
-        The Database Explorer is interactive: it advertises only connections that
-        authenticate as the signed-in user, never one it would refuse to open. A
-        record naming no connection is not this question's.
-        """
-        configured = dict(record.get("tree_configuration") or {})
-        connection = str(configured.get("connection") or "")
-        return not connection or requires_signed_in_user(ctx, connection)
+    A record naming a connection is shown whatever that connection's authentication
+    (#1626): which connections exist is ConnectionOwner's answer, and how each one
+    authenticates is its own definition's -- the Explorer filters on neither.
+    """
 
     def state_key(self, record: dict[str, Any]) -> str | None:
         """What the source state this record needs is held under.
@@ -323,18 +317,16 @@ class DatabaseDataObject:
     # -- one level each ---------------------------------------------------------
 
     def _browsable(self, ctx: Any) -> list[Any]:
-        """The connections this context may browse (#1624).
+        """The connections the Connections tree shows (#1624, #1626, #1627).
 
-        Every connection ``ConnectionOwner.available`` answers for the context --
-        which ones exist and may be used is that owner's answer, never read here --
-        admitted by the Explorer's own rule (#1578): only a connection that
-        authenticates as the signed-in user, as ``_explorer_connection`` requires
-        before it reads one.
+        The connections ``ConnectionOwner.available`` answers for the context that declare
+        ``show_in_tree``: which ones exist and may be used is that owner's answer, and
+        whether one is shown is its own definition's. An internal connection stays
+        available to its applications; the tree does not show it. No authentication mode
+        is consulted.
         """
-        return [
-            connection for connection in connection_owner().available(ctx).values()
-            if getattr(connection, "requires_signed_in_user", False)
-        ]
+        return [connection for connection in connection_owner().available(ctx).values()
+                if connection.show_in_tree]
 
     def _providers(self, ctx: Any, configured: dict[str, Any]) -> list[dict[str, Any]]:
         """One heading per provider of the browsable connections, by name.
@@ -1119,21 +1111,13 @@ def _indexed_object(configured: dict[str, Any]) -> IndexedDatabaseObject:
 
 
 def _explorer_connection(ctx: Any, named: str) -> Any:
-    """The connection the Database Explorer reads through: the signed-in user's only (#1578).
+    """The connection the Database Explorer reads through, as ConnectionOwner holds it (#1626).
 
-    The explorer is interactive, so it reads as the signed-in user and never
-    through a saved login.
-
-    Raises:
-        ConfigError: When the connection does not authenticate as the signed-in user.
+    It authenticates as its definition declares: a signed-in-user connection only as
+    the signed-in user, never with another identity; an explicitly configured
+    saved-credentials connection with its saved login.
     """
-    connection = shared_connection(ctx, named)
-    if not getattr(connection, "requires_signed_in_user", False):
-        raise ConfigError(
-            f"The Database Explorer reads only connections that sign in as you; "
-            f"'{named}' uses a saved login."
-        )
-    return connection
+    return shared_connection(ctx, named)
 
 
 def connection_snapshot(ctx: Any, connection: str) -> dict[str, Any]:

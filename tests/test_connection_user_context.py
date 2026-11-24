@@ -372,11 +372,19 @@ class TestTheRuleIsDatabaseIndependent:
         assert "authenticates_signed_in_user" not in source
 
 
-class TestTheDatabaseExplorerReadsAsTheSignedInUser:
-    def test_a_saved_login_connection_is_refused(self, opened: Any) -> None:
-        with pytest.raises(DatabaseError, match="uses a saved login"):
-            connection_snapshot(_ctx("sub-a"), "control")
-        assert opened == []
+class TestTheDatabaseExplorerReadsAsEachConnectionAuthenticates:
+    """#1626: each connection authenticates as its definition declares; none is refused."""
+
+    def test_a_saved_login_connection_is_read_with_its_saved_login(
+            self, opened: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("rey_lib.tree.database.DatabaseSchema.list",
+                            lambda handle, named: [])
+        monkeypatch.setattr(connection_module, "_OWNER", ConnectionOwner())
+        connection_module._OWNER.present("sub-a", _credential("user_a"))
+
+        assert connection_snapshot(_ctx("sub-a"), "control") == {"catalogs": [], "schemas": []}
+        # Opened with its configured login: no signed-in user's credential is presented.
+        assert opened == [("control", None)]
 
     def test_the_signed_in_users_connection_is_read(
             self, opened: Any, monkeypatch: pytest.MonkeyPatch) -> None:
