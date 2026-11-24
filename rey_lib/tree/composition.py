@@ -71,11 +71,15 @@ def tree_groups(ctx: Any, placement: str) -> list[dict[str, Any]]:
     # Imported here, as load/source.py does: the bootstrap reaches the tree package.
     from rey_lib.config.bootstrap import open_shared_control  # noqa: PLC0415
 
+    from rey_lib.db.connection import shared_connection  # noqa: PLC0415
+    from rey_lib.tree.persisted import TREE_CONNECTION  # noqa: PLC0415
+
     control = open_shared_control(ctx).shared_control
     if control is None:
         raise ConfigError("A Tree's groups are read through Control, and this runtime has no "
                           "control database.")
-    rows = control.tree_tabs(installation, placement)
+    # On the signed-in user's own tree connection (#1617), resolved by ConnectionOwner.
+    rows = control.tree_tabs(shared_connection(ctx, TREE_CONNECTION), installation, placement)
     return [
         {**dict(row), "panel_configuration": dict(row.get("panel_configuration") or {})}
         for row in rows

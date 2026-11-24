@@ -14,6 +14,7 @@ import pytest
 
 from rey_lib.config import bootstrap
 from rey_lib.control.control import Control
+from rey_lib.db import connection as connection_module
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.tree import composition
 from rey_lib.tree.composition import RUNTIME_BINDINGS, tree_group_selection, tree_groups, tree_roots
@@ -65,13 +66,17 @@ def _groups(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> dict[str, Any]
     asked: dict[str, Any] = {}
 
     class _Control:
-        def tree_tabs(self, installation: str, placement: str) -> list[dict]:
+        def tree_tabs(self, connection: Any, installation: str, placement: str) -> list[dict]:
+            asked["connection"] = connection
             asked["installation"], asked["placement"] = installation, placement
             return rows
 
     monkeypatch.setattr(bootstrap, "open_shared_control",
                         lambda ctx: asked.__setitem__("ctx", ctx)
                         or SimpleNamespace(shared_control=_Control()))
+    # The signed-in user's tree connection, as ConnectionOwner resolves it (#1617).
+    monkeypatch.setattr(connection_module, "shared_connection",
+                        lambda ctx, name: ("resolved", name, ctx))
     return asked
 
 
@@ -98,6 +103,8 @@ def test_groups_are_the_routines_answer_for_the_installation_and_placement(monke
     found = tree_groups(ctx, "explorer")
 
     assert asked["ctx"] is ctx
+    # Read on the signed-in user's tree connection, resolved for this context (#1617).
+    assert asked["connection"] == ("resolved", "tree", ctx)
     assert (asked["installation"], asked["placement"]) == ("local", "explorer")
     assert found == [{"tree_group_id": 7, "tree_group_key": "development",
                       "label": "Development", "icon": "tree", "panel_key": "explorer",
@@ -118,12 +125,13 @@ def test_the_groups_keep_the_routines_order(monkeypatch) -> None:
 
 def test_the_groups_are_read_through_the_governed_binding() -> None:
     rows = [{"tree_group_id": 7, "tree_group_key": "development"}]
-    with patch.object(Control, "_call_rows", return_value=rows) as called:
-        answered = Control.__new__(Control).tree_tabs("local", "explorer")
+    signed_in = object()
+    with patch.object(Control, "_signed_in_call", return_value={"rows": rows}) as called:
+        answered = Control.__new__(Control).tree_tabs(signed_in, "local", "explorer")
 
-    called.assert_called_once_with("get_tree_tabs",
-                                   {"installation": "local", "placement": "explorer"},
-                                   required=True)
+    # On the given (signed-in) connection, never Control's own (#1617).
+    called.assert_called_once_with(signed_in, "get_tree_tabs",
+                                   {"installation": "local", "placement": "explorer"})
     assert answered == rows and answered[0] is not rows[0]
 
 

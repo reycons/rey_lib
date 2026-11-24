@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from rey_lib.config import bootstrap
+from rey_lib.db import connection as connection_module
 from rey_lib.db.database_objects import DatabaseObjectIdentity, DatabaseView
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.tree.persisted import (
@@ -59,6 +60,7 @@ class Spy:
 
     def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
         self.contexts: list[Any] = []
+        self.connections: list[Any] = []
         self.params: list[dict[str, Any]] = []
         self.answer = rows or []
 
@@ -66,7 +68,9 @@ class Spy:
         self.contexts.append(ctx)
         return SimpleNamespace(shared_control=self)
 
-    def tree_rows(self, **params: Any) -> list[dict[str, Any]]:  # Control.tree_rows
+    def tree_rows(self, connection: Any, **params: Any) -> list[dict[str, Any]]:
+        # Control.tree_rows, on the connection it is handed (#1617).
+        self.connections.append(connection)
         self.params.append(dict(params))
         return [dict(row) for row in self.answer]
 
@@ -74,6 +78,9 @@ class Spy:
 def _watch(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]] | None = None) -> Spy:
     watcher = Spy(rows)
     monkeypatch.setattr(bootstrap, "open_shared_control", watcher.open_shared_control)
+    # The signed-in user's tree connection, as ConnectionOwner resolves it (#1617).
+    monkeypatch.setattr(connection_module, "shared_connection",
+                        lambda ctx, name: ("resolved", name, ctx))
     return watcher
 
 
@@ -102,6 +109,8 @@ def test_it_reads_through_the_runtimes_shared_control(spy: Spy) -> None:
     tree_object().rows(ctx=ctx)
 
     assert spy.contexts == [ctx]
+    # On the signed-in user's tree connection, resolved for this context (#1617).
+    assert spy.connections == [("resolved", "tree", ctx)]
     assert len(spy.params) == 1
 
 
@@ -276,13 +285,15 @@ def test_the_read_is_the_governed_binding() -> None:
     from rey_lib.control.control import Control
 
     rows = [{"row_type": "root", "node_key": "1:2"}]
-    with patch.object(Control, "_call_rows", return_value=rows) as called:
+    signed_in = object()
+    with patch.object(Control, "_signed_in_call", return_value={"rows": rows}) as called:
         answered = Control.__new__(Control).tree_rows(
-            expansion_tvw=None, row_type="root", tree_group_id=1, tree_root_id=None,
-            parent_node_key=None, row_limit=None)
+            signed_in, expansion_tvw=None, row_type="root", tree_group_id=1,
+            tree_root_id=None, parent_node_key=None, row_limit=None)
 
-    called.assert_called_once_with("get_tree_rows", {
+    # On the given (signed-in) connection, never Control's own (#1617).
+    called.assert_called_once_with(signed_in, "get_tree_rows", {
         "expansion_tvw": None, "row_type": "root", "tree_group_id": 1,
         "tree_root_id": None, "parent_node_key": None, "row_limit": None,
-    }, required=True)
+    })
     assert answered == rows and answered[0] is not rows[0]

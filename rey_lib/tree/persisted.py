@@ -141,12 +141,16 @@ class TreeDataObject(DatabaseView):
         """
         # Imported here, as load/source.py does: the bootstrap reaches the tree package.
         from rey_lib.config.bootstrap import open_shared_control  # noqa: PLC0415
+        from rey_lib.db.connection import shared_connection  # noqa: PLC0415
 
         control = open_shared_control(ctx).shared_control
         if control is None:
             raise ConfigError("The Tree's rows are read through Control, and this runtime has "
                               "no control database.")
+        # On this object's own connection -- the signed-in user's tree connection (#1617),
+        # resolved by ConnectionOwner -- so PostgreSQL applies that user's permissions.
         read = control.tree_rows(
+            shared_connection(ctx, self.identity.connection),
             expansion_tvw=relation,
             row_type=None if row_type is None else str(row_type),
             tree_group_id=None if tree_group_id is None else int(tree_group_id),

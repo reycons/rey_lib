@@ -1915,8 +1915,8 @@ class Control:
         }, required=required) or []
         return dict(rows[0]) if rows else None
 
-    def tree_tabs(self, installation: str, placement: str,
-                  required: bool = True) -> list[dict[str, Any]]:
+    def tree_tabs(self, connection: Any, installation: str,
+                  placement: str) -> list[dict[str, Any]]:
         """The governed Tree groups ``installation`` surfaces in ``placement`` (#1218, #1360).
 
         tree.f_tree_tabs: each group's ``tree_group_id``, ``tree_group_key``,
@@ -1924,18 +1924,19 @@ class Control:
         routine's display order. Which groups, and their order, are the
         routine's answer; nothing here decides them. composition.tree_groups is
         the only reader.
-        """
-        return [
-            dict(row) for row in (self._call_rows("get_tree_tabs", {
-                "installation": str(installation),
-                "placement": str(placement),
-            }, required=required) or [])
-        ]
 
-    def tree_rows(self, expansion_tvw: Optional[str], row_type: Optional[str],
-                  tree_group_id: Optional[int], tree_root_id: Optional[int],
-                  parent_node_key: Optional[str], row_limit: Optional[int],
-                  required: bool = True) -> list[dict[str, Any]]:
+        Read on ``connection``, the signed-in user's own tree connection (#1617):
+        PostgreSQL answers with that user's permissions, never this Control's.
+        """
+        return self._signed_in_rows(connection, "get_tree_tabs", {
+            "installation": str(installation),
+            "placement": str(placement),
+        })
+
+    def tree_rows(self, connection: Any, expansion_tvw: Optional[str],
+                  row_type: Optional[str], tree_group_id: Optional[int],
+                  tree_root_id: Optional[int], parent_node_key: Optional[str],
+                  row_limit: Optional[int]) -> list[dict[str, Any]]:
         """The Tree rows one expansion owns, in the Tree's presentation order (#1207, #1360).
 
         tree.f_tree_rows_ordered: tree.f_tree_rows, unchanged, ordered and
@@ -1943,17 +1944,18 @@ class Control:
         database's; a None filter binds as NULL and applies no predicate, and a
         None ``row_limit`` is no limit. The rows are carried as the routine
         emitted them. TreeDataObject.rows is the only reader.
+
+        Read on ``connection``, the signed-in user's own tree connection (#1617):
+        PostgreSQL answers with that user's permissions, never this Control's.
         """
-        return [
-            dict(row) for row in (self._call_rows("get_tree_rows", {
-                "expansion_tvw": expansion_tvw,
-                "row_type": row_type,
-                "tree_group_id": tree_group_id,
-                "tree_root_id": tree_root_id,
-                "parent_node_key": parent_node_key,
-                "row_limit": row_limit,
-            }, required=required) or [])
-        ]
+        return self._signed_in_rows(connection, "get_tree_rows", {
+            "expansion_tvw": expansion_tvw,
+            "row_type": row_type,
+            "tree_group_id": tree_group_id,
+            "tree_root_id": tree_root_id,
+            "parent_node_key": parent_node_key,
+            "row_limit": row_limit,
+        })
 
     # -- Rey users and user-managed connections (config.user_and_connection_domain_objects)
     #
