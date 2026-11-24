@@ -1553,8 +1553,9 @@ class SchemaReading(ReadingCommon):
             hidden_generations = [2]
         step = None
         if column:
-            # A column's own lineage (#1426), to the map's depth.
-            context = self._read_column_focus(column)
+            # A lineage member's own lineage (#1426), to the map's depth: any member
+            # the map reads lineage for -- a routine's parameter row too (#1479).
+            context = self._read_column_focus(column, kinds=self.LINEAGE_MEMBERS)
             step = {"value": column, "label": context["label"], "focus": {"column": column}}
         elif object_focus is not None:
             if not isinstance(object_focus, dict):
@@ -2317,10 +2318,13 @@ class SchemaReading(ReadingCommon):
         return {node["id"] for node in objects if node["id"] not in hidden}
 
     def focus_boxes(self) -> list[dict[str, Any]]:
-        """The objects holding the focused lineage's columns, one ER box each."""
+        """The objects holding the focused lineage's rows, one ER box each: its columns
+        and its routines' parameter rows -- the lineage members that are not transforms
+        (#1479)."""
         boxes: dict[str, dict[str, Any]] = {}
         for one in (self.column_focus or {}).get("nodes") or []:
-            if one["member_kind"] != "column" or one["object_id"] in boxes:
+            if (one["member_kind"] not in self.LINEAGE_MEMBERS
+                    or one["member_kind"] == "transform" or one["object_id"] in boxes):
                 continue
             boxes[one["object_id"]] = {
                 "id": one["object_id"],
@@ -2606,11 +2610,14 @@ class SchemaReading(ReadingCommon):
         read = self.column_focus or {}
         boxes = self.focus_boxes()
         presentation = MapPresentation(self.map, self.map.current_focus)
-        # Each column resolved through its owners: its table where the map holds it.
+        # Each row resolved through its owners: its table where the map holds it; a
+        # routine's parameter row its published member (#1479), as focus_boxes holds them.
         known = {one["id"]: self._known_column(
                      self._focus_owner(next(b for b in boxes if b["id"] == one["object_id"])),
                      one["id"], one["name"])
-                 for one in read.get("nodes") or [] if one["member_kind"] == "column"}
+                 for one in read.get("nodes") or []
+                 if one["member_kind"] in self.LINEAGE_MEMBERS
+                 and one["member_kind"] != "transform"}
         nodes, columns, transforms = presentation.focus_rows(boxes, read, known)
         # Every path between two drawn columns, its transforms shown -- but for one
         # that only carries a column forward: there the line runs column to column.

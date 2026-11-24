@@ -644,6 +644,43 @@ def test_a_double_clicked_column_focuses_its_lineage_to_three_graph_edges() -> N
         "Table / View", "Column", "Transform", "Column derivation (flow)"]
 
 
+def test_a_double_clicked_parameter_row_focuses_its_lineage_as_a_column_does() -> None:
+    """Column Zoom opens on every lineage member right-click reads (#1479): a routine's
+    parameter row too; a member the map reads no lineage for is still refused."""
+    held, control = _map()
+    held.focus(table="books", opened=["books"])
+    held.projection()
+    parameter = {**_member(41, "parameter", "p_book_id", "book_total", 4, 1, True, False,
+                           ordinal=1),
+                 "object_type": "function", "kind": "code", "signature": "bigint"}
+    variable = {**_member(42, "variable", "v_total", "book_total", 4, 1, True, False),
+                "object_type": "function", "kind": "code", "signature": "bigint"}
+    feeds = {"id": "reference:45", "source": "db:41", "target": "db:31",
+             "kind": "derivation_input", "evidence": []}
+    FOCUS["nodes"] += [parameter, variable]
+    FOCUS["edges"].append(feeds)
+    try:
+        held.focus(column="db:41")
+        projected = held.projection()
+        with pytest.raises(Exception, match="The index holds no column for this node."):
+            held.focus(column="db:42")
+    finally:
+        FOCUS["nodes"].remove(parameter)
+        FOCUS["nodes"].remove(variable)
+        FOCUS["edges"].remove(feeds)
+
+    assert control.focus_calls[0] == (41, None)
+    assert projected["focus"]["column"] == "db:41"
+    assert projected["path"][-1]["label"] == "risk.book_total.p_book_id"
+    # The parameter is a row of its routine's box, as a column is of its table's; its
+    # lineage runs through the transform to the column it feeds.
+    assert _node(projected, "db:4")["label"] == "risk.book_total"
+    assert {key: _node(projected, "db:41")[key] for key in ("kind", "parent", "label")} == {
+        "kind": "column", "parent": "db:4", "label": "p_book_id"}
+    assert _edges(projected, "derivation")["reference:45"] == ("db:41", "db:31")
+    assert "db:42" not in {n["id"] for n in projected["nodes"]}
+
+
 def test_a_transform_on_no_path_between_drawn_columns_is_not_drawn() -> None:
     held, control = _map()
     held.focus(table="books", opened=["books"])

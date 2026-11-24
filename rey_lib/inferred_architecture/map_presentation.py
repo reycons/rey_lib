@@ -765,7 +765,9 @@ class MapPresentation:
             reach = {"depth": one["depth"], "upstream": one["upstream"],
                      "downstream": one["downstream"],
                      "owner": f"{one['schema']}.{one['object']}"}
-            if one["member_kind"] != "column":
+            # A row is what the reading resolved as one (``known``): a column, or a
+            # routine's parameter row (#1479); every other member is drawn as a node.
+            if one["id"] not in known:
                 # The retained member (#1491 Q6): its role is its published mode.
                 member = self.map.member(one["id"])
                 transforms[one["id"]] = {
