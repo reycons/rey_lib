@@ -1,9 +1,10 @@
 """User and the user-managed Connection definitions (config.user_and_connection_domain_objects).
 
-The governed routines (config.f_* / config.p_*) are not deployed yet, so Control is
-a stand-in answering exactly their contract: rows of config.user_vw and
-config.connection_vw, the procedures' stored rows, one Rey user per external
-identity, merged settings, own-or-public visibility and owner-only changes. Every
+Control is a stand-in answering exactly the governed routines' contract: rows of
+config.user_vw and config.connection_vw, the procedures' stored rows, one Rey user per
+external identity, merged settings, and for connections the two procedures (#1617):
+config.p_connection_get -- every definition in the installation, no user filter yet --
+and config.p_connection_save -- new (owned by the requesting user) or the owner's change. Every
 routine runs on the signed-in user's own connection, handed in; the stand-in knows
 the requesting user only from that session, as the database knows it from
 system_user ('oauth:<sub>') -- never from a caller-supplied id. What is proved is
@@ -28,6 +29,8 @@ from rey_lib.errors.error_utils import ConfigError, DatabaseError
 
 ISSUER = "https://127.0.0.1/realms/rey"
 INSTALLATION_ID = 7
+#: The one binding user-managed definitions are read through (config.p_connection_get, #1617).
+READ = "get_config_connections"
 _IDENTITY_UNIQUE = "unique violation: uq_user_identity_identity_provider_external_user_id"
 
 #: The installation's system connection (a saved login) and Control's.
@@ -169,44 +172,47 @@ class StandInControl:
         self.settings[user_id] = dict(settings)
         return self._user_vw(user_id)
 
-    # -- config.connection_vw ------------------------------------------------------
-    def config_connection_row(self, connection: Any,
-                              connection_id: int) -> Optional[dict[str, Any]]:
-        user_id = self._requesting(connection)
-        row = self.connections.get(connection_id)
-        return dict(row) if row and (row["owner_user_id"] == user_id or row["is_public"]) else None
-
-    def config_connection_rows(self, connection: Any) -> list[dict[str, Any]]:
-        self.asked.append("get_available_connections")
-        if self.during_lookup is not None:
-            self.during_lookup()
-        user_id = self._requesting(connection)
-        return [dict(row) for row in sorted(self.connections.values(),
-                                            key=lambda one: (one["name"], one["connection_id"]))
-                if row["installation_id"] == INSTALLATION_ID
-                and (row["owner_user_id"] == user_id or row["is_public"])]
-
-    # -- config.f_connection_list: the bootstrap read on Control's own connection (#1605) --
-    def config_connection_list(self) -> list[dict[str, Any]]:
-        """Every definition in the installation: no session, no requesting user."""
-        self.asked.append("list_config_connections")
+    # -- config.p_connection_get (#1617): the installation's available connections -----
+    def _installation_rows(self) -> list[dict[str, Any]]:
+        """Every definition in the installation, by name then id: no user filter yet."""
         if self.during_lookup is not None:
             self.during_lookup()
         return [dict(row) for row in sorted(self.connections.values(),
                                             key=lambda one: (one["name"], one["connection_id"]))
                 if row["installation_id"] == INSTALLATION_ID]
 
-    def create_config_connection(self, connection: Any,
-                                 values: Mapping[str, Any]) -> dict[str, Any]:
-        owner_user_id = self._requesting(connection)
+    def config_connection_rows(self, connection: Any) -> list[dict[str, Any]]:
+        """The read on the signed-in user's own connection."""
+        connection.handle()
+        self.asked.append(f"{READ}:session")
+        return self._installation_rows()
+
+    def config_connection_list(self) -> list[dict[str, Any]]:
+        """The bootstrap read on Control's own connection (#1605): no session."""
+        self.asked.append(f"{READ}:control")
+        return self._installation_rows()
+
+    # -- config.p_connection_save (#1617): new (no id) or the owner's change ----------
+    def save_config_connection(self, connection: Any,
+                               values: Mapping[str, Any]) -> dict[str, Any]:
+        requesting = self._requesting(connection)
+        values = dict(values)
+        connection_id = values.pop("connection_id")
+        if connection_id is not None:
+            row = self._owned(connection, connection_id)
+            # llm NULL keeps the stored value (#1615).
+            row.update({key: value for key, value in values.items()
+                        if not (key == "llm" and value is None)})
+            return dict(row)
         if any(row["installation_id"] == INSTALLATION_ID
-               and row["owner_user_id"] == owner_user_id
+               and row["owner_user_id"] == requesting
                and row["name"] == values["name"] for row in self.connections.values()):
             raise DatabaseError("unique violation: uq_connection_installation_owner_name")
         connection_id = next(self.ids)
         self.connections[connection_id] = {"connection_id": connection_id,
                                            "installation_id": INSTALLATION_ID,
-                                           "owner_user_id": owner_user_id, **dict(values)}
+                                           "owner_user_id": requesting,
+                                           **values, "llm": bool(values.get("llm"))}
         return dict(self.connections[connection_id])
 
     def _owned(self, connection: Any, connection_id: int) -> dict[str, Any]:
@@ -217,14 +223,6 @@ class StandInControl:
         if row["owner_user_id"] != requesting:
             raise DatabaseError("Only the connection's owner can change it")
         return row
-
-    def update_config_connection(self, connection: Any,
-                                 values: Mapping[str, Any]) -> dict[str, Any]:
-        row = self._owned(connection, values["connection_id"])
-        # p_connection_upd's contract (#1615): llm NULL keeps the stored value.
-        row.update({key: value for key, value in values.items()
-                    if key != "connection_id" and not (key == "llm" and value is None)})
-        return dict(row)
 
     def delete_config_connection(self, connection: Any, connection_id: int) -> dict[str, Any]:
         self._owned(connection, connection_id)
@@ -373,7 +371,7 @@ def _defined(control: StandInControl, session: Session, name: str,
              **values: Any) -> dict[str, Any]:
     fields = {"provider": "postgres", "host": "127.0.0.1", "database_name": "rey_apps",
               "auth_mode": SIGNED_IN_USER, **values}
-    return Connection.create(control, session, name=name, **fields)
+    return Connection.save(control, session, name=name, **fields)
 
 
 class TestConnectionDefinitions:
@@ -394,16 +392,16 @@ class TestConnectionDefinitions:
         assert row["owner_user_id"] == developer.user_id
         supplied: dict[str, Any] = {"owner_user_id": 1}
         with pytest.raises(TypeError):
-            Connection.create(control, DEVELOPER, name="x", provider="postgres", host="h",
-                              database_name="d", auth_mode=SIGNED_IN_USER, **supplied)
+            Connection.save(control, DEVELOPER, name="x", provider="postgres", host="h",
+                            database_name="d", auth_mode=SIGNED_IN_USER, **supplied)
 
-    def test_a_session_without_a_rey_user_or_oauth_identity_is_refused(
+    def test_a_save_without_a_rey_user_or_oauth_identity_is_refused(
             self, control: StandInControl) -> None:
         _user(control, "sub-admin")
         with pytest.raises(DatabaseError, match="No Rey user"):
-            Connection.available(control, Session("sub-unknown"))
+            _defined(control, Session("sub-unknown"), "warehouse")
         with pytest.raises(DatabaseError, match="signed-in"):
-            Connection.available(control, Session(""))
+            _defined(control, Session(""), "warehouse")
 
     def test_a_subject_held_by_more_than_one_user_is_refused(
             self, control: StandInControl) -> None:
@@ -411,33 +409,36 @@ class TestConnectionDefinitions:
         User.create(control, ADMIN, username="elsewhere", identity_provider="https://other/issuer",
                     external_user_id="sub-admin")
         with pytest.raises(DatabaseError, match="more than one"):
-            Connection.available(control, ADMIN)
+            _defined(control, ADMIN, "warehouse")
 
-    def test_private_is_its_owner_s_and_public_is_everyone_s(self, control: StandInControl) -> None:
+    def test_the_read_answers_every_definition_until_the_procedure_filters(
+            self, control: StandInControl) -> None:
+        """#1617: p_connection_get carries no user filter yet; it is added there, later."""
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
         private = _defined(control, ADMIN, "mine")
-        public = _defined(control, ADMIN, "shared", is_public=True)
+        _defined(control, ADMIN, "shared", is_public=True)
 
-        owned = Connection.available(control, ADMIN)
-        assert [row["name"] for row in owned] == ["mine", "shared"]
-        assert [row["name"] for row in Connection.available(control, DEVELOPER)] == ["shared"]
-        assert Connection.definition(control, DEVELOPER, private["connection_id"]) is None
-        assert Connection.definition(control, DEVELOPER, public["connection_id"]) is not None
+        assert [row["name"] for row in Connection.available(control, ADMIN)] == ["mine", "shared"]
+        assert [row["name"] for row in Connection.available(control, DEVELOPER)] == [
+            "mine", "shared"]
+        assert Connection.definition(control, DEVELOPER, private["connection_id"])["name"] == "mine"
+        assert Connection.definition(control, DEVELOPER, 999_999) is None
 
     def test_the_owner_updates_authentication_and_visibility(self, control: StandInControl) -> None:
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
         row = _defined(control, ADMIN, "warehouse")
 
-        changed = Connection.update(control, ADMIN, row["connection_id"],
-                                    name="warehouse", provider="postgres", host="127.0.0.1",
-                                    database_name="rey_apps", auth_mode="saved_credentials",
-                                    username="reader", credential_ref="env.WAREHOUSE_PASSWORD",
-                                    is_public=True)
-        assert (changed["auth_mode"], changed["is_public"]) == ("saved_credentials", True)
+        changed = Connection.save(control, ADMIN, connection_id=row["connection_id"],
+                                  name="warehouse", provider="postgres", host="127.0.0.1",
+                                  database_name="rey_apps", auth_mode="saved_credentials",
+                                  username="reader", credential_ref="env.WAREHOUSE_PASSWORD",
+                                  is_public=True)
+        assert (changed["connection_id"], changed["auth_mode"], changed["is_public"]) == (
+            row["connection_id"], "saved_credentials", True)
         with pytest.raises(DatabaseError, match="owner"):
-            Connection.update(control, DEVELOPER, row["connection_id"],
-                              name="x", provider="postgres", host="h", database_name="d",
-                              auth_mode=SIGNED_IN_USER)
+            Connection.save(control, DEVELOPER, connection_id=row["connection_id"],
+                            name="x", provider="postgres", host="h", database_name="d",
+                            auth_mode=SIGNED_IN_USER)
 
     def test_only_the_owner_deletes(self, control: StandInControl) -> None:
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
@@ -480,10 +481,11 @@ class TestConnectionDefinitions:
         unrelated = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
                      "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER,
                      "is_public": True}
-        kept = Connection.update(control, ADMIN, offered["connection_id"], **unrelated)
+        kept = Connection.save(control, ADMIN, connection_id=offered["connection_id"],
+                               **unrelated)
         assert kept["llm"] is True
-        cleared = Connection.update(control, ADMIN, offered["connection_id"], **unrelated,
-                                    llm=False)
+        cleared = Connection.save(control, ADMIN, connection_id=offered["connection_id"],
+                                  **unrelated, llm=False)
         assert cleared["llm"] is False
 
     def test_a_record_carries_the_definition_s_llm(self) -> None:
@@ -555,7 +557,7 @@ class TestResolution:
         held = owner.resolve(_ctx(control, "identity-a"), "rey_apps")
         held.handle()
         assert opened[0][0] is DECLARED
-        assert "get_available_connections" not in control.asked
+        assert f"{READ}:session" not in control.asked
 
     def test_the_lookup_runs_on_the_user_s_own_configuration_connection(
             self, control: StandInControl, opened: list) -> None:
@@ -611,15 +613,15 @@ class TestResolution:
             "reader", "env.REPORTING_PASSWORD", None)
         assert owner.resolve(_ctx(control, "identity-a"), "reporting") is connection
 
-    def test_a_private_definition_is_not_another_user_s(self, control: StandInControl,
-                                                        opened: list) -> None:
+    def test_a_signed_in_user_resolves_what_the_read_answers(self, control: StandInControl,
+                                                             opened: list) -> None:
+        """#1617: no filtering in the caller -- p_connection_get decides, and filters later."""
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
         _defined(control, ADMIN, "mine")
         owner = ConnectionOwner()
         _present(owner, "identity-b", "sub-dev")
 
-        with pytest.raises(ConfigError, match="not configured"):
-            owner.resolve(_ctx(control, "identity-b"), "mine")
+        assert owner.resolve(_ctx(control, "identity-b"), "mine").config.name == "mine"
 
     def test_an_ambiguous_name_is_refused_never_chosen(self, control: StandInControl,
                                                       opened: list) -> None:
@@ -633,22 +635,25 @@ class TestResolution:
             owner.resolve(_ctx(control, "identity-a"), "shared")
         assert _opened_as(opened, "shared") == []
 
-    def test_without_a_user_bindings_or_configuration_connection_nothing_is_looked_up(
-            self, opened: list) -> None:
+    def test_without_the_binding_nothing_is_looked_up(self, opened: list) -> None:
         unbound = StandInControl(bindings=frozenset())
-        # The user read bound, the bootstrap read not: without a user or a configuration
-        # connection, nothing is read.
-        bound = StandInControl(bindings=frozenset({"get_available_connections"}))
         owner = ConnectionOwner()
         _present(owner, "identity-a", "sub-admin")
 
         with pytest.raises(ConfigError, match="not configured"):
             owner.resolve(_ctx(unbound, "identity-a"), "warehouse")
         with pytest.raises(ConfigError, match="not configured"):
-            owner.resolve(_ctx(bound), "warehouse")
+            owner.resolve(_ctx(unbound), "warehouse")
+        assert unbound.asked == []
+
+    def test_a_user_without_a_configuration_connection_gets_the_startup_read(
+            self, control: StandInControl, opened: list) -> None:
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+
         with pytest.raises(ConfigError, match="not configured"):
-            owner.resolve(_ctx(bound, "identity-a", connections=(DECLARED,)), "warehouse")
-        assert unbound.asked == [] and bound.asked == []
+            owner.resolve(_ctx(control, "identity-a", connections=(DECLARED,)), "warehouse")
+        assert control.asked == [f"{READ}:control"]
 
     def test_two_configuration_connections_are_refused_never_chosen(
             self, control: StandInControl, opened: list) -> None:
@@ -714,8 +719,8 @@ class TestBootstrapResolution:
         (record, source, _role), = _opened_as(opened, "reporting")
         assert (record.username, record.password, source) == (
             "reader", "env.REPORTING_PASSWORD", None)
-        assert "list_config_connections" in control.asked
-        assert "get_available_connections" not in control.asked
+        assert f"{READ}:control" in control.asked
+        assert f"{READ}:session" not in control.asked
         # Read on Control's own connection, never the signed-in configuration connection.
         assert _opened_as(opened, "rey_apps_signed_in") == []
         # Held, as any resolved connection is.
@@ -763,11 +768,11 @@ class TestBootstrapResolution:
         _present(owner, "identity-a", "sub-admin")
 
         owner.resolve(_ctx(control, "identity-a"), "mine")
-        assert "get_available_connections" in control.asked
-        assert "list_config_connections" not in control.asked
+        assert f"{READ}:session" in control.asked
+        assert f"{READ}:control" not in control.asked
 
     def test_without_the_bootstrap_binding_nothing_is_read(self, opened: list) -> None:
-        unbound = StandInControl(bindings=frozenset({"get_available_connections"}))
+        unbound = StandInControl(bindings=frozenset())
         owner = ConnectionOwner()
 
         with pytest.raises(ConfigError, match="not configured"):
@@ -813,7 +818,7 @@ class TestAvailable:
         listed = owner.available(_ctx(control))
 
         assert sorted(listed) == ["reporting", "rey_apps"]
-        assert "list_config_connections" in control.asked
+        assert f"{READ}:control" in control.asked
         assert opened == []
         assert owner.resolve(_ctx(control), "reporting") is listed["reporting"]
 
@@ -833,8 +838,9 @@ class TestAvailable:
         assert ai_connections(_ctx(control)) == ("reader",)
         assert opened == []
 
-    def test_signed_in_lists_its_own_and_the_public(self, control: StandInControl,
+    def test_signed_in_lists_what_the_read_answers(self, control: StandInControl,
                                                    opened: list) -> None:
+        """#1617: every definition p_connection_get answers; its user filter comes later."""
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
         self._saved(control, ADMIN, "admins_private")
         self._saved(control, DEVELOPER, "developers_private")
@@ -844,10 +850,10 @@ class TestAvailable:
 
         listed = owner.available(_ctx(control, "identity-a"))
 
-        assert sorted(listed) == ["admins_private", "public_one", "rey_apps",
-                                  "rey_apps_signed_in"]
-        assert "get_available_connections" in control.asked
-        assert "list_config_connections" not in control.asked
+        assert sorted(listed) == ["admins_private", "developers_private", "public_one",
+                                  "rey_apps", "rey_apps_signed_in"]
+        assert f"{READ}:session" in control.asked
+        assert f"{READ}:control" not in control.asked
         # Only the configuration connection the read ran on is a handle; nothing listed opens.
         assert [call[0].name for call in opened] == ["rey_apps_signed_in"]
 
@@ -876,7 +882,7 @@ class TestAvailable:
             assert "reporting" in connection_module.available_connections(_ctx(control))
         finally:
             connection_module._OWNER = monkeypatched
-        assert control.asked[len(asked):] == ["list_config_connections"]
+        assert control.asked[len(asked):] == [f"{READ}:control"]
 
 
 class TestTheSubjectIsCarried:
@@ -898,10 +904,11 @@ class TestTheSubjectIsCarried:
 # -- a changed definition, without a restart (#1611) -----------------------------------
 
 def _changed(control: StandInControl, row: dict[str, Any], **values: Any) -> dict[str, Any]:
-    """The owner's update of ``row`` through Connection.update: every value sent."""
+    """The owner's update of ``row`` through Connection.save: every value sent."""
     fields = {key: row[key] for key in ("name", "provider", "host", "database_name", "auth_mode",
                                         "port", "is_public", "username", "credential_ref")}
-    return Connection.update(control, ADMIN, row["connection_id"], **{**fields, **values})
+    return Connection.save(control, ADMIN, connection_id=row["connection_id"],
+                           **{**fields, **values})
 
 
 class TestAChangedDefinitionIsServedWithoutARestart:

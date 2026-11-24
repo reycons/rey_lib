@@ -103,12 +103,10 @@ _SAVED_CREDENTIALS = "saved_credentials"
 _DEFINITION_AUTH_MODES = (SIGNED_IN_USER, _SAVED_CREDENTIALS)
 #: What a user-managed definition is held under: its id, the unambiguous identity.
 _DEFINED_NAMESPACE = "config.connection"
-#: The Control binding a user-managed definition is resolved through. An
-#: installation without it has no user-managed connections to resolve.
-_AVAILABLE_BINDING = "get_available_connections"
-#: The Control binding the installation's definitions are read through on Control's
-#: own connection, before anyone signs in (#1605: the bootstrap read).
-_LIST_BINDING = "list_config_connections"
+#: The Control binding user-managed definitions are read through (config.p_connection_get,
+#: #1617): on the signed-in user's connection, or on Control's own before anyone signs in
+#: (#1605: the bootstrap read). An installation without it has none to resolve.
+_DEFINITIONS_BINDING = "get_config_connections"
 
 _db = DBAdapter()
 
@@ -284,17 +282,20 @@ class Connection:
     @staticmethod
     def definition(control: Any, connection: Any,
                    connection_id: int) -> Optional[dict[str, Any]]:
-        """The definition ``connection_id``, where the signed-in user may see it; else None.
+        """The definition ``connection_id``, from the available connections; else None.
 
         ``connection`` is the signed-in user's own: the database knows the user from it.
+        The row with that id is selected from config.p_connection_get's answer (#1617).
         """
-        return control.config_connection_row(connection, int(connection_id))
+        return next((row for row in control.config_connection_rows(connection)
+                     if row.get("connection_id") == int(connection_id)), None)
 
     @staticmethod
     def available(control: Any, connection: Any) -> list[dict[str, Any]]:
-        """The definitions in Control's installation the signed-in user may use.
+        """The available definitions in Control's installation (config.p_connection_get).
 
-        Its own and the public ones, read on the user's own ``connection``.
+        Read on the signed-in user's own ``connection`` (#1617). User-specific filtering
+        is the procedure's, added there later.
         """
         return control.config_connection_rows(connection)
 
@@ -302,50 +303,32 @@ class Connection:
     def listed(control: Any) -> list[dict[str, Any]]:
         """Every definition in Control's installation, read on Control's own connection.
 
-        The bootstrap read (#1605): no signed-in user is involved, so nothing here
-        says who may use a row -- the caller applies visibility.
+        The bootstrap read (#1605), config.p_connection_get (#1617): no signed-in user is
+        involved, so nothing here says who may use a row -- the caller applies the
+        startup rule.
         """
         return control.config_connection_list()
 
     @staticmethod
-    def create(control: Any, connection: Any, *, name: str, provider: str, host: str,
-               database_name: str, auth_mode: str, port: Optional[int] = None,
-               is_public: bool = False, username: Optional[str] = None,
-               credential_ref: Optional[str] = None, llm: bool = False) -> dict[str, Any]:
-        """A new definition in Control's installation, owned by the signed-in user.
+    def save(control: Any, connection: Any, *, name: str, provider: str, host: str,
+             database_name: str, auth_mode: str, connection_id: Optional[int] = None,
+             port: Optional[int] = None, is_public: bool = False,
+             username: Optional[str] = None, credential_ref: Optional[str] = None,
+             llm: Optional[bool] = None) -> dict[str, Any]:
+        """A definition saved through config.p_connection_save (#1617); the stored row.
 
-        The owner is the user the database knows ``connection`` as. Answers the
-        stored row. ``llm`` is false unless stated (#1615).
-
-        Raises:
-            ConfigError: When the authentication mode is not one a definition may declare.
-        """
-        _check_auth_mode(auth_mode)
-        return control.create_config_connection(connection, {
-            "name": name, "is_public": bool(is_public),
-            "provider": provider, "host": host, "port": port, "database_name": database_name,
-            "auth_mode": auth_mode, "username": username, "credential_ref": credential_ref,
-            "llm": bool(llm),
-        })
-
-    @staticmethod
-    def update(control: Any, connection: Any, connection_id: int, *, name: str,
-               provider: str, host: str, database_name: str, auth_mode: str,
-               port: Optional[int] = None, is_public: bool = False,
-               username: Optional[str] = None,
-               credential_ref: Optional[str] = None,
-               llm: Optional[bool] = None) -> dict[str, Any]:
-        """The owner's change to a definition, its authentication and its visibility.
-
-        The database refuses anyone but the owner -- the user it knows
-        ``connection`` as. ``llm`` None keeps the definition's current value (#1615).
+        ``connection_id`` None: a new definition in Control's installation, owned by the
+        user the database knows ``connection`` as; ``llm`` false unless stated (#1615).
+        Otherwise the owner's change to that definition, its authentication and its
+        visibility -- the database refuses anyone but the owner; ``llm`` None keeps the
+        current value.
 
         Raises:
             ConfigError: When the authentication mode is not one a definition may declare.
         """
         _check_auth_mode(auth_mode)
-        return control.update_config_connection(connection, {
-            "connection_id": int(connection_id),
+        return control.save_config_connection(connection, {
+            "connection_id": None if connection_id is None else int(connection_id),
             "name": name, "is_public": bool(is_public), "provider": provider, "host": host,
             "port": port, "database_name": database_name, "auth_mode": auth_mode,
             "username": username, "credential_ref": credential_ref,
@@ -618,20 +601,19 @@ class ConnectionOwner:
                  identity: str) -> Optional[tuple[Any, tuple[str, ...]]]:
         """The user-managed definition ``name`` names, and its key.
 
-        Two reads, never mixed; a lookup already in progress on this thread answers
-        nothing.
+        One read (config.p_connection_get, #1617) on one of two connections, never
+        mixed; a lookup already in progress on this thread answers nothing.
 
-        - A signed-in user, where the installation binds the user read and declares
-          its signed-in configuration connection: read on that connection
+        - A signed-in user, where the installation declares its signed-in
+          configuration connection: read on that connection
           (``_configuration_connection``), so the database knows the requesting user
-          from the session. The definitions are the ones the user may use in this
-          installation: its own and the public. Unchanged by #1605.
+          from the session. The definitions are the installation's available ones, as
+          the procedure answers them (its user-specific filtering is added there later).
         - Otherwise -- startup, before anyone signs in (#1605): read on the shared
-          Control's own connection through the bootstrap binding. Only public
-          definitions resolve here; a private one belongs to its owner and is never
-          served without that user.
+          Control's own connection. Only public definitions resolve here; a private one
+          belongs to its owner and is never served without that user.
 
-        None where neither read is bound or no definition of that name answers.
+        None where the read is not bound or no definition of that name answers.
 
         Raises:
             ConfigError: When more than one definition has that name -- refused,
@@ -654,25 +636,23 @@ class ConnectionOwner:
     def _visible_definitions(self, ctx: Any, identity: str) -> list[dict[str, Any]]:
         """The user-managed definitions this context may use, as rows of config.connection_vw.
 
-        The one place the two reads ``_defined`` describes are made, and their
-        visibility applied: a signed-in user's own and the public, read on the user's
-        configuration connection; otherwise the public, read on the shared Control's
-        own connection. Empty where neither read is bound, or while a read is already
-        in progress on this thread.
+        The one place the read ``_defined`` describes is made: for a signed-in user,
+        config.p_connection_get's answer on the user's configuration connection, as it
+        is; otherwise the public ones, read on the shared Control's own connection (the
+        startup rule). Empty where the read is not bound, or while a read is already in
+        progress on this thread.
         """
         control = getattr(ctx, "shared_control", None)
         binds = getattr(control, "binds", None)
-        if not callable(binds) or getattr(_RESOLVING, "active", False):
+        if (not callable(binds) or getattr(_RESOLVING, "active", False)
+                or not binds(_DEFINITIONS_BINDING)):
             return []
         _RESOLVING.active = True
         try:
-            configuration = (self._configuration_connection(ctx)
-                             if identity and binds(_AVAILABLE_BINDING) else None)
+            configuration = self._configuration_connection(ctx) if identity else None
             if configuration is not None:
                 return list(Connection.available(control, configuration))
-            if binds(_LIST_BINDING):
-                return [row for row in Connection.listed(control) if row.get("is_public") is True]
-            return []
+            return [row for row in Connection.listed(control) if row.get("is_public") is True]
         finally:
             _RESOLVING.active = False
 
@@ -683,8 +663,8 @@ class ConnectionOwner:
         what it declares, bootstrap and system connections among them -- exactly as
         ``build_connections`` holds them: a signed-in-user record only where the
         context names a user. Then the user-managed definitions this context may use
-        (``_visible_definitions``: the signed-in user's own and the public, or the
-        public with no one signed in), each under its name where that name is not
+        (``_visible_definitions``: config.p_connection_get's answer for a signed-in
+        user, or the public with no one signed in), each under its name where that name is not
         declared and no other usable definition shares it -- an ambiguous name
         resolves to none, so it is listed as none. Each is the same object
         ``resolve`` answers for it, held by this owner; nothing opens until used.

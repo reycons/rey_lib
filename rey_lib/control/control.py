@@ -91,6 +91,19 @@ def _stored_row(answer: Any, key: str, action_name: str) -> dict[str, Any]:
     return dict(answer)
 
 
+def _connection_rows(answer: Any) -> list[dict[str, Any]]:
+    """The connection rows config.p_connection_get answered (its jsonb array) (#1617).
+
+    Raises:
+        ConfigError: When the procedure answered something other than an array of rows.
+    """
+    if isinstance(answer, str):
+        answer = json.loads(answer)
+    if not isinstance(answer, list) or not all(isinstance(row, Mapping) for row in answer):
+        raise ConfigError("control: 'get_config_connections' did not answer its connection rows.")
+    return [dict(row) for row in answer]
+
+
 def _name_of(record: Any) -> str:
     """Return a config record's name, namespace or mapping."""
     value = getattr(record, "name", None)
@@ -2065,42 +2078,34 @@ class Control:
             "email": email, "is_active": bool(is_active), "settings": dict(settings),
         }, "user_id")
 
-    def config_connection_row(self, connection: Any,
-                              connection_id: int) -> Optional[dict[str, Any]]:
-        """config.f_connection_get: the connection, where the signed-in user may see it."""
-        rows = self._signed_in_rows(connection, "get_config_connection", {
-            "connection_id": int(connection_id),
-        })
-        return rows[0] if rows else None
-
     def config_connection_rows(self, connection: Any) -> list[dict[str, Any]]:
-        """config.f_connection_available: the installation's connections the user may use.
+        """config.p_connection_get on the signed-in user's ``connection`` (#1617).
 
-        The installation is this Control's (``installation_id``, bound by the map).
+        The installation's available connections, as the procedure answers them. The
+        installation is this Control's (``installation_id``, bound by the map).
         """
-        return self._signed_in_rows(connection, "get_available_connections", {})
+        outputs = self._signed_in_call(connection, "get_config_connections", {}).get(
+            "outputs") or {}
+        return _connection_rows(next(iter(outputs.values()), None))
 
     def config_connection_list(self) -> list[dict[str, Any]]:
-        """config.f_connection_list: every connection definition in this installation.
+        """config.p_connection_get on this Control's own connection (#1605, #1617).
 
-        The one config read on this Control's own connection (#1605): startup reads
-        it before anyone signs in, as the control login, whose bootstrap role grants
-        the read. It says nothing about who may use a row; ConnectionOwner applies
-        visibility. The installation is this Control's (``installation_id``, bound by
-        the map).
+        The startup read, before anyone signs in, as the control login, whose bootstrap
+        role grants the read. It says nothing about who may use a row; ConnectionOwner
+        applies the startup rule. The installation is this Control's
+        (``installation_id``, bound by the map).
         """
-        return [dict(row) for row in self._call_rows("list_config_connections", {}, required=True)]
+        return _connection_rows(self._call("get_config_connections", {}, required=True))
 
-    def create_config_connection(self, connection: Any,
-                                 values: Mapping[str, Any]) -> dict[str, Any]:
-        """config.p_connection_ins: a connection the signed-in user owns; its stored row."""
-        return self._signed_in_stored(connection, "create_config_connection", dict(values),
-                                      "connection_id")
+    def save_config_connection(self, connection: Any,
+                               values: Mapping[str, Any]) -> dict[str, Any]:
+        """config.p_connection_save: a new or existing connection saved (#1617); its stored row.
 
-    def update_config_connection(self, connection: Any,
-                                 values: Mapping[str, Any]) -> dict[str, Any]:
-        """config.p_connection_upd: the owner's change to a connection; its stored row."""
-        return self._signed_in_stored(connection, "update_config_connection", dict(values),
+        ``connection_id`` None makes a connection the signed-in user owns; otherwise the
+        database refuses anyone but its owner.
+        """
+        return self._signed_in_stored(connection, "save_config_connection", dict(values),
                                       "connection_id")
 
     def delete_config_connection(self, connection: Any, connection_id: int) -> dict[str, Any]:
