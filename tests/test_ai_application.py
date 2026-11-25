@@ -401,6 +401,17 @@ def test_a_choice_outside_the_installation_is_refused_before_ai_app_launches(
     assert transports.launched == []
 
 
+def test_a_named_task_the_application_does_not_offer_is_refused_and_none_is_chosen() -> None:
+    """The task a Workbench's routing chose arrives named (#1400): run as named, or refused
+    before ai_app launches -- never replaced by a choice among the application's tasks."""
+    transports = _Transports()
+    ai = ApplicationAI(("generate_sql", "comment_code"), transports)
+
+    with pytest.raises(AIRequestError, match="'code_investigation' is not available"):
+        ai.call(object(), "code_investigation", "explain", lambda message: None)
+    assert transports.launched == []
+
+
 
 # -- where each task's answer goes, and what it may be (AI artifact envelope) ----------
 
