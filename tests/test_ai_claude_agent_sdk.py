@@ -216,7 +216,10 @@ class TestIsolation:
         assert options.max_turns == 23
         assert options.output_format is None
         assert options.include_partial_messages is False
-        assert options.env == {}
+        # The SDK starts Rey's launcher, told only which real CLI to exec (#1647).
+        assert options.cli_path == str(ai_module._HEADLESS_LAUNCHER)
+        assert set(options.env) == {"REY_HEADLESS_CLAUDE_CLI"}
+        assert options.env["REY_HEADLESS_CLAUDE_CLI"].endswith("/_bundled/claude")
 
 
 class TestStructuredAndCorrection:

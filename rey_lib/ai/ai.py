@@ -14,9 +14,12 @@ nothing: no ``ctx`` discovery, no ambient lookup, no module-level state.
 from __future__ import annotations
 
 import json
+import os
+import platform
 import threading
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from rey_lib.ai.content import AIContentKind
@@ -64,6 +67,39 @@ logger = AppLogger(__name__)
 #: The in-process tool server the Claude CLI reaches a task's tools through: its
 #: tools are named ``mcp__rey__<tool>`` to the CLI (backlog 1136).
 _CLAUDE_TOOL_SERVER = "rey"
+#: Rey's launcher for the headless Claude CLI, beside this module (#1647).
+_HEADLESS_LAUNCHER = Path(__file__).with_name("headless_claude.sh")
+#: How the launcher is told which CLI to exec; it never passes this name on.
+_HEADLESS_CLI_VARIABLE = "REY_HEADLESS_CLAUDE_CLI"
+
+
+def _headless_claude(key: str) -> tuple[str, str]:
+    """Rey's launcher and the real Claude CLI it execs, both checked (#1647).
+
+    The real CLI is the one the Claude Agent SDK bundles, where the SDK itself finds
+    it (its package's ``_bundled`` folder). The launcher is a POSIX script: the SDK
+    refuses a script as the CLI on Windows, so there the headless engine is refused
+    rather than run with the inherited environment.
+
+    Raises:
+        AIConfigurationError: On Windows, or when the launcher or the bundled CLI is
+            missing or not executable.
+    """
+    import claude_agent_sdk  # noqa: PLC0415 -- AI's dependency only
+
+    if platform.system() == "Windows":
+        raise AIConfigurationError(
+            f"AI task '{key}' runs through Claude tooling, whose headless launcher runs "
+            "on macOS and Linux only; it is not started with the inherited environment."
+        )
+    cli = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+    for needed in (_HEADLESS_LAUNCHER, cli):
+        if not (needed.is_file() and os.access(needed, os.X_OK)):
+            raise AIConfigurationError(
+                f"AI task '{key}' runs through Claude tooling, and {needed} is not an "
+                "executable file here."
+            )
+    return str(_HEADLESS_LAUNCHER), str(cli)
 
 #: How many times a tool call the model got wrong is handed back to it.
 _MAX_TOOL_CORRECTIONS = 2
@@ -1085,7 +1121,15 @@ class AI:
 
         structured = task.output.is_structured() and schema is not None
         tools = toolset.sdk_tools()
+        launcher, cli = _headless_claude(key)
         options = ClaudeAgentOptions(
+            # THE CLI GETS AN EXPLICITLY ALLOWED ENVIRONMENT (#1647): the SDK merges
+            # the whole parent environment -- Rey's credentials and secrets -- into the
+            # CLI's and cannot replace it, so the SDK starts Rey's launcher, which execs
+            # the real CLI with only the names it allows. Rey's credentials stay here,
+            # where the governed tools run.
+            cli_path=launcher,
+            env={_HEADLESS_CLI_VARIABLE: cli},
             model=task.model_identifier,
             system_prompt=task.system_instructions() or None,
             tools=[],
