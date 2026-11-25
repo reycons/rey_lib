@@ -1,8 +1,9 @@
-"""The governed query tool: AITool -> query operation -> DatabaseQuery.run (backlog 741).
+"""The governed query tool: AITool -> query operation -> DatabaseQuery.page (backlog 741).
 
-Deterministic: no database and no engine. DatabaseQuery.run is replaced by a
-recorder answering StatementResults, connections are stand-ins exposing
-handle(), and Pydantic AI's FunctionModel calls the tool as a model would.
+Deterministic: no database and no engine. DatabaseQuery.page is replaced by a
+recorder answering one read-only page (#1647: the tool never executes SQL as
+written), connections are stand-ins exposing handle(), and Pydantic AI's
+FunctionModel calls the tool as a model would.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ from rey_lib.ai.tools import AITool, AIToolSet
 from rey_lib.config import bootstrap
 from rey_lib.db import connection as connection_module
 from rey_lib.db import database_query
-from rey_lib.db.database_query import StatementResult
 from rey_lib.errors.error_utils import ConfigError
 
 QUERY_ROW = {
@@ -74,14 +74,26 @@ class _Connection:
 
 @pytest.fixture
 def ran(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
-    """DatabaseQuery.run, recording what reached it and answering one result."""
+    """DatabaseQuery.page, recording what reached it and answering one page.
+
+    The query tool reaches the database only as a read-only page from its start
+    (#1647); anything else fails the test, and the eager path is never taken.
+    """
     seen: list[tuple] = []
 
-    def run(self: Any, conn: Any, *, limit: int, adapter: Any = None) -> tuple:
+    def page(self: Any, conn: Any, *, offset: int, limit: int,
+             read_only: bool = False, **_: Any) -> Any:
+        assert read_only is True and offset == 0
         seen.append((self.statement, conn, limit))
-        return (StatementResult(columns=["day"], rows=[{"day": date(2026, 10, 17)}],
-                                row_count=None),)
+        rows = [{"day": date(2026, 10, 17)}]
+        return database_query.PageResult(
+            columns=["day"], rows=rows, total_row_count=None, offset=offset, limit=limit,
+            next_offset=limit if len(rows) >= limit else None)
 
+    def run(self: Any, *args: Any, **kwargs: Any) -> tuple:
+        raise AssertionError("the query tool never executes SQL as written")
+
+    monkeypatch.setattr(database_query.DatabaseQuery, "page", page)
     monkeypatch.setattr(database_query.DatabaseQuery, "run", run)
     return seen
 

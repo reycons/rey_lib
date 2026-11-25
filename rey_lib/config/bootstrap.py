@@ -520,19 +520,21 @@ def ai_query_operations(
                     f"AI tool '{tool.name}' states no result_row_limit, which a "
                     "query needs to say how many rows one answer may hold."
                 )
-            results = DatabaseQuery(str(arguments["sql"])).run(
-                connection.handle(), limit=limit,
+            # READ-ONLY IS ENFORCED HERE, NOT LEFT TO THE SESSION (#1647): the model's
+            # SQL runs as ONE statement, read inside a transaction the provider sets
+            # READ ONLY -- the read_query path -- never as written on the shared
+            # session, where a batch could switch the session read-write first. A
+            # statement that cannot be read so is refused before it runs.
+            page = DatabaseQuery(str(arguments["sql"])).page(
+                connection.handle(), offset=0, limit=limit, read_only=True,
             )
             return {
-                "results": [
-                    {
-                        "columns": list(result.columns),
-                        "rows": [json_value(row) for row in result.rows],
-                        "row_count": result.row_count,
-                        "at_row_limit": len(result.rows) >= limit,
-                    }
-                    for result in results
-                ],
+                "results": [{
+                    "columns": list(page.columns),
+                    "rows": [json_value(row) for row in page.rows],
+                    "row_count": page.total_row_count,
+                    "at_row_limit": page.next_offset is not None,
+                }],
                 "row_limit": limit,
             }
         return query

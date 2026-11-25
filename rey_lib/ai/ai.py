@@ -1038,9 +1038,11 @@ class AI:
 
         The Claude Agent SDK drives the Claude CLI, which authenticates with
         the user's Claude subscription (backlog 1136). The CLI is isolated to
-        this task: none of Claude Code's own tools and none of its settings
-        files, only the task's governed tools served in-process, its contract
-        as the whole system prompt, and the budget's turn limit. Rey supplies
+        this task: none of Claude Code's own tools (no file read, write, listing
+        or shell), none of its settings files or other MCP servers, and
+        every tool call not pre-approved refused; only the task's governed tools
+        served in-process, its contract as the whole system prompt, and the
+        budget's turn limit. Rey supplies
         no credential: the CLI authenticates as it is logged in, and its
         environment is neither inspected nor changed here. The engine's
         temperature and timeout are not settings this mechanism takes.
@@ -1093,6 +1095,12 @@ class AI:
                 if tools else {}
             ),
             allowed_tools=[f"mcp__{_CLAUDE_TOOL_SERVER}__{tool.name}" for tool in tools],
+            # THE MODEL HAS NO DIRECT ACCESS TO THE ESTATE: no built-in tool (tools=[]),
+            # every call not pre-approved refused rather than judged (dontAsk), and no
+            # MCP server but the task's own -- none from user or project
+            # configuration. Files are reached only through governed tools.
+            permission_mode="dontAsk",
+            extra_args={"strict-mcp-config": None},
             max_turns=task.max_turns,
             output_format={"type": "json_schema", "schema": schema} if structured else None,
             include_partial_messages=tell is not None,

@@ -209,6 +209,10 @@ class TestIsolation:
         assert options.system_prompt == "Explain it."
         assert (options.tools, options.setting_sources) == ([], [])
         assert (options.mcp_servers, options.allowed_tools) == ({}, [])
+        # No direct access to the estate: unapproved calls refused, no MCP server
+        # from user or project configuration.
+        assert options.permission_mode == "dontAsk"
+        assert options.extra_args == {"strict-mcp-config": None}
         assert options.max_turns == 23
         assert options.output_format is None
         assert options.include_partial_messages is False
