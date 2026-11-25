@@ -47,10 +47,13 @@ class AuthenticatedSession:
         groups: The group names the validated ID token carried; none by default.
         id_token: The validated ID token, kept only as the provider's logout hint
             (#1572); empty where none was kept.
+        login: The validated ID token's ``preferred_username`` (#1632): the name the
+            signed-in user is shown by; empty where the token carried none.
     """
 
     __slots__ = ("_id", "_client", "_provider", "_issuer", "_subject",
-                 "_idle", "_max", "_created", "_last_used", "_groups", "_id_token")
+                 "_idle", "_max", "_created", "_last_used", "_groups", "_id_token",
+                 "_login")
 
     def __init__(
         self,
@@ -63,6 +66,7 @@ class AuthenticatedSession:
         now: float,
         groups: Iterable[str] = (),
         id_token: str = "",
+        login: str = "",
     ) -> None:
         self._id = secrets.token_urlsafe(_ID_BYTES)
         self._client = client
@@ -75,6 +79,7 @@ class AuthenticatedSession:
         self._last_used = now
         self._groups = frozenset(str(group) for group in groups)
         self._id_token = str(id_token or "")
+        self._login = str(login or "")
 
     def __repr__(self) -> str:
         return f"<AuthenticatedSession client={self._client} provider={self._provider}>"
@@ -118,6 +123,11 @@ class AuthenticatedSession:
     def id_token(self) -> str:
         """The validated ID token, as the provider's logout hint only; never logged."""
         return self._id_token
+
+    @property
+    def login(self) -> str:
+        """The validated ID token's ``preferred_username`` at sign-in (#1632)."""
+        return self._login
 
     def is_member_of(self, group: str) -> bool:
         """Whether the provider stated membership of ``group`` at sign-in."""

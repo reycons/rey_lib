@@ -399,6 +399,9 @@ class AuthenticationOwner:
             policy=client.policy, now=self._clock(),
             groups=_groups(client, claims),
             id_token=login.id_token,
+            # The name the signed-in user is shown by (#1632), from the same validated
+            # claims: no further provider request.
+            login=str(claims.get(_LOGIN_CLAIM) or ""),
         )
         with self._state_guard:
             self._sessions[session.id] = session

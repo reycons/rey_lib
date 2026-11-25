@@ -554,6 +554,15 @@ class TestLogin:
             "user-1", ISSUER, "rey_bff", "dev")
         assert login.owner.validate_session(session.id) is session
 
+    def test_the_session_holds_the_validated_preferred_username(self, login: Login) -> None:
+        # The name the signed-in user is shown by (#1632), from the same validated claims.
+        session = login.complete(login.begin(), preferred_username="joe")
+
+        assert session.login == "joe"
+
+    def test_a_token_without_a_preferred_username_holds_none(self, login: Login) -> None:
+        assert login.complete(login.begin()).login == ""
+
     def test_the_session_id_is_opaque_unpredictable_and_not_a_token(self, login: Login) -> None:
         first = login.complete(login.begin())
         second = login.complete(login.begin())
