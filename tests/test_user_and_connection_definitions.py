@@ -200,10 +200,14 @@ class StandInControl:
         connection_id = values.pop("connection_id")
         if connection_id is not None:
             row = self._owned(connection, connection_id)
-            # llm, display_name and show_in_tree NULL keep the stored value (#1615, #1624,
-            # #1627).
+            # llm, display_name, show_in_tree, notes and provider_configuration NULL keep the
+            # stored value (#1615, #1624, #1627, #1629, #1628); no authentication mode leaves
+            # the stored authentication unchanged (#1628).
+            kept = ("llm", "display_name", "show_in_tree", "notes", "provider_configuration")
+            authentication = ("auth_mode", "username", "credential_ref")
             row.update({key: value for key, value in values.items()
-                        if not (key in ("llm", "display_name", "show_in_tree") and value is None)})
+                        if not (key in kept and value is None)
+                        and not (key in authentication and values.get("auth_mode") is None)})
             return dict(row)
         if any(row["installation_id"] == INSTALLATION_ID
                and row["owner_user_id"] == requesting
@@ -214,7 +218,9 @@ class StandInControl:
                                            "installation_id": INSTALLATION_ID,
                                            "owner_user_id": requesting,
                                            **values, "llm": bool(values.get("llm")),
-                                           "show_in_tree": bool(values.get("show_in_tree"))}
+                                           "show_in_tree": bool(values.get("show_in_tree")),
+                                           "provider_configuration":
+                                               dict(values.get("provider_configuration") or {})}
         return dict(self.connections[connection_id])
 
     def _owned(self, connection: Any, connection_id: int) -> dict[str, Any]:
@@ -531,6 +537,63 @@ class TestConnectionDefinitions:
         assert Connection(declared).display_name == "Rey Apps"
         assert Connection({"name": "plain", "provider": "postgres"}).display_name is None
 
+    def test_provider_configuration_and_no_login_are_saved_and_kept(
+            self, control: StandInControl) -> None:
+        """#1628: the save maintains the whole definition, a connection without a login too."""
+        _user(control, "sub-admin")
+        declared = {"base_url": "https://api.example.test/", "timeout_seconds": 30,
+                    "auth": {"header": "X-Token", "value": "env.EXAMPLE_TOKEN"}}
+        made = Connection.save(control, ADMIN, name="api", provider="http",
+                               provider_configuration=declared)
+        assert (made["provider_configuration"], made.get("auth_mode"), made["host"]) == (
+            declared, None, None)
+
+        kept = Connection.save(control, ADMIN, connection_id=made["connection_id"],
+                               name="api", provider="http", notes="the PermID-like endpoint")
+        assert kept["provider_configuration"] == declared and kept.get("auth_mode") is None
+
+        signed_in = Connection.save(control, ADMIN, name="warehouse", provider="postgres",
+                                    host="127.0.0.1", database_name="rey_apps",
+                                    auth_mode=SIGNED_IN_USER, username="rey_admin")
+        unchanged = Connection.save(control, ADMIN, connection_id=signed_in["connection_id"],
+                                    name="warehouse", provider="postgres", host="127.0.0.1",
+                                    database_name="rey_apps", display_name="Warehouse")
+        assert (unchanged["auth_mode"], unchanged["username"]) == (SIGNED_IN_USER, "rey_admin")
+        assert unchanged["provider_configuration"] == {}
+
+    def test_a_definition_without_a_login_is_the_record_its_declaration_was(self) -> None:
+        """#1628: the moved non-bootstrap connections resolve exactly as their YAML did."""
+        from rey_lib.web_utils import HttpConnection
+
+        bigquery = Connection.record_of({
+            "name": "bigquery_public", "provider": "bigquery", "host": None, "port": None,
+            "database_name": "samples", "auth_mode": None, "show_in_tree": True,
+            "provider_configuration": {"project": "bigquery-public-data",
+                                       "execution_project": "cccdemo-492820",
+                                       "maximum_bytes_billed": 1073741824}})
+        assert vars(bigquery) == {
+            "name": "bigquery_public", "provider": "bigquery", "database": "samples",
+            "project": "bigquery-public-data", "execution_project": "cccdemo-492820",
+            "maximum_bytes_billed": 1073741824, "llm": False, "show_in_tree": True}
+
+        duckdb = Connection.record_of({
+            "name": "file_reader", "provider": "duckdb", "host": None, "port": None,
+            "database_name": ":memory:", "auth_mode": None, "provider_configuration": {}})
+        assert (duckdb.database, hasattr(duckdb, "host"), hasattr(duckdb, "username")) == (
+            ":memory:", False, False)
+
+        permid = Connection.record_of({
+            "name": "permid", "provider": "http", "host": None, "port": None,
+            "database_name": None, "auth_mode": None,
+            "provider_configuration": {
+                "base_url": "https://api-eit.refinitiv.com/permid/",
+                "auth": {"header": "X-AG-Access-Token", "value": "env.PERMID_ACCESS_TOKEN"},
+                "headers": {"Accept": "application/json"}, "timeout_seconds": 30}})
+        assert not hasattr(permid, "password") and not hasattr(permid, "database")
+        endpoint = HttpConnection(permid)
+        assert (endpoint.name, endpoint.provider, endpoint.show_in_tree) == (
+            "permid", "http", False)
+
     def test_show_in_tree_is_false_at_creation_unless_stated_and_an_update_keeps_it(
             self, control: StandInControl) -> None:
         """#1627: show_in_tree travels through the save as llm does."""
@@ -545,6 +608,21 @@ class TestConnectionDefinitions:
         assert shown["show_in_tree"] is True
         kept = Connection.save(control, ADMIN, connection_id=internal["connection_id"], **values)
         assert kept["show_in_tree"] is True
+
+    def test_notes_are_saved_kept_by_an_update_that_states_none_and_changed(
+            self, control: StandInControl) -> None:
+        """#1629: notes travel through the save as display_name does."""
+        _user(control, "sub-admin")
+        values = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
+                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "is_public": True}
+        made = Connection.save(control, ADMIN, **values, notes="Browsing; signs in as the user.")
+        assert made["notes"] == "Browsing; signs in as the user."
+
+        kept = Connection.save(control, ADMIN, connection_id=made["connection_id"], **values)
+        assert kept["notes"] == "Browsing; signs in as the user."
+        changed = Connection.save(control, ADMIN, connection_id=made["connection_id"],
+                                  **values, notes="Reads only.")
+        assert changed["notes"] == "Reads only."
 
     def test_a_record_carries_the_definition_s_show_in_tree(self) -> None:
         """#1627: Connection.show_in_tree asks a definition what it asks a declared record."""

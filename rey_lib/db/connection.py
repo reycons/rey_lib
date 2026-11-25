@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from rey_lib.db.db_adapter import DBAdapter
 from rey_lib.errors.error_utils import ConfigError
@@ -335,26 +335,36 @@ class Connection:
         return control.config_connection_list()
 
     @staticmethod
-    def save(control: Any, connection: Any, *, name: str, provider: str, host: str,
-             database_name: str, auth_mode: str, connection_id: Optional[int] = None,
+    def save(control: Any, connection: Any, *, name: str, provider: str,
+             host: Optional[str] = None, database_name: Optional[str] = None,
+             auth_mode: Optional[str] = None, connection_id: Optional[int] = None,
              port: Optional[int] = None, is_public: bool = False,
              username: Optional[str] = None, credential_ref: Optional[str] = None,
              llm: Optional[bool] = None,
              display_name: Optional[str] = None,
-             show_in_tree: Optional[bool] = None) -> dict[str, Any]:
+             show_in_tree: Optional[bool] = None,
+             notes: Optional[str] = None,
+             provider_configuration: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
         """A definition saved through config.p_connection_save (#1617); the stored row.
 
         ``connection_id`` None: a new definition in Control's installation, owned by the
         user the database knows ``connection`` as; ``llm`` and ``show_in_tree`` false
         unless stated (#1615, #1627). Otherwise the owner's change to that definition, its
         authentication and its visibility -- the database refuses anyone but the owner;
-        ``llm`` None keeps the current value, and so do ``display_name`` None (#1624) and
-        ``show_in_tree`` None (#1627).
+        ``llm`` None keeps the current value, and so do ``display_name`` None (#1624),
+        ``show_in_tree`` None (#1627) and ``notes`` None (#1629). ``notes`` says what the
+        connection is used for, the authentication it should use, and why.
+        ``provider_configuration`` (#1628) is the provider's own declared properties,
+        stored exactly as given; None keeps the current value ({} on a new definition).
+        ``host`` and ``database_name`` may be None where the provider has none. An
+        ``auth_mode`` is stored as before; None declares no login on a new definition and
+        leaves an existing definition's authentication unchanged.
 
         Raises:
             ConfigError: When the authentication mode is not one a definition may declare.
         """
-        _check_auth_mode(auth_mode)
+        if auth_mode is not None:
+            _check_auth_mode(auth_mode)
         return control.save_config_connection(connection, {
             "connection_id": None if connection_id is None else int(connection_id),
             "name": name, "is_public": bool(is_public), "provider": provider, "host": host,
@@ -363,6 +373,9 @@ class Connection:
             "llm": None if llm is None else bool(llm),
             "display_name": display_name,
             "show_in_tree": None if show_in_tree is None else bool(show_in_tree),
+            "notes": notes,
+            "provider_configuration": (None if provider_configuration is None
+                                       else dict(provider_configuration)),
         })
 
     @staticmethod
@@ -376,19 +389,31 @@ class Connection:
 
         signed_in_user: the signed-in user's own credential, requesting the
         definition's ``username`` as its role where it names one. saved_credentials:
-        the configured login, its ``password`` the credential reference.
+        the configured login, its ``password`` the credential reference. No
+        authentication row (#1628): the definition declares no login, as a declared
+        connection without username and password does (a DuckDB file, a BigQuery
+        project, an HTTP endpoint whose own ``auth`` travels in its provider
+        configuration). ``provider_configuration`` (#1628) carries the provider's own
+        properties exactly as they were declared (BigQuery's project, an HTTP
+        endpoint's base_url, headers, auth and timeout) into the record.
 
         Raises:
-            ConfigError: When the definition declares no known authentication mode.
+            ConfigError: When the definition declares an unknown authentication mode.
         """
         from types import SimpleNamespace  # noqa: PLC0415
 
         row = dict(definition)
         mode = row.get("auth_mode")
-        _check_auth_mode(mode)
+        if mode is not None:
+            _check_auth_mode(mode)
+        provider_configuration = dict(row.get("provider_configuration") or {})
         fields: dict[str, Any] = {
-            "name": row["name"], "provider": row["provider"], "host": row["host"],
-            "database": row["database_name"],
+            # The provider's own declared properties first: the definition's columns
+            # below answer for the properties every connection shares.
+            **provider_configuration,
+            "name": row["name"], "provider": row["provider"],
+            **({"host": row["host"]} if row.get("host") is not None else {}),
+            **({"database": row["database_name"]} if row.get("database_name") is not None else {}),
             **({"port": row["port"]} if row.get("port") is not None else {}),
             # The definition's own llm (#1615): Connection.llm reads it as it reads a
             # declared connection's.
@@ -404,7 +429,7 @@ class Connection:
             fields["authentication"] = SimpleNamespace(type=SIGNED_IN_USER)
             if row.get("username"):
                 fields["username"] = row["username"]
-        else:
+        elif mode is not None:
             fields["username"] = row["username"]
             fields["password"] = row["credential_ref"]
         return SimpleNamespace(**fields)
