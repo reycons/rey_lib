@@ -101,6 +101,8 @@ _RETURN: Final = "return"
 _OUTPUT_ROLE: Final = "output"
 #: What each Data Flow row is a fact of (#1642), as the reading states it.
 _INPUT_FACT: Final = "input"
+#: The kind a declared input's row states (#1650), as a member row states method.
+_PARAMETER: Final = "parameter"
 _ASSIGNED_FACT: Final = "assigned"
 _RETURNED_FACT: Final = "returned"
 #: The node kinds drawn as a table's or view's box (decision (d)).
@@ -558,7 +560,10 @@ class MapPresentation:
                 if annotation and kind != _ASSIGNED_FACT:
                     text = f"{text}: {annotation}"
                 nodes.append({"id": row, "kind": "column", "role": "member", "parent": panel,
-                              "label": text, "ordinal": ordinal})
+                              "label": text, "ordinal": ordinal,
+                              # An input row is a parameter (#1650): its kind, as a member
+                              # row states method.
+                              **({"member_kind": _PARAMETER} if kind == _INPUT_FACT else {})})
                 self.drawn_ids.add(row)
         edges = [{"id": line, "kind": "call", "direct": True, "source": source,
                   "target": target} for line, source, target in lines]

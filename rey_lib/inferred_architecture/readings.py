@@ -60,6 +60,9 @@ _CLAIM: Final = "claim:"
 _FLOW: Final = "flow:"
 _APPLICATION: Final = "application:"
 _SYMBOL: Final = "symbol:"
+#: The node type a claim is governed as -- the record ``record`` answers -- and the kind a
+#: logical object's box states (#1650): the architecture's responsibility, never code.
+CLAIM_NODE_TYPE: Final = "canonical_object"
 _BOUNDARY: Final = "boundary:"
 #: An operation's Data Flow screen (#1642), its rows and its lines.
 _OPERATION: Final = "operation"
@@ -598,6 +601,11 @@ class ObjectReading(ReadingCommon):
         presentation.architecture_panels(
             nodes, unrelated, hints, summaries, evaluations,
             controlled={node["id"] for node in nodes if node["kind"] == "area"})
+        # A logical object's box is a logical object, never its class (#1650): it states its
+        # governed kind, whether drawn as its class's box or alone.
+        for node in nodes:
+            if node["kind"] == "claim" and not node.get("parent") and "title" in node:
+                node["object_type"] = CLAIM_NODE_TYPE
         self._retain(presentation)
         details = self._details(presentation)
         openable = [node for node in panels if node["id"] in classes]

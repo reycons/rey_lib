@@ -1200,6 +1200,8 @@ def test_an_objects_responsibility_is_its_header_rollover() -> None:
 
     assert boxes["claim:1"]["hint"] == "Alpha things"
     assert boxes["area:20"]["hint"] == "The edge objects."
+    # A logical object's box states its governed kind, never a physical one (#1650).
+    assert boxes["claim:1"]["object_type"] == "canonical_object"
     # A logical object's controls are the view's pill's: it supports none of its own.
     assert boxes["claim:1"]["actions"] == []
 
@@ -1345,6 +1347,9 @@ def test_an_areas_objects_are_their_classes_panels_from_one_set_read(
     # of its own: the view's pill holds them (the user, 2026-11-24; #1646).
     assert parts["claim:1"]["title"] == "Alpha"
     assert parts["claim:1"]["actions"] == []
+    # Drawn as its class's box, it is still a logical object; its rows are methods (#1650).
+    assert parts["claim:1"]["object_type"] == "canonical_object"
+    assert parts["member:771"]["member_kind"] == "method"
     assert {one["kind"] for one in projected["nodes"] if one.get("parent") == "claim:1"} == {
         "column"}
     assert not [one for one in projected["nodes"]
@@ -1490,6 +1495,11 @@ def test_the_data_flow_tab_draws_only_the_movement_the_index_establishes(
             if node["kind"] == "column" and node["parent"] == "symbol:771"]
     assert rows == ["self", "path: str", "mode: str", "limit: int", "rows =", "limit =",
                     "return rows"]
+    # An input row is a parameter; an assigned local and a return state no kind (#1650).
+    kinds = {node["label"]: node.get("member_kind") for node in projected["nodes"]
+             if node["kind"] == "column" and node["parent"] == "symbol:771"}
+    assert kinds["path: str"] == "parameter" and kinds["rows ="] is None
+    assert projected["nodes"][0]["object_type"] == "method"
     # limit is an input and reassigned: both rows, and no line from either.
     # A positional line reaches the callee's box; the Console attaches it (#1646).
     assert {(edge["source"], edge["target"]) for edge in projected["edges"]} == {

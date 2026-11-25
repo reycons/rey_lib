@@ -48,7 +48,7 @@ from rey_lib.inferred_architecture.map_objects import (
 from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
 from rey_lib.inferred_architecture.readings import (
-    DATA_FLOW_PROJECTION, FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, FlowReading,
+    CLAIM_NODE_TYPE, DATA_FLOW_PROJECTION, FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, FlowReading,
     ObjectReading,
     ReadingCommon, _AREA, _CLAIM, _TABLE,
 )
@@ -62,8 +62,6 @@ from rey_lib.repository_map.indexed_database_object import (
 __all__ = ["CLAIM_NODE_TYPE", "DATA_FLOW_PROJECTION", "FLOW_PROJECTION", "OBJECT_PROJECTION",
            "SCHEMA_PROJECTION", "ObjectMap"]
 
-#: The node type a claim is governed as -- the record ``record`` answers.
-CLAIM_NODE_TYPE: Final = "canonical_object"
 
 
 #: What each reading reads as where a map offers several (#1304, #1438): its tab.

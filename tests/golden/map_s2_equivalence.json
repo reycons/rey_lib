@@ -423,6 +423,7 @@
       "id": "claim:1",
       "kind": "claim",
       "label": "Alpha",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Alpha"
@@ -437,6 +438,7 @@
       "id": "claim:2",
       "kind": "claim",
       "label": "Beta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Beta"
@@ -473,6 +475,7 @@
       "id": "claim:4",
       "kind": "claim",
       "label": "Delta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "outside",
       "title": "Delta"
@@ -679,6 +682,7 @@
       "id": "claim:1",
       "kind": "claim",
       "label": "Alpha",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Alpha"
@@ -695,6 +699,7 @@
       "id": "claim:2",
       "kind": "claim",
       "label": "Beta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Beta"
@@ -731,6 +736,7 @@
       "id": "claim:4",
       "kind": "claim",
       "label": "Delta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "outside",
       "title": "Delta"
@@ -953,6 +959,7 @@
       "id": "claim:1",
       "kind": "claim",
       "label": "Alpha",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Alpha"
@@ -969,6 +976,7 @@
       "id": "claim:2",
       "kind": "claim",
       "label": "Beta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Beta"
@@ -1005,6 +1013,7 @@
       "id": "claim:4",
       "kind": "claim",
       "label": "Delta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "outside",
       "title": "Delta"
@@ -1252,6 +1261,7 @@
       "id": "claim:1",
       "kind": "claim",
       "label": "Alpha",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "focus",
       "title": "Alpha"
@@ -1266,6 +1276,7 @@
       "id": "claim:2",
       "kind": "claim",
       "label": "Beta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Beta"
@@ -1280,6 +1291,7 @@
       "id": "claim:3",
       "kind": "claim",
       "label": "Gamma",
+      "object_type": "canonical_object",
       "outcome": "unevaluated",
       "role": "",
       "title": "Gamma"
@@ -1542,6 +1554,7 @@
       "id": "claim:1",
       "kind": "claim",
       "label": "Alpha",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "focus",
       "title": "Alpha"
@@ -1556,6 +1569,7 @@
       "id": "claim:2",
       "kind": "claim",
       "label": "Beta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Beta"
@@ -1570,6 +1584,7 @@
       "id": "claim:3",
       "kind": "claim",
       "label": "Gamma",
+      "object_type": "canonical_object",
       "outcome": "unevaluated",
       "role": "",
       "title": "Gamma"
@@ -1826,6 +1841,7 @@
       "id": "claim:1",
       "kind": "claim",
       "label": "Alpha",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "focus",
       "title": "Alpha"
@@ -1840,6 +1856,7 @@
       "id": "claim:2",
       "kind": "claim",
       "label": "Beta",
+      "object_type": "canonical_object",
       "outcome": "supported",
       "role": "",
       "title": "Beta"
@@ -1854,6 +1871,7 @@
       "id": "claim:3",
       "kind": "claim",
       "label": "Gamma",
+      "object_type": "canonical_object",
       "outcome": "unevaluated",
       "role": "",
       "title": "Gamma"
