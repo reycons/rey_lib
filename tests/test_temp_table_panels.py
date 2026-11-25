@@ -52,11 +52,11 @@ def test_a_temp_table_is_a_table_panel_headed_as_a_table() -> None:
 
     projected = held.projection()
 
-    header = next(n for n in projected["nodes"]
-                  if n["kind"] == "header" and n["parent"] == "db:8")
-    assert (header["label"], header["object_type"]) == ("pg_temp.staged", "table")
+    # The box states its title and type; the Console map box draws its header (#1646).
+    box = next(n for n in projected["nodes"] if n["id"] == "db:8")
+    assert (box["title"], box["object_type"]) == ("pg_temp.staged", "table")
     # A table's +/-: it opens to its columns.
-    assert any(n["kind"] == "toggle" and n["parent"] == "db:8" for n in projected["nodes"])
+    assert any(one["kind"] == "toggle" for one in box["actions"])
     assert _node(projected, "db:8")["expandable"] is True
     # Its connection is drawn as any table's: from the function that creates it,
     # through that relationship's pill (#1477).

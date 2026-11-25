@@ -18,11 +18,17 @@ from rey_lib.db.database_objects import (
     DatabaseFunction, DatabaseObjectIdentity, DatabaseParameter, DatabaseProcedure,
     DatabaseRoutineIdentity, DatabaseTable, DatabaseView,
 )
-from rey_lib.inferred_architecture.map_objects import (
-    BaseMapObject, MapClass, MapCodeFunction, MapFunction, MapIndexedDatabaseObject,
-    MapIndexObject, MapMethod, MapObjectState, MapProcedure, MapProperty, MapTable,
-    MapViewObject,
+from rey_lib.errors.error_utils import AppError
+from rey_lib.inferred_architecture.architecture_objects import (
+    ArchitectureArea, ArchitectureObject,
 )
+from rey_lib.inferred_architecture.map_objects import (
+    BaseMapObject, MapArchitectureArea, MapArchitectureObject, MapClass, MapCodeFunction,
+    MapFunction, MapIndexedDatabaseObject, MapIndexObject, MapMethod, MapObjectState,
+    MapProcedure, MapProperty, MapTable, MapViewObject,
+)
+from rey_lib.inferred_architecture.object_map import ObjectMap
+from rey_lib.inferred_architecture.readings import OBJECT_PROJECTION
 from rey_lib.repository_map.index_object import (
     CODE_SYMBOL, IndexClass, IndexFunction, IndexIdentity, IndexLocation, IndexMethod,
     IndexObject, IndexProperty,
@@ -366,4 +372,64 @@ def test_an_indexed_reference_opens_by_its_canonical_type(object_type: str, open
     assert issubclass(DatabaseTemporaryTable, DatabaseTable)
     reference = BaseMapObject.of(IndexedDatabaseObject("pg_temp", "staged", object_type, ""))
     assert reference.opens is opens
+
+
+# -- the inferred architecture's canonical objects (#1633, #1635) --------------------
+
+_AREA_ROW = {"inferred_architecture_area_id": 7, "inferred_architecture_generation_id": 1,
+             "area_key": "data_loading", "area_label": "Data loading", "claim_count": 2,
+             "internal_relationship_count": 1, "crossing_relationship_count": 0,
+             "statement": "Sources, transforms and targets.", "sort_order": 40}
+_PLACEMENTS = [{"canonical_object_id": 3, "inferred_architecture_area_id": 7},
+               {"canonical_object_id": 1, "inferred_architecture_area_id": 7},
+               {"canonical_object_id": 9, "inferred_architecture_area_id": 8}]
+_CLAIM_ROW = {"canonical_object_id": 3, "object_key": "rey_lib:Source", "responsibility": "Reads.",
+              "evaluation_outcome": "supported", "evaluation_reason": "Indexed.",
+              "owner_code_symbol_id": 42, "owner_qualified_name": "Source", "owner_kind": "class",
+              "owner_subject_id": "rey_lib/rey_lib/load/source.py", "public_seam": "read",
+              "must_not_bypass": "", "consumer_files": 4, "dependencies": 2, "unresolved_edges": 0}
+
+
+def test_an_area_owns_its_published_statement_order_and_members() -> None:
+    area = ArchitectureArea.from_rows(_AREA_ROW, _PLACEMENTS)
+    assert (area.area_id, area.area_key, area.label, area.statement, area.sort_order) == (
+        7, "data_loading", "Data loading", "Sources, transforms and targets.", 40)
+    # Its membership is its own: only its placements, in id order.
+    assert area.members == (1, 3)
+    assert area.identity == ("inferred_architecture_area", 7) and not area.is_empty
+
+
+def test_an_area_read_without_its_statement_is_refused() -> None:
+    with pytest.raises(AppError, match="statement"):
+        ArchitectureArea.from_rows({k: v for k, v in _AREA_ROW.items() if k != "statement"}, [])
+
+
+def test_an_object_owns_its_evaluation_and_physical_identity() -> None:
+    logical = ArchitectureObject.from_row(_CLAIM_ROW)
+    assert logical.identity == ("canonical_object", 3)
+    assert (logical.evaluation_outcome, logical.owner_code_symbol_id, logical.owner_subject_id) == (
+        "supported", 42, "rey_lib/rey_lib/load/source.py")
+    assert logical.label == "Source"
+    # No area membership is repeated on the object.
+    assert not hasattr(logical, "members")
+
+
+def test_their_map_extensions_are_built_from_them_and_open_only_with_members() -> None:
+    area = BaseMapObject.of(ArchitectureArea.from_rows(_AREA_ROW, _PLACEMENTS))
+    empty = BaseMapObject.of(ArchitectureArea.from_rows(
+        {**_AREA_ROW, "inferred_architecture_area_id": 5}, []))
+    logical = BaseMapObject.of(ArchitectureObject.from_row(_CLAIM_ROW))
+    assert type(area) is MapArchitectureArea and type(logical) is MapArchitectureObject
+    assert area.opens and not empty.opens
+    assert area.map_identity == ("inferred_architecture_area", 7)
+
+
+def test_the_architecture_map_holds_one_object_per_identity() -> None:
+    held = ObjectMap({"kind": "inferred_architecture", "installation": "local"}, OBJECT_PROJECTION, {
+        "areas": [_AREA_ROW], "placements": _PLACEMENTS, "claims": [_CLAIM_ROW],
+        "relationships": [], "area_links": []})
+    area = held.object_named("area:7")
+    assert type(area) is MapArchitectureArea and area.members == (1, 3)
+    assert held.object_named("claim:3") is held.object_named("claim:3")
+    assert type(held.object_named("claim:3")) is MapArchitectureObject
 

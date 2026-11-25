@@ -17,6 +17,7 @@ from rey_lib.content import Content
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.inferred_architecture import object_map as module
 from rey_lib.inferred_architecture.readings import FlowReading
+from rey_lib.inferred_architecture.object_map import DATA_FLOW_PROJECTION
 from rey_lib.inferred_architecture import (
     CLAIM_NODE_TYPE,
     FLOW_PROJECTION,
@@ -47,12 +48,15 @@ READ: dict[str, Any] = {
         {"canonical_object_id": 3, "inferred_architecture_area_id": 20},
     ],
     "areas": [
-        {"inferred_architecture_area_id": 10, "area_label": "Core", "claim_count": 2,
-         "internal_relationship_count": 1, "crossing_relationship_count": 1},
-        {"inferred_architecture_area_id": 20, "area_label": "Edge", "claim_count": 1,
-         "internal_relationship_count": 0, "crossing_relationship_count": 1},
-        {"inferred_architecture_area_id": 30, "area_label": "Empty", "claim_count": 0,
-         "internal_relationship_count": 0, "crossing_relationship_count": 0},
+        {"inferred_architecture_area_id": 10, "area_key": "core", "area_label": "Core",
+         "claim_count": 2, "internal_relationship_count": 1, "crossing_relationship_count": 1,
+         "statement": "The core objects.", "sort_order": 0},
+        {"inferred_architecture_area_id": 20, "area_key": "edge", "area_label": "Edge",
+         "claim_count": 1, "internal_relationship_count": 0, "crossing_relationship_count": 1,
+         "statement": "The edge objects.", "sort_order": 10},
+        {"inferred_architecture_area_id": 30, "area_key": "empty", "area_label": "Empty",
+         "claim_count": 0, "internal_relationship_count": 0, "crossing_relationship_count": 0,
+         "statement": "Nothing is placed here.", "sort_order": 20},
     ],
     "area_links": [
         {"from_area_id": 10, "to_area_id": 20, "relationship_count": 1,
@@ -69,6 +73,13 @@ def _architecture(**context: Any) -> ObjectMap:
 
 def _ids(items: list[dict[str, Any]]) -> list[str]:
     return [item["id"] for item in items]
+
+
+def _objects(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The drawn objects -- areas and claims -- without their panels' parts (#1633:
+    each is a panel with a header row and its relationship control) or the estate's
+    tier labels."""
+    return [node for node in nodes if not node.get("parent") and node["kind"] != "tier"]
 
 
 # -- reading ------------------------------------------------------------------
@@ -136,8 +147,8 @@ def test_the_map_opens_on_the_estate() -> None:
     projected = _architecture().projection()
 
     assert projected["focus"] == {"level": "estate"}
-    assert _ids(projected["nodes"]) == ["area:10", "area:20", "area:30"]
-    assert [n["role"] for n in projected["nodes"]] == ["", "", "empty"]
+    assert _ids(_objects(projected["nodes"])) == ["area:10", "area:20", "area:30"]
+    assert [n["role"] for n in _objects(projected["nodes"])] == ["", "", "empty"]
     assert projected["edges"] == [{"id": "link:10:20", "kind": "link", "source": "area:10",
                                    "target": "area:20", "weight": 1, "direct": False,
                                    "highlight": []}]
@@ -149,7 +160,7 @@ def test_the_map_opens_on_the_estate() -> None:
 
 def test_object_path_retains_the_visited_objects_and_can_retrace_to_root() -> None:
     held = _architecture()
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
     held.double_click("claim:1")
     alpha = held.projection()["path"][-1]["focus"]
     held.double_click("claim:2")
@@ -161,14 +172,18 @@ def test_object_path_retains_the_visited_objects_and_can_retrace_to_root() -> No
     assert [s["value"] for s in held.projection()["path"]] == ["estate"]
 
 
-def test_double_clicking_an_area_drills_into_its_claims_and_their_links() -> None:
+def test_the_area_screen_holds_its_claims_and_their_links() -> None:
     held = _architecture()
 
-    assert held.double_click("area:10") is None
+    held.focus(level="area", area_id=10)
     projected = held.projection()
 
-    assert projected["focus"] == {"level": "area", "area_id": 10}
-    nodes = {n["id"]: n for n in projected["nodes"]}
+    # Entered, its lines to other areas start off (#1633); its own objects' are shown.
+    assert projected["focus"] == {"level": "area", "area_id": 10, "hidden_relationships": ["area:20", "claim:4"]}
+    assert _ids(projected["edges"]) == ["relationship:1:2"]
+    held.focus(level="area", area_id=10, hidden_relationships=[])
+    projected = held.projection()
+    nodes = {n["id"]: n for n in _objects(projected["nodes"])}
     # Inside: 1 and 2. 1 -> 3 leaves to area 20, drawn as that area; 4 is placed
     # nowhere, so it is drawn as itself, outside.
     assert set(nodes) == {"claim:1", "claim:2", "area:20", "claim:4"}
@@ -176,18 +191,21 @@ def test_double_clicking_an_area_drills_into_its_claims_and_their_links() -> Non
     assert nodes["claim:4"]["role"] == "outside"
     assert _ids(projected["edges"]) == [
         "relationship:1:2", "relationship:1:3:area:20", "relationship:4:2:claim:4"]
+    # A line to another area ends at that area's boundary row for the object it reaches.
+    assert next(e for e in projected["edges"] if e["id"] == "relationship:1:3:area:20")[
+        "target"] == "row:claim:3@area:20"
     assert [step["value"] for step in projected["path"]] == ["estate", "area:10"]
 
 
 def test_double_clicking_a_claim_drills_into_it_with_its_neighbours_and_details() -> None:
     held = _architecture()
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
 
     assert held.double_click("claim:1") is None
     projected = held.projection()
 
     assert projected["focus"] == {"level": "object", "claim_id": 1, "area_id": 10}
-    roles = {n["id"]: n["role"] for n in projected["nodes"]}
+    roles = {n["id"]: n["role"] for n in _objects(projected["nodes"])}
     assert roles == {"claim:1": "focus", "claim:2": "", "claim:3": ""}
     assert [step["value"] for step in projected["path"]] == ["estate", "area:10", "object:1"]
     assert ["Object", "rey_lib:Alpha"] in projected["details"]["rows"]
@@ -197,13 +215,14 @@ def test_double_clicking_a_claim_drills_into_it_with_its_neighbours_and_details(
 
 def test_a_first_click_selects_and_the_projection_highlights_its_connections() -> None:
     held = _architecture()
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
 
+    held.focus(level="area", area_id=10, hidden_relationships=[])
     assert held.click("claim:1") is None
     projected = held.projection()
 
     assert projected["selected"] == "claim:1"
-    marks = {n["id"]: n["highlight"] for n in projected["nodes"]}
+    marks = {n["id"]: n["highlight"] for n in _objects(projected["nodes"])}
     # 1 links to 2 and (through area 20) out; 4 links to 2 -- the second ring.
     assert marks == {"claim:1": ["focus", "first"], "claim:2": ["first"],
                      "area:20": ["first"], "claim:4": ["second"]}
@@ -236,7 +255,7 @@ def test_a_right_click_on_a_held_non_claim_changes_nothing() -> None:
 
 def test_a_click_never_opens_however_often_it_repeats() -> None:
     held = _architecture()
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
 
     assert held.click("claim:1") is None
     assert held.click("claim:1") is None
@@ -245,7 +264,7 @@ def test_a_click_never_opens_however_often_it_repeats() -> None:
 
 def test_a_click_on_another_node_moves_the_selection() -> None:
     held = _architecture()
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
     held.click("claim:1")
 
     held.click("claim:2")
@@ -313,7 +332,7 @@ def test_the_map_has_no_separate_record_lookup() -> None:
 
 def test_the_path_moves_the_focus_back() -> None:
     held = _architecture()
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
     held.double_click("claim:1")
 
     held.focus(level="estate")
@@ -484,12 +503,12 @@ def test_inspect_states_the_map_its_focus_and_the_estate_as_map_identities() -> 
 
 def test_inspect_follows_the_live_focus_and_carries_no_presentation_or_source_figures() -> None:
     held = _architecture()
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
     area = held.inspect()
     held.double_click("claim:1")
     claim = held.inspect()
 
-    assert area["focus"] == {"level": "area", "area_id": 10}
+    assert area["focus"] == {"level": "area", "area_id": 10, "hidden_relationships": ["area:20", "claim:4"]}
     assert {e["id"]: e["role"] for e in area["elements"]} == {
         "claim:1": "", "claim:2": "", "area:20": "elsewhere", "claim:4": "outside"}
     assert [r["id"] for r in area["relations"]] == [
@@ -508,7 +527,7 @@ def test_inspect_reports_the_selection_under_the_maps_own_rule() -> None:
     assert held.inspect()["selected"] == "area:10"
 
     # A drill clears the selection; the next inspection says so.
-    held.double_click("area:10")
+    held.focus(level="area", area_id=10)
     assert held.inspect()["selected"] is None
 
 
@@ -704,7 +723,7 @@ def test_switching_readings_retains_same_map_and_its_flow_path():
     held.focus(reading="object")
     held.focus(reading="flow")
     assert held.projection()["focus"]=={"flow":"example"}
-    assert held.projection()["readings"]==[OBJECT_PROJECTION,FLOW_PROJECTION]
+    assert held.projection()["readings"]==[OBJECT_PROJECTION,DATA_FLOW_PROJECTION,FLOW_PROJECTION]
 
 
 def test_failed_flow_read_keeps_previous_focus(monkeypatch):
@@ -982,7 +1001,8 @@ def test_architecture_factory_holds_only_the_object_reading():
                 raise AttributeError(name)
             return lambda: reads.append(name) or []
     held = ObjectMap.for_architecture('local', Control())
-    assert held.projection()['readings'] == ['object']
+    # Its Data Flow reading (#1642) reads nothing at construction.
+    assert held.projection()['readings'] == ['object', 'data_flow']
     assert len(reads) == 5
     assert not any(name.startswith('object_map_flow') for name in reads)
 
@@ -1036,8 +1056,9 @@ def test_an_empty_object_screen_says_nothing_is_published_and_a_drawn_one_nothin
 def test_the_map_declares_what_each_of_its_readings_reads_as() -> None:  # #1438
     held = _with_flows()
     projection = held.projection()
-    assert projection['readings'] == [OBJECT_PROJECTION, FLOW_PROJECTION]
+    assert projection['readings'] == [OBJECT_PROJECTION, DATA_FLOW_PROJECTION, FLOW_PROJECTION]
     assert projection['reading_labels'] == {OBJECT_PROJECTION: 'Object Map',
+                                            DATA_FLOW_PROJECTION: 'Data Flow',
                                             FLOW_PROJECTION: 'Flow Charts'}
 
 
@@ -1128,3 +1149,395 @@ def test_negative_request_guard_follows_its_false_branch_and_preserves_request_c
     assert {n['id'] for n in projection['nodes']} == {'control:100:guard','control:100:create','control:100:exit'}
     assert next(e for e in projection['edges'] if e['source']=='control:100:guard')['label'] == 'false'
     assert projection['path'][-1]['focus']['request_id'] == '100:task'
+
+
+# -- the estate's panels and navigation (#1633) -------------------------------------
+
+def test_every_area_is_a_panel_with_its_label_and_its_statement_as_rollover() -> None:
+    nodes = _architecture().projection()["nodes"]
+
+    # Each area is one box stating its title; the Console map box draws it (#1646).
+    boxes = {n["id"]: n for n in nodes if "title" in n}
+    assert set(boxes) == {"area:10", "area:20", "area:30"}
+    assert boxes["area:10"]["title"] == "Core"
+    # The purpose statement is the header's rollover, never drawn text.
+    assert boxes["area:10"]["hint"] == "The core objects."
+    assert {box for box, one in boxes.items()
+            if [a["kind"] for a in one["actions"]] == ["relations"]} == set(boxes)
+    # No part of a box is projected: its header and controls are the Console's.
+    assert not [n for n in nodes if n["kind"] in ("header", "relations", "controls")]
+
+
+def test_the_estate_tiers_follow_published_dependency_direction_with_a_shelf() -> None:
+    nodes = _architecture().projection()["nodes"]
+    layer = {n["id"]: n["layer"] for n in _objects(nodes)}
+
+    # Core relies on Edge (its published link): Core above, Edge below; Empty has no
+    # published relationship and stands on its own shelf.
+    assert layer == {"area:10": 0, "area:20": 1, "area:30": 2}
+    tiers = {n["layer"]: n["label"] for n in nodes if n["kind"] == "tier"}
+    assert tiers == {0: "Relies on the tiers below · relied on by none",
+                     1: "Foundation — relied on by 1 links from above",
+                     2: "No published relationships"}
+
+
+def test_each_area_panel_states_its_objects_and_their_evaluations() -> None:
+    nodes = {n["id"]: n for n in _architecture().projection()["nodes"]}
+
+    # Each box states what it holds and its objects' evaluations (#1646).
+    assert nodes["area:10"]["summary"] == "2 objects"
+    assert nodes["area:20"]["summary"] == "1 object"
+    assert nodes["area:30"]["summary"] == "No mapped objects"
+    assert nodes["area:10"]["evaluation"] == {"supported": 2}
+    assert nodes["area:20"]["evaluation"] == {"unevaluated": 1}
+    assert "evaluation" not in nodes["area:30"]
+
+
+def test_an_objects_responsibility_is_its_header_rollover() -> None:
+    held = _architecture()
+    held.focus(level="area", area_id=10)
+    boxes = {n["id"]: n for n in held.projection()["nodes"] if "title" in n}
+
+    assert boxes["claim:1"]["hint"] == "Alpha things"
+    assert boxes["area:20"]["hint"] == "The edge objects."
+    # A logical object's controls are the view's pill's: it supports none of its own.
+    assert boxes["claim:1"]["actions"] == []
+
+
+def test_a_double_click_on_an_area_drills_to_its_screen_and_never_rearranges_the_estate() -> None:
+    held = _architecture()
+    estate = _ids(_objects(held.projection()["nodes"]))
+
+    assert held.double_click("area:10") is None
+    assert held.projection()["focus"] == {"level": "area", "area_id": 10, "hidden_relationships": ["area:20", "claim:4"]}
+    held.focus(level="estate")
+    assert _ids(_objects(held.projection()["nodes"])) == estate
+
+
+def test_relationship_lines_turn_off_and_on_for_the_whole_view_and_for_one_panel() -> None:
+    held = _architecture()
+    hide = next(a for a in held.projection()["actions"]
+                if a["role"] == {"act": "hide", "on": "hidden_relationships"})
+    held.focus(**hide["command"]["focus"])
+    projected = held.projection()
+    assert projected["edges"] == []
+    show = next(a for a in projected["actions"]
+                if a["role"] == {"act": "show", "on": "hidden_relationships"})
+    held.focus(**show["command"]["focus"])
+    assert _ids(held.projection()["edges"]) == ["link:10:20"]
+
+    # One panel's control: its lines alone.
+    held.click("relations:area:10")
+    assert held.projection()["edges"] == []
+    held.click("relations:area:10")
+    assert _ids(held.projection()["edges"]) == ["link:10:20"]
+
+
+def test_a_logical_object_drills_into_its_physical_map_by_its_published_identity() -> None:
+    held = ObjectMap({"kind": "inferred_architecture", "installation": "admin"}, OBJECT_PROJECTION, {
+        **{name: [dict(r) for r in rows] for name, rows in READ.items()},
+        "claims": [{**_claim(1, "Alpha"), "owner_code_symbol_id": 77}, _claim(2, "Beta"),
+                   _claim(3, "Gamma", None), _claim(4, "Delta")]})
+    held.focus(level="area", area_id=10)
+
+    assert held.double_click("claim:1") == {
+        "identity": {"kind": "database_schema", "code_symbol_id": 77}}
+    # An object with no published owner drills to its object screen, as before.
+    assert held.double_click("claim:2") is None
+    assert held.projection()["focus"]["level"] == "object"
+
+
+def test_a_code_objects_physical_map_opens_by_its_symbol_with_no_database_scope(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[tuple[Any, ...]] = []
+    held_nodes: list[str] = []
+
+    class _Control:
+        def object_map_table_context(self, *args: Any) -> list[dict[str, Any]]:
+            asked.append(args)
+            return [{"root_count": 1, "root_id": "symbol:77", "nodes": [
+                {"id": "symbol:77", "kind": "code", "label": "rey_lib.load.Source",
+                 "identity": {"code_symbol_id": 77, "dotted_identity": "rey_lib.load.Source",
+                              "object_type": "class"}},
+                {"id": "db:5", "kind": "table", "label": None,
+                 "identity": {"schema": "control", "name": "run", "object_type": "table",
+                              "signature": ""}}],
+                "edges": [{"id": "reference:9", "source": "symbol:77", "target": "db:5",
+                           "kind": "reads", "from_member": None, "to_member": None}]}]
+
+    from rey_lib.repository_map.index_object import IndexClass
+    from tests.test_map_objects import _index
+
+    # The symbol is read as the index publishes it; the database object it reaches is
+    # held as the index's reference -- there is no live database to list.
+    monkeypatch.setattr("rey_lib.inferred_architecture.object_map.IndexObject.read",
+                        lambda control, symbol: _index(IndexClass, symbol, "class"))
+    real_hold = ObjectMap.hold_node
+
+    def hold(self: ObjectMap, node: dict[str, Any], *also: str) -> None:
+        held_nodes.append(node["id"])
+        real_hold(self, node, *also)
+
+    monkeypatch.setattr(ObjectMap, "hold_node", hold)
+    held = ObjectMap.for_code_object(77, installation="admin", control=_Control())
+
+    # No catalog and no schema: the read names the symbol alone.
+    assert asked[0][0] is None and asked[0][2] is None and asked[0][4] == "symbol:77"
+    assert held_nodes == ["symbol:77", "db:5"]
+    assert type(held.object_named("db:5")).__name__ == "MapIndexedDatabaseObject"
+    inspected = held.inspect()
+    assert inspected["subject"] == {"kind": "database_schema", "code_symbol_id": 77}
+    assert [step["value"] for step in inspected["path"]] == ["symbol:77"]
+    assert {element["id"] for element in inspected["elements"]} == {"symbol:77", "db:5"}
+
+
+def _method(member_id: str, symbol: int, owner: int, name: str) -> dict[str, Any]:
+    """A class's member row as the context read lists it, its published symbol's facts."""
+    return {"id": member_id, "name": name, "member_kind": "method", "is_public": True,
+            "code_symbol_id": symbol, "symbol_kind": "method", "qualified_name": name,
+            "dotted_identity": f"pkg.{name}", "owner_code_symbol_id": owner,
+            "owner_symbol_kind": "class"}
+
+
+def test_an_areas_objects_are_their_classes_panels_from_one_set_read(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1633 option 2: an area's logical objects with published owners are drawn as the
+    database Object Map draws a Python class -- members, +/-, member-line, relationship
+    and neighbour controls -- from one context read of the owners as a set of roots."""
+    asked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    class _Control:
+        def object_map_table_context(self, *args: Any, **named: Any) -> list[dict[str, Any]]:
+            asked.append((args, named))
+            return [{"root_count": 2, "nodes": [
+                {"id": "symbol:77", "kind": "code", "label": "pkg.Alpha",
+                 "identity": {"code_symbol_id": 77, "dotted_identity": "pkg.Alpha",
+                              "object_type": "class"},
+                 "members": [_method("member:771", 771, 77, "load")]},
+                {"id": "symbol:88", "kind": "code", "label": "pkg.Beta",
+                 "identity": {"code_symbol_id": 88, "dotted_identity": "pkg.Beta",
+                              "object_type": "class"},
+                 "members": [_method("member:881", 881, 88, "save")]}],
+                "edges": [{"id": "call:1", "source": "symbol:77", "target": "symbol:88",
+                           "kind": "calls", "from_member": "member:771",
+                           "to_member": "member:881"}]}]
+
+    from rey_lib.repository_map.index_object import IndexClass
+    from tests.test_map_objects import _index
+
+    monkeypatch.setattr("rey_lib.inferred_architecture.object_map.IndexObject.read",
+                        lambda control, symbol: _index(IndexClass, symbol, "class"))
+    held = ObjectMap({"kind": "inferred_architecture", "installation": "admin"},
+                     OBJECT_PROJECTION, {
+                         **{name: [dict(r) for r in rows] for name, rows in READ.items()},
+                         "claims": [{**_claim(1, "Alpha"), "owner_code_symbol_id": 77},
+                                    {**_claim(2, "Beta"), "owner_code_symbol_id": 88},
+                                    _claim(3, "Gamma", None), _claim(4, "Delta")]},
+                     control=_Control())
+    held.focus(level="area", area_id=10)
+    projected = held.projection()
+    held.projection()
+
+    # One read, for the area's owners as a set, however often the screen is drawn.
+    assert len(asked) == 1 and asked[0][1] == {"nodes": ["symbol:77", "symbol:88"]}
+    parts = {node["id"]: node for node in projected["nodes"]}
+    # Each object one class box: its title, its member rows, its hint -- and no actions
+    # of its own: the view's pill holds them (the user, 2026-11-24; #1646).
+    assert parts["claim:1"]["title"] == "Alpha"
+    assert parts["claim:1"]["actions"] == []
+    assert {one["kind"] for one in projected["nodes"] if one.get("parent") == "claim:1"} == {
+        "column"}
+    assert not [one for one in projected["nodes"]
+                if one.get("parent") == "claim:1" and one.get("actions")]
+    assert parts["claim:1"]["hint"] == "Alpha things"
+    assert {action["role"]["on"] for action in projected["actions"]} == {
+        "opened", "hidden_connections", "hidden_relationships"}
+    # The member line, solid, from the member it leaves to the member it reaches.
+    member_lines = [edge for edge in projected["edges"] if edge.get("from_member")]
+    assert [(edge["source"], edge["target"]) for edge in member_lines] == [
+        ("member:771", "member:881")]
+
+    # The pill's member-line control hides them alone; the header line stays.
+    hide = next(action for action in projected["actions"]
+                if action["role"] == {"act": "hide", "on": "hidden_connections"})
+    held.focus(**hide["command"]["focus"])
+    assert not [edge for edge in held.projection()["edges"] if edge.get("from_member")]
+    assert [edge for edge in held.projection()["edges"] if not edge.get("from_member")]
+
+    # A member row drills into its class's physical Object Map.
+    assert held.double_click("member:881") == {
+        "identity": {"kind": "database_schema", "code_symbol_id": 88}}
+
+
+def test_a_schema_map_still_requires_its_database_schema() -> None:
+    with pytest.raises(ConfigError, match="DatabaseSchema"):
+        ObjectMap({"kind": "database_schema", "connection": "c", "catalog": "k", "schema": "s"},
+                  SCHEMA_PROJECTION, {})
+
+
+# -- the Data Flow reading (#1642) ---------------------------------------------------
+
+def _operation_row(member_id: str, symbol: int, owner: int, name: str,
+                   **facts: Any) -> dict[str, Any]:
+    """A member row as the context read lists it once code.f_index_object states its Python
+    facts (#1642): its declared parameters, returns, assignments and call arguments."""
+    return {**_method(member_id, symbol, owner, name), "outgoing": [], "incoming": [],
+            "members": [], "parameters": [], "return_sites": [], "assignments": [], **facts}
+
+
+def _parameter(name: str, ordinal: int, annotation: str | None = None) -> dict[str, Any]:
+    return {"name": name, "ordinal": ordinal, "parameter_kind": "positional",
+            "has_default": False, "is_optional": False, "annotation": annotation}
+
+
+def _argument(ordinal: int, expression: str, keyword: str | None = None,
+              kind: str = "expression") -> dict[str, Any]:
+    return {"ordinal": ordinal, "keyword": keyword, "argument_form": "keyword" if keyword
+            else "positional", "argument_kind": kind, "expression": expression}
+
+
+def _call(relationship: int, target: int | None, identity: str, *arguments: dict[str, Any],
+          target_parameters: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
+    return {"code_relationship_id": relationship, "edge_kind": "call",
+            "source_code_symbol_id": 771, "target_code_symbol_id": target,
+            "target_code_file_id": None, "source_identity": "pkg.load",
+            "target_identity": identity, "to_reference": identity, "target_kind": "method",
+            "resolution": "semantic_binding", "is_resolved": target is not None,
+            "is_test": False, "source_line": 10, "source_column": 4,
+            "code_edge_id": relationship, "arguments": list(arguments),
+            "target_parameters": list(target_parameters)}
+
+
+_SAVE_PARAMETERS = (_parameter("self", 0), _parameter("rows", 1, "list"),
+                    _parameter("mode", 2, "str"))
+_LOAD = _operation_row(
+    "symbol:771", 771, 77, "load",
+    parameters=[_parameter("self", 0), _parameter("path", 1, "str"), _parameter("mode", 2, "str"),
+                _parameter("limit", 3, "int")],
+    assignments=[{"source_line": 5, "source_column": 8, "target_kind": "name",
+                  "target_chain": "rows", "attribute_name": None, "is_augmented": False},
+                 # An input the operation reassigns: which value is passed is not published.
+                 {"source_line": 6, "source_column": 8, "target_kind": "name",
+                  "target_chain": "limit", "attribute_name": None, "is_augmented": False}],
+    return_sites=[{"ordinal": 0, "source_line": 12, "has_value": True,
+                   "value_kind": "name_chain", "value_chain": "rows"}],
+    outgoing=[
+        # rows positionally, mode by keyword, a literal: two established movements.
+        _call(1, 881, "pkg.save", _argument(0, "rows"), _argument(1, "mode", "mode"),
+              _argument(2, "'w'", kind="string_literal"), _argument(3, "limit"),
+              target_parameters=_SAVE_PARAMETERS),
+        # Unresolved: nothing reaches a known operation.
+        _call(2, None, "open", _argument(0, "path")),
+        # A composed expression is not the input itself.
+        _call(3, 991, "pkg.log", _argument(0, "path.upper()")),
+    ])
+_SAVE = _operation_row("symbol:881", 881, 88, "save", parameters=list(_SAVE_PARAMETERS))
+
+
+def _data_flow_map(monkeypatch: pytest.MonkeyPatch,
+                   load: dict[str, Any] | None = None) -> ObjectMap:
+    """The architecture map with area 10's classes Alpha (load) and Beta (save) read."""
+    loaded = dict(_LOAD if load is None else load)
+
+    class _Control:
+        def object_map_table_context(self, *args: Any, **named: Any) -> list[dict[str, Any]]:
+            return [{"root_count": 2, "nodes": [
+                {"id": "symbol:77", "kind": "code", "label": "pkg.Alpha",
+                 "identity": {"code_symbol_id": 77, "dotted_identity": "pkg.Alpha",
+                              "object_type": "class"}, "members": [dict(loaded)]},
+                {"id": "symbol:88", "kind": "code", "label": "pkg.Beta",
+                 "identity": {"code_symbol_id": 88, "dotted_identity": "pkg.Beta",
+                              "object_type": "class"}, "members": [dict(_SAVE)]}],
+                "edges": []}]
+
+    from rey_lib.repository_map.index_object import IndexClass, IndexObject
+    from tests.test_map_objects import _index
+
+    def read(_control: Any, symbol: int) -> Any:
+        return (IndexObject.from_row(_SAVE) if symbol == 881
+                else _index(IndexClass, symbol, "class"))
+
+    monkeypatch.setattr("rey_lib.inferred_architecture.object_map.IndexObject.read", read)
+    return ObjectMap({"kind": "inferred_architecture", "installation": "admin"},
+                     OBJECT_PROJECTION, {
+                         **{name: [dict(r) for r in rows] for name, rows in READ.items()},
+                         "claims": [{**_claim(1, "Alpha"), "owner_code_symbol_id": 77},
+                                    {**_claim(2, "Beta"), "owner_code_symbol_id": 88},
+                                    _claim(3, "Gamma", None), _claim(4, "Delta")]},
+                     control=_Control())
+
+
+def _operation_screen(held: ObjectMap) -> dict[str, Any]:
+    """Data Flow tab, area 10, then a double-click on load's member row."""
+    held.focus(reading=DATA_FLOW_PROJECTION, level="area", area_id=10)
+    held.projection()
+    assert held.double_click("symbol:771") is None
+    return held.projection()
+
+
+def test_the_data_flow_tab_draws_only_the_movement_the_index_establishes(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1642: an operation's Data Flow -- its inputs, assigned locals and returns as rows,
+    each input or local passed exactly as written into a resolved call as a line: to the
+    parameter a keyword names, else to the callee's panel. Nothing else is drawn."""
+    projected = _operation_screen(_data_flow_map(monkeypatch))
+
+    assert projected["projection"] == DATA_FLOW_PROJECTION
+    assert projected["focus"]["level"] == "operation"
+    assert [node["id"] for node in projected["nodes"] if node.get("expandable")] == [
+        "symbol:771", "symbol:881"]
+    rows = [node["label"] for node in projected["nodes"]
+            if node["kind"] == "column" and node["parent"] == "symbol:771"]
+    assert rows == ["self", "path: str", "mode: str", "limit: int", "rows =", "limit =",
+                    "return rows"]
+    # limit is an input and reassigned: both rows, and no line from either.
+    # A positional line reaches the callee's box; the Console attaches it (#1646).
+    assert {(edge["source"], edge["target"]) for edge in projected["edges"]} == {
+        ("assigned:771:rows", "symbol:881"),
+        ("input:771:mode", "input:881:mode")}
+    assert projected["nodes"][0]["title"] == "pkg.load"
+    assert projected["nodes"][0]["actions"] == []
+    assert [step["label"] for step in projected["path"]] == ["Estate", "Core", "load"]
+    assert projected["notice"] == ""
+
+
+def test_a_callee_opens_its_own_data_flow_and_the_operation_its_physical_map(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1642: a callee's panel opens that operation's Data Flow, the path keeps the way
+    back, and the operation's own panel drills into its class's physical Object Map."""
+    held = _data_flow_map(monkeypatch)
+    _operation_screen(held)
+    # A press on a box's header is its box's (#1646: the Console map box sends it).
+    assert held.double_click("symbol:881") is None
+    projected = held.projection()
+    assert [step["label"] for step in projected["path"]] == ["Estate", "Core", "load", "save"]
+    assert [node["id"] for node in projected["nodes"] if node.get("expandable")] == ["symbol:881"]
+    assert held.double_click("symbol:881") == {
+        "identity": {"kind": "database_schema", "code_symbol_id": 88}}
+    held.focus(**projected["path"][2]["focus"])
+    assert held.projection()["focus"]["code_symbol_id"] == 771
+
+
+def test_the_selection_does_not_travel_to_the_data_flow_tab(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1490 preserved: the Object Map's selection is its screen's, never Data Flow's."""
+    held = _data_flow_map(monkeypatch)
+    held.focus(level="area", area_id=10)
+    held.projection()
+    held.click("claim:1")
+    assert held.projection()["selected"] == "claim:1"
+    held.focus(reading=DATA_FLOW_PROJECTION)
+    assert held.projection()["selected"] is None
+
+
+def test_an_operation_whose_facts_are_unpublished_says_so(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1642: a read that does not state the Python facts leaves them unknown -- the
+    screen says so and draws no movement, never an empty flow as if there were none."""
+    load = {key: value for key, value in _LOAD.items()
+            if key not in ("parameters", "return_sites", "assignments")}
+    load["outgoing"] = []
+    projected = _operation_screen(_data_flow_map(monkeypatch, load))
+    assert projected["edges"] == []
+    assert projected["notice"].startswith("The index does not publish")
+

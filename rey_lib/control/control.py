@@ -1461,12 +1461,16 @@ class Control:
     def object_map_table_context(self, catalog: str, provider: str, schema: str,
                                  table: Optional[str], node: Optional[str],
                                  installation: str, object_type: str = "table",
-                                 signature: str = "") -> list[dict[str, Any]]:
-        """An indexed object's neighbourhood (#1360): code.f_object_map_table_context."""
+                                 signature: str = "",
+                                 nodes: Optional[list[str]] = None) -> list[dict[str, Any]]:
+        """An indexed object's neighbourhood (#1360): code.f_object_map_table_context.
+        ``nodes`` (#1633): a set of indexed nodes, each a root, read at once -- the roots,
+        their members and the lines between them; None reads the one root as before."""
         return [dict(row) for row in self._call_rows("get_object_map_table_context", {
             "catalog": catalog, "provider": provider, "schema": schema, "table": table,
             "node": node, "installation": installation,
             "object_type": object_type, "signature": signature,
+            "nodes": None if nodes is None else [str(one) for one in nodes],
         }, required=True)]
 
     def object_map_column_lineage(self, catalog: str, provider: str,

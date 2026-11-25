@@ -115,6 +115,8 @@ def _hiding(focus: dict[str, Any]) -> list[str]:
     one = ObjectMap.__new__(ObjectMap)
     one._objects, one._drawn, one._sequence, one._listings = {}, {}, {}, {}
     one._schema = None
+    # Its subject, as every map has one: a schema map's, naming no code symbol (#1638).
+    one.subject = {"kind": "database_schema"}
     # The map's schema reading, active (#1490): the hidden lines are its screen's.
     one._kept, one.projection_kind = {SCHEMA_PROJECTION: SchemaReading(
         one, subject={}, control=None, read={}, database=None, index_installation="",

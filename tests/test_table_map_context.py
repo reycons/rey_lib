@@ -429,9 +429,9 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
     # The class: a panel, collapsed -- its dotted identity, its kind.
     control = nodes["symbol:10"]
     assert (control["expandable"], control["expanded"]) == (True, False)
-    assert (nodes["header:symbol:10"]["label"], nodes["header:symbol:10"]["object_type"]) == (
+    assert (control["title"], control["object_type"]) == (
         "rey_lib.control.control.Control", "class")
-    assert "toggle:symbol:10" in nodes
+    assert "toggle:symbol:10" in _actions(nodes)
     # Collapsed, it shows only the members its drawn lines name (#1560): a relationship
     # map, not a class inventory -- run_log, on no line, is not shown.
     assert sorted(n["id"] for n in nodes.values()
@@ -445,8 +445,8 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
     assert edges["call:1"]["target"] == "symbol:12"
     # The function that belongs to no class: its own panel, no members to open.
     assert nodes["symbol:20"]["expandable"] is True
-    assert "toggle:symbol:20" not in nodes
-    assert nodes["header:symbol:20"]["label"] == "rey_lib.ai.load.load_instructions"
+    assert "toggle:symbol:20" not in _actions(nodes)
+    assert nodes["symbol:20"]["title"] == "rey_lib.ai.load.load_instructions"
     # No node is a source file.
     assert not any(n.get("role") == "file" for n in nodes.values())
 
@@ -517,6 +517,12 @@ def _drawn(held):
             {edge["id"]: (edge["source"], edge["target"]) for edge in screen["edges"]})
 
 
+def _actions(nodes):
+    """Every action a box or a row declares (#1646), by its id, with its owner."""
+    return {action["id"]: {**action, "owner": node_id}
+            for node_id, node in nodes.items() for action in node.get("actions") or []}
+
+
 def test_each_method_row_is_its_own_mapped_method_owned_by_its_class(monkeypatch) -> None:
     """Every method row resolves to its own MapMethod by its published identity, owned by
     its class; a member the index publishes as no method keeps its row, unheld (#1562)."""
@@ -531,8 +537,8 @@ def test_each_method_row_is_its_own_mapped_method_owned_by_its_class(monkeypatch
     held.click("toggle:symbol:10")
     nodes, _ = _drawn(held)
     assert "symbol:13" in nodes
-    assert {"neighbours:symbol:11", "neighbours:symbol:12"} <= set(nodes)
-    assert "neighbours:symbol:13" not in nodes
+    assert {"neighbours:symbol:11", "neighbours:symbol:12"} <= set(_actions(nodes))
+    assert "neighbours:symbol:13" not in _actions(nodes)
 
 
 def test_the_map_reads_no_method_on_its_own(monkeypatch) -> None:
@@ -551,12 +557,13 @@ def test_a_method_rows_circle_is_the_header_circle_at_its_row(monkeypatch) -> No
     no pill round it (the user, 2026-11-22)."""
     held = _method_map(monkeypatch, [])
     nodes, _ = _drawn(held)
-    circle = nodes["neighbours:symbol:11"]
-    assert (circle["kind"], circle["parent"], circle["beside"], circle["action_id"],
-            circle["pressed"]) == (
-        "neighbours", "symbol:10", "symbol:11", "toggle_immediate_relations", False)
-    assert not any(node.get("wraps") == "symbol:11" for node in nodes.values())
-    assert nodes["neighbours:symbol:10"]["beside"] == "header:symbol:10"
+    actions = _actions(nodes)
+    circle = actions["neighbours:symbol:11"]
+    # The row's own action: the Console map box draws it beside the row, alone (#1646).
+    assert (circle["kind"], circle["owner"], circle["action_id"], circle["pressed"]) == (
+        "neighbours", "symbol:11", "toggle_immediate_relations", False)
+    assert [one["id"] for one in nodes["symbol:11"]["actions"]] == ["neighbours:symbol:11"]
+    assert actions["neighbours:symbol:10"]["owner"] == "symbol:10"
 
 
 def test_calls_inside_a_class_show_only_while_one_of_their_methods_is_pressed(monkeypatch) -> None:
@@ -639,12 +646,14 @@ def test_class_and_method_circles_are_independent(monkeypatch) -> None:
     held = _method_map(monkeypatch, [])
     held.click("neighbours:symbol:12")
     nodes, _ = _drawn(held)
-    assert (nodes["neighbours:symbol:12"]["pressed"], nodes["neighbours:symbol:10"]["pressed"],
-            nodes["neighbours:symbol:11"]["pressed"]) == (True, False, False)
+    actions = _actions(nodes)
+    assert (actions["neighbours:symbol:12"]["pressed"], actions["neighbours:symbol:10"]["pressed"],
+            actions["neighbours:symbol:11"]["pressed"]) == (True, False, False)
     held.click("neighbours:symbol:10")
     nodes, _ = _drawn(held)
-    assert (nodes["neighbours:symbol:12"]["pressed"], nodes["neighbours:symbol:10"]["pressed"],
-            nodes["neighbours:symbol:11"]["pressed"]) == (True, True, False)
+    actions = _actions(nodes)
+    assert (actions["neighbours:symbol:12"]["pressed"], actions["neighbours:symbol:10"]["pressed"],
+            actions["neighbours:symbol:11"]["pressed"]) == (True, True, False)
     assert held.current_focus["shown_neighbours"] == ["symbol:12", "symbol:10"]
 
 
@@ -654,7 +663,7 @@ def test_a_saved_method_circle_is_restored_and_an_unheld_member_refused(monkeypa
     held = _method_map(monkeypatch, [])
     held.focus(table="run", hidden_generations=[], shown_neighbours=["symbol:12"])
     nodes, _ = _drawn(held)
-    assert nodes["neighbours:symbol:12"]["pressed"] is True
+    assert _actions(nodes)["neighbours:symbol:12"]["pressed"] is True
     with pytest.raises(ConfigError):
         held.focus(table="run", shown_neighbours=["symbol:13"])
     with pytest.raises(ConfigError):
@@ -777,13 +786,13 @@ def test_the_maps_own_read_states_the_member_an_explain_selected(monkeypatch) ->
 def test_a_python_header_opens_at_its_definition(monkeypatch) -> None:  # #1464
     held = _python_member_map(monkeypatch)
     # The class and the standalone function: each its file, at its own definition line.
-    assert held.context_click("header:symbol:10") == {
+    assert held.context_click("symbol:10") == {
         "identity": {"kind": "configured_file", "root": "{apps}",
                      "relative_path": "rey_lib/rey_lib/control/control.py"},
         "focus": {"line": 30}}
     assert held.context_click("symbol:20")["focus"] == {"line": 12}
     # Cmd-click on a header is no member: it explains what the right-click opens, as before.
-    assert held.explain_member("header:symbol:10") is None
+    assert held.explain_member("symbol:10") is None
 
 
 def test_a_database_object_expands_beside_python_objects(monkeypatch) -> None:  # #1463

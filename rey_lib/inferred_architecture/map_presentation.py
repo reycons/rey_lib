@@ -21,7 +21,7 @@ objects and relationships answer through their published operations only.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 
 from rey_lib.content import Content
 from rey_lib.db.database_objects import data_type_category, parameter_role
@@ -34,9 +34,8 @@ from rey_lib.inferred_architecture.map_relationship import (
 
 __all__ = ["MapPresentation"]
 
-#: A table's or view's header row (#1426): it names the object; a click selects it.
-_HEADER: Final = "header:"
-#: The +/- on a header row (#1426): a click shows or hides the object's columns.
+#: The +/- on a box (#1426): a click shows or hides the object's columns. Each box
+#: action is named by its prefix and its owner (#1646); the Console draws it.
 _TOGGLE: Final = "toggle:"
 #: The connections control on a header row (#1426): a click hides or restores
 #: every line into or out of the object, nothing else.
@@ -46,15 +45,16 @@ _LINKS: Final = "links:"
 _RELATIONS: Final = "relations:"
 #: The per-object visibility toggle for its immediate relations in this map.
 _NEIGHBOURS: Final = "neighbours:"
-#: The pill a header's controls sit in (#1426): drawn only, never pressed.
-_CONTROLS: Final = "controls:"
+#: An estate tier's label, and a boundary panel's row for another area's object (#1633).
+_TIER: Final = "tier:"
+_ROW: Final = "row:"
 #: Each header control that hides a kind of line (#1426), and the focus key that
 #: holds the objects whose lines of that kind are hidden: the connections control
 #: the column-to-column lines, the relationships control the header-to-header ones.
 _HIDDEN_LINES: Final = ((_LINKS, "hidden_connections"), (_RELATIONS, "hidden_relationships"))
-#: An ER box's own parts, never marked for a selection: its header and its controls.
-_BOX_PARTS: Final = frozenset({"header", "toggle", "links", "relations", "neighbours",
-                               "controls", "group"})
+#: A box's own projected parts, never marked for a selection: its group headings. Its
+#: header and controls are the Console map box's own and are never projected (#1646).
+_BOX_PARTS: Final = frozenset({"group"})
 #: A level-1 column flow (#1426): input column -> output column, its transforms hidden.
 _COLUMN_FLOW_EDGE: Final = "column_flow:"
 #: One column pair of a foreign key drawn between rows or boxes (#1426).
@@ -99,6 +99,10 @@ _KEY_FLAGS: Final = ("primary_key", "foreign_key", "unique")
 #: among its Outputs -- the output role -- yet never a parameter.
 _RETURN: Final = "return"
 _OUTPUT_ROLE: Final = "output"
+#: What each Data Flow row is a fact of (#1642), as the reading states it.
+_INPUT_FACT: Final = "input"
+_ASSIGNED_FACT: Final = "assigned"
+_RETURNED_FACT: Final = "returned"
 #: The node kinds drawn as a table's or view's box (decision (d)).
 _OPENABLE: Final = frozenset({"table", "view"})
 #: The shape / colour key of each reading's screen.
@@ -276,14 +280,20 @@ class MapPresentation:
         ]
 
     def view_actions(self, openable: list[dict[str, Any]], panels: list[dict[str, Any]],
-                     focused: bool, listed: dict[str, str]) -> dict[str, Any]:
+                     focused: bool, listed: dict[str, str], *,
+                     kinds: tuple[tuple[str, str, str], ...] | None = None,
+                     lines: tuple[tuple[str, str], ...] = _HIDDEN_LINES) -> dict[str, Any]:
         """The whole view's controls (#1426), as declared actions (#1151): each its role
         and the complete command that takes it -- the generation toggles where the map
         is ``focused`` on one object, the object-type toggles, the +/- that applies
         now, and hiding or showing every shown object's lines. ``listed`` names each
         openable object as the reading lists it in the opened list."""
+        # ``kinds`` and ``lines``: the object-type toggles and the line kinds a map offers --
+        # a database map's all of them; the architecture map (#1633) none and its
+        # relationship lines only.
         actions: list[dict[str, Any]] = []
-        for on, key, value in (_GENERATION_TOGGLES if focused else ()) + _TYPE_TOGGLES:
+        kinds = _TYPE_TOGGLES if kinds is None else kinds
+        for on, key, value in (_GENERATION_TOGGLES if focused else ()) + kinds:
             hidden_values = list(self.focus.get(key) or [])
             hidden = value in hidden_values
             values = ([one for one in hidden_values if one != value] if hidden
@@ -305,7 +315,7 @@ class MapPresentation:
                                 **self.focus, "opened": (every if closed else []) + kept}}})
         objects = [element["id"] for element in openable + panels]
         # Column lines and header lines each hide on their own (#1426).
-        for _, on in _HIDDEN_LINES if objects else ():
+        for _, on in lines if objects else ():
             hidden = bool(self.focus.get(on))
             focus = {key: value for key, value in self.focus.items() if key != on}
             actions.append({"role": {"act": _SHOW if hidden else _HIDE, "on": on},
@@ -324,11 +334,14 @@ class MapPresentation:
     def er_headers(self, nodes: list[dict[str, Any]], openable: list[dict[str, Any]],
                    expanded: set[str], panels: list[dict[str, Any]],
                    identities: dict[str, tuple[str, str, str]],
-                   code_objects: set[str], states: dict[str, set[str]]) -> None:
-        """Every table, view and function one panel (#1426): a header row with its type
-        and fully qualified name -- its ``identities`` entry, as the reading names it --
-        and on it a table's or view's +/-, and every panel's controls that hide or
-        restore its column lines and its header lines, each on its own. ``code_objects``
+                   code_objects: set[str], states: dict[str, set[str]],
+                   controlled: set[str] | None = None) -> None:
+        """Every table, view and function one box (#1426, #1646): its title -- its type
+        and fully qualified name, its ``identities`` entry as the reading names it -- and
+        the actions it supports: a table's or view's +/-, and the controls that hide or
+        restore its column lines and its header lines, each on its own, each named by the
+        id a press on it is resolved by. The Console's map box draws the box. Only the
+        ``controlled`` boxes (every box where None) support those actions. ``code_objects``
         are the drawn objects the reading holds as code objects; ``states`` the objects
         each kind of control is pressed for, as the reading states them."""
         boxes = {element["id"] for element in openable}
@@ -349,40 +362,140 @@ class MapPresentation:
                 object_type = node["kind"] if node.get("kind") in _OPENABLE else object_type
             node["expandable"] = True
             node["expanded"] = node["id"] in expanded
-            header = f"{_HEADER}{node['id']}"
-            nodes.append({"id": header, "kind": "header", "parent": node["id"],
-                          "label": title, "object_type": object_type, "ordinal": 0})
-            self._stands(header, node["id"])
-            if node["id"] in boxes:
-                toggle = f"{_TOGGLE}{node['id']}"
-                nodes.append({"id": toggle, "kind": "toggle", "parent": node["id"],
-                              "beside": header, "label": "",
-                              "expanded": node["id"] in expanded,
-                              "pressed": node["id"] in expanded,
-                              "action_id": "toggle_object_columns", "ordinal": 0})
-                self._stands(toggle, node["id"], "toggle")
-            links = f"{_LINKS}{node['id']}"
-            nodes.append({"id": links, "kind": "links", "parent": node["id"],
-                          "beside": header, "label": "",
-                          "hidden": node["id"] in hidden, "pressed": node["id"] not in hidden,
-                          "action_id": "hide_connections", "ordinal": 1})
-            self._stands(links, node["id"], "links")
-            relations = f"{_RELATIONS}{node['id']}"
-            nodes.append({"id": relations, "kind": "relations", "parent": node["id"],
-                          "beside": header, "label": "",
-                          "hidden": node["id"] in unrelated,
-                          "pressed": node["id"] not in unrelated,
-                          "action_id": "hide_relationships", "ordinal": 2})
-            self._stands(relations, node["id"], "relations")
-            shown = f"{_NEIGHBOURS}{node['id']}"
-            nodes.append({"id": shown, "kind": "neighbours", "parent": node["id"],
-                          "beside": header, "label": "", "ordinal": 3,
-                          "pressed": node["id"] in neighbours,
-                          "action_id": "toggle_immediate_relations"})
-            self._stands(shown, node["id"], "neighbours")
-            # The pill the header's controls sit in, one outline around them all.
-            nodes.append({"id": f"{_CONTROLS}{node['id']}", "kind": "controls",
-                          "parent": node["id"], "wraps": header, "label": ""})
+            node["title"] = title
+            node["object_type"] = object_type
+            if controlled is not None and node["id"] not in controlled:
+                node["actions"] = []
+                continue
+            actions = ([self._action(node["id"], "toggle", "toggle_object_columns", 0,
+                                     node["id"] in expanded, expanded=node["id"] in expanded)]
+                       if node["id"] in boxes else [])
+            actions += [
+                self._action(node["id"], "links", "hide_connections", 1,
+                             node["id"] not in hidden, hidden=node["id"] in hidden),
+                self._action(node["id"], "relations", "hide_relationships", 2,
+                             node["id"] not in unrelated, hidden=node["id"] in unrelated),
+                self._action(node["id"], "neighbours", "toggle_immediate_relations", 3,
+                             node["id"] in neighbours)]
+            node["actions"] = actions
+
+    #: Each box action's id prefix, by its kind: the id a press on it is resolved by.
+    _ACTION_IDS: ClassVar[dict[str, str]] = {
+        "toggle": _TOGGLE, "links": _LINKS, "relations": _RELATIONS, "neighbours": _NEIGHBOURS}
+
+    def _action(self, owner: str, kind: str, action_id: str, ordinal: int, pressed: bool,
+                **state: bool) -> dict[str, Any]:
+        """One action a box or a row supports (#1646): its kind, its registered action,
+        its place among the owner's actions, whether it is pressed and the state it
+        shows -- named by the id a press on it is resolved by (``control_for``)."""
+        control = f"{self._ACTION_IDS[kind]}{owner}"
+        self._stands(control, owner, kind)
+        return {"id": control, "kind": kind, "action_id": action_id, "ordinal": ordinal,
+                "pressed": pressed, **state}
+
+    def architecture_panels(self, nodes: list[dict[str, Any]], unrelated: set[str],
+                            hints: dict[str, str] | None = None,
+                            summaries: dict[str, str] | None = None,
+                            evaluations: dict[str, dict[str, int]] | None = None,
+                            controlled: set[str] | None = None) -> None:
+        """Every area and logical object one panel (#1633), in the database panels'
+        language: a header row with its label -- its published description (``hints``:
+        an area's purpose statement, an object's responsibility) as the header's rollover,
+        never drawn text -- what it holds where the reading summarises it (``summaries``),
+        its objects' evaluations counted (``evaluations``), and -- on the ``controlled``
+        boxes, every box where None -- the relationship action, which hides or restores
+        that box's lines (``unrelated``: the objects whose relationships are hidden, as the
+        reading states them). The Console's map box draws the box."""
+        hints = hints or {}
+        summaries = summaries or {}
+        for node in list(nodes):
+            # A logical object already a box of its class (er_headers) keeps that one.
+            if node.get("parent") or node["kind"] not in ("area", "claim") or "title" in node:
+                continue
+            node["expandable"] = True
+            node["expanded"] = False
+            node["title"] = node.get("label") or ""
+            hint = hints.get(node["id"]) or node.get("statement") or ""
+            if hint:
+                node["hint"] = hint
+            if summaries.get(node["id"]):
+                node["summary"] = summaries[node["id"]]
+            # Its objects' evaluations, each outcome counted (#1633).
+            counts = (evaluations or {}).get(node["id"])
+            if counts:
+                node["evaluation"] = dict(counts)
+            node["actions"] = ([self._action(
+                node["id"], "relations", "hide_relationships", 0,
+                node["id"] not in unrelated, hidden=node["id"] in unrelated)]
+                if controlled is None or node["id"] in controlled else [])
+
+    @staticmethod
+    def architecture_tiers(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
+        """The estate's areas in tiers by published dependency direction (#1633): an area
+        sits above every area it has a published link to -- its tier the longest chain of
+        links below it -- and an area with no published link on a shelf of its own. Each
+        tier is labelled by what its links state, and each area and label carries its
+        ``layer`` (0 the top) for the layout to keep. Not an execution order: a link says
+        what an area's objects depend on, never when anything runs."""
+        areas = [node for node in nodes if node["kind"] == "area" and not node.get("parent")]
+        ids = {node["id"] for node in areas}
+        below: dict[str, set[str]] = {}
+        for edge in edges:
+            if edge["source"] in ids and edge["target"] in ids and edge["source"] != edge["target"]:
+                below.setdefault(edge["source"], set()).add(edge["target"])
+        linked = set(below) | {one for targets in below.values() for one in targets}
+
+        def depth(area: str, seen: frozenset[str] = frozenset()) -> int:
+            under = [one for one in below.get(area, ()) if one not in seen]
+            return 0 if not under else 1 + max(depth(one, seen | {area}) for one in under)
+
+        depths = {area: depth(area) for area in linked}
+        top = max(depths.values(), default=0)
+        layers = {area: top - value for area, value in depths.items()}
+        shelf = top + 1
+        relied = {area: sum(1 for source, targets in below.items() if area in targets)
+                  for area in linked}
+        labels: dict[int, str] = {}
+        for layer in range(top + 1):
+            members = [area for area, at in layers.items() if at == layer]
+            users = sum(relied[area] for area in members)
+            if layer == top and top > 0:
+                labels[layer] = f"Foundation — relied on by {users} links from above"
+            elif layer == 0:
+                labels[layer] = "Relies on the tiers below · relied on by none"
+            else:
+                labels[layer] = f"Relies on the tiers below · relied on by {users} links"
+        labels[shelf] = "No published relationships"
+        for node in areas:
+            node["layer"] = layers.get(node["id"], shelf)
+        for layer, label in labels.items():
+            if any(node["layer"] == layer for node in areas):
+                nodes.append({"id": f"{_TIER}{layer}", "kind": "tier", "label": label,
+                              "layer": layer})
+
+    def boundary_rows(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                      ends: dict[str, tuple[str, str, str, str]]) -> None:
+        """On an area's screen (#1633), each other area it works with is a boundary panel
+        whose rows are that area's objects the relationships reach: ``ends`` names, for
+        each line to another area, the end it reaches there -- (the area's node, the
+        object's id, its label, its evaluation). The line is drawn to that row; the row
+        stands for its object."""
+        rows: dict[str, dict[str, Any]] = {}
+        for edge in edges:
+            end = ends.get(edge["id"])
+            if end is None:
+                continue
+            area, logical, label, outcome = end
+            row = f"{_ROW}{logical}@{area}"
+            if row not in rows:
+                rows[row] = {"id": row, "kind": "column", "parent": area, "label": label,
+                             "outcome": outcome, "ordinal": len(rows) + 2}
+                self._stands(row, logical)
+            if edge["target"] == area:
+                edge["target"] = row
+            elif edge["source"] == area:
+                edge["source"] = row
+        nodes.extend(rows.values())
 
     def _stands(self, drawn: str, element: str, control: str = "") -> None:
         """Record a drawn part standing for ``element``; a control also which control it is."""
@@ -408,13 +521,48 @@ class MapPresentation:
             edges = [{**relation, "direct": bool(row.get("is_direct"))}
                      for relation, row in relations]
             return nodes, edges
+        # The estate: each area with its published counts and its purpose statement (#1633:
+        # the statement is its panel header's rollover hint), each link its weight.
         nodes = [{**element, "claim_count": row["claim_count"],
                   "internal_relationship_count": row["internal_relationship_count"],
-                  "crossing_relationship_count": row["crossing_relationship_count"]}
+                  "crossing_relationship_count": row["crossing_relationship_count"],
+                  "statement": row.get("statement") or ""}
                  for element, row in elements]
         edges = [{**relation, "weight": row["relationship_count"],
                   "direct": bool(row["direct_relationship_count"])}
                  for relation, row in relations]
+        return nodes, edges
+
+    # -- an operation's data flow (#1642) --------------------------------------------------
+
+    def data_flow(self, panels: list[tuple[str, str, str, list[tuple[str, str, str, Any]]]],
+                  lines: list[tuple[str, str, str]],
+                  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """An operation's Data Flow drawn in the Object Map's own parts (#1642): each
+        operation the reading states a panel -- its header row and a row per fact -- and
+        each movement the reading established a call line from the row it leaves to the
+        row, or the box, it reaches. ``panels`` are ``(id, label, object_type,
+        facts)``, each fact ``(row id, kind, name, annotation)`` -- an input reads
+        ``name: annotation``, an assigned local ``name =``, a return ``return name``;
+        ``lines`` are ``(id, source, target)``. Rows are selected, never drilled. The
+        Console's map box draws each box."""
+        nodes: list[dict[str, Any]] = []
+        for panel, label, object_type, facts in panels:
+            nodes.append({"id": panel, "kind": "code", "label": label, "expandable": True,
+                          "expanded": True, "title": label, "object_type": object_type,
+                          "actions": []})
+            for ordinal, (row, kind, name, annotation) in enumerate(facts, start=1):
+                text = (f"{name} =" if kind == _ASSIGNED_FACT
+                        else f"return {name}" if kind == _RETURNED_FACT else name)
+                # An input or a return reads with its annotation exactly as written.
+                if annotation and kind != _ASSIGNED_FACT:
+                    text = f"{text}: {annotation}"
+                nodes.append({"id": row, "kind": "column", "role": "member", "parent": panel,
+                              "label": text, "ordinal": ordinal})
+                self.drawn_ids.add(row)
+        edges = [{"id": line, "kind": "call", "direct": True, "source": source,
+                  "target": target} for line, source, target in lines]
+        self.drawn_ids |= {edge["id"] for edge in edges}
         return nodes, edges
 
     @staticmethod
@@ -612,13 +760,11 @@ class MapPresentation:
                     self.connected_rows.add(member["id"])
                 if member["id"] not in methods:
                     continue
-                shown = f"{_NEIGHBOURS}{member['id']}"
-                nodes.append({"id": shown, "kind": "neighbours", "parent": node["id"],
-                              "beside": member["id"], "label": "", "ordinal": 0,
-                              "pressed": member["id"] in neighbours,
-                              "action_id": "toggle_immediate_relations"})
-                # The button alone: no pill round it (the user, 2026-11-22).
-                self._stands(shown, member["id"], "neighbours")
+                # The row's own action (#1646); the Console's map box draws it alone,
+                # no pill round it (the user, 2026-11-22).
+                nodes[-1]["actions"] = [self._action(
+                    member["id"], "neighbours", "toggle_immediate_relations", 0,
+                    member["id"] in neighbours)]
         self.drawn_ids |= drawn
         for edge in edges:
             for end, member in (("source", "from_member"), ("target", "to_member")):
@@ -695,7 +841,8 @@ class MapPresentation:
         row's own circle (#1561). Returns the rows and circles taken out."""
         ends = {end for edge in edges for end in (edge["source"], edge["target"])}
         rows = {row for row in self.connected_rows if row not in ends}
-        gone = rows | {node["id"] for node in nodes if node.get("beside") in rows}
+        gone = rows | {action["id"] for node in nodes if node["id"] in rows
+                       for action in node.get("actions") or []}
         nodes[:] = [node for node in nodes if node["id"] not in gone]
         self.drawn_ids -= gone
         self.connected_rows -= rows
@@ -745,20 +892,16 @@ class MapPresentation:
                    known: dict[str, dict[str, Any]],
                    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]],
                               dict[str, dict[str, Any]]]:
-        """The focused lineage's boxes, header rows, column rows and transforms (#1426):
-        each object holding a participating column an ER box of its name and those
-        columns only, each column's type and keys as the reading resolved them through
-        their owners (``known``), each transform as its retained member states it.
-        Returns the nodes, the column rows and the transforms; each box's header stands
-        for its box."""
+        """The focused lineage's boxes, column rows and transforms (#1426): each object
+        holding a participating column a box of its name and those columns only, each
+        column's type and keys as the reading resolved them through their owners
+        (``known``), each transform as its retained member states it. Returns the nodes,
+        the column rows and the transforms; the Console's map box draws each box."""
         nodes: list[dict[str, Any]] = []
         for box in boxes:
-            nodes.append({**box, "expandable": True})
-            header = f"{_HEADER}{box['id']}"
-            nodes.append({"id": header, "kind": "header", "parent": box["id"],
-                          "label": box["label"],
-                          "object_type": box["identity"]["object_type"], "ordinal": 0})
-            self.stands_for[header] = box["id"]
+            # The box states its title and type; the Console's map box draws it (#1646).
+            nodes.append({**box, "expandable": True, "title": box["label"],
+                          "object_type": box["identity"]["object_type"], "actions": []})
         columns: dict[str, dict[str, Any]] = {}
         transforms: dict[str, dict[str, Any]] = {}
         for one in read.get("nodes") or []:

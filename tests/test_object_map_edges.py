@@ -28,7 +28,8 @@ def _held(monkeypatch, rows):
 
 def test_single_click_highlights_only_the_edge_and_its_endpoints():
     held = _architecture()
-    held.focus(level="area", area_id=10)
+    # Lines to other areas revealed (#1633: they start off when the area is entered).
+    held.focus(level="area", area_id=10, hidden_relationships=[])
     before = dict(held.projection()["focus"])
     held.click("relationship:1:2")
     projected = held.projection()
@@ -48,7 +49,9 @@ def test_double_click_shows_indexed_call_sites_and_right_click_uses_the_file_ope
     held.double_click("relationship:1:2")
     assert calls[0] == ("object_map_edge_evidence", {"sources": [1], "targets": [2]})
     projected = held.projection()
-    assert projected["focus"] == {"level": "area", "area_id": 10}
+    # Its lines to other areas start off (#1633).
+    assert projected["focus"] == {"level": "area", "area_id": 10,
+                                  "hidden_relationships": ["area:20", "claim:4"]}
     assert "Alpha.run → Beta.read" in projected["details"]["rows"][-1][1]
     assert "rey_lib/rey_lib/example.py:42" in projected["details"]["rows"][-1][1]
     assert held.inspect()["selected"] == "relationship:1:2"

@@ -9,6 +9,8 @@ never a wrapper around the subject, never a second object for it:
     MapFunction(DatabaseFunction, BaseMapObject)    MapProperty(IndexProperty, BaseMapObject)
     MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject)
     MapIndexObject(IndexObject, BaseMapObject)
+    MapArchitectureArea(ArchitectureArea, BaseMapObject)    (#1633)
+    MapArchitectureObject(ArchitectureObject, BaseMapObject)
 
 **Construction (#1486, verified).** A subject is read through its existing
 canonical class and factory -- a database read, ``IndexObject.read`` -- and the
@@ -38,13 +40,17 @@ from rey_lib.db.database_objects import (
 )
 from rey_lib.errors.error_utils import DatabaseError
 from rey_lib.files.file import File
+from rey_lib.inferred_architecture.architecture_objects import (
+    ArchitectureArea, ArchitectureObject,
+)
 from rey_lib.repository_map.index_object import (
     IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject, IndexProperty,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
 __all__ = [
-    "BaseMapObject", "MapClass", "MapCodeFunction", "MapFile", "MapFunction", "MapIndexObject",
+    "BaseMapObject", "MapArchitectureArea", "MapArchitectureObject",
+    "MapClass", "MapCodeFunction", "MapFile", "MapFunction", "MapIndexObject",
     "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapProcedure", "MapProperty",
     "MapTable", "MapViewObject",
 ]
@@ -396,6 +402,35 @@ class MapIndexObject(IndexObject, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexObject
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+
+
+# -- inferred-architecture extensions (#1633) ---------------------------------------
+
+
+def _architecture_map_identity(self: Any) -> tuple[str, int]:
+    """Its published canonical identity: an area's or a logical object's."""
+    return self.identity
+
+
+@dataclass(frozen=True)
+class MapArchitectureArea(ArchitectureArea, BaseMapObject):
+    """An architecture area on a map: a feature panel, opened to show the logical
+    objects placed in it."""
+
+    SUBJECT: ClassVar[type] = ArchitectureArea
+    map_identity = property(_architecture_map_identity)
+
+    @property
+    def opens(self) -> bool:
+        return not self.is_empty
+
+
+@dataclass(frozen=True)
+class MapArchitectureObject(ArchitectureObject, BaseMapObject):
+    """A logical object on a map: drawn inside the area it is placed in."""
+
+    SUBJECT: ClassVar[type] = ArchitectureObject
+    map_identity = property(_architecture_map_identity)
 
 
 # -- the mapped file --------------------------------------------------------------

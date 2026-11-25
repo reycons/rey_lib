@@ -42,9 +42,10 @@ from enum import Enum
 from typing import Any
 
 __all__ = [
-    "CLASS_ATTRIBUTE", "CODE_SYMBOL", "IndexCallable", "IndexClass", "IndexClassAttribute",
-    "IndexFunction", "IndexIdentity", "IndexLocation", "IndexMember", "IndexMethod",
-    "IndexObject", "IndexOwnedSymbol", "IndexProperty", "IndexRelationship", "Knowledge",
+    "CLASS_ATTRIBUTE", "CODE_SYMBOL", "IndexArgument", "IndexAssignment", "IndexCallable",
+    "IndexClass", "IndexClassAttribute", "IndexFunction", "IndexIdentity", "IndexLocation",
+    "IndexMember", "IndexMethod", "IndexObject", "IndexOwnedSymbol", "IndexParameter",
+    "IndexProperty", "IndexRelationship", "IndexReturnSite", "Knowledge",
 ]
 
 #: The two published identities an index object may have (#1485).
@@ -131,6 +132,57 @@ class IndexClassAttribute:
 
 
 @dataclass(frozen=True)
+class IndexParameter:
+    """A declared parameter as the index publishes it (code.parameter_vw, #1642): its
+    name, its place, its kind and its annotation exactly as written."""
+
+    name: str
+    ordinal: int
+    parameter_kind: str
+    has_default: bool
+    is_optional: bool
+    annotation: str | None
+
+
+@dataclass(frozen=True)
+class IndexArgument:
+    """One argument of a published call (code.call_argument_vw, #1642): its place, its
+    keyword where one is written, and the expression exactly as written -- never
+    evaluated or resolved."""
+
+    ordinal: int
+    keyword: str | None
+    argument_form: str
+    argument_kind: str
+    expression: str | None
+
+
+@dataclass(frozen=True)
+class IndexReturnSite:
+    """One published return (code.return_site_vw, #1642): what it states it returns --
+    a value's kind and, where it is a name chain, that chain."""
+
+    ordinal: int
+    source_line: int | None
+    has_value: bool
+    value_kind: str | None
+    value_chain: str | None
+
+
+@dataclass(frozen=True)
+class IndexAssignment:
+    """One published assignment target (code.assignment_vw, #1642). The index states no
+    value source: what was assigned is unknown, never inferred."""
+
+    source_line: int | None
+    source_column: int | None
+    target_kind: str
+    target_chain: str
+    attribute_name: str | None
+    is_augmented: bool
+
+
+@dataclass(frozen=True)
 class IndexRelationship:
     """One published relationship, as code.relationship_vw states it.
 
@@ -153,6 +205,11 @@ class IndexRelationship:
     is_test: bool
     source_line: int | None
     source_column: int | None
+    #: The call's own edge, its published arguments and its resolved target's declared
+    #: parameters (#1642); empty where the read does not state them.
+    code_edge_id: int | None = None
+    arguments: tuple[IndexArgument, ...] = ()
+    target_parameters: tuple[IndexParameter, ...] = ()
 
     @property
     def target_knowledge(self) -> Knowledge:
@@ -188,6 +245,18 @@ class IndexObject:
     class_attributes: tuple[IndexClassAttribute, ...] = ()
     #: A class attribute's own identity, where this object is one; None for a symbol.
     code_class_attribute_id: int | None = None
+    #: Its published Python facts (#1642): declared parameters, return sites and
+    #: assignment targets -- and whether the read it came from states them at all.
+    parameters: tuple[IndexParameter, ...] = ()
+    return_sites: tuple[IndexReturnSite, ...] = ()
+    assignments: tuple[IndexAssignment, ...] = ()
+    data_facts_published: bool = False
+
+    @property
+    def data_facts_knowledge(self) -> Knowledge:
+        """Its parameters, returns, assignments and call arguments (#1642): what the read
+        states; a read that does not carry them leaves them unknown, never absent."""
+        return Knowledge.PRESENT if self.data_facts_published else Knowledge.UNKNOWN
 
     @property
     def identity(self) -> IndexIdentity:
@@ -284,6 +353,20 @@ class IndexObject:
                 annotation=one.get("annotation"),
                 modifiers=tuple(str(word) for word in one.get("modifiers") or ()),
             ) for one in row.get("class_attributes") or ()),
+            parameters=tuple(_parameter(one) for one in row.get("parameters") or ()),
+            return_sites=tuple(IndexReturnSite(
+                ordinal=int(one["ordinal"]), source_line=one.get("source_line"),
+                has_value=bool(one.get("has_value")), value_kind=one.get("value_kind"),
+                value_chain=one.get("value_chain"),
+            ) for one in row.get("return_sites") or ()),
+            assignments=tuple(IndexAssignment(
+                source_line=one.get("source_line"), source_column=one.get("source_column"),
+                target_kind=_text(one, "target_kind"), target_chain=_text(one, "target_chain"),
+                attribute_name=one.get("attribute_name"),
+                is_augmented=bool(one.get("is_augmented")),
+            ) for one in row.get("assignments") or ()),
+            # The read states its Python facts (#1642) when it carries them at all.
+            data_facts_published="parameters" in row,
         )
 
 
@@ -430,6 +513,22 @@ def _relationship(one: dict[str, Any]) -> IndexRelationship:
         is_test=bool(one.get("is_test")),
         source_line=one.get("source_line"),
         source_column=one.get("source_column"),
+        code_edge_id=one.get("code_edge_id"),
+        arguments=tuple(IndexArgument(
+            ordinal=int(arg["ordinal"]), keyword=arg.get("keyword"),
+            argument_form=_text(arg, "argument_form"), argument_kind=_text(arg, "argument_kind"),
+            expression=arg.get("expression"),
+        ) for arg in one.get("arguments") or ()),
+        target_parameters=tuple(_parameter(each) for each in one.get("target_parameters") or ()),
+    )
+
+
+def _parameter(one: dict[str, Any]) -> IndexParameter:
+    """A declared parameter as the read states it (#1642)."""
+    return IndexParameter(
+        name=_text(one, "name"), ordinal=int(one["ordinal"]),
+        parameter_kind=_text(one, "parameter_kind"), has_default=bool(one.get("has_default")),
+        is_optional=bool(one.get("is_optional")), annotation=one.get("annotation"),
     )
 
 

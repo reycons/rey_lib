@@ -39,14 +39,18 @@ from typing import Any, Final
 
 from rey_lib.db.database_objects import DatabaseSchema
 from rey_lib.errors.error_utils import AppError, ConfigError
+from rey_lib.inferred_architecture.architecture_objects import (
+    ArchitectureArea, ArchitectureObject,
+)
 from rey_lib.inferred_architecture.map_objects import (
     BaseMapObject, MapFile, MapFunction, MapProcedure, MapTable, MapViewObject,
 )
 from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
 from rey_lib.inferred_architecture.readings import (
-    FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, FlowReading, ObjectReading,
-    ReadingCommon, _TABLE,
+    DATA_FLOW_PROJECTION, FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, FlowReading,
+    ObjectReading,
+    ReadingCommon, _AREA, _CLAIM, _TABLE,
 )
 from rey_lib.repository_map.index_object import (
     CODE_SYMBOL, IndexIdentity, IndexMethod, IndexObject,
@@ -55,15 +59,16 @@ from rey_lib.repository_map.indexed_database_object import (
     IndexedDatabaseMember, IndexedDatabaseObject,
 )
 
-__all__ = ["CLAIM_NODE_TYPE", "FLOW_PROJECTION", "OBJECT_PROJECTION", "SCHEMA_PROJECTION",
-           "ObjectMap"]
+__all__ = ["CLAIM_NODE_TYPE", "DATA_FLOW_PROJECTION", "FLOW_PROJECTION", "OBJECT_PROJECTION",
+           "SCHEMA_PROJECTION", "ObjectMap"]
 
 #: The node type a claim is governed as -- the record ``record`` answers.
 CLAIM_NODE_TYPE: Final = "canonical_object"
 
 
 #: What each reading reads as where a map offers several (#1304, #1438): its tab.
-_READING_LABELS: Final = {OBJECT_PROJECTION: "Object Map", FLOW_PROJECTION: "Flow Charts"}
+_READING_LABELS: Final = {OBJECT_PROJECTION: "Object Map", DATA_FLOW_PROJECTION: "Data Flow",
+                          FLOW_PROJECTION: "Flow Charts"}
 #: Each focus list naming objects by their per-object state (#1488), and the published
 #: operations of an object it names that read and set that state (#1482 D5). The focus
 #: keeps the list's order and its names exactly as given; the object holds the state.
@@ -131,15 +136,22 @@ class ObjectMap:
         self._connection: Any = connection
         self._schema: DatabaseSchema | None = (
             read if projection_kind == SCHEMA_PROJECTION and isinstance(read, DatabaseSchema) else None)
-        if projection_kind == SCHEMA_PROJECTION and self._schema is None:
+        # A code object's physical map (#1638) is identified by its code symbol alone and
+        # reads no schema; every other schema map reads its DatabaseSchema.
+        if projection_kind == SCHEMA_PROJECTION and self._schema is None \
+                and self.subject.get("code_symbol_id") is None:
             raise ConfigError("A schema map reads its schema as a DatabaseSchema.")
         if self._schema is not None:
             self._hold_schema(self._schema)
         self._read: dict[str, Any] = read if isinstance(read, dict) else {}
+        if projection_kind == OBJECT_PROJECTION:
+            self._hold_architecture()
         #: The readings this one object holds (#1304): the active one is
         #: ``projection_kind``; ``focus(reading=...)`` moves between them. An
-        #: architecture map read with its flows holds the flow reading too.
+        #: architecture map read with its flows holds the flow reading too; every
+        #: architecture map holds its Data Flow reading (#1642).
         self._readings: tuple[str, ...] = (projection_kind,) + (
+            (DATA_FLOW_PROJECTION,) if projection_kind == OBJECT_PROJECTION else ()) + (
             (FLOW_PROJECTION,) if projection_kind == OBJECT_PROJECTION and "flows" in read
             else ())
         #: The selected node (#1099), which a click sets and the projection
@@ -333,6 +345,24 @@ class ObjectMap:
                     self._drawn[entry.identity.name] = requested
                     self._drawn[f"{_TABLE}{entry.identity.name}"] = requested
 
+    def _hold_architecture(self) -> None:
+        """The published architecture's areas and logical objects as mapped objects
+        (#1633): one per canonical identity, each named by the node its reading draws it
+        as. An area holds its placements; an object its own facts.
+
+        Raises:
+            AppError: When a read lacks a published fact an area or object owns.
+        """
+        placements = self._read.get("placements", [])
+        for row in self._read.get("areas", []):
+            area = ArchitectureArea.from_rows(row, placements)
+            self._register(area.identity, area)
+            self._drawn[f"{_AREA}{area.area_id}"] = area.identity
+        for row in self._read.get("claims", []):
+            logical = ArchitectureObject.from_row(row)
+            self._register(logical.identity, logical)
+            self._drawn[f"{_CLAIM}{logical.object_id}"] = logical.identity
+
     def _listing(self, schema: str) -> DatabaseSchema:
         """The live listing of ``schema``: the map's own, or read once through the
         live connection (#1488 C) -- a failed read stays a failure.
@@ -421,7 +451,9 @@ class ObjectMap:
         """
         live = next((one for one in _LIVE_EXTENSIONS if one.INDEX_OBJECT_TYPE == object_type),
                     None)
-        if live is not None:
+        # A code object's map (#1638) has no live database to list: a database object its
+        # relationships reach is held as the index's reference.
+        if live is not None and self.subject.get("code_symbol_id") is None:
             matches = [entry for entry in getattr(self._listing(schema), live.SUBJECT.KIND)
                        if entry.identity.name == name
                        and str(getattr(entry.identity, "signature", "") or "") == signature]
@@ -533,6 +565,23 @@ class ObjectMap:
                    connection=connection, layout_control=control)
         return held
 
+    @classmethod
+    def for_code_object(cls, code_symbol_id: int, *, installation: str,
+                        control: Any) -> "ObjectMap":
+        """A Python object's physical map (#1638): the existing schema map's construction,
+        identified by the object's canonical code-symbol identity alone -- no database
+        connection, catalog or schema. It opens on the object's context: its members, its
+        published relationships and the database objects indexed relationships reach.
+
+        Raises:
+            AppError: When the index does not identify exactly one object for the symbol.
+        """
+        symbol = int(code_symbol_id)
+        held = cls({"kind": "database_schema", "code_symbol_id": symbol}, SCHEMA_PROJECTION, {},
+                   control=control, index_installation=installation, layout_control=control)
+        held.focus(node=f"symbol:{symbol}")
+        return held
+
     # -- behaviour ---------------------------------------------------------------
 
     def focus(self, **focus: Any) -> None:
@@ -621,9 +670,11 @@ class ObjectMap:
         """
         return self._reading.open(self._reading.object_for(str(node_id or "")))
 
-    def double_click(self, node_id: str) -> None:
-        """Drill into the node's map context: the active reading's double-click."""
-        self._reading.double_click(self._reading.object_for(str(node_id or "")))
+    def double_click(self, node_id: str) -> dict[str, Any] | None:
+        """Drill into the node's map context: the active reading's double-click. A drill
+        that leaves this map -- a logical object into its physical map (#1638) -- answers
+        the subject it opens; every other drill answers None."""
+        return self._reading.double_click(self._reading.object_for(str(node_id or "")))
 
     def projection(self) -> dict[str, Any]:
         """The focused screen: nodes, edges, the path back, the details, and the

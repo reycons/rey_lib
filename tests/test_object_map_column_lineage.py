@@ -186,26 +186,30 @@ def test_a_routine_parameter_is_owned_by_its_own_signed_routine() -> None:  # #1
     assert held.member("db:21").owner == IndexedDatabaseObject("risk", "books", "table", "")
 
 
+def _action(projected: dict[str, Any], action_id: str) -> dict[str, Any]:
+    """One action a box or a row declares (#1646), with its owner."""
+    return next({**action, "owner": node["id"]} for node in projected["nodes"]
+                for action in node.get("actions") or [] if action["id"] == action_id)
+
+
 def test_collapsed_every_table_is_a_box_with_a_header_and_reads_no_lineage() -> None:
     held, control = _map()
 
     projected = held.projection()
 
+    # Each table one box: its title and the actions it supports; the Console map box
+    # draws its header, its controls and their pill (#1646).
     assert [(n["id"], n["kind"]) for n in projected["nodes"]] == [
-        ("table:trades", "table"), ("table:books", "table"),
-        ("header:table:trades", "header"), ("toggle:table:trades", "toggle"),
-        ("links:table:trades", "links"), ("relations:table:trades", "relations"),
-        ("neighbours:table:trades", "neighbours"), ("controls:table:trades", "controls"),
-        ("header:table:books", "header"), ("toggle:table:books", "toggle"),
-        ("links:table:books", "links"), ("relations:table:books", "relations"),
-        ("neighbours:table:books", "neighbours"), ("controls:table:books", "controls")]
+        ("table:trades", "table"), ("table:books", "table")]
+    for box in ("table:trades", "table:books"):
+        assert [one["id"] for one in _node(projected, box)["actions"]] == [
+            f"toggle:{box}", f"links:{box}", f"relations:{box}", f"neighbours:{box}"]
     assert _node(projected, "table:trades")["expandable"] is True
     assert _node(projected, "table:trades")["expanded"] is False
-    assert _node(projected, "header:table:trades")["parent"] == "table:trades"
-    # The +/- is its own node on the header's row.
-    assert {key: _node(projected, "toggle:table:trades")[key]
-            for key in ("parent", "beside", "expanded")} == {
-        "parent": "table:trades", "beside": "header:table:trades", "expanded": False}
+    assert _node(projected, "table:trades")["title"] == "risk.trades"
+    # The +/- is its own action, on the box.
+    assert {key: _action(projected, "toggle:table:trades")[key]
+            for key in ("owner", "expanded")} == {"owner": "table:trades", "expanded": False}
     assert _edges(projected, "foreign_key") == {
         "fk:trades:trades_book_fk:0": ("table:trades", "table:books")}
     assert control.lineage_calls == []
@@ -218,7 +222,7 @@ def test_the_plus_minus_shows_and_hides_its_columns_and_keeps_the_selection() ->
 
     held.click("toggle:table:trades")
     assert held.projection()["focus"]["opened"] == ["trades"]
-    assert _node(held.projection(), "toggle:table:trades")["expanded"] is True
+    assert _action(held.projection(), "toggle:table:trades")["expanded"] is True
     held.click("toggle:table:trades")
 
     assert held.projection()["focus"]["opened"] == []
@@ -231,14 +235,15 @@ def test_tables_views_and_functions_are_one_panel_with_a_qualified_name() -> Non
 
     projected = held.projection()
 
-    headers = {n["parent"]: (n["label"], n["object_type"])
-               for n in projected["nodes"] if n["kind"] == "header"}
+    headers = {n["id"]: (n["title"], n["object_type"])
+               for n in projected["nodes"] if "title" in n}
     assert headers == {"table:books": ("risk.books", "table"),
                        "db:1": ("risk.trades", "table"),
                        "db:3": ("risk.exposure", "view"),
                        "db:4": ("risk.book_total", "function")}
     # A function opens to its parameters (#1426, #1451): it has a +/- as well.
-    assert {n["parent"] for n in projected["nodes"] if n["kind"] == "toggle"} == {
+    assert {n["id"] for n in projected["nodes"]
+            if any(one["kind"] == "toggle" for one in n.get("actions") or [])} == {
         "table:books", "db:1", "db:3", "db:4"}
     assert _node(projected, "db:4")["expandable"] is True
     # Column rows carry no data type text.
@@ -276,7 +281,7 @@ def test_a_header_click_lights_the_objects_genealogy_however_expanded(
     held.focus(table="books", opened=opened, **({"lineage": lineage} if lineage else {}))
     held.projection()
 
-    held.click("header:table:books")
+    held.click("table:books")
     projected = held.projection()
 
     marks = {n["id"]: n["highlight"] for n in projected["nodes"]
@@ -290,15 +295,13 @@ def test_the_header_controls_sit_together_beside_the_title_in_one_pill() -> None
 
     projected = held.projection()
 
-    controls = {n["id"]: n for n in projected["nodes"]
-                if n.get("parent") == "table:trades" and n["kind"] != "header"}
-    # The +/- rightmost, the connections control to its left, the pill around them.
-    assert (controls["toggle:table:trades"]["beside"], controls["toggle:table:trades"]["ordinal"]) \
-        == ("header:table:trades", 0)
-    assert (controls["links:table:trades"]["beside"], controls["links:table:trades"]["ordinal"]) \
-        == ("header:table:trades", 1)
-    assert controls["controls:table:trades"]["wraps"] == "header:table:trades"
-    assert controls["links:table:trades"]["hidden"] is False
+    # The +/- rightmost, the connections control to its left: the box's actions in their
+    # order, which the Console map box sets beside its title in one pill (#1646).
+    actions = {one["id"]: one for one in _node(projected, "table:trades")["actions"]}
+    assert actions["toggle:table:trades"]["ordinal"] == 0
+    assert actions["links:table:trades"]["ordinal"] == 1
+    assert actions["links:table:trades"]["hidden"] is False
+    assert not [n for n in projected["nodes"] if n.get("parent") == "table:trades"]
 
 
 #: The exposure view's column-to-column lines, drawn while every object is expanded.
@@ -338,7 +341,7 @@ def test_hiding_an_objects_connections_hides_its_lines_only(
     nodes = {n["id"]: n for n in hidden["nodes"]}
     assert {e["id"] for e in hidden["edges"]} == drawn - owned
     assert {n["id"] for n in before["nodes"]} - drawing == set(nodes)
-    assert nodes[f"{control}:db:3"]["hidden"] is True
+    assert _action(hidden, f"{control}:db:3")["hidden"] is True
     assert held._selected == "table:books"
     assert hidden["focus"][state] == ["db:3"]
 
@@ -409,7 +412,7 @@ def test_a_click_on_the_header_selects_its_object_and_opens_nothing() -> None:
     held, _ = _map()
     held.projection()
 
-    held.click("header:table:trades")
+    held.click("table:trades")
 
     assert held.projection()["focus"]["opened"] == []
     assert held._selected == "table:trades"
@@ -512,7 +515,6 @@ def test_a_selected_row_lights_what_it_feeds_collapsed_boxes_included() -> None:
     assert control.lineage_calls[-1][1] == 22
     assert _node(projected, "db:22")["highlight"] == ["focus"]
     assert _node(projected, "db:3")["highlight"] == ["downstream"]
-    assert _node(projected, "header:table:books")["highlight"] == []
     assert _node(projected, "db:1")["highlight"] == ["subdued"]
     flow = next(e for e in projected["edges"] if e["id"] == "column_flow:db:22:db:51")
     assert flow["highlight"] == ["downstream"]
@@ -587,9 +589,9 @@ def test_a_header_right_click_and_drill_act_on_its_object() -> None:
     held, _ = _map()
     held.projection()
 
-    opened = held.context_click("header:table:trades")
+    opened = held.context_click("table:trades")
     assert opened["identity"]["name"] == "trades"
-    held.double_click("header:table:books")
+    held.double_click("table:books")
     assert held.projection()["focus"]["table"] == "books"
 
 
@@ -629,16 +631,14 @@ def test_a_double_clicked_column_focuses_its_lineage_to_three_graph_edges() -> N
     # transform a small node on the line between them, read left to right.
     assert [(n["id"], n["kind"], n.get("parent"), n["label"]) for n in projected["nodes"]] == [
         ("db:2", "table", None, "risk.books"),
-        ("header:db:2", "header", "db:2", "risk.books"),
         ("db:3", "view", None, "risk.exposure"),
-        ("header:db:3", "header", "db:3", "risk.exposure"),
         ("db:22", "column", "db:2", "name"), ("db:51", "column", "db:3", "book_name"),
         ("db:31", "transform", None, "book_name ← upper")]
     assert {e["id"]: (e["source"], e["target"]) for e in projected["edges"]} == {
         "reference:41": ("db:22", "db:31"), "reference:42": ("db:31", "db:51")}
-    # Each header names its object's type: the icon that defines it.
-    assert [(n["id"], n["object_type"]) for n in projected["nodes"] if n["kind"] == "header"] == [
-        ("header:db:2", "table"), ("header:db:3", "view")]
+    # Each box names its title and its object's type: the icon that defines it.
+    assert [(n["id"], n["title"], n["object_type"]) for n in projected["nodes"]
+            if "title" in n] == [("db:2", "risk.books", "table"), ("db:3", "risk.exposure", "view")]
     assert projected["direction"] == "RIGHT"
     assert [one["label"] for one in projected["legend"]] == [
         "Table / View", "Column", "Transform", "Column derivation (flow)"]
@@ -754,7 +754,7 @@ def test_on_the_focused_lineage_a_row_refocuses_a_header_selects_and_the_path_re
     held, control = _focused()
     held.projection()
 
-    held.click("header:db:3")
+    held.click("db:3")
     assert held.projection()["details"]["rows"][0] == ["Object", "risk.exposure"]
     held.double_click("db:51")
     projected = held.projection()
@@ -815,7 +815,7 @@ def test_an_explained_row_is_a_member_named_and_selected_on_either_screen() -> N
                       "object_type": "table", "column": "name"}
     assert held._selected == "db:22"
     assert held.explain_member("table:books") is None
-    assert held.explain_member("header:table:books") is None
+    assert held.explain_member("table:books") is None
     focused, _ = _focused()
     focused.projection()
     assert focused.explain_member("db:51")["object"] == "exposure"
@@ -939,7 +939,7 @@ def test_an_object_header_is_no_member_and_goes_on_to_its_owner() -> None:
     held.focus(table="books", opened=["books"])
     held.projection()
 
-    assert held.explain_member("header:table:books") is None
+    assert held.explain_member("table:books") is None
 
 
 def test_only_tables_and_views_on_the_screen_open() -> None:

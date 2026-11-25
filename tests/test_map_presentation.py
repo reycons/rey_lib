@@ -96,14 +96,16 @@ def test_the_map_keeps_no_drawing() -> None:
         assert not hasattr(ObjectMap, moved), moved
 
 
-def test_a_drawn_header_and_its_controls_stand_for_their_object() -> None:
-    """Presentation returns what each drawn part stands for; the reading keeps it and a
-    gesture on it acts on the object (#1544 identity ruling)."""
+def test_a_boxs_declared_actions_stand_for_their_object() -> None:
+    """Presentation returns what each declared action stands for; the reading keeps it and
+    a press on it acts on the object (#1544 identity ruling). A box's header is the
+    Console map box's own: a press on it is sent as its box (#1646)."""
     # With a Control every table is an ER panel; nothing opened, nothing is read.
     held = _schema(control=object())
-    held.projection()
+    box = next(node for node in held.projection()["nodes"] if node["id"] == "table:run")
     reading = held._reading
-    assert reading.object_for("header:table:run") == "table:run"
+    assert [action["id"] for action in box["actions"]] == [
+        "toggle:table:run", "links:table:run", "relations:table:run", "neighbours:table:run"]
     assert reading.control_for("toggle:table:run") == ("opened", "table:run")
     assert reading.control_for("links:table:run") == ("hidden_connections", "table:run")
     assert reading.object_for("table:run") == "table:run"

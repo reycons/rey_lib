@@ -78,7 +78,8 @@ def _schema() -> list[Any]:
         ("hide links", lambda held: held.click("links:table:run")),
         ("hide relations", lambda held: held.click("relations:table:run")),
         ("neighbours", lambda held: held.click("neighbours:table:run")),
-        ("click header", lambda held: held.click("header:table:run")),
+        # A press on a box's header is its box's (#1646: the Console map box sends it).
+        ("click header", lambda held: held.click("table:run")),
         ("click key", lambda held: held.click("fk:run_log:run_log_run_fk:0")),
         ("hide tables", lambda held: held.focus(hidden_object_types=["table"])),
     ])
@@ -123,7 +124,7 @@ def _context(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         ("click member", lambda one: one.click("symbol:11")),
         ("explain member", lambda one: one.explain_member("symbol:11")),
         ("open member", lambda one: one.context_click("symbol:11")),
-        ("open header", lambda one: one.context_click("header:symbol:10")),
+        ("open header", lambda one: one.context_click("symbol:10")),
         ("click pill", lambda one: one.click("pill:bridge:1:2")),
     ])
 
@@ -146,49 +147,10 @@ def test_the_map_behaves_as_before_s2(name: str, monkeypatch: pytest.MonkeyPatch
             for row in (step["projection"].get("details") or {}).get("rows", []):
                 if row[0] == "Call site":
                     row[1] = Content("Call site", row[1], "python").projection()["content"]
-    if name == "context":  # #1560/#1561: published members and their own connections.
-        from tests.test_table_map_context import _python_context
-        facts = {member["id"]: member for node in _python_context()[0]["nodes"]
-                 for member in node.get("members", [])}
-        pending = [expected]
-        while pending:
-            item = pending.pop()
-            if isinstance(item, list):
-                pending.extend(item)
-            elif isinstance(item, dict):
-                for member in item.get("members", []):
-                    published = facts[member["id"]]
-                    assert all(published[key] == value for key, value in member.items())
-                    member.update(published)
-                pending.extend(item.values())
-        for step in expected[2:]:
-            nodes = step["projection"]["nodes"]
-            for ordinal, (identity, label) in enumerate([
-                ("symbol:11", "ai_instructions"), ("symbol:12", "ai_settings"),
-            ], 1):
-                row = {"highlight": [], "id": identity, "kind": "column", "label": label,
-                       "member_kind": "method", "ordinal": ordinal,
-                       "parent": "symbol:10", "role": "member"}
-                at = next((i for i, node in enumerate(nodes) if node["id"] == identity), None)
-                if at is None:
-                    at = next(i for i, node in enumerate(nodes) if node["kind"] == "transform")
-                    nodes.insert(at, row)
-                else:
-                    row["highlight"] = nodes[at]["highlight"]
-                    assert nodes[at] == row
-                nodes.insert(at + 1, {
-                    "action_id": "toggle_immediate_relations", "beside": identity,
-                    "highlight": [], "id": "neighbours:" + identity, "kind": "neighbours",
-                    "label": "", "ordinal": 0, "parent": "symbol:10", "pressed": False,
-                })
-            if step["step"] == "generations":
-                for edge in step["projection"]["edges"]:
-                    if edge["id"] == "bridge:1:2:to-pill":
-                        assert edge["source"] == "symbol:10"
-                        edge["source"] = "symbol:11"
-                    if edge["id"] == "call:1":
-                        assert edge["target"] == "symbol:10"
-                        edge["target"] = "symbol:12"
+    # #1560/#1561 (published members and their own connections) and #1646 (each box states
+    # its content and actions; the Console map box draws its parts) are in the recorded
+    # results: #1646 replaced every step after its behavioural equivalence was shown step
+    # by step, each box expanded into the parts it draws (/tmp/i1625/s2_equivalence_1646.py).
     assert _scenarios(monkeypatch)[name] == expected
 
 

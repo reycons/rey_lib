@@ -213,17 +213,22 @@ def test_an_unknown_option_is_refused(focus: dict[str, Any]) -> None:
         held.focus(table="books", **focus)
 
 
+def _box_action(projected: dict[str, Any], action_id: str) -> dict[str, Any]:
+    """One action a box declares (#1646), with its owner."""
+    return next({**action, "owner": node["id"]} for node in projected["nodes"]
+                for action in node.get("actions") or [] if action["id"] == action_id)
+
+
 def test_each_objects_pill_offers_an_immediate_relations_toggle() -> None:
     held, _ = _map()
     held.focus(table="books")
     projected = held.projection()
     for object_id in _objects(projected):
-        control = next(n for n in projected["nodes"] if n["id"] == f"neighbours:{object_id}")
-        assert control["parent"] == object_id
-        assert control["beside"] == f"header:{object_id}"
+        # The box's own action; the Console map box sets it in its pill (#1646).
+        control = _box_action(projected, f"neighbours:{object_id}")
+        assert control["owner"] == object_id
         assert control["ordinal"] == 3
         assert control["kind"] == "neighbours"
-        assert any(n["id"] == f"controls:{object_id}" for n in projected["nodes"])
 
 
 def test_object_pill_toggles_immediate_relations_without_refocusing() -> None:
@@ -245,7 +250,7 @@ def test_object_pill_toggles_immediate_relations_without_refocusing() -> None:
     assert held._selected == selected
     assert held.layout_scope() == scope
     assert {k: v for k, v in held._focus.items() if k != "shown_neighbours"} == focus
-    assert next(n for n in shown["nodes"] if n["id"] == "neighbours:db:3")["pressed"]
+    assert _box_action(shown, "neighbours:db:3")["pressed"]
     held.click("neighbours:db:1")
     assert _objects(held.projection()) == _objects(before) | {"db:4", "db:5"}
     held.click("neighbours:db:3")
@@ -265,9 +270,9 @@ def test_pill_controls_project_the_owners_on_off_state() -> None:
     for prefix, initial in (("toggle", False), ("links", True), ("relations", True), ("neighbours", False)):
         before = held.projection()
         button_id = f"{prefix}:table:books"
-        button = next(n for n in before["nodes"] if n["id"] == button_id)
+        button = _box_action(before, button_id)
         assert button["pressed"] is initial
         assert button["action_id"]
         held.click(button_id)
         after = held.projection()
-        assert next(n for n in after["nodes"] if n["id"] == button_id)["pressed"] is not initial
+        assert _box_action(after, button_id)["pressed"] is not initial

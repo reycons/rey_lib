@@ -26,7 +26,8 @@ from rey_lib.db.database_objects import (
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import MapFile
 from rey_lib.inferred_architecture.map_presentation import (
-    _FLOW_AWAIT, _HEADER, _HIDDEN_LINES, MapPresentation,
+    _ASSIGNED_FACT, _FLOW_AWAIT, _HIDDEN_LINES, _INPUT_FACT, _RETURNED_FACT,
+    MapPresentation,
 )
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKey, IndexReference,
@@ -60,6 +61,14 @@ _FLOW: Final = "flow:"
 _APPLICATION: Final = "application:"
 _SYMBOL: Final = "symbol:"
 _BOUNDARY: Final = "boundary:"
+#: An operation's Data Flow screen (#1642), its rows and its lines.
+_OPERATION: Final = "operation"
+_INPUT: Final = "input:"
+_ASSIGNED: Final = "assigned:"
+_RETURNED: Final = "returned:"
+_PASSES: Final = "passes:"
+#: The published argument kind of an argument written as an expression (#1642).
+_EXPRESSION: Final = "expression"
 #: A flow screen with nothing to draw (#1438): an input's steps, an application's
 #: inputs, or the applications themselves.
 _NO_FLOW_STEPS: Final = "No flow steps are available for this input."
@@ -154,7 +163,15 @@ class ReadingCommon(ABC):
         Raises:
             ConfigError: When no single reading is of that kind.
         """
-        readings = [one for one in ReadingCommon.__subclasses__() if one.KIND == kind]
+        pending: list[type[ReadingCommon]] = list(ReadingCommon.__subclasses__())
+        every: list[type[ReadingCommon]] = []
+        while pending:
+            one = pending.pop()
+            every.append(one)
+            pending.extend(one.__subclasses__())
+        # A reading of a reading (#1642: Data Flow reads the architecture as the Object
+        # reading does) is a reading of its own kind.
+        readings = [one for one in every if one.__dict__.get("KIND") == kind]
         if len(readings) != 1:
             raise ConfigError(f"There is no reading of kind {kind!r}.")
         return readings[0]
@@ -239,6 +256,35 @@ class ReadingCommon(ABC):
     def opened_name(self, element_id: str) -> str:
         """The name an element is listed by in the opened list: its own id here."""
         return element_id
+
+    def _is_code(self, node: dict[str, Any]) -> bool:
+        """Whether a drawn node stands for a code object (#1461): its held mapped
+        object's own answer (IS_CODE_OBJECT); a node naming no held object is none."""
+        return (self.map.holds_object(node["id"])
+                and self.map.object_named(node["id"]).IS_CODE_OBJECT)
+
+    def _hold_context(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                      also: dict[str, tuple[str, ...]]) -> None:
+        """Hold what a context read identifies (code.f_object_map_table_context, #1360) --
+        the one construction every reading uses (#1633): each node its mapped object (named
+        also by ``also``), each listed member its own (#1561), each line its relationship
+        (#1491); a database object labelled by its indexed name, a code object by its
+        dotted identity as the read states it."""
+        for node in nodes:
+            # Every drawn object is a mapped object (#1488).
+            self.map.hold_node(node, *also.get(node["id"], ()))
+            # Each method the read lists is its own mapped object (#1561), owned by the
+            # class whose row it is.
+            for member in node.get("members") or []:
+                self.map.hold_method(member, int(node["identity"]["code_symbol_id"]))
+            # A code object (#1461) is drawn as itself, labelled by its dotted identity as
+            # the read states it; a database object by its indexed name.
+            if not self._is_code(node) and (node.get("identity") or {}).get("object_type"):
+                schema, name, _ = self.map.object_named(node["id"]).lineage_identity
+                node["label"] = f"{schema}.{name}"
+        # Every relationship the read states is the map's, by the read's own ids (#1491).
+        for edge in edges:
+            self.map.hold_relationship(IndexReference.read(edge))
 
     def _retain(self, presentation: MapPresentation) -> None:
         """Keep what its presentation drew for the gestures that follow (#1545)."""
@@ -343,6 +389,9 @@ class ObjectReading(ReadingCommon):
                                         "area_links")
     NOTHING_PUBLISHED: ClassVar[str] = "No inferred-architecture areas are published."
     OPENING: ClassVar[dict[str, Any]] = {"level": "estate"}
+    # The shown area's context read (#1633), kept while its screen is shown.
+    _context_area: int | None = None
+    _context: dict[str, Any] | None = None
 
     def scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """The estate, the focused area or the focused claim, with their relations."""
@@ -365,6 +414,7 @@ class ObjectReading(ReadingCommon):
             ConfigError: When the screen names nothing this map holds.
         """
         level = str(focus.get("level") or "")
+        before = dict(self.screen)
         if level == "estate":
             self.screen = {"level": "estate"}
         elif level == "area" and self._area(focus.get("area_id")) is not None:
@@ -400,6 +450,20 @@ class ObjectReading(ReadingCommon):
                 "value": value, "label": claim.get("owner_qualified_name") or claim.get("object_key", ""),
                 "focus": dict(self.screen)}]
         self.edge_inspection = None
+        # Whose relationship lines are hidden (#1633): the focus's list, as a database
+        # map's (the whole view's lines on / off and each panel's control). An area's
+        # screen, entered, starts with its lines to other areas off -- its own objects'
+        # relationships shown -- for the existing controls to reveal.
+        hidden = [str(one) for one in focus.get("hidden_relationships") or []]
+        if "hidden_relationships" not in focus and level == "area" and self.screen != before:
+            hidden = [element["id"] for element, _ in self._area_scope(self.screen["area_id"])[0]
+                      if element.get("role") in ("elsewhere", "outside")]
+        # Every other object state the focus names, as a database map holds them (#1633):
+        # which classes are open, whose member lines are hidden, whose neighbours shown.
+        lists = {key: [str(one) for one in focus.get(key) or []]
+                 for key in ("opened", "hidden_connections", "shown_neighbours")}
+        self.map.hold_lists({**{key: value for key, value in lists.items() if value},
+                             **({"hidden_relationships": hidden} if hidden else {})})
 
     def open(self, node_id: str) -> dict[str, Any] | None:
         """A relationship opens its one indexed source file; a claim its owner's File;
@@ -433,13 +497,25 @@ class ObjectReading(ReadingCommon):
             raise ConfigError("This claim names no owner file to open.")
         return self.map.hold_file(MapFile(relative_path)).opening()
 
-    def double_click(self, node_id: str) -> None:
-        """A relationship is selected and inspected with its indexed evidence; any
-        other node it holds is drilled into."""
+    def double_click(self, node_id: str) -> dict[str, Any] | None:
+        """A relationship is selected and inspected with its indexed evidence; a logical
+        object with a published physical owner opens that owner's physical Object Map by
+        its identity (#1638); any other node it holds -- an area, an object with no
+        published owner -- is drilled into."""
         edge = self._mapped_edge(node_id)
         if edge is None:
+            if self._claim_keyed(node_id) is not None and self.holds(node_id):
+                owner = self.map.object_named(node_id).owner_code_symbol_id
+                if owner is not None:
+                    return {"identity": {"kind": "database_schema", "code_symbol_id": owner}}
+            # A class panel's member row (#1633): its class's physical Object Map.
+            member = next((one for node in (self._context or {}).get("nodes") or []
+                           for one in node.get("members") or [] if one["id"] == node_id), None)
+            if member is not None and member.get("owner_code_symbol_id") is not None:
+                return {"identity": {"kind": "database_schema",
+                                     "code_symbol_id": int(member["owner_code_symbol_id"])}}
             super().double_click(node_id)
-            return
+            return None
         evidence = self._read_edge_evidence(edge[1])
         self.map.click(node_id)
         self.edge_inspection = {"id": node_id, "evidence": evidence}
@@ -502,20 +578,180 @@ class ObjectReading(ReadingCommon):
     def project(self) -> dict[str, Any]:
         """The focused screen: the scope, with what each element and relation draws."""
         elements, relations = self.scope()
+        level = self.screen.get("level")
         presentation = MapPresentation(self.map, self.map.current_focus)
-        nodes, edges = presentation.architecture(self.screen.get("level"), elements, relations)
+        nodes, edges = presentation.architecture(level, elements, relations)
+        # Each area and logical object a panel in the database map's language, its lines
+        # hidden where its relationships are, and the whole view's lines on / off (#1633).
+        unrelated = self.map.flagged("hidden_relationships")
+        panels = [dict(node) for node in nodes if node["kind"] in ("area", "claim")]
+        presentation.drop_hidden_lines(nodes, edges, set(), unrelated)
+        hints, summaries, evaluations = self._panel_facts(nodes, level)
+        classes: set[str] = set()
+        if level == "estate":
+            presentation.architecture_tiers(nodes, edges)
+        elif level == "area":
+            presentation.boundary_rows(nodes, edges, self._boundary_ends(relations))
+            classes = self._class_panels(presentation, nodes, edges, hints)
+        # A logical object's controls are the view's pill's (the user, 2026-11-24): only an
+        # area's box supports its own relationship action (#1646).
+        presentation.architecture_panels(
+            nodes, unrelated, hints, summaries, evaluations,
+            controlled={node["id"] for node in nodes if node["kind"] == "area"})
+        self._retain(presentation)
         details = self._details(presentation)
+        openable = [node for node in panels if node["id"] in classes]
         return {"nodes": nodes, "edges": edges, "path": self.path(), "details": details,
                 "legend": presentation.object_legend(),
+                **presentation.view_actions(
+                    openable, [node for node in panels if node["id"] not in classes], False,
+                    {node["id"]: node["id"] for node in openable}, kinds=(),
+                    lines=_HIDDEN_LINES if classes else tuple(
+                        one for one in _HIDDEN_LINES if one[1] == "hidden_relationships")),
                 "selected": self._highlighted(presentation, nodes, edges)}
 
+    def _class_panels(self, presentation: MapPresentation, nodes: list[dict[str, Any]],
+                      edges: list[dict[str, Any]], hints: dict[str, str]) -> set[str]:
+        """An area's logical objects as the database Object Map draws a Python class
+        (#1633): each object whose published owner the context read identifies is that
+        class's panel -- its members, its +/-, its member-line, relationship and neighbour
+        controls -- and the read's resolved calls between them are the member lines, the
+        published relationships the header lines. One set read for the area's owners,
+        held by the one construction every reading uses. Answers the class panels."""
+        context = self._area_context()
+        if not context:
+            return set()
+        owner_of = {node["id"]: f"{_SYMBOL}{self.map.object_named(node['id']).owner_code_symbol_id}"
+                    for node in nodes if node["kind"] == "claim" and not node.get("parent")
+                    and node.get("role") == "" and self.map.holds_object(node["id"])
+                    and self.map.object_named(node["id"]).owner_code_symbol_id is not None}
+        read = {node["id"]: node for node in context["nodes"]}
+        claims_of: dict[str, list[str]] = {}
+        for claim, owner in owner_of.items():
+            if owner in read:
+                claims_of.setdefault(owner, []).append(claim)
+        classes = {claim for claims in claims_of.values() for claim in claims}
+        for node in nodes:
+            if node["id"] in classes:
+                held = read[owner_of[node["id"]]]
+                node["members"] = list(held.get("members") or [])
+                node["identity"] = dict(held.get("identity") or {})
+        # The member lines: each resolved call between two of the area's classes, from
+        # the member it leaves to the member it reaches.
+        for edge in context["edges"]:
+            if not (edge.get("from_member") or edge.get("to_member")):
+                continue
+            for source in claims_of.get(edge["source"], []):
+                for target in claims_of.get(edge["target"], []):
+                    edges.append({**edge, "id": f"{edge['id']}:{source}:{target}",
+                                  "source": source, "target": target})
+        opened = self.map.flagged("opened") & classes
+        # A class box supports no actions of its own, nor do its member rows: the view's
+        # pill holds them (the user, 2026-11-24, #1646).
+        presentation.er_headers(nodes, [node for node in nodes if node["id"] in classes],
+                                opened, [], {}, classes,
+                                {kind: self.map.flagged(state)
+                                 for kind, state in self.CONTROL_STATES.items()},
+                                controlled=set())
+        for node in nodes:
+            if node["id"] in classes and hints.get(node["id"]):
+                node["hint"] = hints[node["id"]]
+        presentation.member_rows(nodes, edges, opened, classes,
+                                 self.map.flagged("shown_neighbours"), set())
+        presentation.drop_hidden_lines(nodes, edges, self.map.flagged("hidden_connections"), set())
+        return classes
+
+    def _area_context(self) -> dict[str, Any] | None:
+        """The area's classes as one context read (#1633): its objects' published owners as
+        a set of roots -- their members and the lines between them -- held by the one
+        construction; read once per area, kept while its screen is shown."""
+        area_id = self.screen.get("area_id")
+        if self.control is None or area_id is None:
+            return None
+        if self._context_area == area_id:
+            return self._context
+        owners = sorted({f"{_SYMBOL}{held.owner_code_symbol_id}"
+                         for held in (self.map.object_named(f"{_CLAIM}{one}")
+                                      for one in self._area_members(int(area_id))
+                                      if self.map.holds_object(f"{_CLAIM}{one}"))
+                         if held.owner_code_symbol_id is not None})
+        context: dict[str, Any] | None = None
+        if owners:
+            rows = list(self.control.object_map_table_context(
+                None, "", None, None, None, None, "table", "", nodes=owners))
+            if rows:
+                nodes = [dict(node) for node in rows[0].get("nodes") or []]
+                edges = [dict(edge) for edge in rows[0].get("edges") or []]
+                self._hold_context(nodes, edges, {})
+                context = {"nodes": nodes, "edges": edges}
+        self._context_area, self._context = area_id, context
+        return context
+
+    def _panel_facts(self, nodes: list[dict[str, Any]], level: Any,
+                     ) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, int]]]:
+        """What each drawn panel's held object states (#1633): its rollover -- an area's
+        purpose statement, an object's responsibility -- and, for an area on the estate,
+        how many objects it holds and their evaluations, counted."""
+        hints: dict[str, str] = {}
+        summaries: dict[str, str] = {}
+        evaluations: dict[str, dict[str, int]] = {}
+        for node in nodes:
+            if node.get("parent") or node["kind"] not in ("area", "claim") \
+                    or not self.map.holds_object(node["id"]):
+                continue
+            held = self.map.object_named(node["id"])
+            if node["kind"] == "claim":
+                hints[node["id"]] = held.responsibility
+                continue
+            hints[node["id"]] = held.statement
+            if level != "estate":
+                continue
+            count = len(held.members)
+            summaries[node["id"]] = ("No mapped objects" if not count else
+                                     f"{count} object" if count == 1 else f"{count} objects")
+            outcomes: dict[str, int] = {}
+            for member in held.members:
+                if self.map.holds_object(f"{_CLAIM}{member}"):
+                    outcome = self.map.object_named(f"{_CLAIM}{member}").evaluation_outcome
+                    outcomes[outcome] = outcomes.get(outcome, 0) + 1
+            if outcomes:
+                evaluations[node["id"]] = outcomes
+        return hints, summaries, evaluations
+
+    def _boundary_ends(self, relations: list[_Mapped]) -> dict[str, tuple[str, str, str, str]]:
+        """For each line of an area's screen that reaches another area (#1633): that area's
+        node, and the object there the relationship's row names -- its id, label and
+        evaluation, as the held object states them."""
+        inside = set(self._area_members(self.screen["area_id"]))
+        ends: dict[str, tuple[str, str, str, str]] = {}
+        for relation, row in relations:
+            if row is None:
+                continue
+            for end in (relation["source"], relation["target"]):
+                if not end.startswith(_AREA):
+                    continue
+                other = (row["linked_canonical_object_id"]
+                         if row["canonical_object_id"] in inside else row["canonical_object_id"])
+                name = f"{_CLAIM}{other}"
+                if self.map.holds_object(name):
+                    held = self.map.object_named(name)
+                    ends[relation["id"]] = (end, name, held.label, held.evaluation_outcome)
+        return ends
+
+    def _area_members(self, area_id: int) -> tuple[int, ...]:
+        """The objects placed in an area, as its held object states them."""
+        return tuple(self.map.object_named(f"{_AREA}{area_id}").members)
+
     def _estate_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
-        """Every area, and every area-to-area link -- each beside the row it maps."""
+        """Every area, in its published order (#1633), and every area-to-area link --
+        each beside the row it maps. An area's objects are on its own screen."""
+        rows = {row["inferred_architecture_area_id"]: row for row in self.read.get("areas", [])}
+        areas = sorted((self.map.object_named(f"{_AREA}{area_id}") for area_id in rows),
+                       key=lambda area: (area.sort_order, area.area_id))
         elements: list[_Mapped] = [({
-            "id": f"{_AREA}{area['inferred_architecture_area_id']}", "kind": "area",
-            "area_id": area["inferred_architecture_area_id"], "label": area["area_label"],
-            "role": "" if area["claim_count"] else "empty",
-        }, area) for area in self.read.get("areas", [])]
+            "id": f"{_AREA}{area.area_id}", "kind": "area", "area_id": area.area_id,
+            "label": area.label, "role": "" if area.members else "empty",
+        }, rows[area.area_id]) for area in areas]
         relations: list[_Mapped] = [({
             "id": f"link:{link['from_area_id']}:{link['to_area_id']}", "kind": "link",
             "source": f"{_AREA}{link['from_area_id']}", "target": f"{_AREA}{link['to_area_id']}",
@@ -626,6 +862,190 @@ class ObjectReading(ReadingCommon):
             return None
         claim = self._claim(self.screen["claim_id"])
         return presentation.claim_details(claim) if claim is not None else None
+
+
+class DataFlowReading(ObjectReading):
+    """The architecture's operations and how data moves through them (#1642): a separate
+    reading of the same canonical objects. It reaches an operation as the Object reading
+    reaches it -- the estate, an area, its classes and their member rows -- and an
+    operation's screen draws only what the index establishes: its declared inputs, the
+    locals it assigns and what it returns as rows; each input or assigned local passed,
+    exactly as written, into a resolved call as a line to the operation it reaches -- to
+    the parameter a keyword names, else to that operation's panel. Operational flow is
+    the Flow Charts reading's and is not drawn here; the selection stays the screen's
+    (#1490)."""
+
+    KIND: ClassVar[str] = "data_flow"
+    #: The operation screen's notice where the index states no data facts for it.
+    NO_DATA_FACTS: ClassVar[str] = ("The index does not publish this operation's parameters, "
+                                    "arguments, returns or assignments.")
+
+    def focus(self, focus: dict[str, Any]) -> None:
+        """The estate, an area, or one held operation's Data Flow, as the path names it.
+
+        Raises:
+            ConfigError: When the screen names nothing this map holds.
+        """
+        if str(focus.get("level") or "") != _OPERATION:
+            super().focus(focus)
+            return
+        symbol = focus.get("code_symbol_id")
+        name = f"{_SYMBOL}{symbol}"
+        if symbol is None or not self.map.holds_object(name):
+            raise ConfigError(f"The map has no screen {focus!r}.")
+        operation = self.map.object_named(name)
+        area_id = focus.get("area_id", self.screen.get("area_id"))
+        self.screen = {"level": _OPERATION, "code_symbol_id": int(symbol),
+                       **({"area_id": int(area_id)} if area_id is not None else {})}
+        value = f"{_OPERATION}:{symbol}"
+        at = next((i for i, step in enumerate(self.context_path) if step["value"] == value),
+                  len(self.context_path))
+        self.context_path = self.context_path[:at] + [{
+            "value": value, "label": operation.qualified_name, "focus": dict(self.screen)}]
+        self.edge_inspection = None
+
+    def scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
+        """An operation's drawn panels and established lines; any other screen the Object
+        reading's."""
+        if self.screen.get("level") != _OPERATION:
+            return super().scope()
+        panels, lines = self._data_flow()
+        return ([({"id": panel, "kind": "code", "label": label}, None)
+                 for panel, label, _, _ in panels],
+                [({"id": line, "kind": "call", "source": source, "target": target}, None)
+                 for line, source, target in lines])
+
+    def holds(self, node_id: str) -> bool:
+        """An operation screen holds its panels; any other screen as the Object reading."""
+        if self.screen.get("level") != _OPERATION:
+            return super().holds(node_id)
+        return any(element["id"] == node_id for element, _ in self.scope()[0])
+
+    def notice(self, screen: dict[str, Any]) -> str:
+        """Why an operation's screen draws no data facts; otherwise the Object reading's."""
+        if self.screen.get("level") == _OPERATION and not self._operation().data_facts_published:
+            return self.NO_DATA_FACTS
+        return super().notice(screen)
+
+    def open(self, node_id: str) -> dict[str, Any] | None:
+        """On an operation's screen a right-click selects; elsewhere the Object reading's."""
+        if self.screen.get("level") != _OPERATION:
+            return super().open(node_id)
+        self.map.click(node_id)
+        return None
+
+    def double_click(self, node_id: str) -> dict[str, Any] | None:
+        """A member row opens that operation's Data Flow; on an operation's screen a
+        callee's panel opens its own Data Flow, the operation's own panel its physical
+        Object Map (#1638), a row or line is selected. Any other node as the Object
+        reading -- a logical object into its physical map, an area drilled into."""
+        if self.screen.get("level") == _OPERATION:
+            return self._operation_double_click(node_id)
+        member = next((one for node in (self._context or {}).get("nodes") or []
+                       for one in node.get("members") or [] if one["id"] == node_id), None)
+        if member is not None and self.map.holds_object(node_id):
+            self.map.focus(level=_OPERATION, code_symbol_id=int(member["code_symbol_id"]),
+                           area_id=self.screen.get("area_id"))
+            self.map.click(None)
+            return None
+        return super().double_click(node_id)
+
+    def _operation_double_click(self, node_id: str) -> dict[str, Any] | None:
+        """A double-click on an operation's screen (#1642)."""
+        operation = self._operation()
+        if node_id == f"{_SYMBOL}{operation.code_symbol_id}":
+            owner = operation.owner_code_symbol_id or operation.code_symbol_id
+            return {"identity": {"kind": "database_schema", "code_symbol_id": int(owner)}}
+        callee = next((one for one in operation.outgoing
+                       if one.target_code_symbol_id is not None
+                       and f"{_SYMBOL}{one.target_code_symbol_id}" == node_id), None)
+        if callee is None:
+            # A row or a line: selected, never drilled.
+            self.map.click(node_id)
+            return None
+        # The callee is held by the identity the relationship publishes for it (#1482 C1).
+        self.map.hold_node({"id": node_id, "identity": {
+            "dotted_identity": callee.target_identity,
+            "code_symbol_id": callee.target_code_symbol_id}})
+        self.map.focus(level=_OPERATION, code_symbol_id=int(callee.target_code_symbol_id),
+                       area_id=self.screen.get("area_id"))
+        self.map.click(None)
+        return None
+
+    def project(self) -> dict[str, Any]:
+        """An operation's Data Flow; any other screen the Object reading's."""
+        if self.screen.get("level") != _OPERATION:
+            return super().project()
+        presentation = MapPresentation(self.map, self.map.current_focus)
+        panels, lines = self._data_flow()
+        nodes, edges = presentation.data_flow(panels, lines)
+        self._retain(presentation)
+        return {"nodes": nodes, "edges": edges, "path": self.path(), "details": None,
+                "legend": [], "selected": self._highlighted(presentation, nodes, edges)}
+
+    def _operation(self) -> Any:
+        """The focused operation: the map's held object of its published symbol."""
+        return self.map.object_named(f"{_SYMBOL}{self.screen['code_symbol_id']}")
+
+    def _data_flow(self) -> tuple[list[tuple[str, str, str, list[tuple[str, str, str, Any]]]],
+                                  list[tuple[str, str, str]]]:
+        """What the index establishes for the focused operation (#1642): its panel -- its
+        declared inputs, its assigned locals and its returns, each a fact (row id, kind,
+        name, annotation) -- each resolved callee a value is passed to, exactly as
+        written, with that callee's declared inputs as rows; and each such passing as a
+        line. A line leaves only a row the index establishes as the value's one source:
+        an input the operation never assigns, or a local it assigns that is no input. A
+        name that is both is drawn as both rows and no line, since which of them reaches
+        the call is not published. A keyword names the parameter it lands on; a
+        positional argument reaches the callee, never a parameter the index does not
+        bind it to. An assignment's value and a return's call are not published, so no
+        line is drawn for them."""
+        operation = self._operation()
+        own = f"{_SYMBOL}{operation.code_symbol_id}"
+        facts: list[tuple[str, str, str, Any]] = []
+        inputs: dict[str, str] = {}
+        assigned: dict[str, str] = {}
+        for parameter in operation.parameters:
+            row = f"{_INPUT}{operation.code_symbol_id}:{parameter.name}"
+            facts.append((row, _INPUT_FACT, parameter.name, parameter.annotation))
+            inputs.setdefault(parameter.name, row)
+        for assignment in operation.assignments:
+            row = f"{_ASSIGNED}{operation.code_symbol_id}:{assignment.target_chain}"
+            if row not in {one[0] for one in facts}:
+                facts.append((row, _ASSIGNED_FACT, assignment.target_chain, None))
+            assigned.setdefault(assignment.target_chain, row)
+        # Each passed name's one established source; a name both input and assigned has none.
+        sources = {name: row for name, row in (*inputs.items(), *assigned.items())
+                   if not (name in inputs and name in assigned)}
+        for site in operation.return_sites:
+            if not site.has_value:
+                continue
+            facts.append((f"{_RETURNED}{operation.code_symbol_id}:{site.ordinal}", _RETURNED_FACT,
+                          site.value_chain or site.value_kind or "", operation.returns_annotation))
+        panels: dict[str, tuple[str, str, str, list[tuple[str, str, str, Any]]]] = {
+            own: (own, operation.dotted_identity, operation.symbol_kind, facts)}
+        lines: dict[str, tuple[str, str, str]] = {}
+        for relationship in operation.outgoing:
+            target = relationship.target_code_symbol_id
+            if target is None:
+                continue
+            callee = f"{_SYMBOL}{target}"
+            named = {parameter.name for parameter in relationship.target_parameters}
+            for argument in relationship.arguments:
+                source = sources.get(argument.expression or "")
+                if argument.argument_kind != _EXPRESSION or source is None:
+                    continue
+                if callee not in panels:
+                    panels[callee] = (callee, relationship.target_identity,
+                                      relationship.target_kind,
+                                      [(f"{_INPUT}{target}:{parameter.name}", _INPUT_FACT,
+                                        parameter.name, parameter.annotation)
+                                       for parameter in relationship.target_parameters])
+                lands = (f"{_INPUT}{target}:{argument.keyword}"
+                         if argument.keyword and argument.keyword in named else callee)
+                line = f"{_PASSES}{source}>{lands}"
+                lines.setdefault(line, (line, source, lands))
+        return list(panels.values()), list(lines.values())
 
 
 class FlowReading(ReadingCommon):
@@ -1502,8 +1922,9 @@ class SchemaReading(ReadingCommon):
     def path(self) -> list[dict[str, Any]]:
         """The schema first, then the traversed objects; each step keeps what is open."""
         opened = list(self.map.listed("opened"))
+        # A code object's map (#1638) reads no schema, so its path starts at its object.
         steps = [{"value": "schema", "label": self.subject["schema"],
-                  "focus": {"opened": opened}}]
+                  "focus": {"opened": opened}}] if self.database is not None else []
         steps.extend({**step, "focus": {**step["focus"], "opened": list(opened)}}
                      for step in self.context_path)
         return steps
@@ -1582,7 +2003,9 @@ class SchemaReading(ReadingCommon):
         elif node:
             known = next((n for n, _ in self._schema_scope()[0] if n["id"] == node), None)
             previous = next((s for s in self.context_path if s["value"] == node), None)
-            if known is None and previous is None:
+            # A code object's map (#1638) holds what its context read identifies: the read
+            # refuses a node the index does not identify as exactly one object.
+            if known is None and previous is None and self.database is not None:
                 raise AppError(f"This map holds no indexed node {node!r}.")
             label = (known or previous or {}).get("label", node)
             if same_object:
@@ -1597,6 +2020,9 @@ class SchemaReading(ReadingCommon):
                                                    schema=target.referenced_schema, alias=node)
             else:
                 context = self._read_table_context(node=node)
+            if known is None and previous is None:
+                # Opened by its identity (#1638): labelled as its context read states it.
+                label = next((n.get("label") for n in context["nodes"] if n["id"] == node), node)
             step = {"value": node, "label": label, "focus": {"node": node}}
         names = self._table_names()
         openable = set(names) | {f"{_TABLE}{name}" for name in names}
@@ -1671,7 +2097,7 @@ class SchemaReading(ReadingCommon):
         element, entry = next((n, row) for n, row in self._schema_scope()[0] if n["id"] == node_id)
         identity = dict(element.get("identity") or (entry.identity.to_dict() if entry else {}))
         if element["kind"] == "external":
-            key = next(k for t in self.database.tables for k in t.foreign_keys
+            key = next(k for t in self._tables() for k in t.foreign_keys
                        if f"{_EXTERNAL}{k.referenced_schema}.{k.referenced_table}" == node_id)
             identity = {"schema": key.referenced_schema, "name": key.referenced_table,
                         "object_type": "table"}
@@ -1703,6 +2129,10 @@ class SchemaReading(ReadingCommon):
                     parent = {"schema": tables[0]["schema"], "table": tables[0]["name"]}
             if not parent:
                 raise AppError("This map object has no unambiguous declared parent table.")
+        if not self.subject.get("connection"):
+            # A code object's map names no database connection (#1638): a database
+            # object it reaches is drilled into here, never opened on a connection.
+            raise AppError("This map names no database connection to open a database object on.")
         return {"identity": {"kind": "database_object", "subject_kind": owner.KIND,
                              "connection": self.subject["connection"], "catalog": self.subject["catalog"],
                              "schema": identity["schema"], "name": identity["name"],
@@ -1800,8 +2230,13 @@ class SchemaReading(ReadingCommon):
             MapFile(f"{identity['repository_key']}/{identity['relative_path']}"))
         return held.opening(identity.get("start_line"))
 
+    def _tables(self) -> tuple[Any, ...]:
+        """The schema's tables; none for a map opened on a code object by its identity
+        (#1638), which reads no database schema."""
+        return tuple(self.database.tables) if self.database is not None else ()
+
     def _table_names(self) -> list[str]:
-        return [table.identity.name for table in self.database.tables]
+        return [table.identity.name for table in self._tables()]
 
     def holds(self, node_id: str) -> bool:
         """Whether this schema holds the table, or references the external table, a node names."""
@@ -1815,7 +2250,7 @@ class SchemaReading(ReadingCommon):
             return node_id[len(_TABLE):] in self._table_names()
         if node_id.startswith(_EXTERNAL):
             return any(f"{_EXTERNAL}{key.referenced_schema}.{key.referenced_table}" == node_id
-                       for table in self.database.tables for key in table.foreign_keys)
+                       for table in self._tables() for key in table.foreign_keys)
         return False
 
     def drill(self, node_id: str) -> None:
@@ -1833,9 +2268,11 @@ class SchemaReading(ReadingCommon):
         """The existing index's bounded graph, on the host's shared index connection."""
         if self.control is None or not self.index_installation:
             raise AppError("This map has no configured index connection/installation for table context.")
+        # A code object opened by its identity (#1638) names no catalog or schema: the
+        # read then draws every database object an indexed relationship reaches.
         rows = list(self.control.object_map_table_context(
-            self.subject["catalog"], self.database_provider,
-            schema or self.subject["schema"],
+            self.subject.get("catalog"), self.database_provider,
+            schema or self.subject.get("schema"),
             table, node, self.index_installation, object_type, signature))
         if len(rows) != 1 or rows[0]["root_count"] != 1:
             raise AppError("The index does not identify exactly one table/object for this context.")
@@ -1848,20 +2285,8 @@ class SchemaReading(ReadingCommon):
                 node.update(id=root_id)
                 if table is not None and alias is None and object_type == "table":
                     node["table"] = table
-            # Every drawn object is a mapped object (#1488); the root keeps its read id too.
-            self.map.hold_node(node, *((root,) if node["id"] == root_id else ()))
-            # Each method the read lists is its own mapped object (#1561), owned by the
-            # class whose row it is.
-            for member in node.get("members") or []:
-                self.map.hold_method(member, int(node["identity"]["code_symbol_id"]))
-            # A code object (#1461) is drawn as itself, labelled by its dotted identity as
-            # the read states it; a database object by its indexed name.
-            if not self._is_code(node) and (node.get("identity") or {}).get("object_type"):
-                schema, name, _ = self.map.object_named(node["id"]).lineage_identity
-                node["label"] = f"{schema}.{name}"
-        # Every relationship the read states is the map's, by the read's own ids (#1491).
-        for edge in read.get("edges") or []:
-            self.map.hold_relationship(IndexReference.read(edge))
+        # The one construction every reading uses (#1633); the root keeps its read id too.
+        self._hold_context(nodes, list(read.get("edges") or []), {root_id: (root,)})
         edges = [{**edge,
                   "source": root_id if edge["source"] == root else edge["source"],
                   "target": root_id if edge["target"] == root else edge["target"]}
@@ -1947,9 +2372,12 @@ class SchemaReading(ReadingCommon):
                 and self.table_context:
             # With each pressed circle's first generation (#1571).
             drawn = self._drawn_context(self.table_context, self.neighbourhoods)
-            return ([(dict(n), held.table(str(n.get("table", ""))))
+            return ([(dict(n), held.table(str(n.get("table", ""))) if held is not None else None)
                      for n in drawn["nodes"]],
                     [(dict(e), None) for e in drawn["edges"]])
+        if held is None:
+            # A code object's map (#1638) has no schema overview: only its object's context.
+            return [], []
         schema = self.subject["schema"]
         here = set(self._table_names())
         elements: dict[str, _Mapped] = {}
@@ -2093,12 +2521,6 @@ class SchemaReading(ReadingCommon):
     def _listed(self, openable: list[dict[str, Any]]) -> dict[str, str]:
         """Each openable object's opened-list name."""
         return {element["id"]: self._listed_name(element) for element in openable}
-
-    def _is_code(self, node: dict[str, Any]) -> bool:
-        """Whether a drawn node stands for a code object (#1461): its held mapped
-        object's own answer (IS_CODE_OBJECT); a node naming no held object is none."""
-        return (self.map.holds_object(node["id"])
-                and self.map.object_named(node["id"]).IS_CODE_OBJECT)
 
     def _opens(self, element: dict[str, Any]) -> bool:
         """Whether a drawn object opens to show its rows (#1426, #1494): its held mapped
@@ -2346,7 +2768,7 @@ class SchemaReading(ReadingCommon):
         member = (int(selected[3:]) if selected.startswith("db:") and selected[3:].isdigit()
                   else None)
         read = self.control.object_map_column_lineage(
-            self.subject["catalog"], self.database_provider, identities, member)
+            self.subject.get("catalog"), self.database_provider, identities, member)
         self._hold_members(read)
         return read
 
@@ -2566,7 +2988,8 @@ class SchemaReading(ReadingCommon):
         where the box is one -- the map's DatabaseSchema answers it; any other box stays the
         index's reference (#1551 #11b), its rows its retained members'."""
         identity = box["identity"]
-        if identity["schema"] == self.subject["schema"] and identity["object_type"] == "table":
+        if (self.database is not None and identity["schema"] == self.subject.get("schema")
+                and identity["object_type"] == "table"):
             return self.database.table(str(identity["name"]))
         return None
 
@@ -2633,7 +3056,7 @@ class SchemaReading(ReadingCommon):
         used = {end for edge in edges for end in (edge["source"], edge["target"])}
         nodes.extend(columns.values())
         nodes.extend(one for key, one in transforms.items() if key in used)
-        self.lineage_ids = ({f"{_HEADER}{box['id']}" for box in boxes} | set(columns)
+        self.lineage_ids = (set(columns)
                             | (set(transforms) & used) | {edge["id"] for edge in edges})
         self._retain(presentation)
         self.column_rows = set(columns)
@@ -2655,3 +3078,5 @@ class SchemaReading(ReadingCommon):
 OBJECT_PROJECTION: Final = ObjectReading.KIND
 SCHEMA_PROJECTION: Final = SchemaReading.KIND
 FLOW_PROJECTION: Final = FlowReading.KIND
+#: The architecture's Data Flow reading (#1642), beside its Object reading.
+DATA_FLOW_PROJECTION: Final = DataFlowReading.KIND

@@ -53,7 +53,9 @@ def test_a_reading_keeps_its_own_screen_while_another_is_active() -> None:
     assert held._selected is None
     held.focus(reading=OBJECT_PROJECTION)
     assert held._reading is objects
-    assert held._focus == {"level": "area", "area_id": 10}
+    # Its lines to other areas started off when it was entered (#1633), and stay as left.
+    assert held._focus == {"level": "area", "area_id": 10,
+                           "hidden_relationships": ["area:20", "claim:4"]}
     assert objects.context_path == path
     # The selection is the screen's: it did not travel with the readings.
     assert held._selected is None
