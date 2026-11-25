@@ -12,11 +12,18 @@
 # Environment isolation is not filesystem isolation: the CLI still runs as the OS user,
 # with that user's file access.
 #
-# Each allowed name, and why the CLI needs it (verified 2026-11-25, #1647):
+# Each allowed name, why the CLI needs it, and the evidence (2026-11-25, #1647):
 #   HOME                                 the CLI's config folder and its subscription login
-#                                        (without it: "Not logged in").
+#                                        (Linux: without it, "Not logged in").
 #   PATH                                 on macOS the CLI reads its login from the Keychain
-#                                        with the `security` tool, invoked by name.
+#                                        with the `security` tool, invoked by name (read from
+#                                        the Mac CLI binary; not verified on the Mac by
+#                                        removal). Not needed on Linux. Its value is passed
+#                                        through from the runtime unchanged.
+#   USER                                 on macOS the Keychain login's account name: without
+#                                        it the CLI looks up a placeholder account and is
+#                                        "Not logged in" (verified on the Mac 2026-11-25:
+#                                        auth status loggedIn true with USER, false without).
 #   CLAUDE_CONFIG_DIR                    where the CLI keeps its config and login, when the
 #                                        runtime sets it; otherwise the CLI's default.
 #   CLAUDE_CODE_ENTRYPOINT,              set by the SDK for its protocol with the CLI.
@@ -29,7 +36,7 @@ if [ -z "$cli" ] || [ ! -x "$cli" ]; then
 	exit 127
 fi
 
-allowed="HOME PATH CLAUDE_CONFIG_DIR CLAUDE_CODE_ENTRYPOINT CLAUDE_AGENT_SDK_VERSION CLAUDE_CODE_SDK_READS_SESSION_STATE"
+allowed="HOME PATH USER CLAUDE_CONFIG_DIR CLAUDE_CODE_ENTRYPOINT CLAUDE_AGENT_SDK_VERSION CLAUDE_CODE_SDK_READS_SESSION_STATE"
 kept=()
 for name in $allowed; do
 	if [ -n "${!name+set}" ]; then
