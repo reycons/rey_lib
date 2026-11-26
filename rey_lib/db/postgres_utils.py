@@ -380,11 +380,6 @@ def execute_statements(
         raise UnsupportedDatabaseCapabilityError(
             "postgres_utils: batched execution takes a built statement; nothing was executed."
         )
-    if params and not isinstance(params, dict):
-        raise UnsupportedDatabaseCapabilityError(
-            "postgres_utils: positional parameters are not executed by execute_statements; "
-            "nothing was executed."
-        )
     driver = None
     cursor = None
     began = False
@@ -403,9 +398,13 @@ def execute_statements(
             # no BEGIN there, but PostgreSQL honours one sent as a statement.
             cursor.execute("BEGIN")
             began = True
-        if params:
+        if isinstance(params, dict) and params:
             statement, bound = _bound_statement(conn, sql_text, params)
             cursor.execute(statement, bound)
+        elif params:
+            # Positional values, bound natively by psycopg against the text's own
+            # placeholders, as a caller's cursor.execute did (#1692).
+            cursor.execute(sql_text, list(params))
         else:
             cursor.execute(sql_text)
         collected: list[Any] = [_scalar(cursor)] if result_mode == "scalar_result" else []
