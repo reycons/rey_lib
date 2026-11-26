@@ -387,8 +387,11 @@ def _matching(criteria: dict[str, Any]) -> tuple[str, list[Any]]:
 	return " AND ".join(conditions), values
 
 
-def insert(conn: pyodbc.Connection, schema: str, table: str, row: dict[str, Any]) -> Any:
+def insert(conn: pyodbc.Connection, schema: str, table: str, row: dict[str, Any]) -> tuple[Any, Any]:
 	"""Insert one row into a table with one primary-key column; that row's key value.
+
+	Built here and executed by the table through ``DatabaseQuery.run``
+	(#1687): the answer is the statement and its parameters.
 
 	The primary key is read from this provider's schema metadata, and the row's
 	value of it comes back from the insert itself (``OUTPUT INSERTED``). Every
@@ -407,17 +410,7 @@ def insert(conn: pyodbc.Connection, schema: str, table: str, row: dict[str, Any]
 		f"INSERT INTO {target} ({listed}) "
 		f"OUTPUT INSERTED.{quote_identifier(key)} VALUES ({placeholders})"
 	)
-	cursor = conn.cursor()
-	try:
-		cursor.execute(sql, [_bound_value(row[name]) for name in columns])
-		returned = cursor.fetchone()
-	except pyodbc.Error as exc:
-		raise DatabaseError(f"insert failed for {schema}.{table}: {_reason(exc)}") from None
-	finally:
-		cursor.close()
-	if not returned:
-		raise DatabaseError(f"insert: {schema}.{table} returned no {key}.")
-	return returned[0]
+	return sql, [_bound_value(row[name]) for name in columns]
 
 
 def update(
@@ -426,8 +419,11 @@ def update(
 	table: str,
 	values: dict[str, Any],
 	criteria: dict[str, Any],
-) -> int:
+) -> tuple[Any, Any]:
 	"""Set ``values`` on the rows matching every ``criteria`` equality; the rows affected.
+
+	Built here and executed by the table through ``DatabaseQuery.run``
+	(#1687): the answer is the statement and its parameters.
 
 	Every value is a bound parameter. It does not commit.
 
@@ -438,18 +434,14 @@ def update(
 	condition, condition_values = _matching(criteria)
 	target = f"{quote_identifier(schema)}.{quote_identifier(table)}"
 	sql = f"UPDATE {target} SET {assignments} WHERE {condition}"
-	cursor = conn.cursor()
-	try:
-		cursor.execute(sql, [*(_bound_value(value) for value in values.values()), *condition_values])
-		return int(cursor.rowcount)
-	except pyodbc.Error as exc:
-		raise DatabaseError(f"update failed for {schema}.{table}: {_reason(exc)}") from None
-	finally:
-		cursor.close()
+	return sql, [*(_bound_value(value) for value in values.values()), *condition_values]
 
 
-def delete(conn: pyodbc.Connection, schema: str, table: str, criteria: dict[str, Any]) -> int:
+def delete(conn: pyodbc.Connection, schema: str, table: str, criteria: dict[str, Any]) -> tuple[Any, Any]:
 	"""Remove the rows matching every ``criteria`` equality; the rows affected.
+
+	Built here and executed by the table through ``DatabaseQuery.run``
+	(#1687): the answer is the statement and its parameters.
 
 	Every value is a bound parameter. It does not commit.
 
@@ -459,14 +451,7 @@ def delete(conn: pyodbc.Connection, schema: str, table: str, criteria: dict[str,
 	condition, condition_values = _matching(criteria)
 	target = f"{quote_identifier(schema)}.{quote_identifier(table)}"
 	sql = f"DELETE FROM {target} WHERE {condition}"
-	cursor = conn.cursor()
-	try:
-		cursor.execute(sql, condition_values)
-		return int(cursor.rowcount)
-	except pyodbc.Error as exc:
-		raise DatabaseError(f"delete failed for {schema}.{table}: {_reason(exc)}") from None
-	finally:
-		cursor.close()
+	return sql, condition_values
 
 
 def get_table_columns(conn: Any, schema: str, table: str) -> list[str]:

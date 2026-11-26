@@ -32,6 +32,7 @@ from __future__ import annotations
 import importlib
 import inspect
 from dataclasses import replace
+from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from rey_lib.db.database_query import PageResult, StatementResult
@@ -238,6 +239,13 @@ def _glimpse(sql_text: str) -> str:
     return said if len(said) <= _STATEMENT_GLIMPSE else f"{said[:_STATEMENT_GLIMPSE]}..."
 
 
+def _parameters(params: Any) -> Any:
+    """Parameters in the form they were given: by name, or positional (#1687)."""
+    if params is None:
+        return {}
+    return dict(params) if isinstance(params, Mapping) else list(params)
+
+
 def _backend(provider: str) -> Any:
     """Return the backend module for provider, importing lazily on first use."""
     path = _REGISTRY.get(provider)
@@ -253,7 +261,7 @@ def _execute_statements_over_dbapi(
     conn: Any,
     sql_text: str,
     *,
-    params: dict[str, Any],
+    params: Any,
     limit: int | None,
     result_mode: str,
     commit: bool,
@@ -277,13 +285,20 @@ def _execute_statements_over_dbapi(
     transaction (``commit``) are not provided on this path: generic DBAPI cannot promise that a failure in a later statement is
     raised without traversing, nor own a transaction on every driver. Either is
     declined before the statement executes (#656).
+
+    Text a provider's builder wrote with positional markers runs with its values,
+    as DBAPI's ``execute(operation, parameters)`` takes them (#1687). Named
+    parameters and a statement that is not text are declined before execution.
     """
-    if result_mode != "dataset_result" or commit or params:
+    named = isinstance(params, Mapping) and bool(params)
+    if result_mode != "dataset_result" or commit or named or not isinstance(sql_text, str):
         raise UnsupportedDatabaseCapabilityError(
             f"DBAdapter: provider '{provider}' does not execute with "
             f"result_mode={result_mode!r}, commit={commit!r}"
-            f"{', bound parameters' if params else ''}."
+            f"{', bound parameters' if named else ''}"
+            f"{', a built statement' if not isinstance(sql_text, str) else ''}."
         )
+    positional = list(params) if params and not isinstance(params, Mapping) else None
     cursor = None
     try:
         # Control leaves Rey here. What the driver raises says what went wrong
@@ -294,7 +309,10 @@ def _execute_statements_over_dbapi(
             limit, _glimpse(sql_text),
         )
         cursor = conn.cursor()
-        cursor.execute(sql_text)
+        if positional is None:
+            cursor.execute(sql_text)
+        else:
+            cursor.execute(sql_text, positional)
         collected: list[StatementResult] = []
         while _advanced(cursor) if collected else True:
             collected.append(_result_from_cursor(cursor, limit=limit))
@@ -471,6 +489,7 @@ class DBAdapter:
         order_by: Optional[list[dict[str, Any]]] = None,
         filters: Optional[list[dict[str, Any]]] = None,
         read_only: bool = False,
+        inserted_key: bool = False,
     ) -> list[Any]:
         """Execute SQL text as written and return every result it produced.
 
@@ -508,6 +527,13 @@ class DBAdapter:
                 without paging does not have it, and says so. A provider may
                 decline only BEFORE it has executed the statement: a declination
                 is answered by executing it again on the eager path.
+            inserted_key: The inserted row's key, as the one row of the result
+                (#1687). A statement that returns it answers it; a provider
+                whose driver reports it reads it there.
+
+        ``sql_text`` may be a statement a provider's builder produced (#1687),
+        and ``params`` positional values for text written with positional
+        markers; each reaches the provider as it was built.
 
         Returns:
             One :class:`StatementResult` per result the driver exposed; none for
@@ -534,10 +560,11 @@ class DBAdapter:
             # A provider whose batch semantics, result advancement or
             # command-only results differ answers for itself. Which drivers
             # those are is measured, never assumed from a method existing.
-            return list(own(conn, sql_text, params=dict(params or {}), limit=limit,
-                            result_mode=result_mode, commit=commit))
+            return list(own(conn, sql_text, params=_parameters(params), limit=limit,
+                            result_mode=result_mode, commit=commit,
+                            inserted_key=inserted_key))
         return _execute_statements_over_dbapi(
-            conn, sql_text, params=dict(params or {}), limit=limit,
+            conn, sql_text, params=_parameters(params), limit=limit,
             result_mode=result_mode, commit=commit, provider=provider,
         )
 
@@ -1180,7 +1207,10 @@ class DBAdapter:
         return insert_rows(conn, schema, table, rows, columns)
 
     def insert(self, conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
-        """Insert one row; the inserted row's primary-key value, as the provider returns it.
+        """The provider's statement inserting one row, and its parameters (#1687).
+
+        Construction only: the table executes it through ``DatabaseQuery.run``,
+        asking for the inserted key there.
 
         Raises:
             UnsupportedDatabaseCapabilityError: If the provider cannot.
@@ -1195,7 +1225,8 @@ class DBAdapter:
         values: dict[str, Any],
         criteria: dict[str, Any],
     ) -> int:
-        """Set ``values`` on the rows matching ``criteria``; the rows affected.
+        """The provider's statement setting ``values`` where ``criteria`` hold, and its
+        parameters (#1687). Construction only; executed through ``DatabaseQuery.run``.
 
         Raises:
             UnsupportedDatabaseCapabilityError: If the provider cannot.
@@ -1207,7 +1238,8 @@ class DBAdapter:
     def delete(
         self, conn: Any, schema: str, table: str, criteria: dict[str, Any],
     ) -> int:
-        """Remove the rows matching ``criteria``; the rows affected.
+        """The provider's statement removing the rows matching ``criteria``, and its
+        parameters (#1687). Construction only; executed through ``DatabaseQuery.run``.
 
         Raises:
             UnsupportedDatabaseCapabilityError: If the provider cannot.

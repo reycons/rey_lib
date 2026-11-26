@@ -31,7 +31,7 @@ class _Provider:
         self._fail = fail
 
     def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
-                           result_mode: str, commit: bool) -> list:
+                           result_mode: str, commit: bool, inserted_key: bool) -> list:
         """The provider's canonical execution (#1686): the statement, its count as one result."""
         from rey_lib.db.database_query import StatementResult
 

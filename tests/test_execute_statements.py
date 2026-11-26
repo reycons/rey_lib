@@ -250,7 +250,8 @@ class TestDispatch:
         class _Backend:
             @staticmethod
             def execute_statements(conn: Any, sql: str, *, params: dict, limit: int,
-                                   result_mode: str, commit: bool) -> list[StatementResult]:
+                                   result_mode: str, commit: bool,
+                                   inserted_key: bool) -> list[StatementResult]:
                 return several
 
         monkeypatch.setattr(db_adapter, "_backend", lambda provider: _Backend)

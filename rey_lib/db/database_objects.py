@@ -1412,7 +1412,12 @@ class DatabaseTable(DatabaseObject):
             raise DatabaseError(f"{_named(identity)}: insert needs at least one column value.")
         adapter = adapter or _adapter()
         schema, table = schema_and_table(identity)
-        return adapter.insert(conn, schema, table, row)
+        statement, params = adapter.insert(conn, schema, table, row)
+        results = _execute(adapter, conn, identity, statement, params, inserted_key=True)
+        returned = results[-1].rows if results else []
+        if not returned:
+            raise DatabaseError(f"insert: {_named(identity)} returned no key.")
+        return next(iter(returned[0].values()))
 
     @classmethod
     def update(
@@ -1440,7 +1445,8 @@ class DatabaseTable(DatabaseObject):
             )
         adapter = adapter or _adapter()
         schema, table = schema_and_table(identity)
-        return adapter.update(conn, schema, table, values, criteria)
+        statement, params = adapter.update(conn, schema, table, values, criteria)
+        return _counted(_execute(adapter, conn, identity, statement, params))
 
     @classmethod
     def delete(
@@ -1467,7 +1473,8 @@ class DatabaseTable(DatabaseObject):
             )
         adapter = adapter or _adapter()
         schema, table = schema_and_table(identity)
-        return adapter.delete(conn, schema, table, criteria)
+        statement, params = adapter.delete(conn, schema, table, criteria)
+        return _counted(_execute(adapter, conn, identity, statement, params))
 
     @classmethod
     def insert_from_path(
@@ -2696,10 +2703,29 @@ def _run(
     the engine's own count as the provider reported it in the last result's
     ``row_count``; None where the provider reported none.
     """
+    return _counted(_execute(adapter, conn, identity, statement))
+
+
+def _execute(
+    adapter: Any, conn: Any, identity: DatabaseObjectIdentity, statement: Any,
+    params: Any = None, *, inserted_key: bool = False,
+) -> tuple[Any, ...]:
+    """Execute one table statement through DatabaseQuery.run, naming the table where it fails.
+
+    The statement is executed as it was built -- text, or a provider builder's
+    statement with its parameters (#1687) -- on the caller's transaction,
+    committing nothing.
+    """
     try:
-        results = DatabaseQuery(statement).run(conn, limit=1, adapter=adapter)
+        return DatabaseQuery(statement, params if params is not None else {}).run(
+            conn, limit=1, inserted_key=inserted_key, adapter=adapter,
+        )
     except DatabaseError as exc:
         raise DatabaseError(f"{_named(identity)}: {exc}") from exc
+
+
+def _counted(results: tuple[Any, ...]) -> int | None:
+    """The engine's own count, as the provider reported it in the last result."""
     return results[-1].row_count if results else None
 
 # -- reading ----------------------------------------------------------------

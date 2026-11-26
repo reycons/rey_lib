@@ -27,7 +27,8 @@ def _assert_run(executes, conn, sql, params, mode):
     """The mapped statement reached DatabaseQuery.run's canonical call once (#1683)."""
     executes.assert_called_once_with(conn, sql, params=params, limit=None,
                                      result_mode=mode, commit=False, offset=None,
-                                     order_by=None, filters=None, read_only=False)
+                                     order_by=None, filters=None, read_only=False,
+                                     inserted_key=False)
 from rey_lib.db.procedure_map import (
     ProcedureMap,
     execute_operation,

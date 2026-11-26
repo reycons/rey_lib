@@ -38,6 +38,7 @@ def database(tmp_path: Path) -> Path:
     with sqlite3.connect(path) as setup:
         setup.execute(_text("create"))
         setup.execute(_text("fill"))
+        setup.execute(_text("keyed"))
     return path
 
 
@@ -124,3 +125,32 @@ def test_a_failure_is_a_database_error_and_the_caller_can_roll_back(
 
     conn.rollback()
     assert list(DatabaseQuery(_text("count")).rows(conn)) == [{"n": 3}]
+
+
+def _keyed() -> DatabaseObjectIdentity:
+    return DatabaseObjectIdentity(connection="c", catalog="", schema="main", name="k")
+
+
+def test_a_built_insert_answers_the_generated_and_the_supplied_key_on_the_session(
+    conn: ReyConnection,
+) -> None:
+    """MySQL builds the insert as before; run executes it on the session (#1687)."""
+    assert DatabaseTable.insert(conn, _keyed(), {"a": "x"}, DBAdapter()) == 1
+    assert DatabaseTable.insert(conn, _keyed(), {"id": 40, "a": "y"}, DBAdapter()) == 40
+    assert core_connection(conn).in_transaction()
+
+    conn.rollback()
+
+    assert list(DatabaseQuery(_text("keyed_count")).rows(conn)) == [{"n": 0}]
+
+
+def test_a_built_update_and_delete_count_and_the_callers_commit_keeps_them(
+    conn: ReyConnection, database: Path,
+) -> None:
+    assert DatabaseTable.update(conn, _table(), {"v": 9}, {"v": 2}, DBAdapter()) == 1
+    assert DatabaseTable.delete(conn, _table(), {"v": 9}, DBAdapter()) == 1
+    assert _committed_count(database) == 3
+
+    conn.commit()
+
+    assert _committed_count(database) == 2

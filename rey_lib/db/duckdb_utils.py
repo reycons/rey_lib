@@ -346,6 +346,7 @@ def execute_statements(
     limit: int | None = 1_000,
     result_mode: str = "dataset_result",
     commit: bool = False,
+    inserted_key: bool = False,
 ) -> list[Any]:
     """Run on the caller's session and return DuckDB's last exposed result.
 
@@ -356,8 +357,11 @@ def execute_statements(
 
     ``result_mode="no_return"`` executes the text and collects nothing; DuckDB
     raises from ``execute`` for a failure in any statement of the text.
-    ``limit=None`` reads every row. Bound parameters and ``scalar_result`` are
-    not executed here (#1683) and are declined before anything runs.
+    ``limit=None`` reads every row. Named parameters and ``scalar_result`` are
+    not executed here (#1683) and are declined before anything runs. Text this
+    provider's builders wrote with positional markers runs with its positional
+    values (#1687); ``inserted_key`` needs nothing more, since that text
+    returns the key (``RETURNING``).
 
     ``commit=True`` (#656) runs the text in a transaction the execution owns:
     begun before the text, committed when it succeeds, rolled back when it
@@ -370,15 +374,16 @@ def execute_statements(
     """
     from rey_lib.db.database_query import StatementResult
 
-    if params or result_mode == "scalar_result":
+    if isinstance(params, dict) and params or result_mode == "scalar_result":
         raise UnsupportedDatabaseCapabilityError(
-            "duckdb_utils: bound parameters and scalar_result are not executed by "
+            "duckdb_utils: named parameters and scalar_result are not executed by "
             "execute_statements; nothing was executed."
         )
+    positional = list(params) if params and not isinstance(params, dict) else None
     if commit:
         _begin_owned_transaction(conn)
     try:
-        result = conn.execute(sql_text)
+        result = conn.execute(sql_text) if positional is None else conn.execute(sql_text, positional)
         answer: list[Any] = []
         if result_mode == "dataset_result":
             columns = [str(column[0]) for column in result.description or []]
@@ -537,8 +542,11 @@ def _matching(criteria: dict[str, Any]) -> tuple[str, list[Any]]:
 
 def insert(
     conn: duckdb.DuckDBPyConnection, schema: str, table: str, row: dict[str, Any],
-) -> Any:
+) -> tuple[Any, Any]:
     """Insert one row into a table with one primary-key column; that row's key value.
+
+    Built here and executed by the table through ``DatabaseQuery.run``
+    (#1687): the answer is the statement and its parameters.
 
     The primary key is read from this provider's schema metadata, and the row's
     value of it comes back from the insert itself (``RETURNING``). Every value
@@ -556,13 +564,7 @@ def insert(
         f"INSERT INTO {target} ({listed}) VALUES ({placeholders}) "
         f"RETURNING {quote_identifier(key)}"
     )
-    try:
-        returned = conn.execute(sql, [_bound_value(row[name]) for name in columns]).fetchone()
-    except duckdb.Error as exc:
-        raise DatabaseError(f"insert failed for {schema}.{table}: {_reason(exc)}") from None
-    if not returned:
-        raise DatabaseError(f"insert: {schema}.{table} returned no {key}.")
-    return returned[0]
+    return sql, [_bound_value(row[name]) for name in columns]
 
 
 def update(
@@ -571,8 +573,11 @@ def update(
     table: str,
     values: dict[str, Any],
     criteria: dict[str, Any],
-) -> int:
+) -> tuple[Any, Any]:
     """Set ``values`` on the rows matching every ``criteria`` equality; the rows affected.
+
+    Built here and executed by the table through ``DatabaseQuery.run``
+    (#1687): the answer is the statement and its parameters.
 
     Every value is a bound parameter. It does not commit.
 
@@ -583,20 +588,16 @@ def update(
     condition, condition_values = _matching(criteria)
     target = f"{quote_identifier(schema)}.{quote_identifier(table)}"
     sql = f"UPDATE {target} SET {assignments} WHERE {condition}"
-    try:
-        result = conn.execute(
-            sql, [*(_bound_value(value) for value in values.values()), *condition_values],
-        )
-        counted = result.fetchone() if result.description else None
-    except duckdb.Error as exc:
-        raise DatabaseError(f"update failed for {schema}.{table}: {_reason(exc)}") from None
-    return int(counted[0]) if counted else 0
+    return sql, [*(_bound_value(value) for value in values.values()), *condition_values]
 
 
 def delete(
     conn: duckdb.DuckDBPyConnection, schema: str, table: str, criteria: dict[str, Any],
-) -> int:
+) -> tuple[Any, Any]:
     """Remove the rows matching every ``criteria`` equality; the rows affected.
+
+    Built here and executed by the table through ``DatabaseQuery.run``
+    (#1687): the answer is the statement and its parameters.
 
     Every value is a bound parameter. It does not commit.
 
@@ -606,12 +607,7 @@ def delete(
     condition, condition_values = _matching(criteria)
     target = f"{quote_identifier(schema)}.{quote_identifier(table)}"
     sql = f"DELETE FROM {target} WHERE {condition}"
-    try:
-        result = conn.execute(sql, condition_values)
-        counted = result.fetchone() if result.description else None
-    except duckdb.Error as exc:
-        raise DatabaseError(f"delete failed for {schema}.{table}: {_reason(exc)}") from None
-    return int(counted[0]) if counted else 0
+    return sql, condition_values
 
 
 def get_table_columns(

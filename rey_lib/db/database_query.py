@@ -29,7 +29,7 @@ import re
 import threading
 import time
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Optional
@@ -159,8 +159,12 @@ class DatabaseQuery:
     the provider's, beneath ``page`` and ``run``.
     """
 
-    statement: str
-    params: Mapping[str, Any] = field(default_factory=dict)
+    #: The SQL text -- or, for a statement a provider's builder produced (#1687),
+    #: that statement as it was built, executed without being rewritten.
+    statement: Any
+    #: Values bound by name (``:name``); or, for text a builder wrote with
+    #: positional markers, its positional values in order (#1687).
+    params: Mapping[str, Any] | Sequence[Any] = field(default_factory=dict)
     #: The shared Connection this query runs on: a reference, never owned here.
     connection: Optional["Connection"] = field(default=None, compare=False, repr=False)
     #: Whether ``execute`` reads one page of the result, or runs the query.
@@ -242,7 +246,11 @@ class DatabaseQuery:
         stands for its value, so no value's characters compose SQL. Text that
         names no parameter is returned as written.
         """
-        written = self.statement
+        written = self.statement if isinstance(self.statement, str) else str(self.statement)
+        if not isinstance(self.params, Mapping):
+            # Positional values have no names to write in; a built statement's
+            # values stay bound (#1687).
+            return written
         for name, value in self.params.items():
             literal = _sql_literal(value)
             written = re.sub(
@@ -642,6 +650,7 @@ class DatabaseQuery:
         order_by: list[dict[str, Any]] | None = None,
         filters: list[dict[str, Any]] | None = None,
         read_only: bool = False,
+        inserted_key: bool = False,
         adapter: Any = None,
     ) -> tuple[Any, ...]:
         """Run the text as written: the canonical SQL execution entry point (#656).
@@ -676,6 +685,13 @@ class DatabaseQuery:
         run. Paging takes a limit, binds no parameters and commits nothing;
         ``order_by``, ``filters`` and ``read_only`` page, so they need an offset.
 
+        A statement a provider's builder produced runs as it was built (#1687):
+        a SQLAlchemy Core statement carrying its own bound values, or text with
+        positional markers and its values in ``params``. ``inserted_key`` asks
+        for the inserted row's key as the one row of the result: a statement
+        that returns it answers it as that row; where the driver reports it
+        instead, the provider reads it there.
+
         Raises:
             DatabaseError: If the result mode or its limit is not one this
                 answers, or execution fails.
@@ -692,6 +708,9 @@ class DatabaseQuery:
             )
         if not isinstance(commit, bool):
             raise DatabaseError("DatabaseQuery.run requires commit to be a boolean.")
+        if inserted_key and (result_mode != "dataset_result" or offset is not None):
+            raise DatabaseError("DatabaseQuery.run answers an inserted key as a "
+                                "dataset_result, unpaged.")
         if offset is None:
             if order_by or filters or read_only:
                 raise DatabaseError("DatabaseQuery.run orders, filters and reads only "
@@ -702,9 +721,9 @@ class DatabaseQuery:
                 raise DatabaseError("DatabaseQuery.run pages a dataset_result up to a "
                                     "limit and commits nothing.")
         return tuple(_adapter(adapter).execute_statements(
-            conn, self.statement, params=dict(self.params), limit=limit,
+            conn, self.statement, params=_parameters(self.params), limit=limit,
             result_mode=result_mode, commit=commit, offset=offset, order_by=order_by,
-            filters=filters, read_only=read_only,
+            filters=filters, read_only=read_only, inserted_key=inserted_key,
         ))
 
     def page(
@@ -769,6 +788,13 @@ class DatabaseQuery:
                 f"DatabaseQuery.{mode} executes the text as written and binds no "
                 f"parameters; this query carries {sorted(self.params)}."
             )
+
+
+def _parameters(params: Any) -> Any:
+    """The query's parameters in the form they were given: by name, or positional (#1687)."""
+    if params is None:
+        return {}
+    return dict(params) if isinstance(params, Mapping) else list(params)
 
 
 def _adapter(adapter: Any) -> Any:

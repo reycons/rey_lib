@@ -38,6 +38,7 @@ class _Adapter:
     def execute_statements(
         self, conn: Any, sql_text: str, *, params: dict, limit: Any, result_mode: str,
         commit: bool, offset: Any, order_by: Any, filters: Any, read_only: bool,
+        inserted_key: bool,
     ) -> list:
         from rey_lib.db.database_query import StatementResult
 

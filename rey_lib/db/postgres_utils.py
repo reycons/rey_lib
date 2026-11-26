@@ -41,6 +41,7 @@ from typing import Any, Callable, Iterable, Optional
 from rey_lib.db.routine_call import InvocationShape, RoutineCall
 from rey_lib.encryption import sha256_text
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
+from rey_lib.errors.error_utils import UnsupportedDatabaseCapabilityError
 from rey_lib.logs import AppLogger
 from rey_lib.secrets import SecretResolver
 
@@ -344,6 +345,7 @@ def execute_statements(
     limit: int | None = 1_000,
     result_mode: str = "dataset_result",
     commit: bool = False,
+    inserted_key: bool = False,
 ) -> list[Any]:
     """Execute SQL text as written and return every result set it exposes.
 
@@ -383,10 +385,23 @@ def execute_statements(
     inside the owned transaction is ignored with a warning, so the text stays in
     it; a ``COMMIT`` ends the owned transaction early, and what it committed
     stays committed if a later statement fails.
+
+    A statement this provider's builders produced (#1687) runs as it was built,
+    on the SQLAlchemy session those builders have always executed on; its
+    values are bound in it. ``inserted_key`` needs nothing more here: the
+    builder's statement returns the key (``RETURNING``).
     """
     from rey_lib.db._sqlalchemy import raw_dbapi_connection
     from rey_lib.db.database_query import StatementResult
 
+    if not isinstance(sql_text, str):
+        return _execute_built(conn, sql_text, params=params, limit=limit,
+                              result_mode=result_mode, commit=commit)
+    if params and not isinstance(params, dict):
+        raise UnsupportedDatabaseCapabilityError(
+            "postgres_utils: positional parameters are not executed by execute_statements; "
+            "nothing was executed."
+        )
     driver = None
     cursor = None
     began = False
@@ -552,6 +567,48 @@ def _bound_statement(conn: Any, sql_text: str,
     return compiled.string, _adapt_parameters(params)
 
 
+def _execute_built(
+    conn: Any, statement: Any, *, params: Any, limit: int | None, result_mode: str,
+    commit: bool,
+) -> list[Any]:
+    """Run a statement this provider's builders produced, on the session they always used.
+
+    Its values are already bound in it. It commits nothing: the transaction is
+    the session's, as it was when the builder executed it itself (#1687).
+
+    Raises:
+        UnsupportedDatabaseCapabilityError: For parameters beside the statement,
+            scalar_result or commit; nothing was executed.
+        DatabaseError: If the statement fails.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from rey_lib.db._sqlalchemy import core_connection
+    from rey_lib.db.database_query import StatementResult
+
+    if params or result_mode == "scalar_result" or commit:
+        raise UnsupportedDatabaseCapabilityError(
+            "postgres_utils: a built statement carries its own values and is executed "
+            "without scalar_result or commit; nothing was executed."
+        )
+    try:
+        result = core_connection(conn).execute(statement)
+        try:
+            columns = ([str(name) for name in result.keys()]
+                       if result.returns_rows and result_mode == "dataset_result" else [])
+            values = (result.fetchall() if limit is None
+                      else result.fetchmany(max(1, int(limit)))) if columns else []
+            count = _affected(result)
+        finally:
+            result.close()
+    except SQLAlchemyError as exc:
+        raise DatabaseError(f"postgres_utils: execution failed: {_reason(exc)}") from None
+    if result_mode == "no_return":
+        return []
+    return [StatementResult(columns=columns, rows=[dict(zip(columns, row)) for row in values],
+                            row_count=count)]
+
+
 def _scalar(cursor: Any) -> Any:
     """The first row's single value as one result; refused when there is none or several."""
     from rey_lib.db.database_query import StatementResult
@@ -685,8 +742,11 @@ def _validated_target(schema: str, table: str, columns: Iterable[str]) -> None:
         _validate_column_name(name)
 
 
-def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
+def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> tuple[Any, Any]:
     """Insert one row into a table with one primary-key column; that row's key value.
+
+    Built here and executed by the table through ``DatabaseQuery.run``
+    (#1687): the answer is the statement and its parameters.
 
     The provider's answer to the table insert contract: the primary key is read
     from the catalog through the SQLAlchemy inspector, and the row's value of it
@@ -697,7 +757,7 @@ def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
         DatabaseError: If a name is not a plain identifier, the table has no
             single-column primary key, or the insert fails.
     """
-    from rey_lib.db._sqlalchemy import core_connection, inspect_primary_key
+    from rey_lib.db._sqlalchemy import inspect_primary_key
     from sqlalchemy import column, insert as sql_insert, table as sql_table
     from sqlalchemy.exc import SQLAlchemyError
 
@@ -720,16 +780,16 @@ def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
         .values({name: _bound_value(value) for name, value in row.items()})
         .returning(target.c[key])
     )
-    try:
-        return core_connection(conn).execute(statement).scalar_one()
-    except SQLAlchemyError as exc:
-        raise DatabaseError(f"insert failed for {schema}.{table}: {_reason(exc)}") from None
+    return statement, {}
 
 
 def update(
     conn: Any, schema: str, table: str, values: dict[str, Any], criteria: dict[str, Any],
-) -> int:
+) -> tuple[Any, Any]:
     """Set ``values`` on the rows matching every ``criteria`` equality; the rows affected.
+
+    Built here and executed by the table through ``DatabaseQuery.run``
+    (#1687): the answer is the statement and its parameters.
 
     Values and criteria are bound by SQLAlchemy; a criterion of None matches
     NULL. It does not commit.
@@ -737,9 +797,7 @@ def update(
     Raises:
         DatabaseError: If a name is not a plain identifier or the update fails.
     """
-    from rey_lib.db._sqlalchemy import core_connection
     from sqlalchemy import column, table as sql_table, update as sql_update
-    from sqlalchemy.exc import SQLAlchemyError
 
     _validated_target(schema, table, [*values, *criteria])
     target = sql_table(
@@ -750,14 +808,14 @@ def update(
         .where(*(target.c[name] == value for name, value in criteria.items()))
         .values({name: _bound_value(value) for name, value in values.items()})
     )
-    try:
-        return int(core_connection(conn).execute(statement).rowcount)
-    except SQLAlchemyError as exc:
-        raise DatabaseError(f"update failed for {schema}.{table}: {_reason(exc)}") from None
+    return statement, {}
 
 
-def delete(conn: Any, schema: str, table: str, criteria: dict[str, Any]) -> int:
+def delete(conn: Any, schema: str, table: str, criteria: dict[str, Any]) -> tuple[Any, Any]:
     """Remove the rows matching every ``criteria`` equality; the rows affected.
+
+    Built here and executed by the table through ``DatabaseQuery.run``
+    (#1687): the answer is the statement and its parameters.
 
     Criteria are bound by SQLAlchemy; a criterion of None matches NULL. It
     does not commit.
@@ -765,19 +823,14 @@ def delete(conn: Any, schema: str, table: str, criteria: dict[str, Any]) -> int:
     Raises:
         DatabaseError: If a name is not a plain identifier or the delete fails.
     """
-    from rey_lib.db._sqlalchemy import core_connection
     from sqlalchemy import column, delete as sql_delete, table as sql_table
-    from sqlalchemy.exc import SQLAlchemyError
 
     _validated_target(schema, table, criteria)
     target = sql_table(table, *(column(name) for name in criteria), schema=schema)
     statement = sql_delete(target).where(
         *(target.c[name] == value for name, value in criteria.items())
     )
-    try:
-        return int(core_connection(conn).execute(statement).rowcount)
-    except SQLAlchemyError as exc:
-        raise DatabaseError(f"delete failed for {schema}.{table}: {_reason(exc)}") from None
+    return statement, {}
 
 
 def get_table_columns(conn: Any, schema: str, table: str) -> list[str]:

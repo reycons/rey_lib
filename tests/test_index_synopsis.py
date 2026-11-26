@@ -48,7 +48,7 @@ class _Adapter:
         self.queries: list[tuple[str, dict]] = []
 
     def execute_statements(self, _conn, sql, *, params, limit, result_mode, commit, offset,
-                           order_by, filters, read_only):
+                           order_by, filters, read_only, inserted_key):
         from rey_lib.db.database_query import StatementResult
 
         if "f_index_population_dimensions" in sql:

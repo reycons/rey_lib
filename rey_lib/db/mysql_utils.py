@@ -146,8 +146,11 @@ def _validated_target(schema: str, table: str, columns: list[str]) -> None:
 		_validate_identifier(name, "column")
 
 
-def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
+def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> tuple[Any, Any]:
 	"""Insert one row into a table with one primary-key column; that row's key value.
+
+	Built here and executed by the table through ``DatabaseQuery.run``
+	(#1687): the answer is the statement and its parameters.
 
 	The primary key is read from the catalog through the SQLAlchemy inspector.
 	MySQL returns no row from an insert, so the key value is the row's own when
@@ -158,7 +161,7 @@ def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
 		DatabaseError: If a name is not a plain identifier, the table has no
 			single-column primary key, or the insert fails.
 	"""
-	from rey_lib.db._sqlalchemy import core_connection, inspect_primary_key
+	from rey_lib.db._sqlalchemy import inspect_primary_key
 	from sqlalchemy import column, insert as sql_insert, table as sql_table
 	from sqlalchemy.exc import SQLAlchemyError
 
@@ -174,24 +177,20 @@ def insert(conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
 			f"insert: {schema}.{table} has {len(key_columns)} primary-key column(s); "
 			"insert needs exactly one."
 		)
-	key = key_columns[0]
 	target = sql_table(table, *(column(name) for name in row), schema=schema)
 	statement = sql_insert(target).values(
 		{name: _bound_value(value) for name, value in row.items()}
 	)
-	try:
-		result = core_connection(conn).execute(statement)
-	except SQLAlchemyError as exc:
-		raise DatabaseError(f"insert failed for {schema}.{table}: {_reason(exc)}") from None
-	if row.get(key) is not None:
-		return row[key]
-	return result.lastrowid
+	return statement, {}
 
 
 def update(
 	conn: Any, schema: str, table: str, values: dict[str, Any], criteria: dict[str, Any],
-) -> int:
+) -> tuple[Any, Any]:
 	"""Set ``values`` on the rows matching every ``criteria`` equality; the rows affected.
+
+	Built here and executed by the table through ``DatabaseQuery.run``
+	(#1687): the answer is the statement and its parameters.
 
 	Values and criteria are bound by SQLAlchemy; a criterion of None matches
 	NULL. It does not commit.
@@ -199,9 +198,7 @@ def update(
 	Raises:
 		DatabaseError: If a name is not a plain identifier or the update fails.
 	"""
-	from rey_lib.db._sqlalchemy import core_connection
 	from sqlalchemy import column, table as sql_table, update as sql_update
-	from sqlalchemy.exc import SQLAlchemyError
 
 	_validated_target(schema, table, [*values, *criteria])
 	target = sql_table(
@@ -212,14 +209,14 @@ def update(
 		.where(*(target.c[name] == value for name, value in criteria.items()))
 		.values({name: _bound_value(value) for name, value in values.items()})
 	)
-	try:
-		return int(core_connection(conn).execute(statement).rowcount)
-	except SQLAlchemyError as exc:
-		raise DatabaseError(f"update failed for {schema}.{table}: {_reason(exc)}") from None
+	return statement, {}
 
 
-def delete(conn: Any, schema: str, table: str, criteria: dict[str, Any]) -> int:
+def delete(conn: Any, schema: str, table: str, criteria: dict[str, Any]) -> tuple[Any, Any]:
 	"""Remove the rows matching every ``criteria`` equality; the rows affected.
+
+	Built here and executed by the table through ``DatabaseQuery.run``
+	(#1687): the answer is the statement and its parameters.
 
 	Criteria are bound by SQLAlchemy; a criterion of None matches NULL. It
 	does not commit.
@@ -227,19 +224,14 @@ def delete(conn: Any, schema: str, table: str, criteria: dict[str, Any]) -> int:
 	Raises:
 		DatabaseError: If a name is not a plain identifier or the delete fails.
 	"""
-	from rey_lib.db._sqlalchemy import core_connection
 	from sqlalchemy import column, delete as sql_delete, table as sql_table
-	from sqlalchemy.exc import SQLAlchemyError
 
 	_validated_target(schema, table, list(criteria))
 	target = sql_table(table, *(column(name) for name in criteria), schema=schema)
 	statement = sql_delete(target).where(
 		*(target.c[name] == value for name, value in criteria.items())
 	)
-	try:
-		return int(core_connection(conn).execute(statement).rowcount)
-	except SQLAlchemyError as exc:
-		raise DatabaseError(f"delete failed for {schema}.{table}: {_reason(exc)}") from None
+	return statement, {}
 
 
 def get_table_columns(conn: Any, schema: str, table: str) -> list[str]:
@@ -266,6 +258,7 @@ def execute_statements(
 	limit: int | None = 1_000,
 	result_mode: str = "dataset_result",
 	commit: bool = False,
+	inserted_key: bool = False,
 ) -> list[Any]:
 	"""Run the text on the connection's SQLAlchemy session and return its result (#1686).
 
@@ -279,6 +272,12 @@ def execute_statements(
 	``scalar_result``, ``no_return`` and an execution-owned transaction
 	(``commit``) are not executed here, as on the generic path MySQL used
 	before, and are declined before anything runs.
+
+	A statement this provider's builders produced (#1687) runs as it was built,
+	its values bound in it. MySQL returns no row from an insert, so
+	``inserted_key`` is answered as the insert has always answered it: the
+	row's own key value where the statement supplies one, otherwise the
+	generated value the driver reports (``lastrowid``).
 
 	Raises:
 		UnsupportedDatabaseCapabilityError: For params, scalar_result,
@@ -296,8 +295,11 @@ def execute_statements(
 		)
 	session = core_connection(conn)
 	try:
-		result = session.exec_driver_sql(sql_text)
+		result = (session.exec_driver_sql(sql_text) if isinstance(sql_text, str)
+				  else session.execute(sql_text))
 		try:
+			if inserted_key and not isinstance(sql_text, str):
+				return [_inserted_key(conn, sql_text, result)]
 			columns = [str(name) for name in result.keys()] if result.returns_rows else []
 			values = (result.fetchall() if limit is None
 					  else result.fetchmany(max(1, int(limit)))) if columns else []
@@ -314,6 +316,21 @@ def execute_statements(
 		rows=[dict(zip(columns, row)) for row in values],
 		row_count=count if count >= 0 else None,
 	)]
+
+
+def _inserted_key(conn: Any, statement: Any, result: Any) -> Any:
+	"""The inserted row's key, as this provider's insert has always answered it (#1687).
+
+	The row's own value of the table's one primary-key column where the
+	statement supplies one; otherwise the generated value the driver reports.
+	"""
+	from rey_lib.db._sqlalchemy import inspect_primary_key
+	from rey_lib.db.database_query import StatementResult
+
+	key = inspect_primary_key(conn, statement.table.schema, statement.table.name)[0]
+	supplied = statement.compile().params.get(key)
+	value = supplied if supplied is not None else result.lastrowid
+	return StatementResult(columns=[key], rows=[{key: value}], row_count=int(result.rowcount))
 
 
 def fetch_rows(conn: Any, sql_text: str, params: dict[str, Any]) -> list[dict[str, Any]]:
