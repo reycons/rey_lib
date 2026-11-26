@@ -5,7 +5,7 @@ domain objects, as the database domain's DatabaseTable and the code index's Inde
 are: each owns its identity and the published facts that are its own, and nothing else.
 
     ArchitectureArea    one area of the current generation: its key, label, purpose
-                        statement, sort order and the logical objects placed in it
+                        statement, sort order, published counts and the logical objects placed in it
                         (its membership -- the area's fact, never repeated on an object)
     ArchitectureObject  one logical object (a canonical object claim): its key,
                         responsibility, evaluation and the physical implementation it
@@ -40,6 +40,11 @@ class ArchitectureArea:
     statement: str
     #: Where it stands among the areas, as published.
     sort_order: int
+    #: Its published counts (#1702): the logical objects claimed in it, and the
+    #: relationships within it and crossing its boundary.
+    claim_count: int
+    internal_relationship_count: int
+    crossing_relationship_count: int
     #: The logical objects placed in it (canonical object ids), in id order.
     members: tuple[int, ...] = ()
 
@@ -69,6 +74,9 @@ class ArchitectureArea:
             return cls(area_id=area_id, area_key=str(row["area_key"]),
                        label=str(row["area_label"]), statement=str(row["statement"]),
                        sort_order=int(row["sort_order"]),
+                       claim_count=int(row["claim_count"]),
+                       internal_relationship_count=int(row["internal_relationship_count"]),
+                       crossing_relationship_count=int(row["crossing_relationship_count"]),
                        members=tuple(sorted({int(p["canonical_object_id"]) for p in placements
                                              if int(p["inferred_architecture_area_id"]) == area_id})))
         except KeyError as missing:

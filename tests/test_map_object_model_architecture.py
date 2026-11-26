@@ -246,10 +246,9 @@ def test_presentation_never_interprets_a_relationships_published_row() -> None:
     assert _row_facts("map_presentation.py") & RELATIONSHIP_ROW_FACTS == set()
 
 
-@pytest.mark.xfail(strict=True, reason="#1702: the architecture presentation still reads "
-                   "each area's and logical object's published row")
 def test_presentation_never_interprets_an_elements_published_row() -> None:
-    """Rule item 7: an area's and a logical object's facts come from their held objects."""
+    """Rule item 7: an area's and a logical object's facts come from their held objects
+    (#1702)."""
     assert _row_facts("map_presentation.py") & ELEMENT_ROW_FACTS == set()
 
 

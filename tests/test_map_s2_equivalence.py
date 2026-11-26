@@ -147,6 +147,12 @@ def test_the_map_behaves_as_before_s2(name: str, monkeypatch: pytest.MonkeyPatch
             for row in (step["projection"].get("details") or {}).get("rows", []):
                 if row[0] == "Call site":
                     row[1] = Content("Call site", row[1], "python").projection()["content"]
+    if name == "architecture":  # #1702 (user approval 2026-11-26): a logical object's details
+        # are its held object's -- an absent text fact reads as its "" -- for these four only.
+        for step in expected:
+            for row in (step["projection"].get("details") or {}).get("rows", []):
+                if row[0] in ("Why", "Kind", "Public seam", "Must not bypass") and row[1] is None:
+                    row[1] = ""
     # #1560/#1561 (published members and their own connections) and #1646 (each box states
     # its content and actions; the Console map box draws its parts) are in the recorded
     # results: #1646 replaced every step after its behavioural equivalence was shown step

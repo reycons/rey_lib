@@ -770,16 +770,17 @@ class ObjectReading(ReadingCommon):
         return tuple(self.map.object_named(f"{_AREA}{area_id}").members)
 
     def _estate_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
-        """Every area, in its published order (#1633), beside the row it maps, and every
-        area-to-area link beside its held AreaLink (#1699). An area's objects are on its
+        """Every area, in its published order (#1633), beside its held object (#1702), and
+        every area-to-area link beside its held AreaLink (#1699). An area's objects are on its
         own screen."""
-        rows = {row["inferred_architecture_area_id"]: row for row in self.read.get("areas", [])}
-        areas = sorted((self.map.object_named(f"{_AREA}{area_id}") for area_id in rows),
+        areas = sorted((self.map.object_named(f"{_AREA}{row['inferred_architecture_area_id']}")
+                        for row in self.read.get("areas", [])),
                        key=lambda area: (area.sort_order, area.area_id))
+        # Each area beside its held object (#1702), never its read row.
         elements: list[_Mapped] = [({
             "id": f"{_AREA}{area.area_id}", "kind": "area", "area_id": area.area_id,
             "label": area.label, "role": "" if area.members else "empty",
-        }, rows[area.area_id]) for area in areas]
+        }, area) for area in areas]
         links = [self.map.hold_relationship(AreaLink.read(row))
                  for row in self.read.get("area_links", [])]
         relations: list[_Mapped] = [({
@@ -788,14 +789,14 @@ class ObjectReading(ReadingCommon):
         }, link) for link in links]
         return elements, relations
 
-    @staticmethod
-    def _claim_element(claim: dict[str, Any], role: str = "") -> _Mapped:
+    def _claim_element(self, claim: dict[str, Any], role: str = "") -> _Mapped:
+        """One logical object drawn, beside its held object (#1702), never its read row."""
         return ({
             "id": f"{_CLAIM}{claim['canonical_object_id']}", "kind": "claim",
             "claim_id": claim["canonical_object_id"],
             "label": claim.get("owner_qualified_name") or claim.get("object_key"),
             "role": role,
-        }, claim)
+        }, self.map.object_named(f"{_CLAIM}{claim['canonical_object_id']}"))
 
     @staticmethod
     def _relationship(relationship: ArchitectureRelationship, relation_id: str, source: str,
@@ -901,8 +902,10 @@ class ObjectReading(ReadingCommon):
                 inspection["evidence"] if inspected else None)
         if self.screen.get("level") != "object":
             return None
-        claim = self._claim(self.screen["claim_id"])
-        return presentation.claim_details(claim) if claim is not None else None
+        # The focused logical object as the map holds it (#1702), never its read row.
+        name = f"{_CLAIM}{self.screen['claim_id']}"
+        return (presentation.claim_details(self.map.object_named(name))
+                if self.map.holds_object(name) else None)
 
 
 class DataFlowReading(ObjectReading):

@@ -21,7 +21,7 @@ objects and relationships answer through their published operations only.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from rey_lib.content import Content
 from rey_lib.db.database_objects import data_type_category, parameter_role
@@ -34,6 +34,9 @@ from rey_lib.inferred_architecture.map_objects import (
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKeyColumn, IndexReference,
 )
+
+if TYPE_CHECKING:
+    from rey_lib.inferred_architecture.architecture_objects import ArchitectureObject
 
 __all__ = ["MapPresentation"]
 
@@ -114,7 +117,7 @@ _FLOW_COMPLETE: Final = "Complete / return"
 _FLOW_AWAIT: Final = "Await next request"
 #: A refusal on the process route (#1453).
 _FLOW_REFUSED: Final = "Refused"
-#: A claim's details rows (#1119): each label and the claim row's field it shows.
+#: A claim's details rows (#1119): each label and the held logical object's field it shows.
 _CLAIM_ROWS: Final = (("Object", "object_key"), ("Responsibility", "responsibility"),
                       ("Evaluation", "evaluation_outcome"), ("Why", "evaluation_reason"),
                       ("Owner file", "owner_subject_id"), ("Kind", "owner_kind"),
@@ -544,19 +547,20 @@ class MapPresentation:
         as its held relationship states it (#1699). Each element keeps the reading's
         semantic identity."""
         if level in ("area", "object"):
-            nodes = [element if row is None or element["kind"] != "claim" else
-                     {**element, "outcome": row.get("evaluation_outcome") or "unevaluated"}
-                     for element, row in elements]
+            # Each logical object's evaluation as its held object states it (#1702).
+            nodes = [element if held is None or element["kind"] != "claim" else
+                     {**element, "outcome": held.evaluation_outcome}
+                     for element, held in elements]
             edges = [{**line, "direct": relationship.is_direct}
                      for line, relationship in relations]
             return nodes, edges
         # The estate: each area with its published counts and its purpose statement (#1633:
         # the statement is its panel header's rollover hint), each link its weight.
-        nodes = [{**element, "claim_count": row["claim_count"],
-                  "internal_relationship_count": row["internal_relationship_count"],
-                  "crossing_relationship_count": row["crossing_relationship_count"],
-                  "statement": row.get("statement") or ""}
-                 for element, row in elements]
+        nodes = [{**element, "claim_count": area.claim_count,
+                  "internal_relationship_count": area.internal_relationship_count,
+                  "crossing_relationship_count": area.crossing_relationship_count,
+                  "statement": area.statement}
+                 for element, area in elements]
         edges = [{**line, "weight": link.relationship_count,
                   "direct": bool(link.direct_relationship_count)}
                  for line, link in relations]
@@ -622,9 +626,9 @@ class MapPresentation:
         return {"rows": rows}
 
     @staticmethod
-    def claim_details(claim: dict[str, Any]) -> dict[str, Any]:
-        """A focused claim, as rows of what its own row states."""
-        return {"rows": [[label, claim.get(field)] for label, field in _CLAIM_ROWS]}
+    def claim_details(claim: ArchitectureObject) -> dict[str, Any]:
+        """A focused logical object, as rows of what its held object states (#1702)."""
+        return {"rows": [[label, getattr(claim, field)] for label, field in _CLAIM_ROWS]}
 
     # -- the flow charts (#1304, #1453) --------------------------------------------------
 
