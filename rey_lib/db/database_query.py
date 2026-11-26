@@ -638,8 +638,12 @@ class DatabaseQuery:
         limit: int | None = None,
         result_mode: str = "dataset_result",
         commit: bool = False,
+        offset: int | None = None,
+        order_by: list[dict[str, Any]] | None = None,
+        filters: list[dict[str, Any]] | None = None,
+        read_only: bool = False,
         adapter: Any = None,
-    ) -> tuple[StatementResult, ...]:
+    ) -> tuple[Any, ...]:
         """Run the text as written: the canonical SQL execution entry point (#656).
 
         ``params`` (the query's own) are bound by name -- ``:name`` in the text,
@@ -664,6 +668,14 @@ class DatabaseQuery:
         the text's own transaction control. False, the default, leaves the
         transaction with the caller exactly as before.
 
+        ``offset`` pages the result (#1685): with it, the provider's paging reads
+        one page of at most ``limit`` rows -- ``order_by`` and ``filters`` applied,
+        ``read_only`` requiring provider-enforced read-only execution -- and the
+        answer is a one-element tuple holding the ``PageResult``, with the size of
+        the whole. A provider declines a statement it cannot page before it has
+        run. Paging takes a limit, binds no parameters and commits nothing;
+        ``order_by``, ``filters`` and ``read_only`` page, so they need an offset.
+
         Raises:
             DatabaseError: If the result mode or its limit is not one this
                 answers, or execution fails.
@@ -680,9 +692,19 @@ class DatabaseQuery:
             )
         if not isinstance(commit, bool):
             raise DatabaseError("DatabaseQuery.run requires commit to be a boolean.")
+        if offset is None:
+            if order_by or filters or read_only:
+                raise DatabaseError("DatabaseQuery.run orders, filters and reads only "
+                                    "pages read-only; give an offset to page.")
+        else:
+            self._unbound("run")
+            if result_mode != "dataset_result" or limit is None or commit:
+                raise DatabaseError("DatabaseQuery.run pages a dataset_result up to a "
+                                    "limit and commits nothing.")
         return tuple(_adapter(adapter).execute_statements(
             conn, self.statement, params=dict(self.params), limit=limit,
-            result_mode=result_mode, commit=commit,
+            result_mode=result_mode, commit=commit, offset=offset, order_by=order_by,
+            filters=filters, read_only=read_only,
         ))
 
     def page(
@@ -701,17 +723,16 @@ class DatabaseQuery:
         ``read_only`` requires provider-enforced read-only execution. Unsupported
         providers refuse; this call never retries through an eager/write path.
 
+        Executed through ``run`` (#1685).
+
         Raises:
             UnsupportedDatabaseCapabilityError: If the provider cannot page this
                 text, raised before it has run. What that means is the caller's.
             DatabaseError: If the query carries parameters, or execution fails.
         """
         self._unbound("page")
-        return _adapter(adapter).execute_page(
-            conn, self.statement, offset=offset, limit=limit,
-            order_by=order_by, filters=filters,
-            **({"read_only": True} if read_only else {}),
-        )
+        return self.run(conn, limit=limit, offset=offset, order_by=order_by,
+                        filters=filters, read_only=read_only, adapter=adapter)[0]
 
     def read(
         self, conn: Any, *, limit: int | None = None, adapter: Any = None,

@@ -375,7 +375,7 @@ class TestPaging:
     def test_a_page_is_planned_then_read_with_one_row_beyond_it(self) -> None:
         conn = _open()
 
-        page = DBAdapter().execute_page(conn, QUERY, offset=0, limit=2)
+        page = _page(conn, QUERY, offset=0, limit=2)
 
         assert page.columns == ["state", "year"]
         assert page.rows == [{"state": "TX", "year": 1910}, {"state": "CA", "year": 1911}]
@@ -388,7 +388,7 @@ class TestPaging:
         assert "(SELECT 1) AS rey_page" in asked[1][1]
 
     def test_the_last_page_has_no_continuation(self) -> None:
-        page = DBAdapter().execute_page(_open(), QUERY, offset=4, limit=3)
+        page = _page(_open(), QUERY, offset=4, limit=3)
 
         assert page.next_offset is None
         assert _Client.made[0].asked[1][1].endswith("LIMIT 4 OFFSET 4")
@@ -403,7 +403,7 @@ class TestPaging:
     def test_filter_values_are_bound_and_columns_quoted(self) -> None:
         conn = _open()
 
-        DBAdapter().execute_page(conn, QUERY, offset=0, limit=10, filters=[
+        _page(conn, QUERY, offset=0, limit=10, filters=[
             {"column": "state", "operator": "equals", "value": "TX"},
             {"column": "na`me", "operator": "contains", "value": "Ann"},
         ])
@@ -416,12 +416,12 @@ class TestPaging:
         assert _Client.made[0].bound[-1] == {"filter_0": "TX", "filter_1": "Ann"}
 
     def test_a_literal_percent_in_the_readers_query_survives(self) -> None:
-        DBAdapter().execute_page(_open(), "SELECT 'A%' AS mask", offset=0, limit=10)
+        _page(_open(), "SELECT 'A%' AS mask", offset=0, limit=10)
 
         assert "(SELECT 'A%' AS mask) AS rey_page" in _Client.made[0].asked[1][1]
 
     def test_ordering_is_quoted_and_directed(self) -> None:
-        DBAdapter().execute_page(_open(), QUERY, offset=0, limit=10, order_by=[
+        _page(_open(), QUERY, offset=0, limit=10, order_by=[
             {"column": "year", "direction": "desc"}, {"column": "state"}])
 
         assert "ORDER BY `year` DESC, `state` ASC" in _Client.made[0].asked[1][1]
@@ -431,7 +431,7 @@ class TestPaging:
     ])
     def test_bounds_are_refused_not_clamped(self, bad: dict[str, int]) -> None:
         with pytest.raises(DatabaseError):
-            DBAdapter().execute_page(_open(), QUERY, **bad)
+            _page(_open(), QUERY, **bad)
         assert _Client.made[0].asked == []
 
     @pytest.mark.parametrize("bad", [
@@ -443,7 +443,7 @@ class TestPaging:
         self, bad: dict[str, Any],
     ) -> None:
         with pytest.raises(DatabaseError):
-            DBAdapter().execute_page(_open(), QUERY, offset=0, limit=10, filters=[bad])
+            _page(_open(), QUERY, offset=0, limit=10, filters=[bad])
         assert _Client.made[0].asked == []
 
     def test_a_statement_bigquery_cannot_plan_is_declined_without_running(self) -> None:
@@ -451,7 +451,7 @@ class TestPaging:
         conn.client.dry_run_failure = api_exceptions.BadRequest("near 'secret'")
 
         with pytest.raises(UnsupportedDatabaseCapabilityError, match="cannot be paged") as raised:
-            DBAdapter().execute_page(conn, QUERY, offset=0, limit=10)
+            _page(conn, QUERY, offset=0, limit=10)
 
         assert "BadRequest; HTTP 400" in str(raised.value)
         assert "secret" not in str(raised.value)
@@ -462,7 +462,7 @@ class TestPaging:
         conn.client.dry_run_failure = api_exceptions.Forbidden("no access")
 
         with pytest.raises(DatabaseError, match="Forbidden; HTTP 403") as raised:
-            DBAdapter().execute_page(conn, QUERY, offset=0, limit=10)
+            _page(conn, QUERY, offset=0, limit=10)
 
         assert not isinstance(raised.value, UnsupportedDatabaseCapabilityError)
 
@@ -471,7 +471,7 @@ class TestPaging:
         conn.client.query_failure = api_exceptions.BadRequest("bytes billed exceeded for 'x'")
 
         with pytest.raises(DatabaseError, match="BadRequest; HTTP 400") as raised:
-            DBAdapter().execute_page(conn, QUERY, offset=0, limit=10)
+            _page(conn, QUERY, offset=0, limit=10)
 
         assert not isinstance(raised.value, UnsupportedDatabaseCapabilityError)
         assert "bytes billed" not in str(raised.value)
@@ -486,3 +486,10 @@ def _read(conn, sql_text, *, limit=1_000):
 
     answer = DatabaseQuery(sql_text).read(conn, limit=limit)
     return answer.columns, answer.rows
+
+
+def _page(conn, sql_text, **bounds):
+    """A page through DatabaseQuery.page -- run's path (#1685)."""
+    from rey_lib.db.database_query import DatabaseQuery
+
+    return DatabaseQuery(sql_text).page(conn, **bounds)

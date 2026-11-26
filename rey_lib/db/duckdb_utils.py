@@ -1677,6 +1677,7 @@ def execute_page(
     limit: int,
     order_by: Optional[list[dict[str, Any]]] = None,
     filters: Optional[list[dict[str, Any]]] = None,
+    read_only: bool = False,
 ) -> Any:
     """Return one page of a query. **No total: this provider does not count.**
 
@@ -1719,6 +1720,11 @@ def execute_page(
             Raised before the statement is executed, never after.
         DatabaseError: If the bounds are invalid, or execution failed.
     """
+    if read_only:
+        # Read-only paging is PostgreSQL's (#1685): refused here, before anything runs.
+        raise UnsupportedDatabaseCapabilityError(
+            "Read-only paging is not supported for duckdb."
+        )
     from rey_lib.db.database_query import PageResult
 
     offset, limit = _validated_page_bounds(offset, limit)

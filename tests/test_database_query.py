@@ -33,7 +33,8 @@ class _Adapter:
         self.asked: list[tuple[Any, str, dict, Any, str, bool]] = []
 
     def execute_statements(self, conn: Any, statement: str, *, params: dict, limit: Any,
-                           result_mode: str, commit: bool) -> list:
+                           result_mode: str, commit: bool, offset: Any, order_by: Any,
+                           filters: Any, read_only: bool) -> list:
         self.asked.append((conn, statement, params, limit, result_mode, commit))
         if self.rows is None:
             return []
@@ -112,20 +113,23 @@ class _Executor:
         return self.statements
 
     def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
-                           result_mode: str, commit: bool) -> list:
-        # The canonical contract (#656, #1683): every parameter, every call.
+                           result_mode: str, commit: bool, offset: Any, order_by: Any,
+                           filters: Any, read_only: bool) -> list:
+        # The canonical contract (#656, #1683, #1685): every parameter, every call.
+        if offset is not None:
+            # A page, recorded as the provider's paging receives it.
+            bounds = {"offset": offset, "limit": limit, "order_by": order_by,
+                      "filters": filters, **({"read_only": True} if read_only else {})}
+            self.asked.append(("execute_page", conn, text, bounds))
+            if self.raises:
+                raise self.raises
+            return [self.answer]
         bounds = {"params": params, "limit": limit, "result_mode": result_mode,
                   "commit": commit}
         self.asked.append(("execute_statements", conn, text, bounds))
         if self.raises:
             raise self.raises
         return self.results
-
-    def execute_page(self, conn: Any, text: str, **bounds: Any) -> Any:
-        self.asked.append(("execute_page", conn, text, bounds))
-        if self.raises:
-            raise self.raises
-        return self.answer
 
 
 class TestRunAndPage:
@@ -246,7 +250,8 @@ class _Reader:
         self.asked: list[tuple[Any, str, int | None]] = []
 
     def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
-                           result_mode: str, commit: bool) -> list:
+                           result_mode: str, commit: bool, offset: Any, order_by: Any,
+                           filters: Any, read_only: bool) -> list:
         self.asked.append((conn, text, limit))
         kept = self.rows if limit is None else self.rows[:limit]
         return [StatementResult(columns=list(self.columns), rows=list(kept), row_count=9)]
@@ -527,7 +532,8 @@ class _Script(_Executor):
         self.answers = answers
 
     def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
-                           result_mode: str, commit: bool) -> list:
+                           result_mode: str, commit: bool, offset: Any, order_by: Any,
+                           filters: Any, read_only: bool) -> list:
         bounds = {"params": params, "limit": limit, "result_mode": result_mode,
                   "commit": commit}
         self.asked.append(("execute_statements", conn, text, bounds))
