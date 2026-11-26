@@ -2861,9 +2861,10 @@ class SchemaReading(ReadingCommon):
                 ordinal=one.get("ordinal"), mode=str(mode or ""),
                 expression=str(one.get("expression") or ""),
                 language=str(one.get("language") or "")))
-            # A column's published node resolves to its one map object, held by its table
-            # or view (#1678); a member that is no held column stays its published member.
-            if kind == "column":
+            # A column's or parameter's published node resolves to its one map object, held
+            # by its table, view or routine (#1678, #1696); a member its owner holds no map
+            # object for stays its published member.
+            if kind in ("column", "parameter"):
                 self.map.name_member(str(node), (owner.schema, owner.name, owner.object_type,
                                                  owner.signature), str(name))
 

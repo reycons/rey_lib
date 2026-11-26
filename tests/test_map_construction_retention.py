@@ -15,14 +15,14 @@ from typing import Any
 import pytest
 
 from rey_lib.db.database_objects import (
-    DatabaseColumn, DatabaseFunction, DatabaseObjectIdentity, DatabaseRoutineIdentity,
-    DatabaseSchema, DatabaseTable, DatabaseView,
+    DatabaseColumn, DatabaseFunction, DatabaseObjectIdentity, DatabaseParameter,
+    DatabaseRoutineIdentity, DatabaseSchema, DatabaseTable, DatabaseView,
 )
 from rey_lib.errors.error_utils import AppError, DatabaseError
 from rey_lib.inferred_architecture import object_map as module
 from rey_lib.inferred_architecture.map_objects import (
     MapClass, MapCodeFunction, MapColumn, MapFunction, MapIndexedDatabaseObject, MapIndexObject,
-    MapTable, MapViewObject,
+    MapParameter, MapTable, MapViewObject,
 )
 from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
 from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity
@@ -130,6 +130,46 @@ def test_a_view_holds_its_columns_as_map_objects_named_by_their_nodes() -> None:
     assert mapped.columns == (column,) and mapped.column("total") is column
     assert held.name_member("db:7", mapped.map_identity, "total") is True
     assert held.object_named("db:7") is column
+
+
+def test_a_routine_holds_its_parameters_as_map_objects_named_by_their_rows() -> None:
+    """#1696: a listed function is its MapFunction holding its parameters as MapParameters
+    -- each a DatabaseParameter still, its facts unchanged, held once by its routine's
+    identity and its name; a TABLE parameter, a column of the result, is one as well. The
+    parameter row a lineage read states resolves to it; an INOUT parameter is one object.
+    A routine whose parameters no source reported holds none."""
+    def parameter(name: str, ordinal: int, mode: str) -> DatabaseParameter:
+        """One live parameter."""
+        return DatabaseParameter(name=name, ordinal=ordinal, type="bigint", mode=mode,
+                                 has_default=False)
+
+    live = (parameter("p_book", 1, "IN"), parameter("p_total", 2, "INOUT"),
+            parameter("book_id", 3, "TABLE"))
+    function = DatabaseFunction(identity=DatabaseRoutineIdentity(
+        connection="c", catalog="rey", schema="s", name="f", signature="bigint"),
+        parameters=live)
+    unreported = DatabaseFunction(identity=DatabaseRoutineIdentity(
+        connection="c", catalog="rey", schema="s", name="g", signature=""))
+    held = ObjectMap({"kind": "database_schema", "connection": "c", "catalog": "rey",
+                      "schema": "s"}, SCHEMA_PROJECTION,
+                     DatabaseSchema(connection="c", catalog="rey", schema="s",
+                                    functions=(function, unreported)))
+    mapped = held._objects[("s", "f", "function", "bigint")]
+
+    assert all(type(one) is MapParameter and isinstance(one, DatabaseParameter)
+               for one in mapped.parameters)
+    assert [one.to_dict() for one in mapped.parameters] == [one.to_dict() for one in live]
+    assert all(held._objects[("s", "f", "function", "bigint", one.name)] is one
+               for one in mapped.parameters)
+    assert [one.name for one in mapped.inputs] == ["p_book", "p_total"]
+    assert [one.name for one in mapped.outputs] == ["p_total", "book_id"]
+    assert held._objects[("s", "g", "function", "")].parameters is None
+    held._reading._hold_members({"columns": [
+        {"id": "db:41", "schema": "s", "name": "f", "object_type": "function",
+         "signature": "bigint", "column": "p_total", "data_type": "bigint", "ordinal": 2,
+         "mode": "INOUT", "member_kind": "parameter"}]})
+    assert held.object_named("db:41") is mapped.inputs[1] is mapped.outputs[0]
+    assert held.member("db:41").name == "p_total"
 
 
 def test_overloads_are_two_objects_by_their_signatures() -> None:

@@ -273,7 +273,8 @@ class ObjectMap:
     def name_member(self, node: str, owner: tuple[str, ...], name: str) -> bool:
         """Resolve a published index node for a member (``db:N``) to its one map object
         (#1678, #1695): the member ``name`` the held object whose map identity is
-        ``owner`` holds -- a table's or view's MapColumn -- named by the node as
+        ``owner`` holds -- a table's or view's MapColumn, a routine's MapParameter
+        (#1696) -- named by the node as
         hold_method names a method row. The one member-naming path. Returns whether the
         map holds that member; a node it does not stays only its published member."""
         identity = (*owner, name)
@@ -362,11 +363,13 @@ class ObjectMap:
         if key != requested:
             raise AppError(f"The object read is {key!r}, not the {requested!r} requested.")
         self._objects[key] = mapped
-        # A table's or view's columns are map objects it holds (#1678): each held once,
-        # by its own map identity.
-        for column in getattr(mapped, "columns", ()):
-            if isinstance(column, MapColumn):
-                self._objects.setdefault(column.map_identity, column)
+        # The members an object declares it contains are map objects it holds -- a table's
+        # or view's columns (#1678), a routine's parameters (#1696): each held once, by
+        # its own map identity.
+        members = getattr(mapped, "MEMBERS", None)
+        for member in (getattr(mapped, members, None) or ()) if members else ():
+            if isinstance(member, BaseMapObject):
+                self._objects.setdefault(member.map_identity, member)
         return mapped
 
     def _hold_schema(self, schema: DatabaseSchema) -> None:

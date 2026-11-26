@@ -5,6 +5,7 @@ never a wrapper around the subject, never a second object for it:
 
     MapTable(DatabaseTable, BaseMapObject)      MapClass(IndexClass, BaseMapObject)
     MapColumn(DatabaseColumn, BaseMapObject)    (#1678: a table's or view's column)
+    MapParameter(DatabaseParameter, BaseMapObject)  (#1696: a routine's parameter)
     MapViewObject(DatabaseView, BaseMapObject)  MapCodeFunction(IndexFunction, BaseMapObject)
     MapProcedure(DatabaseProcedure, BaseMapObject)  MapMethod(IndexMethod, BaseMapObject)
     MapFunction(DatabaseFunction, BaseMapObject)    MapProperty(IndexProperty, BaseMapObject)
@@ -37,8 +38,8 @@ from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
 from rey_lib.db.database_objects import (
-    DatabaseColumn, DatabaseFunction, DatabaseObjectListing, DatabaseProcedure, DatabaseTable,
-    DatabaseView,
+    DatabaseColumn, DatabaseFunction, DatabaseObjectListing, DatabaseParameter,
+    DatabaseProcedure, DatabaseTable, DatabaseView,
 )
 from rey_lib.errors.error_utils import DatabaseError
 from rey_lib.files.file import File
@@ -53,7 +54,8 @@ from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 __all__ = [
     "BaseMapObject", "MapArchitectureArea", "MapArchitectureObject",
     "MapClass", "MapCodeFunction", "MapColumn", "MapFile", "MapFunction", "MapIndexObject",
-    "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapProcedure", "MapProperty",
+    "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapParameter", "MapProcedure",
+    "MapProperty",
     "MapTable", "MapViewObject",
 ]
 
@@ -220,37 +222,53 @@ def _lineage_identity(self: Any) -> tuple[str, str, str]:
     return self.identity.schema, self.identity.name, self.INDEX_OBJECT_TYPE
 
 
+def _member_identity(self: Any) -> tuple[str, ...]:
+    """A held member's one map identity (#1678, #1696): its holder's map identity, then
+    its name; the published index's node for it (``db:N``) is a name the map resolves to
+    it, never a second identity."""
+    return (*self.owner, self.name)
+
+
 @dataclass(frozen=True)
 class MapColumn(DatabaseColumn, BaseMapObject):
     """A column on a map (#1678): its live catalog column -- every inherited fact and its
-    DDL definition unchanged -- and its own map object, held by its table or view.
-
-    Its one map identity is its holder's with its name; the published index's node for
-    it (``db:N``) is a name the map resolves to it, never a second identity."""
+    DDL definition unchanged -- and its own map object, held by its table or view."""
 
     SUBJECT: ClassVar[type] = DatabaseColumn
 
     #: The map identity of the table or view that holds it.
     owner: tuple[str, ...] = field(default=(), kw_only=True)
 
-    @classmethod
-    def owned(cls, column: DatabaseColumn, owner: tuple[str, ...]) -> "MapColumn":
-        """``column`` as a map column of the table or view whose map identity is ``owner``."""
-        return replace(cls.mapped(column), owner=tuple(owner))
-
-    @property
-    def map_identity(self) -> tuple[str, ...]:
-        """Its holder's map identity, then its name."""
-        return (*self.owner, self.name)
+    map_identity = property(_member_identity)
 
 
-def _holding_columns(cls: type[_Mapped], canonical: Any) -> _Mapped:
-    """A table or view on a map, built from its canonical object, holding its columns as
-    MapColumns in its own ``columns`` (#1678) -- each a DatabaseColumn still, so the
-    object's column lookup, keys and DDL read them unchanged."""
+@dataclass(frozen=True)
+class MapParameter(DatabaseParameter, BaseMapObject):
+    """A routine parameter on a map (#1696): its live parameter -- name, position, type,
+    mode and default unchanged, a TABLE parameter a column of the result -- and its own
+    map object, held by its procedure or function. An INOUT parameter is one object,
+    whichever of its routine's groups shows it."""
+
+    SUBJECT: ClassVar[type] = DatabaseParameter
+
+    #: The map identity of the procedure or function that holds it.
+    owner: tuple[str, ...] = field(default=(), kw_only=True)
+
+    map_identity = property(_member_identity)
+
+
+def _holding_members(cls: type[_Mapped], canonical: Any) -> _Mapped:
+    """A database object on a map, built from its canonical object, holding the members
+    it declares it contains (``DatabaseObject.MEMBERS``) as their own map objects
+    (#1678, #1696): a table's or view's columns as MapColumns, a routine's parameters as
+    MapParameters -- each its canonical member still, so the object's lookups, keys, calls
+    and DDL read them unchanged. Members no source reported (None) stay None."""
     held = BaseMapObject.mapped.__func__(cls, canonical)
-    return replace(held, columns=tuple(MapColumn.owned(one, held.map_identity)
-                                       for one in held.columns))
+    members = getattr(held, held.MEMBERS)
+    if members is None:
+        return held
+    return replace(held, **{held.MEMBERS: tuple(
+        replace(BaseMapObject.of(one), owner=held.map_identity) for one in members)})
 
 
 @dataclass(frozen=True)
@@ -266,7 +284,7 @@ class MapTable(DatabaseTable, BaseMapObject):
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
     lineage_identity = property(_lineage_identity)
-    mapped = classmethod(_holding_columns)
+    mapped = classmethod(_holding_members)
 
     @property
     def opens(self) -> bool:
@@ -286,7 +304,7 @@ class MapViewObject(DatabaseView, BaseMapObject):
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
     lineage_identity = property(_lineage_identity)
-    mapped = classmethod(_holding_columns)
+    mapped = classmethod(_holding_members)
 
     @property
     def opens(self) -> bool:
@@ -322,6 +340,7 @@ class MapProcedure(DatabaseProcedure, BaseMapObject):
     map_identity = property(_database_identity)
     lineage_identity = property(_lineage_identity)
     member_groups = _member_groups
+    mapped = classmethod(_holding_members)
 
     @property
     def opens(self) -> bool:
@@ -343,6 +362,7 @@ class MapFunction(DatabaseFunction, BaseMapObject):
     map_identity = property(_database_identity)
     lineage_identity = property(_lineage_identity)
     member_groups = _member_groups
+    mapped = classmethod(_holding_members)
 
     @property
     def opens(self) -> bool:
