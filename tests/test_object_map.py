@@ -692,6 +692,37 @@ def test_application_without_input_evidence_never_falls_back_to_whole_main():
     assert projection["edges"] == []
 
 
+def test_an_application_is_its_held_map_object() -> None:
+    """#1703: each application on the Flow Charts overview is one held MapApplication --
+    identified by its published repository key, holding its entry flows' keys -- its node
+    named to it; its details are what it states; a right-click opens nothing and a
+    double-click drills into it, as before."""
+    from rey_lib.inferred_architecture.map_objects import MapApplication
+
+    held = _with_flows(reads={"flows": [
+        {"flow_key": "example", "label": "main", "entry_repository_key": "example",
+         "entry_code_symbol_id": 100, "entry_identity": "example.main.run"},
+        {"flow_key": "worker", "label": "worker", "entry_repository_key": "example",
+         "entry_code_symbol_id": 101, "entry_identity": "example.worker.run"},
+        {"flow_key": "missing", "label": "main.py", "entry_repository_key": "missing",
+         "entry_code_symbol_id": None, "entry_identity": "main.py"}]})
+    held.focus(reading="flow")
+    projected = held.projection()
+
+    assert [n["id"] for n in projected["nodes"]] == ["application:example", "application:missing"]
+    example = held.object_named("application:example")
+    assert type(example) is MapApplication
+    assert example.map_identity == ("flow_application", "example")
+    assert example.flow_keys == ("example", "worker")
+    held.projection()
+    assert held.object_named("application:example") is example
+    held.click("application:example")
+    assert held.projection()["details"] == {"rows": [["Application / entry", "example"]]}
+    assert held.context_click("application:example") is None
+    held.double_click("application:example")
+    assert held.current_focus["application"] == "example"
+
+
 def test_application_overview_lists_cli_and_requests_without_main():
     held = _with_flows(reads={'flow_commands': [
         {"application_name":"example", "application_command_id":7,

@@ -29,7 +29,7 @@ from rey_lib.db.postgres_references import (
     CREATE_OPERATIONS, VALUE, carries_forward, derivation_place, expression_head,
 )
 from rey_lib.inferred_architecture.map_objects import (
-    MapCodeParameter, MapLocalVariable, MapReturnSite,
+    MapApplication, MapCodeParameter, MapLocalVariable, MapReturnSite,
 )
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKeyColumn, IndexReference,
@@ -706,10 +706,11 @@ class MapPresentation:
         held = self.map.hold_file(MapFile(f"{row['repository_key']}/{row['relative_path']}"))
         return self._code(name, row.get("text"), held.language())
 
-    def flow_element_details(self, element: dict[str, Any], row: dict[str, Any]
-                             ) -> dict[str, Any]:
-        """A selected flow-chart node, as rows of what its evidence row states, by kind;
-        its code as its file's Content (#1577)."""
+    def flow_element_details(self, element: dict[str, Any],
+                             row: dict[str, Any] | MapApplication) -> dict[str, Any]:
+        """A selected flow-chart node, as rows of what its evidence row states, by kind --
+        an application's what its held object states (#1703); its code as its file's
+        Content (#1577)."""
         if element["kind"] == "participant":
             return {"rows": [["Declared input", row["receiver"]],
                              ["Declared type", row["annotation"]],
@@ -741,6 +742,9 @@ class MapPresentation:
                              ["Binding", "Source-proved input handler" if not element["role"] else
                                          "No indexed declaration-to-implementation binding"],
                              ["Evidence", "Declaration order does not establish execution order"]]}
+        if isinstance(row, MapApplication):
+            # An application (#1703): what its held object states.
+            return {"rows": [["Application / entry", row.repository_key]]}
         if element["kind"] == "flow":
             return {"rows": [["Application / entry", element.get("label")],
                              ["Entry", row.get("entry_identity")],

@@ -25,7 +25,9 @@ from rey_lib.db.database_objects import (
     DatabaseChildIdentity, DatabaseObjectListing, DatabaseSchema,
 )
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
-from rey_lib.inferred_architecture.map_objects import BaseMapObject, MapFile, MapLocalVariable
+from rey_lib.inferred_architecture.map_objects import (
+    BaseMapObject, MapApplication, MapFile, MapLocalVariable,
+)
 from rey_lib.inferred_architecture.map_presentation import (
     _FLOW_AWAIT, _HIDDEN_LINES, MapPresentation,
 )
@@ -1357,6 +1359,9 @@ class FlowReading(ReadingCommon):
         if pair is None:
             raise AppError(f"The map has no node {node_id!r}.")
         element, evidence = pair
+        # An application (#1703) is a held object with no evidence row: it opens nothing.
+        if isinstance(evidence, MapApplication):
+            return None
         evidence = evidence or {}
         target = bool(evidence.get("target_relative_path") and evidence.get("target_start_line"))
         repository = (evidence.get("target_source_repository") if target else None) or element.get("repository_key") or evidence.get("repository_key")
@@ -1375,9 +1380,11 @@ class FlowReading(ReadingCommon):
             flows = self.read.get("flows", [])
             application = self.screen.get("application")
             if not application:
-                applications = sorted({f["entry_repository_key"] for f in flows})
-                return [({"id": f"{_APPLICATION}{name}", "kind": "flow", "label": name,
-                          "role": ""}, {"application": name}) for name in applications], []
+                # Each application its one held MapApplication (#1703), named by its node.
+                held = [self.map.hold_object(one, f"{_APPLICATION}{one.repository_key}")
+                        for one in MapApplication.of_flows(flows)]
+                return [({"id": f"{_APPLICATION}{one.repository_key}", "kind": "flow",
+                          "label": one.repository_key, "role": ""}, one) for one in held], []
             if not any(f["entry_repository_key"] == application for f in flows):
                 return [({"id": f"boundary:inputs:{application}", "kind": "boundary",
                           "label": "This application is not present in the code index", "role": "boundary"},
@@ -1897,7 +1904,9 @@ class FlowReading(ReadingCommon):
         nodes = [dict(element) for element, _ in elements]
         edges = [{**relation, "weight": 1}
                  for relation, row in relations]
-        coverage = [row for _, row in elements if row and row.get("coverage_status")]
+        # Coverage is a flow chart's evidence; an application (#1703) is a held object.
+        coverage = [row for _, row in elements
+                    if row and not isinstance(row, MapApplication) and row.get("coverage_status")]
         partial = [row for row in coverage if row["coverage_status"] == "partial"]
         process = self._process_reading(elements, relations) if self.screen.get("flow") and not self.screen.get("detail") else None
         presentation = MapPresentation(self.map, self.map.current_focus)

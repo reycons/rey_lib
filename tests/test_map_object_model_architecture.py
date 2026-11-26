@@ -27,8 +27,8 @@ from tests import test_object_map as maps
 from tests import test_object_map_column_lineage as lineage
 
 PACKAGE = Path(package.__file__).parent
-#: The map objects the user ruled have no domain class to extend (#1700).
-RULED_WITHOUT_DOMAIN = frozenset({"MapLocalVariable"})
+#: The map objects the user ruled have no domain class to extend (#1700, #1703).
+RULED_WITHOUT_DOMAIN = frozenset({"MapLocalVariable", "MapApplication"})
 #: Presentation's own drawn parts (rule item 9): estate tier labels, group headings.
 PRESENTATIONAL_KINDS = frozenset({"tier", "group"})
 #: The classes that own selection: generations for every reading, lineage reach for the
@@ -277,10 +277,8 @@ def test_one_mechanism_owns_selection_marks() -> None:
     assert renderers and renderers <= SELECTION_OWNERS
 
 
-@pytest.mark.xfail(strict=True, reason="#1703: the Flow Charts reading draws its "
-                   "applications as nodes no map object holds")
 def test_the_flow_charts_entities_are_held_map_objects() -> None:
-    """Rule item 1 for the Flow Charts reading: its overview's applications."""
+    """Rule item 1 for the Flow Charts reading: its overview's applications (#1703)."""
     held = maps._with_flows()
     held.focus(reading="flow")
     projected = held.projection()

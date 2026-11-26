@@ -15,6 +15,7 @@ never a wrapper around the subject, never a second object for it:
     MapCodeParameter(IndexParameter, BaseMapObject)  (#1700: an operation's declared input)
     MapReturnSite(IndexReturnSite, BaseMapObject)    (#1700: one of its returns)
     MapLocalVariable(BaseMapObject)  (#1700: a local it assigns, holding its IndexAssignments)
+    MapApplication(BaseMapObject)    (#1703: a Flow Charts application, by its repository key)
     MapArchitectureArea(ArchitectureArea, BaseMapObject)    (#1633)
     MapArchitectureObject(ArchitectureObject, BaseMapObject)
 
@@ -59,7 +60,7 @@ from rey_lib.repository_map.indexed_database_object import (
 )
 
 __all__ = [
-    "BaseMapObject", "MapArchitectureArea", "MapArchitectureObject",
+    "BaseMapObject", "MapApplication", "MapArchitectureArea", "MapArchitectureObject",
     "MapClass", "MapCodeFunction", "MapCodeParameter", "MapColumn", "MapDatabaseMember",
     "MapFile", "MapFunction", "MapIndexObject", "MapLocalVariable", "MapReturnSite",
     "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapParameter", "MapProcedure",
@@ -551,6 +552,34 @@ class MapLocalVariable(BaseMapObject):
             sites.setdefault(one.target_chain, []).append(one)
         return tuple(cls(owner=owner, name=name, assignments=tuple(found))
                      for name, found in sites.items())
+
+
+@dataclass(frozen=True)
+class MapApplication(BaseMapObject):
+    """An application on the Flow Charts overview (#1703): the one map object an
+    application node stands for, identified by the published repository key its entry
+    flows state (the flows read's entry_repository_key) and holding those flows' keys --
+    the grouping the overview draws. No domain application class: an exception to rule
+    144 item 3 the user authorized (2026-11-26)."""
+
+    KIND: ClassVar[str] = "flow_application"
+
+    #: The published repository key: its identity and the name it is drawn by.
+    repository_key: str
+    #: The keys of its entry flows, in published order.
+    flow_keys: tuple[str, ...] = ()
+
+    map_identity = property(lambda self: (self.KIND, self.repository_key))
+
+    @classmethod
+    def of_flows(cls, flows: list[dict[str, Any]]) -> tuple["MapApplication", ...]:
+        """The applications the flows read's rows state: one per entry repository key, in
+        key order, each holding its flows' keys."""
+        grouped: dict[str, list[str]] = {}
+        for flow in flows:
+            grouped.setdefault(str(flow["entry_repository_key"]), []).append(str(flow["flow_key"]))
+        return tuple(cls(repository_key=key, flow_keys=tuple(keys))
+                     for key, keys in sorted(grouped.items()))
 
 
 @dataclass(frozen=True)
