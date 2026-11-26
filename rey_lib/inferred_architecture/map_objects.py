@@ -10,6 +10,7 @@ never a wrapper around the subject, never a second object for it:
     MapProcedure(DatabaseProcedure, BaseMapObject)  MapMethod(IndexMethod, BaseMapObject)
     MapFunction(DatabaseFunction, BaseMapObject)    MapProperty(IndexProperty, BaseMapObject)
     MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject)
+    MapDatabaseMember(IndexedDatabaseMember, BaseMapObject)  (#1698: a member with no live one)
     MapIndexObject(IndexObject, BaseMapObject)
     MapArchitectureArea(ArchitectureArea, BaseMapObject)    (#1633)
     MapArchitectureObject(ArchitectureObject, BaseMapObject)
@@ -49,11 +50,14 @@ from rey_lib.inferred_architecture.architecture_objects import (
 from rey_lib.repository_map.index_object import (
     IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject, IndexProperty,
 )
-from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
+from rey_lib.repository_map.indexed_database_object import (
+    IndexedDatabaseMember, IndexedDatabaseObject,
+)
 
 __all__ = [
     "BaseMapObject", "MapArchitectureArea", "MapArchitectureObject",
-    "MapClass", "MapCodeFunction", "MapColumn", "MapFile", "MapFunction", "MapIndexObject",
+    "MapClass", "MapCodeFunction", "MapColumn", "MapDatabaseMember", "MapFile", "MapFunction",
+    "MapIndexObject",
     "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapParameter", "MapProcedure",
     "MapProperty",
     "MapTable", "MapViewObject",
@@ -229,17 +233,30 @@ def _member_identity(self: Any) -> tuple[str, ...]:
     return (*self.owner, self.name)
 
 
+def _retain_published(self: Any, published: IndexedDatabaseMember) -> None:
+    """Retain the member the index publishes for it (#1698): its published metadata --
+    member kind, owner and signature, data type, details -- kept as the index's own
+    object, never copied into its fields; the first one a read states is kept."""
+    if self.published is None:
+        object.__setattr__(self, "published", published)
+
+
 @dataclass(frozen=True)
 class MapColumn(DatabaseColumn, BaseMapObject):
     """A column on a map (#1678): its live catalog column -- every inherited fact and its
-    DDL definition unchanged -- and its own map object, held by its table or view."""
+    DDL definition unchanged -- and its own map object, held by its table or view; the
+    canonical map object of its published index member (#1698), which it retains."""
 
     SUBJECT: ClassVar[type] = DatabaseColumn
 
     #: The map identity of the table or view that holds it.
     owner: tuple[str, ...] = field(default=(), kw_only=True)
+    #: Its published index member (#1698); None until a read states it.
+    published: IndexedDatabaseMember | None = field(default=None, compare=False, repr=False,
+                                                    kw_only=True)
 
     map_identity = property(_member_identity)
+    retain_published = _retain_published
 
 
 @dataclass(frozen=True)
@@ -247,14 +264,19 @@ class MapParameter(DatabaseParameter, BaseMapObject):
     """A routine parameter on a map (#1696): its live parameter -- name, position, type,
     mode and default unchanged, a TABLE parameter a column of the result -- and its own
     map object, held by its procedure or function. An INOUT parameter is one object,
-    whichever of its routine's groups shows it."""
+    whichever of its routine's groups shows it. The canonical map object of its published
+    index member (#1698), which it retains."""
 
     SUBJECT: ClassVar[type] = DatabaseParameter
 
     #: The map identity of the procedure or function that holds it.
     owner: tuple[str, ...] = field(default=(), kw_only=True)
+    #: Its published index member (#1698); None until a read states it.
+    published: IndexedDatabaseMember | None = field(default=None, compare=False, repr=False,
+                                                    kw_only=True)
 
     map_identity = property(_member_identity)
+    retain_published = _retain_published
 
 
 def _holding_members(cls: type[_Mapped], canonical: Any) -> _Mapped:
@@ -399,6 +421,22 @@ class MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject):
     def is_routine(self) -> bool:
         """Whether its published type is a routine's -- a procedure's or a function's."""
         return self.object_type in (MapProcedure.INDEX_OBJECT_TYPE, MapFunction.INDEX_OBJECT_TYPE)
+
+
+@dataclass(frozen=True)
+class MapDatabaseMember(IndexedDatabaseMember, BaseMapObject):
+    """A published database member with no live domain object, on a map (#1698): a
+    transform, a Column Zoom variable or statement, a routine's return member, an
+    index-only object's column -- its published member as its own map object, held by
+    its published node (``db:N``), the one identity the index names it by."""
+
+    SUBJECT: ClassVar[type] = IndexedDatabaseMember
+    map_identity = property(lambda self: self.identity)
+
+    @property
+    def published(self) -> IndexedDatabaseMember:
+        """Its published member: itself."""
+        return self
 
 
 # -- code extensions over the published index ---------------------------------------

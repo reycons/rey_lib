@@ -21,9 +21,10 @@ from rey_lib.db.database_objects import (
 from rey_lib.errors.error_utils import AppError, DatabaseError
 from rey_lib.inferred_architecture import object_map as module
 from rey_lib.inferred_architecture.map_objects import (
-    MapClass, MapCodeFunction, MapColumn, MapFunction, MapIndexedDatabaseObject, MapIndexObject,
-    MapParameter, MapTable, MapViewObject,
+    MapClass, MapCodeFunction, MapColumn, MapDatabaseMember, MapFunction,
+    MapIndexedDatabaseObject, MapIndexObject, MapParameter, MapTable, MapViewObject,
 )
+from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
 from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity
 from tests.test_object_map import _schema
@@ -170,6 +171,30 @@ def test_a_routine_holds_its_parameters_as_map_objects_named_by_their_rows() -> 
          "mode": "INOUT", "member_kind": "parameter"}]})
     assert held.object_named("db:41") is mapped.inputs[1] is mapped.outputs[0]
     assert held.member("db:41").name == "p_total"
+
+
+def test_a_member_held_before_its_live_owner_becomes_the_live_member() -> None:
+    """#1698: a published member is its MapDatabaseMember while no live object holds it;
+    once its node resolves to the live column, that MapColumn is its one canonical object,
+    retaining the published member -- the MapDatabaseMember is no longer held."""
+    identity = DatabaseObjectIdentity(connection="c", catalog="rey", schema="s", name="t")
+    table = DatabaseTable(identity=identity, columns=(
+        DatabaseColumn(name="c", type="text", nullable=True, default=None, ordinal=1),))
+    held = ObjectMap({"kind": "database_schema", "connection": "c", "catalog": "rey",
+                      "schema": "s"}, SCHEMA_PROJECTION,
+                     DatabaseSchema(connection="c", catalog="rey", schema="s", tables=(table,)))
+    published = IndexedDatabaseObject("s", "t", "table", "").member("db:6", "column", "c",
+                                                                    data_type="text")
+    first = held.hold_member(published)
+    assert type(first) is MapDatabaseMember and held.member("db:6") is first
+
+    assert held.name_member("db:6", ("s", "t", "table", ""), "c") is True
+    column = held.hold_member(published)
+
+    assert type(column) is MapColumn and held.object_named("db:6") is column
+    assert held.member("db:6") is published is column.published
+    assert "db:6" not in held._objects
+    assert column == held._objects[("s", "t", "table", "")].column("c")
 
 
 def test_overloads_are_two_objects_by_their_signatures() -> None:

@@ -15,7 +15,7 @@ import pytest
 from rey_lib.control.control import Control
 from rey_lib.db.database_objects import DatabaseColumn
 from rey_lib.errors.error_utils import ConfigError
-from rey_lib.inferred_architecture.map_objects import MapColumn
+from rey_lib.inferred_architecture.map_objects import MapColumn, MapDatabaseMember
 from rey_lib.inferred_architecture.map_relationship import ForeignKeyColumn
 from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
@@ -579,6 +579,35 @@ def test_a_column_is_its_tables_map_object_and_relationships_end_at_it() -> None
     # A column the map does not hold resolves to nothing; a non-column node is unnamed.
     assert held.column_at("risk", "books", "missing") is None
     assert held.name_member("db:99", ("risk", "nowhere", "table", ""), "x") is False
+
+
+def test_every_published_member_node_is_one_canonical_map_object() -> None:
+    """#1698: a live column is its MapColumn, retaining its published index member as its
+    metadata -- never a second object for it; a member with no live one (a transform, an
+    index-only view's column) is its own MapDatabaseMember. The member lookup answers each
+    node's published member through that one object; the map keeps no member store."""
+    held, _ = _map()
+    held.focus(table="books", opened=["books", "db:3"], lineage="transforms")
+    held.projection()
+
+    column = held.object_named("db:22")
+    assert type(column) is MapColumn and held.member("db:22") is column.published
+    assert (column.published.member_kind, column.published.owner, column.published.data_type) == (
+        "column", IndexedDatabaseObject("risk", "books", "table", ""), "text")
+    for node in ("db:31", "db:51"):
+        assert type(held.object_named(node)) is MapDatabaseMember
+        assert held.member(node) is held.object_named(node)
+    assert held.member("db:31").details()["expression"] == "upper(b.name)"
+    nodes = ("db:21", "db:22", "db:31", "db:32", "db:51", "db:52")
+    assert len({held._drawn[node] for node in nodes}) == len(nodes)
+    assert not hasattr(held, "_members")
+    assert not [one for one in held._objects.values()
+                if type(one) is MapDatabaseMember and one.node in ("db:21", "db:22")]
+    count = len(held._objects)
+    held.projection()
+    assert len(held._objects) == count
+    # A node naming an object, or nothing, names no member.
+    assert held.member("db:3") is None and held.member("db:404") is None
 
 
 def _selected_columns(projected: dict[str, Any]) -> set[str]:

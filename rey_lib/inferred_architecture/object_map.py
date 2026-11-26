@@ -43,7 +43,8 @@ from rey_lib.inferred_architecture.architecture_objects import (
     ArchitectureArea, ArchitectureObject,
 )
 from rey_lib.inferred_architecture.map_objects import (
-    BaseMapObject, MapColumn, MapFile, MapFunction, MapProcedure, MapTable, MapViewObject,
+    BaseMapObject, MapColumn, MapDatabaseMember, MapFile, MapFunction, MapProcedure, MapTable,
+    MapViewObject,
 )
 from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
@@ -118,8 +119,6 @@ class ObjectMap:
         #: The relationships this map retains (#1491 Q4): one per canonical identity,
         #: for as long as the map exists. Never a read's result: those are read again.
         self._relationships: dict[tuple[Any, ...], MapRelationship] = {}
-        #: The indexed members this map retains (#1491 Q6): one per published node.
-        self._members: dict[str, IndexedDatabaseMember] = {}
         #: The files this map retains (#1493): one per configured identity.
         self._files: dict[tuple[str, str], MapFile] = {}
         #: Each name the map draws or a focus names an object by -- a schema table's
@@ -261,14 +260,27 @@ class ObjectMap:
         """The relationship this map holds by ``identity``; None when it holds none."""
         return self._relationships.get(identity)
 
-    def hold_member(self, member: IndexedDatabaseMember) -> IndexedDatabaseMember:
-        """The one indexed member of ``member``'s identity: the one held, or this one,
-        now held (#1491 Q6)."""
-        return self._members.setdefault(member.identity, member)
+    def hold_member(self, member: IndexedDatabaseMember) -> BaseMapObject:
+        """The one canonical map object of a published member (#1491 Q6, #1698): the live
+        member its node names (name_member) -- a MapColumn, a MapParameter -- retaining
+        ``member`` as its published metadata; where there is none, the MapDatabaseMember
+        of ``member``, held by its published node. The one already held is kept."""
+        named = self._drawn.get(member.node)
+        held = self._objects.get(named) if named is not None else None
+        if held is None:
+            held = BaseMapObject.of(member)
+            self._objects[held.map_identity] = held
+            self._drawn[member.node] = held.map_identity
+        elif not isinstance(held, MapDatabaseMember):
+            held.retain_published(member)
+        return held
 
     def member(self, node: str) -> IndexedDatabaseMember | None:
-        """The indexed member this map holds by its node; None when it holds none."""
-        return self._members.get(node)
+        """The published member a node names, as its one canonical map object retains it
+        (#1698): a live member's retained metadata, a MapDatabaseMember itself; None when
+        the node names no member."""
+        named = self._drawn.get(str(node))
+        return getattr(self._objects.get(named), "published", None) if named is not None else None
 
     def name_member(self, node: str, owner: tuple[str, ...], name: str) -> bool:
         """Resolve a published index node for a member (``db:N``) to its one map object
@@ -280,6 +292,11 @@ class ObjectMap:
         identity = (*owner, name)
         if not isinstance(self._objects.get(identity), BaseMapObject):
             return False
+        # A node held as a MapDatabaseMember before its live owner was is the live member
+        # now: the one canonical object, never two (#1698).
+        previous = self._drawn.get(str(node))
+        if previous != identity and isinstance(self._objects.get(previous), MapDatabaseMember):
+            del self._objects[previous]
         self._drawn[str(node)] = identity
         return True
 

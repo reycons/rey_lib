@@ -2833,9 +2833,9 @@ class SchemaReading(ReadingCommon):
         return read
 
     def _hold_members(self, read: dict[str, Any]) -> None:
-        """Each column and transform a lineage ``read`` states, as its indexed object's
-        published member, held by the map by its node (#1491 Q6) -- what the read
-        states of it, never more."""
+        """Each member a lineage ``read`` states, as its indexed object's published member,
+        held by the map as the one canonical map object its node names (#1491 Q6, #1698)
+        -- what the read states of it, never more."""
         # Each read names the published member_mode as it does: a column row's "mode",
         # a transform row's and a focus node's "role".
         members = [(IndexedDatabaseObject(str(one["schema"]), str(one["name"]),
@@ -2856,17 +2856,18 @@ class SchemaReading(ReadingCommon):
                      one["id"], one["member_kind"], one["name"], one.get("role"), one)
                     for one in read.get("nodes") or []]
         for owner, node, kind, name, mode, one in members:
+            # A column's or parameter's published node resolves first to its live map
+            # object, held by its table, view or routine (#1678, #1696), which then retains
+            # the published member (#1698); a member with no live one is its own
+            # MapDatabaseMember.
+            if kind in ("column", "parameter"):
+                self.map.name_member(str(node), (owner.schema, owner.name, owner.object_type,
+                                                 owner.signature), str(name))
             self.map.hold_member(owner.member(
                 str(node), str(kind), str(name), data_type=str(one.get("data_type") or ""),
                 ordinal=one.get("ordinal"), mode=str(mode or ""),
                 expression=str(one.get("expression") or ""),
                 language=str(one.get("language") or "")))
-            # A column's or parameter's published node resolves to its one map object, held
-            # by its table, view or routine (#1678, #1696); a member its owner holds no map
-            # object for stays its published member.
-            if kind in ("column", "parameter"):
-                self.map.name_member(str(node), (owner.schema, owner.name, owner.object_type,
-                                                 owner.signature), str(name))
 
     def derivation_paths(self, read: dict[str, Any], ends: dict[str, Any],
                          columns: dict[str, Any], transforms: dict[str, Any],
