@@ -24,7 +24,7 @@ def test_query_rows_returns_named_rows_and_closes_its_cursor() -> None:
             self.closed = True
 
     class Connection:
-        provider = "sqlserver"
+        provider = "bigquery"
 
         def __init__(self) -> None:
             self.cursor_instance = Cursor()
@@ -73,7 +73,7 @@ def test_an_unbounded_read_fetches_everything_and_asks_for_no_limit() -> None:
             pass
 
     class Connection:
-        provider = "sqlserver"
+        provider = "bigquery"
 
         def __init__(self) -> None:
             self.cursor_instance = Cursor()
@@ -113,7 +113,7 @@ def test_a_statement_with_no_columns_is_not_read_at_all() -> None:
             pass
 
     class Connection:
-        provider = "sqlserver"
+        provider = "bigquery"
 
         def cursor(self) -> Cursor:
             return Cursor()

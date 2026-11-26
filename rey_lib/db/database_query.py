@@ -651,6 +651,7 @@ class DatabaseQuery:
         filters: list[dict[str, Any]] | None = None,
         read_only: bool = False,
         inserted_key: bool = False,
+        batch_size: int | None = None,
         adapter: Any = None,
     ) -> tuple[Any, ...]:
         """Run the text as written: the canonical SQL execution entry point (#656).
@@ -692,6 +693,10 @@ class DatabaseQuery:
         that returns it answers it as that row; where the driver reports it
         instead, the provider reads it there.
 
+        ``batch_size`` executes a statement once per batch of parameter rows
+        (#1688): ``params`` is the list of rows, run ``batch_size`` at a time by
+        the provider's own native batch execution, with ``no_return``.
+
         Raises:
             DatabaseError: If the result mode or its limit is not one this
                 answers, or execution fails.
@@ -708,6 +713,12 @@ class DatabaseQuery:
             )
         if not isinstance(commit, bool):
             raise DatabaseError("DatabaseQuery.run requires commit to be a boolean.")
+        if batch_size is not None and (
+            not isinstance(batch_size, int) or batch_size < 1 or result_mode != "no_return"
+            or isinstance(self.params, Mapping) or offset is not None or inserted_key
+        ):
+            raise DatabaseError("DatabaseQuery.run executes a batch of parameter rows, "
+                                "a positive batch_size at a time, with no_return.")
         if inserted_key and (result_mode != "dataset_result" or offset is not None):
             raise DatabaseError("DatabaseQuery.run answers an inserted key as a "
                                 "dataset_result, unpaged.")
@@ -724,6 +735,7 @@ class DatabaseQuery:
             conn, self.statement, params=_parameters(self.params), limit=limit,
             result_mode=result_mode, commit=commit, offset=offset, order_by=order_by,
             filters=filters, read_only=read_only, inserted_key=inserted_key,
+            batch_size=batch_size,
         ))
 
     def page(

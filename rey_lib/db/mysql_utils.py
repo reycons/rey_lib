@@ -98,10 +98,13 @@ def bulk_insert(
 	table: str,
 	rows: list[dict[str, Any]],
 	columns: list[str],
-) -> int:
+) -> tuple[Any, Any, int]:
+	"""Built here -- the statement, its parameter rows and their count as one batch --
+	and executed natively by the table through ``DatabaseQuery.run`` (#1688).
+	"""
 	if not rows:
 		_logger.debug("bulk_insert: no rows to insert into %s.%s", schema, table)
-		return 0
+		return None, [], 0
 
 	_validate_identifier(schema, "schema")
 	_validate_identifier(table, "table")
@@ -110,8 +113,6 @@ def bulk_insert(
 		_validate_identifier(col, "column")
 
 	value_rows = _prepare_bulk_insert_rows(rows, columns)
-
-	from rey_lib.db._sqlalchemy import core_connection
 
 	try:
 		from sqlalchemy import column, insert, table as sql_table
@@ -123,8 +124,7 @@ def bulk_insert(
 			{column_name: value for column_name, value in zip(columns, value_row)}
 			for value_row in value_rows
 		]
-		core_connection(conn).execute(statement, parameter_rows)
-		return len(rows)
+		return statement, parameter_rows, len(parameter_rows)
 	except Exception as exc:
 		raise DatabaseError(f"bulk_insert failed for {schema}.{table}: {_reason(exc)}") from None
 
@@ -259,6 +259,7 @@ def execute_statements(
 	result_mode: str = "dataset_result",
 	commit: bool = False,
 	inserted_key: bool = False,
+	batch_size: int | None = None,
 ) -> list[Any]:
 	"""Run the text on the connection's SQLAlchemy session and return its result (#1686).
 
@@ -288,7 +289,20 @@ def execute_statements(
 	from rey_lib.db.database_query import StatementResult
 	from sqlalchemy.exc import SQLAlchemyError
 
-	if params or result_mode != "dataset_result" or commit:
+	if batch_size is not None and not isinstance(sql_text, str) and not commit:
+		# The bulk path's native batching (#1688): SQLAlchemy executemany on the
+		# session, one execute per batch of parameter rows.
+		try:
+			session = core_connection(conn)
+			rows = list(params or [])
+			size = max(1, int(batch_size))
+			for start in range(0, len(rows), size):
+				session.execute(sql_text, rows[start:start + size])
+		except SQLAlchemyError as exc:
+			driver_failure = getattr(exc, "orig", None) or exc
+			raise DatabaseError(f"mysql_utils: execution failed: {_reason(driver_failure)}") from None
+		return []
+	if params or result_mode != "dataset_result" or commit or batch_size is not None:
 		raise UnsupportedDatabaseCapabilityError(
 			"mysql_utils: bound parameters, scalar_result, no_return and commit are not "
 			"executed by execute_statements; nothing was executed."

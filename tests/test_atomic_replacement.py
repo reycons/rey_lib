@@ -163,10 +163,13 @@ class _Connector:
 
     def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         """DatabaseQuery.run's dispatch (#1686): the statement, its count as one result."""
         from rey_lib.db.database_query import StatementResult
 
+        if batch_size is not None:
+            return []  # a bulk insert's batch (#1688): executed, nothing collected
         return [StatementResult(columns=[], rows=[], row_count=self._statement(conn, sql_text))]
 
     def _statement(self, _conn: Any, sql_text: str) -> int:

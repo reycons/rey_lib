@@ -25,6 +25,8 @@ columns in the order the insert would have used.
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows
+
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -56,7 +58,7 @@ class _Table(ConnectorPrimitives):
         return list(self.columns)
 
     def bulk_insert(self, _conn, _schema, _table, rows, _columns) -> int:
-        return len(rows)
+        return built_rows(rows)
 
     def is_truncation_error(self, _exc) -> bool:
         return False

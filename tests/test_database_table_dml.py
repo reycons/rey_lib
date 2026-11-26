@@ -137,7 +137,8 @@ class _Adapter:
 
     def execute_statements(self, _conn: Any, statement: Any, *, params: Any, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         """DatabaseQuery.run's dispatch (#1687): the built statement, as it was built."""
         from rey_lib.db.database_query import StatementResult
 

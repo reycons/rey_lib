@@ -313,15 +313,18 @@ def test_mysql_query_rows_preserves_dict_shapes() -> None:
 def test_mysql_bulk_insert_preserves_normalization_and_caller_transaction() -> None:
     conn, core, _engine = _connection(provider="mysql")
 
-    inserted = mysql_utils.bulk_insert(
+    # Built by bulk_insert, executed natively by execute_statements (#1688).
+    statement, parameter_rows, batch_size = mysql_utils.bulk_insert(
         conn,
         "stage",
         "records",
         [{"RecordId": 1, "Description": ""}],
         ["RecordId", "Description"],
     )
+    mysql_utils.execute_statements(conn, statement, params=parameter_rows, limit=None,
+                                   result_mode="no_return", batch_size=batch_size)
 
-    assert inserted == 1
+    assert batch_size == 1
     assert core.commits == 0
     parameter_rows = core.executed[0][1]
     assert parameter_rows == [{"RecordId": 1, "Description": None}]

@@ -63,7 +63,7 @@ def _load(tmp_path: Path, monkeypatch, run_log, *records: dict,
     def _bulk_insert(_conn, _schema, _table, rows, cols):
         seen["rows"] = rows
         seen["columns"] = cols
-        return len(rows)
+        return "built bulk statement", list(rows), max(1, len(rows))
 
     stand_beneath_the_table(
         monkeypatch,
@@ -76,6 +76,8 @@ def _load(tmp_path: Path, monkeypatch, run_log, *records: dict,
             table_exists=lambda *_a, **_k: True,
             get_table_columns=lambda *_a, **_k: list(columns),
             bulk_insert=_bulk_insert,
+            # The built bulk statement, executed through DatabaseQuery.run (#1688).
+            execute_statements=lambda *_a, **_k: [],
             is_truncation_error=lambda _exc: False,
         ),
     )

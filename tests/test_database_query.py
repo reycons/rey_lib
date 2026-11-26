@@ -34,7 +34,8 @@ class _Adapter:
 
     def execute_statements(self, conn: Any, statement: str, *, params: dict, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         self.asked.append((conn, statement, params, limit, result_mode, commit))
         if self.rows is None:
             return []
@@ -114,7 +115,8 @@ class _Executor:
 
     def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         # The canonical contract (#656, #1683, #1685): every parameter, every call.
         if offset is not None:
             # A page, recorded as the provider's paging receives it.
@@ -251,7 +253,8 @@ class _Reader:
 
     def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         self.asked.append((conn, text, limit))
         kept = self.rows if limit is None else self.rows[:limit]
         return [StatementResult(columns=list(self.columns), rows=list(kept), row_count=9)]
@@ -533,7 +536,8 @@ class _Script(_Executor):
 
     def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         bounds = {"params": params, "limit": limit, "result_mode": result_mode,
                   "commit": commit}
         self.asked.append(("execute_statements", conn, text, bounds))

@@ -13,6 +13,8 @@ transaction, not here.
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows, executes_batches
+
 import json
 from pathlib import Path
 
@@ -68,12 +70,14 @@ class _Adapter:
     def __init__(self) -> None:
         self.staged: list[tuple[str, list[dict]]] = []
 
+    execute_statements = executes_batches
+
     def bulk_insert(self, _conn, schema, table, rows, columns):
         assert schema == "ai_stage"
         for row in rows:
             assert set(row) == set(columns), f"{table}: row/column mismatch"
         self.staged.append((table, list(rows)))
-        return len(rows)
+        return built_rows(rows)
 
     def execute_sql(self, *_a, **_k):  # pragma: no cover - must never run
         raise AssertionError("the publisher must not assemble SQL")

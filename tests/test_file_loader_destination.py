@@ -20,6 +20,8 @@ loader already did, said out loud.
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows
+
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -78,7 +80,7 @@ class _Adapter(ConnectorPrimitives):
 
     def bulk_insert(self, _conn, schema, table, rows, columns) -> int:
         self.inserted.append((schema, table, rows, columns))
-        return len(rows)
+        return built_rows(rows)
 
     def is_truncation_error(self, _exc) -> bool:
         return False

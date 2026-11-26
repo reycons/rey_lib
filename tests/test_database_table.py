@@ -8,6 +8,8 @@ asked, so what is asserted is what the TABLE decided for each provider.
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows, executes_batches
+
 from typing import Any
 
 import duckdb
@@ -71,10 +73,13 @@ class _Connector:
 
     def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         """DatabaseQuery.run's dispatch (#1686): the statement, its count as one result."""
         from rey_lib.db.database_query import StatementResult
 
+        if batch_size is not None:
+            return []  # a bulk insert's batch (#1688): executed, nothing collected
         return [StatementResult(columns=[], rows=[], row_count=self._statement(conn, sql_text))]
 
     def _statement(self, _conn: Any, sql_text: str) -> int:
@@ -562,9 +567,11 @@ class _Writer:
         self.asked: list[tuple] = []
         self._truncation = truncation
 
+    execute_statements = executes_batches
+
     def bulk_insert(self, conn: Any, schema: str, table: str, rows: list, columns: list) -> int:
         self.asked.append(("bulk_insert", conn, schema, table, rows, columns))
-        return len(rows)
+        return built_rows(rows)
 
     def insert_from_path(
         self, conn: Any, schema: str, table: str, source_path: Any, columns: list,

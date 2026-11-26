@@ -15,6 +15,8 @@ The three that matter most are the ones that only surface in production:
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows
+
 from typing import Any
 
 import inspect
@@ -129,7 +131,7 @@ class _Adapter(ConnectorPrimitives):
         if self._insert_error is not None:
             error, self._insert_error = self._insert_error, None
             raise error
-        return len(records)
+        return built_rows(records)
 
     def is_truncation_error(self, _exc) -> bool:
         return self._truncation

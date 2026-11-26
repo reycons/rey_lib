@@ -57,8 +57,9 @@ class _Advancing(_Cursor):
 
 
 class _Conn:
-    # SQL Server uses the generic DBAPI cursor path under test here.
-    provider = "sqlserver"
+    # BigQuery uses the generic DBAPI cursor path under test here (SQL Server
+    # executes for itself since #1688).
+    provider = "bigquery"
 
     def __init__(self, cursor: _Cursor) -> None:
         self._cursor = cursor
@@ -251,7 +252,8 @@ class TestDispatch:
             @staticmethod
             def execute_statements(conn: Any, sql: str, *, params: dict, limit: int,
                                    result_mode: str, commit: bool,
-                                   inserted_key: bool) -> list[StatementResult]:
+                                   inserted_key: bool,
+                                   batch_size: Any) -> list[StatementResult]:
                 return several
 
         monkeypatch.setattr(db_adapter, "_backend", lambda provider: _Backend)

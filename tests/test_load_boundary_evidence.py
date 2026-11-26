@@ -22,6 +22,8 @@ second identity for it.
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows
+
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -58,7 +60,7 @@ class _Adapter(ConnectorPrimitives):
         return ["a", "b"]
 
     def bulk_insert(self, _conn, _schema, _table, rows, _columns) -> int:
-        return len(rows)
+        return built_rows(rows)
 
     def is_truncation_error(self, _exc) -> bool:
         return False

@@ -54,6 +54,7 @@ from typing import Any, Optional
 import pyodbc
 
 from rey_lib.errors.error_utils import AppError, DatabaseError, ConfigError
+from rey_lib.errors.error_utils import UnsupportedDatabaseCapabilityError
 from rey_lib.logs import AppLogger
 from rey_lib.secrets import SecretResolver
 from rey_lib.errors.error_utils import StateError
@@ -286,8 +287,12 @@ def bulk_insert(
 	table: str,
 	rows: list[dict[str, Any]],
 	columns: list[str],
-) -> int:
+) -> tuple[Any, Any, int]:
 	"""
+	Built here -- the text, its value rows and their count as one batch -- and
+	executed by this provider's execute_statements with fast_executemany,
+	through ``DatabaseQuery.run`` (#1688).
+
 	Insert a list of row dicts into any table using fast_executemany.
 
 	All rows are inserted in a single server round-trip. The caller is
@@ -305,7 +310,7 @@ def bulk_insert(
 			schema,
 			table,
 		)
-		return 0
+		return None, [], 0
 
 	col_list = ", ".join(columns)
 	placeholders = ", ".join("?" * len(columns))
@@ -316,34 +321,104 @@ def bulk_insert(
 	)
 
 	value_rows = _prepare_bulk_insert_rows(rows, columns)
+	return sql, value_rows, len(value_rows)
+          
 
-	cursor = conn.cursor()
+#: How many result sets are collected from one execution, as the shared path collects.
+_MAX_RESULT_SETS = 256
 
-	try:
-		cursor.fast_executemany = True
-		cursor.executemany(sql, value_rows)
 
-		row_count = len(rows)
+def execute_statements(
+	conn: pyodbc.Connection,
+	sql_text: str,
+	*,
+	params: Any = None,
+	limit: int | None = 1_000,
+	result_mode: str = "dataset_result",
+	commit: bool = False,
+	inserted_key: bool = False,
+	batch_size: int | None = None,
+) -> list[Any]:
+	"""Execute on the caller's pyodbc connection, as the shared DBAPI path did (#1688).
 
-		_logger.debug(
-			"bulk_insert: %d row(s) → %s.%s",
-			row_count,
-			schema,
-			table,
+	SQL Server's own execution so that its native bulk path -- ``fast_executemany``
+	-- stays in this provider: with ``batch_size`` the text runs once per batch of
+	``params`` rows through ``executemany`` and nothing is collected. Otherwise one
+	``execute``, with positional values where given, and every result it exposes
+	(``nextset``), at most ``limit`` rows each, up to the same ceiling. It does not
+	commit. Named parameters, ``scalar_result``, ``no_return`` without a batch and
+	``commit`` are declined before anything runs, as on the shared path.
+	``inserted_key`` needs nothing more: the insert text returns the key
+	(``OUTPUT INSERTED``).
+	"""
+	from dataclasses import replace
+
+	from rey_lib.db.database_query import StatementResult
+
+	named = isinstance(params, dict) and bool(params)
+	batched = batch_size is not None
+	if (named or commit or result_mode == "scalar_result"
+			or (result_mode == "no_return") != batched):
+		raise UnsupportedDatabaseCapabilityError(
+			"sqlserver_utils: named parameters, scalar_result, commit and no_return without "
+			"a batch are not executed by execute_statements; nothing was executed."
 		)
-
-		return row_count
-
+	cursor = conn.cursor()
+	try:
+		if batched:
+			cursor.fast_executemany = True
+			rows = list(params or [])
+			size = max(1, int(batch_size))
+			for start in range(0, len(rows), size):
+				cursor.executemany(sql_text, rows[start:start + size])
+			_logger.debug("bulk execution: %d row(s)", len(rows))
+			return []
+		if params:
+			cursor.execute(sql_text, list(params))
+		else:
+			cursor.execute(sql_text)
+		collected: list[Any] = []
+		while _next_result(cursor) if collected else True:
+			description = cursor.description or []
+			columns = [str(column[0]) for column in description]
+			values = (cursor.fetchall() if limit is None
+					  else cursor.fetchmany(max(1, int(limit)))) if columns else []
+			count = _counted_rows(cursor)
+			collected.append(StatementResult(
+				columns=columns, rows=[dict(zip(columns, row)) for row in values],
+				row_count=count,
+			))
+			if len(collected) >= _MAX_RESULT_SETS:
+				if _next_result(cursor):
+					collected[-1] = replace(collected[-1], collection_truncated=True)
+					_logger.warning(
+						"sqlserver_utils: results beyond %s from one execution were not "
+						"collected; the execution completed", _MAX_RESULT_SETS,
+					)
+				break
+		return collected
 	except pyodbc.Error as exc:
 		# Propagated, so not reported here: the AppError boundary reports it
 		# once (rule 79). Row values are never logged.
-		raise DatabaseError(
-			f"bulk_insert failed for {schema}.{table}: {_reason(exc)}"
-		) from None
-
+		raise DatabaseError(f"sqlserver_utils: execution failed: {_reason(exc)}") from None
 	finally:
 		cursor.close()
-          
+
+
+def _next_result(cursor: Any) -> bool:
+	"""Whether the cursor moved to another result set, as the shared path asks."""
+	nextset = getattr(cursor, "nextset", None)
+	return bool(nextset()) if callable(nextset) else False
+
+
+def _counted_rows(cursor: Any) -> int | None:
+	"""What the driver said it affected, or None where it said nothing useful."""
+	try:
+		count = int(getattr(cursor, "rowcount", None))
+	except (TypeError, ValueError):
+		return None
+	return None if count < 0 else count
+
 
 def _bound_value(value: Any) -> Any:
 	"""A value as this provider binds it: a mapping or list travels as JSON text."""

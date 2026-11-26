@@ -347,6 +347,7 @@ def execute_statements(
     result_mode: str = "dataset_result",
     commit: bool = False,
     inserted_key: bool = False,
+    batch_size: int | None = None,
 ) -> list[Any]:
     """Run on the caller's session and return DuckDB's last exposed result.
 
@@ -379,6 +380,22 @@ def execute_statements(
             "duckdb_utils: named parameters and scalar_result are not executed by "
             "execute_statements; nothing was executed."
         )
+    if batch_size is not None:
+        # The bulk path's native batching (#1688): executemany per batch of value
+        # rows, on the caller's connection; nothing is collected.
+        if commit or isinstance(params, dict):
+            raise UnsupportedDatabaseCapabilityError(
+                "duckdb_utils: batched execution takes value rows and no commit; "
+                "nothing was executed."
+            )
+        rows = list(params or [])
+        size = max(1, int(batch_size))
+        try:
+            for start in range(0, len(rows), size):
+                conn.executemany(sql_text, rows[start:start + size])
+        except duckdb.Error as exc:
+            raise DatabaseError(f"duckdb_utils: execution failed: {_reason(exc)}") from None
+        return []
     positional = list(params) if params and not isinstance(params, dict) else None
     if commit:
         _begin_owned_transaction(conn)
@@ -463,8 +480,11 @@ def bulk_insert(
     table: str,
     rows: list[dict[str, Any]],
     columns: list[str],
-) -> int:
+) -> tuple[Any, Any, int]:
     """
+    Built here -- the text, its value rows and their count as one batch -- and
+    executed natively by the table through ``DatabaseQuery.run`` (#1688).
+
     Insert rows into schema.table using executemany.
 
     Parameters
@@ -486,7 +506,7 @@ def bulk_insert(
         Number of rows inserted.
     """
     if not rows:
-        return 0
+        return None, [], 0
     placeholders = ", ".join(["?" ] * len(columns))
     col_list     = ", ".join(f'"{c}"' for c in columns)
     sql          = (
@@ -494,8 +514,7 @@ def bulk_insert(
         f'VALUES ({placeholders})'
     )
     values = [tuple(row[c] for c in columns) for row in rows]
-    conn.executemany(sql, values)
-    return len(rows)
+    return sql, values, len(values)
 
 
 def _bound_value(value: Any) -> Any:

@@ -28,7 +28,7 @@ def _assert_run(executes, conn, sql, params, mode):
     executes.assert_called_once_with(conn, sql, params=params, limit=None,
                                      result_mode=mode, commit=False, offset=None,
                                      order_by=None, filters=None, read_only=False,
-                                     inserted_key=False)
+                                     inserted_key=False, batch_size=None)
 from rey_lib.db.procedure_map import (
     ProcedureMap,
     execute_operation,
@@ -232,7 +232,8 @@ class _Catalog:
         return "rendered", {}
 
     def execute_statements(self, conn, statement, *, params, limit, result_mode, commit,
-                           offset, order_by, filters, read_only, inserted_key):
+                           offset, order_by, filters, read_only, inserted_key,
+                           batch_size):
         """DatabaseQuery.run's dispatch (#1689): the answer as the routine's result rows."""
         from rey_lib.db.database_query import StatementResult
 

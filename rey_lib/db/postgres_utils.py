@@ -324,6 +324,7 @@ def execute_statements(
     result_mode: str = "dataset_result",
     commit: bool = False,
     inserted_key: bool = False,
+    batch_size: int | None = None,
 ) -> list[Any]:
     """Execute SQL text as written and return every result set it exposes.
 
@@ -374,7 +375,11 @@ def execute_statements(
 
     if not isinstance(sql_text, str):
         return _execute_built(conn, sql_text, params=params, limit=limit,
-                              result_mode=result_mode, commit=commit)
+                              result_mode=result_mode, commit=commit, batch_size=batch_size)
+    if batch_size is not None:
+        raise UnsupportedDatabaseCapabilityError(
+            "postgres_utils: batched execution takes a built statement; nothing was executed."
+        )
     if params and not isinstance(params, dict):
         raise UnsupportedDatabaseCapabilityError(
             "postgres_utils: positional parameters are not executed by execute_statements; "
@@ -547,7 +552,7 @@ def _bound_statement(conn: Any, sql_text: str,
 
 def _execute_built(
     conn: Any, statement: Any, *, params: Any, limit: int | None, result_mode: str,
-    commit: bool,
+    commit: bool, batch_size: int | None = None,
 ) -> list[Any]:
     """Run a statement this provider's builders produced, on the session they always used.
 
@@ -565,6 +570,16 @@ def _execute_built(
     from rey_lib.db._sqlalchemy import core_connection
     from rey_lib.db.database_query import StatementResult
 
+    if batch_size is not None and not commit:
+        # The bulk path's native batching (#1688): SQLAlchemy executemany, one
+        # execute per batch of parameter rows, on the same session as before.
+        try:
+            session = core_connection(conn)
+            for start in range(0, len(params), batch_size):
+                session.execute(statement, params[start:start + batch_size])
+        except SQLAlchemyError as exc:
+            raise DatabaseError(f"postgres_utils: execution failed: {_reason(exc)}") from None
+        return []
     if (params and not isinstance(params, dict)) or result_mode == "scalar_result" or commit:
         raise UnsupportedDatabaseCapabilityError(
             "postgres_utils: a built statement takes only named values and is executed "
@@ -624,8 +639,11 @@ def bulk_insert(
     rows: list[dict[str, Any]],
     columns: list[str],
     batch_size: int = BULK_INSERT_BATCH_SIZE,
-) -> int:
+) -> tuple[Any, Any, int]:
     """Insert many rows into one table in as few round trips as the driver allows.
+
+    Built here -- the statement, its parameter rows and the batch size -- and
+    executed natively by the table through ``DatabaseQuery.run`` (#1688).
 
     The adapter's bulk contract, answered for PostgreSQL: the caller supplies
     the table and the column order, and this owns quoting, placeholders and
@@ -675,14 +693,12 @@ def bulk_insert(
         )
     if not rows:
         _logger.debug("bulk_insert: no rows to insert into %s.%s", schema, table)
-        return 0
+        return None, [], batch_size
 
     _validate_identifier(schema, "schema")
     _validate_identifier(table, "table")
     for name in columns:
         _validate_column_name(name)
-
-    from rey_lib.db._sqlalchemy import core_connection
 
     try:
         from sqlalchemy import column, insert, table as sql_table
@@ -693,16 +709,11 @@ def bulk_insert(
         # Only the declared columns, in the declared order. A row carrying more
         # than it was asked for inserts what it was asked for.
         parameters = [{name: row[name] for name in columns} for row in rows]
-        connection = core_connection(conn)
-        for start in range(0, len(parameters), batch_size):
-            connection.execute(statement, parameters[start:start + batch_size])
-        return len(rows)
+        return statement, parameters, batch_size
     except KeyError as exc:
         raise DatabaseError(
             f"bulk_insert: a row for {schema}.{table} is missing column {exc}."
         ) from exc
-    except Exception as exc:
-        raise DatabaseError(f"bulk_insert failed for {schema}.{table}: {_reason(exc)}") from None
 
 
 def _bound_value(value: Any) -> Any:

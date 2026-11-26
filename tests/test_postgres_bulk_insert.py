@@ -40,7 +40,7 @@ class TestTheContract:
 
     def test_empty_input_is_a_no_op(self, core: _CoreConnection) -> None:
         """Nothing scanned is a legitimate result, not a failure."""
-        assert postgres_utils.bulk_insert(None, "code", "file_stage", [], ["a"]) == 0
+        assert _bulk(None, "code", "file_stage", [], ["a"]) == 0
         assert core.executions == []
 
     def test_rows_go_in_one_statement_not_one_per_row(
@@ -49,7 +49,7 @@ class TestTheContract:
         """The point of the mechanism: one round trip, one statement."""
         rows = [{"a": index} for index in range(50)]
 
-        inserted = postgres_utils.bulk_insert(None, "code", "file_stage", rows, ["a"])
+        inserted = _bulk(None, "code", "file_stage", rows, ["a"])
 
         assert inserted == 50
         assert len(core.executions) == 1
@@ -60,7 +60,7 @@ class TestTheContract:
         self, core: _CoreConnection
     ) -> None:
         """The caller owns the order; the provider does not reorder it."""
-        postgres_utils.bulk_insert(
+        _bulk(
             None,
             "code",
             "symbol_stage",
@@ -76,7 +76,7 @@ class TestTheContract:
     def test_a_missing_column_is_named(self, core: _CoreConnection) -> None:
         """A silent NULL would be a load that looked like it worked."""
         with pytest.raises(DatabaseError, match="missing column"):
-            postgres_utils.bulk_insert(
+            _bulk(
                 None, "code", "file_stage", [{"a": 1}], ["a", "b"]
             )
 
@@ -89,7 +89,7 @@ class TestTheContract:
         empty owner means a symbol declared at top level; turning that into
         NULL loses the fact and violates a NOT NULL column.
         """
-        postgres_utils.bulk_insert(None, "code", "symbol_stage", [{"owner": ""}], ["owner"])
+        _bulk(None, "code", "symbol_stage", [{"owner": ""}], ["owner"])
 
         _statement, parameters = core.executions[0]
         assert parameters[0]["owner"] == ""
@@ -105,7 +105,7 @@ class TestIdentifiersAreNotValues:
         self, core: _CoreConnection, identifier: str
     ) -> None:
         with pytest.raises(DatabaseError, match="Invalid PostgreSQL identifier"):
-            postgres_utils.bulk_insert(
+            _bulk(
                 None, identifier, "file_stage", [{"a": 1}], ["a"]
             )
 
@@ -126,7 +126,7 @@ class TestColumnNamesAreQuotedNotRefused:
         return str(statement.compile(dialect=postgresql.dialect()))
 
     def test_a_name_with_a_space_is_inserted_quoted(self, core: _CoreConnection) -> None:
-        postgres_utils.bulk_insert(
+        _bulk(
             None, "testing", "test3", [{"Security Description": "x"}],
             ["Security Description"],
         )
@@ -137,7 +137,7 @@ class TestColumnNamesAreQuotedNotRefused:
     def test_a_hostile_name_is_quoted_whole_rather_than_obeyed(
         self, core: _CoreConnection,
     ) -> None:
-        postgres_utils.bulk_insert(
+        _bulk(
             None, "code", "file_stage", [{"a); DROP TABLE x --": 1}],
             ["a); DROP TABLE x --"],
         )
@@ -149,7 +149,7 @@ class TestColumnNamesAreQuotedNotRefused:
         self, core: _CoreConnection, name: str,
     ) -> None:
         with pytest.raises(DatabaseError, match="Invalid PostgreSQL column name"):
-            postgres_utils.bulk_insert(None, "code", "file_stage", [{name: 1}], [name])
+            _bulk(None, "code", "file_stage", [{name: 1}], [name])
         assert core.executions == []
 
 
@@ -166,7 +166,7 @@ class TestBatching:
         """Ordinary callers behave exactly as they did before batching."""
         rows = [{"a": index} for index in range(10)]
 
-        inserted = postgres_utils.bulk_insert(None, "s", "t", rows, ["a"])
+        inserted = _bulk(None, "s", "t", rows, ["a"])
 
         assert inserted == 10
         assert [len(parameters) for _statement, parameters in core.executions] == [10]
@@ -176,7 +176,7 @@ class TestBatching:
         size = postgres_utils.BULK_INSERT_BATCH_SIZE
         rows = [{"a": index} for index in range(size * 2 + 1)]
 
-        inserted = postgres_utils.bulk_insert(None, "s", "t", rows, ["a"])
+        inserted = _bulk(None, "s", "t", rows, ["a"])
 
         sizes = [len(parameters) for _statement, parameters in core.executions]
         assert inserted == size * 2 + 1
@@ -190,7 +190,7 @@ class TestBatching:
         """Splitting must not drop, duplicate or reorder a row."""
         rows = [{"a": index} for index in range(postgres_utils.BULK_INSERT_BATCH_SIZE + 7)]
 
-        postgres_utils.bulk_insert(None, "s", "t", rows, ["a"])
+        _bulk(None, "s", "t", rows, ["a"])
 
         sent = [
             row["a"]
@@ -202,6 +202,23 @@ class TestBatching:
     def test_a_nonsense_batch_size_is_refused(self, core: _CoreConnection) -> None:
         """Zero would loop forever rather than insert nothing."""
         with pytest.raises(DatabaseError, match="batch_size must be positive"):
-            postgres_utils.bulk_insert(None, "s", "t", [{"a": 1}], ["a"], batch_size=0)
+            _bulk(None, "s", "t", [{"a": 1}], ["a"], batch_size=0)
 
         assert core.executions == []
+
+
+def _bulk(conn: Any, schema: str, table: str, rows: list, columns: list,
+          **options: Any) -> int:
+    """The bulk statement as PostgreSQL builds it, executed natively as run executes it.
+
+    ``bulk_insert`` builds (#1688); ``execute_statements`` runs the parameter
+    rows in batches; the rows inserted are the rows given.
+    """
+    statement, parameters, batch_size = postgres_utils.bulk_insert(
+        conn, schema, table, rows, columns, **options,
+    )
+    if not parameters:
+        return 0
+    postgres_utils.execute_statements(conn, statement, params=parameters, limit=None,
+                                      result_mode="no_return", batch_size=batch_size)
+    return len(parameters)

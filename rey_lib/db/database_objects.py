@@ -1387,7 +1387,17 @@ class DatabaseTable(DatabaseObject):
         """
         adapter = adapter or _adapter()
         schema, table = schema_and_table(identity)
-        return adapter.bulk_insert(conn, schema, table, rows, columns)
+        statement, parameters, batch_size = adapter.bulk_insert(conn, schema, table, rows,
+                                                                columns)
+        if not parameters:
+            return 0
+        # Executed through the canonical entry point by the provider's own native
+        # batch execution (#1688); its failure is raised exactly as the provider
+        # raises it, for is_truncation_error to classify.
+        DatabaseQuery(statement, parameters).run(
+            conn, result_mode="no_return", batch_size=batch_size, adapter=adapter,
+        )
+        return len(rows)
 
     @classmethod
     def insert(

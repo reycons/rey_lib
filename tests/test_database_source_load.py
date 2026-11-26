@@ -20,6 +20,8 @@ rows the database produced -- survives the whole operation.
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows
+
 from types import SimpleNamespace
 from typing import Any
 
@@ -69,7 +71,7 @@ class _Destination(ConnectorPrimitives):
     def bulk_insert(self, _conn, _schema, _table, rows, columns) -> int:
         self.inserted.extend(rows)
         self.insert_columns = list(columns)
-        return len(rows)
+        return built_rows(rows)
 
     def is_truncation_error(self, _exc) -> bool:
         return False

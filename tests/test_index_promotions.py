@@ -7,6 +7,8 @@ and never assembles a CALL in Python.
 
 from __future__ import annotations
 
+from tests.support.batched_execution import built_rows
+
 from typing import Any
 
 import pytest
@@ -27,10 +29,13 @@ class _Recording:
 
     def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
                            result_mode: str, commit: bool, offset: Any, order_by: Any,
-                           filters: Any, read_only: bool, inserted_key: bool) -> list:
+                           filters: Any, read_only: bool, inserted_key: bool,
+                           batch_size: Any) -> list:
         """DatabaseQuery.run's dispatch (#1686): the statement, its count as one result."""
         from rey_lib.db.database_query import StatementResult
 
+        if batch_size is not None:
+            return []  # a bulk insert's batch (#1688): executed, nothing collected
         return [StatementResult(columns=[], rows=[], row_count=self._statement(conn, sql_text))]
 
     def _statement(self, _conn: Any, sql_text: str) -> int:
@@ -43,7 +48,7 @@ class _Recording:
     def bulk_insert(self, _conn: Any, _schema: str, table: str, rows: list,
                     _columns: list) -> int:
         self.staged.append(table)
-        return len(rows)
+        return built_rows(rows)
 
 
 def _routed(monkeypatch: pytest.MonkeyPatch, module: Any) -> list[tuple]:
@@ -95,7 +100,7 @@ def test_each_member_is_staged_with_its_fragments_language(monkeypatch) -> None:
         def bulk_insert(self, _conn: Any, _schema: str, table: str, rows: list,
                         columns: list) -> int:
             staged[table] = (rows, list(columns))
-            return len(rows)
+            return built_rows(rows)
 
     owner = {"schema_name": "ai", "object_name": "p_publish", "object_type": "procedure",
              "signature": "", "ordinal": 1, "data_type": "", "member_mode": "",

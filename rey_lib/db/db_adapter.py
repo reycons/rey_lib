@@ -490,6 +490,7 @@ class DBAdapter:
         filters: Optional[list[dict[str, Any]]] = None,
         read_only: bool = False,
         inserted_key: bool = False,
+        batch_size: Optional[int] = None,
     ) -> list[Any]:
         """Execute SQL text as written and return every result it produced.
 
@@ -530,6 +531,9 @@ class DBAdapter:
             inserted_key: The inserted row's key, as the one row of the result
                 (#1687). A statement that returns it answers it; a provider
                 whose driver reports it reads it there.
+            batch_size: Batched execution (#1688): ``params`` is a list of
+                parameter rows, executed ``batch_size`` rows at a time by the
+                provider's own native batch execution; nothing is collected.
 
         ``sql_text`` may be a statement a provider's builder produced (#1687),
         and ``params`` positional values for text written with positional
@@ -562,7 +566,11 @@ class DBAdapter:
             # those are is measured, never assumed from a method existing.
             return list(own(conn, sql_text, params=_parameters(params), limit=limit,
                             result_mode=result_mode, commit=commit,
-                            inserted_key=inserted_key))
+                            inserted_key=inserted_key, batch_size=batch_size))
+        if batch_size is not None:
+            raise UnsupportedDatabaseCapabilityError(
+                f"DBAdapter: provider '{provider}' has no batched execution."
+            )
         return _execute_statements_over_dbapi(
             conn, sql_text, params=_parameters(params), limit=limit,
             result_mode=result_mode, commit=commit, provider=provider,
