@@ -388,6 +388,54 @@ def test_a_schema_projects_its_tables_and_foreign_keys_closed() -> None:
         ("table:run_log", "table:run"), ("table:run_log", "external:code.installation")]
 
 
+def test_a_table_of_another_schema_is_held_and_drawn_as_any_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1668: a map reaches the whole estate -- the table a foreign key reaches in another
+    schema is held from that schema's live listing, read once, and drawn as any table: its
+    box, its schema-qualified title, its +/- and its controls, which act on it."""
+    asked: list[str] = []
+    code = schema_objects({"tables": [
+        {"identity": {"schema": "code", "name": "installation"},
+         "columns": [{"name": "installation_id", "type": "bigint", "nullable": False,
+                      "ordinal": 1}],
+         "primary_key": None, "foreign_keys": []}]},
+        connection="rey apps", catalog="rey_apps", schema="code")
+
+    def read(handle: Any, connection: str, catalog: str, schema: str) -> Any:
+        asked.append(schema)
+        return code
+
+    monkeypatch.setattr(module.DatabaseSchema, "read", read)
+    held = _schema(connection=SimpleNamespace(handle=lambda: "handle", name="rey apps"),
+                   control=object())
+    first = held.projection()
+    held.projection()
+    external = next(n for n in first["nodes"] if n["id"] == "external:code.installation")
+
+    assert asked == ["code"]
+    assert external["expandable"] is True and external["expanded"] is False
+    assert external["title"] == "code.installation" and external["object_type"] == "table"
+    assert [a["kind"] for a in external["actions"]] == ["toggle", "links", "relations",
+                                                        "neighbours"]
+    # Its controls act on it as on any table: its relationship lines hidden, then restored.
+    relations = next(a for a in external["actions"] if a["kind"] == "relations")
+    held.click(relations["id"])
+    hidden = next(n for n in held.projection()["nodes"]
+                  if n["id"] == "external:code.installation")
+    assert next(a for a in hidden["actions"] if a["kind"] == "relations")["hidden"] is True
+
+
+def test_a_map_with_no_live_connection_draws_another_schemas_table_as_its_reference() -> None:
+    """#1668: with no live connection there is no listing to read the other schema from;
+    the table a foreign key reaches is drawn as the reference the key states."""
+    external = next(n for n in _schema().projection()["nodes"]
+                    if n["id"] == "external:code.installation")
+
+    assert external == {"id": "external:code.installation", "kind": "external",
+                        "label": "code.installation", "highlight": []}
+
+
 def test_schema_focus_opens_a_table_to_its_columns_and_closes_it() -> None:
     held = _schema()
 

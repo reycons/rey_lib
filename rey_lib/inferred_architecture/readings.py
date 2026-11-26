@@ -30,7 +30,7 @@ from rey_lib.inferred_architecture.map_presentation import (
     MapPresentation,
 )
 from rey_lib.inferred_architecture.map_relationship import (
-    Derivation, ForeignKey, IndexReference,
+    Derivation, ForeignKey, ForeignKeyColumn, IndexReference,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
@@ -2420,6 +2420,15 @@ class SchemaReading(ReadingCommon):
                 target = (f"{_TABLE}{key.referenced_table}" if inside else
                           f"{_EXTERNAL}{key.referenced_schema}.{key.referenced_table}")
                 if not inside and target not in elements:
+                    # A table of another schema is as much a table of the estate (#1668):
+                    # held from its own schema's live listing -- read once per schema,
+                    # through the canonical DatabaseSchema read -- so it opens, and its
+                    # controls act on it, as any table's do. A map with no live connection
+                    # has no listing to read it from.
+                    if self.map.lists_schemas:
+                        self.map.hold_node({"id": target, "identity": {
+                            "schema": key.referenced_schema, "name": key.referenced_table,
+                            "object_type": "table"}})
                     elements[target] = ({"id": target, "kind": "external",
                                          "label": f"{key.referenced_schema}.{key.referenced_table}"},
                                         None)
@@ -2617,9 +2626,26 @@ class SchemaReading(ReadingCommon):
         upstream = {one["id"] for one in read.get("upstream") or []}
         downstream = {one["id"] for one in read.get("downstream") or []}
         presentation.render_marks(nodes, edges, *self._lineage_marks(
-            nodes, edges, upstream, downstream, drawn["display"], presentation.graph(nodes)))
+            nodes, edges, upstream, downstream, drawn["display"], presentation.graph(nodes),
+            self._key_relations(edges, drawn["display"])))
         return {"details": presentation.lineage_details(read, drawn),
                 "marked": True, "selected": selected}
+
+    def _key_relations(self, edges: list[dict[str, Any]], display: dict[str, str],
+                       ) -> tuple[set[str], set[str]]:
+        """A selected column's foreign keys (#1678), as the map object model relates them:
+        the drawn lines of the column pairs its MapColumn is an end of -- incoming and
+        outgoing -- and the rows (or collapsed boxes) at their other ends. None for any
+        other selection. Foreign keys, never lineage: the lineage is the read's."""
+        selected = self.map.selected
+        if selected is None or not self.map.holds_object(selected):
+            return set(), set()
+        pairs = {one.identity for one in self.map.relationships_of(
+            self.map.object_named(selected), ForeignKeyColumn.KIND)}
+        lines = {edge["id"] for edge in edges if self.lines.get(edge["id"]) in pairs}
+        ends = {display.get(end, end) for edge in edges if edge["id"] in lines
+                for end in (edge.get("from", edge["source"]), edge.get("to", edge["target"]))}
+        return ends - {selected}, lines
 
     @staticmethod
     def _line_columns(columns: set[str], edge: dict[str, Any] | None,
@@ -2635,11 +2661,16 @@ class SchemaReading(ReadingCommon):
     def _lineage_marks(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
                        upstream: set[str], downstream: set[str], display: dict[str, str],
                        graph: dict[str, Any],
+                       related: tuple[set[str], set[str]] = (set(), set()),
                        ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         """What a lineage selection highlights: its upstream and downstream, everything
         else subdued (#1426). A collapsed box is marked for the columns it holds; an
         edge by the underlying pair it joins; the object holding the selected column
-        is ``focus``, every other object holding a marked column ``first``."""
+        is ``focus``, every other object holding a marked column ``first``. A selected
+        column's foreign keys (#1678, ``related``: the rows or boxes at their other ends,
+        their lines) are ``first`` where the lineage marks them nothing -- a relationship,
+        never lineage."""
+        related_nodes, related_lines = related
         selected = self.map.selected
         chosen_edge = next((edge for edge in edges if edge["id"] == selected), None)
         if chosen_edge is not None:
@@ -2661,7 +2692,8 @@ class SchemaReading(ReadingCommon):
             own = graph["stands"].get(node["id"], node["id"])
             mark = (["focus"] if own == selected or own in joined else
                     ["upstream"] if own in shown_up else
-                    ["downstream"] if own in shown_down else [])
+                    ["downstream"] if own in shown_down else
+                    ["first"] if node["id"] in related_nodes else [])
             if mark:
                 marks[node["id"]] = mark
                 if node["id"] in graph["parents"]:
@@ -2682,6 +2714,7 @@ class SchemaReading(ReadingCommon):
             edge_marks[edge["id"]] = (["focus"] if edge["id"] == selected else
                                       ["upstream"] if start in upstream and end in before else
                                       ["downstream"] if start in after and end in downstream
+                                      else ["first"] if edge["id"] in related_lines
                                       else ["subdued"])
         return marks, edge_marks
 
@@ -2828,6 +2861,11 @@ class SchemaReading(ReadingCommon):
                 ordinal=one.get("ordinal"), mode=str(mode or ""),
                 expression=str(one.get("expression") or ""),
                 language=str(one.get("language") or "")))
+            # A column's published node resolves to its one map object, held by its table
+            # or view (#1678); a member that is no held column stays its published member.
+            if kind == "column":
+                self.map.name_column(str(node), (owner.schema, owner.name, owner.object_type,
+                                                 owner.signature), str(name))
 
     def derivation_paths(self, read: dict[str, Any], ends: dict[str, Any],
                          columns: dict[str, Any], transforms: dict[str, Any],

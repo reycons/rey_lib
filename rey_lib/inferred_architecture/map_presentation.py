@@ -1066,13 +1066,16 @@ class MapPresentation:
         owner_of = {identity: element_id for element_id, identity in identities.items()}
         columns: dict[str, dict[str, Any]] = {}
         display: dict[str, str] = {}
-        member_of: dict[tuple[str, str], str] = {}
+        # The row each held column is drawn as (#1678): a column is its map object, and a
+        # relationship's ends are the map's to resolve -- this says only where each is drawn.
+        row_of: dict[Any, str] = {}
         names: dict[str, str] = {}
         for column in read.get("columns") or []:
             owner = owner_of.get((column["schema"], column["name"], column["object_type"]))
             if owner is None:
                 continue
-            member_of[(owner, column["column"])] = column["id"]
+            if self.map.holds_object(column["id"]):
+                row_of[self.map.object_named(column["id"]).map_identity] = column["id"]
             names[column["id"]] = f"{column['schema']}.{column['name']}.{column['column']}"
             display[column["id"]] = column["id"] if owner in expanded else owner
             if owner not in expanded:
@@ -1109,7 +1112,7 @@ class MapPresentation:
         lines = self.derivation_edges(traverse(read, display, columns, transforms),
                                       display, shown)
         lines.update(self._foreign_key_edges(edges, rows, identities, expanded, display,
-                                             member_of, external))
+                                             row_of, external))
         used = {end for edge in lines.values() for end in (edge["from"], edge["to"])}
         drawn_transforms = [{k: v for k, v in one.items() if k != "within"}
                             for key, one in transforms.items() if key in shown and key in used]
@@ -1214,10 +1217,11 @@ class MapPresentation:
 
     def _foreign_key_edges(self, edges: list[dict[str, Any]], rows: dict[str, Any],
                            identities: dict[str, tuple[str, str, str]], expanded: set[str],
-                           display: dict[str, str], member_of: dict[tuple[str, str], str],
+                           display: dict[str, str], row_of: dict[Any, str],
                            external: dict[tuple[str, str], str]) -> dict[str, dict[str, Any]]:
         """A foreign key with an expanded end, drawn per column pair instead of per object
-        (#1426): each pair the map's relationship (#1491), each end at its row or at its
+        (#1426): each pair the map's relationship (#1491), its two ends the MapColumns the
+        map resolves it to (#1678), each drawn at its column's row (``row_of``) or at its
         object's box when collapsed; both ends collapsed, the object-level key stays.
         ``external`` names the drawn element of each table outside the map's schema."""
         by_identity = {identity: element_id for element_id, identity in identities.items()}
@@ -1236,8 +1240,10 @@ class MapPresentation:
                 for pair, relationship in enumerate(ForeignKeyColumn.pairs(key)):
                     held = self.map.hold_relationship(relationship)
                     facts = held.details()
-                    start = member_of.get((source, facts["columns"][0]), source)
-                    end = member_of.get((target, facts["referenced_columns"][0]), target)
+                    # Its ends are the map's MapColumns (#1678); drawn at their rows.
+                    first, second = self.map.ends(held)
+                    start = row_of.get(getattr(first, "map_identity", None), source)
+                    end = row_of.get(getattr(second, "map_identity", None), target)
                     # The drawn id is how the pair is drawn here, never its identity (#1491 Q3).
                     edge_id = f"{_FK_COLUMN_EDGE}{source}:{key.name}:{index}:{pair}"
                     if edge_id in ends:

@@ -43,7 +43,7 @@ from rey_lib.inferred_architecture.architecture_objects import (
     ArchitectureArea, ArchitectureObject,
 )
 from rey_lib.inferred_architecture.map_objects import (
-    BaseMapObject, MapFile, MapFunction, MapProcedure, MapTable, MapViewObject,
+    BaseMapObject, MapColumn, MapFile, MapFunction, MapProcedure, MapTable, MapViewObject,
 )
 from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
@@ -270,6 +270,39 @@ class ObjectMap:
         """The indexed member this map holds by its node; None when it holds none."""
         return self._members.get(node)
 
+    def name_column(self, node: str, owner: tuple[str, ...], name: str) -> bool:
+        """Resolve a published index node for a column (``db:N``) to its one map object
+        (#1678): the MapColumn ``name`` of the held table or view whose map identity is
+        ``owner``, named by the node as hold_method names a method row. Returns whether
+        the map holds that column; a node it does not stays only its published member."""
+        identity = (*owner, name)
+        if not isinstance(self._objects.get(identity), MapColumn):
+            return False
+        self._drawn[str(node)] = identity
+        return True
+
+    def column_at(self, schema: str, table: str, name: str) -> MapColumn | None:
+        """The held column ``name`` of table ``schema.table``, as a foreign key names its
+        ends; None when the map holds no such column."""
+        held = self._objects.get((schema, table, MapTable.INDEX_OBJECT_TYPE, "", name))
+        return held if isinstance(held, MapColumn) else None
+
+    def ends(self, relationship: MapRelationship) -> tuple[Any, Any]:
+        """The map objects a relationship joins (#1678): a column pair of a foreign key its
+        two MapColumns, a lineage step the objects its published nodes resolve to; an end
+        the map holds no object for is None."""
+        def resolve(end: Any) -> Any:
+            if isinstance(end, tuple) and len(end) == 3:
+                return self.column_at(*end)
+            held = self._drawn.get(str(end))
+            return self._objects.get(held) if held is not None else None
+        return resolve(relationship.source), resolve(relationship.target)
+
+    def relationships_of(self, held: BaseMapObject, kind: str) -> tuple[MapRelationship, ...]:
+        """The held relationships of ``kind`` that ``held`` is an end of (#1678)."""
+        return tuple(one for one in self._relationships.values()
+                     if one.KIND == kind and held in self.ends(one))
+
     def hold_file(self, file: MapFile) -> MapFile:
         """The one file of ``file``'s configured identity: the one held, or this one,
         now held (#1493)."""
@@ -328,6 +361,11 @@ class ObjectMap:
         if key != requested:
             raise AppError(f"The object read is {key!r}, not the {requested!r} requested.")
         self._objects[key] = mapped
+        # A table's or view's columns are map objects it holds (#1678): each held once,
+        # by its own map identity.
+        for column in getattr(mapped, "columns", ()):
+            if isinstance(column, MapColumn):
+                self._objects.setdefault(column.map_identity, column)
         return mapped
 
     def _hold_schema(self, schema: DatabaseSchema) -> None:
@@ -360,6 +398,12 @@ class ObjectMap:
             logical = ArchitectureObject.from_row(row)
             self._register(logical.identity, logical)
             self._drawn[f"{_CLAIM}{logical.object_id}"] = logical.identity
+
+    @property
+    def lists_schemas(self) -> bool:
+        """Whether this map can list another schema's objects (#1668): it holds a live
+        connection to read them through."""
+        return self._connection is not None
 
     def _listing(self, schema: str) -> DatabaseSchema:
         """The live listing of ``schema``: the map's own, or read once through the

@@ -4,6 +4,7 @@ Each mapped extension inherits its canonical subject and ``BaseMapObject`` --
 never a wrapper around the subject, never a second object for it:
 
     MapTable(DatabaseTable, BaseMapObject)      MapClass(IndexClass, BaseMapObject)
+    MapColumn(DatabaseColumn, BaseMapObject)    (#1678: a table's or view's column)
     MapViewObject(DatabaseView, BaseMapObject)  MapCodeFunction(IndexFunction, BaseMapObject)
     MapProcedure(DatabaseProcedure, BaseMapObject)  MapMethod(IndexMethod, BaseMapObject)
     MapFunction(DatabaseFunction, BaseMapObject)    MapProperty(IndexProperty, BaseMapObject)
@@ -36,7 +37,8 @@ from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
 from rey_lib.db.database_objects import (
-    DatabaseFunction, DatabaseObjectListing, DatabaseProcedure, DatabaseTable, DatabaseView,
+    DatabaseColumn, DatabaseFunction, DatabaseObjectListing, DatabaseProcedure, DatabaseTable,
+    DatabaseView,
 )
 from rey_lib.errors.error_utils import DatabaseError
 from rey_lib.files.file import File
@@ -50,7 +52,7 @@ from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
 __all__ = [
     "BaseMapObject", "MapArchitectureArea", "MapArchitectureObject",
-    "MapClass", "MapCodeFunction", "MapFile", "MapFunction", "MapIndexObject",
+    "MapClass", "MapCodeFunction", "MapColumn", "MapFile", "MapFunction", "MapIndexObject",
     "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapProcedure", "MapProperty",
     "MapTable", "MapViewObject",
 ]
@@ -217,6 +219,40 @@ def _lineage_identity(self: Any) -> tuple[str, str, str]:
     object (#1494 C-2); its retention identity, the signature with it, stays opaque."""
     return self.identity.schema, self.identity.name, self.INDEX_OBJECT_TYPE
 
+
+@dataclass(frozen=True)
+class MapColumn(DatabaseColumn, BaseMapObject):
+    """A column on a map (#1678): its live catalog column -- every inherited fact and its
+    DDL definition unchanged -- and its own map object, held by its table or view.
+
+    Its one map identity is its holder's with its name; the published index's node for
+    it (``db:N``) is a name the map resolves to it, never a second identity."""
+
+    SUBJECT: ClassVar[type] = DatabaseColumn
+
+    #: The map identity of the table or view that holds it.
+    owner: tuple[str, ...] = field(default=(), kw_only=True)
+
+    @classmethod
+    def owned(cls, column: DatabaseColumn, owner: tuple[str, ...]) -> "MapColumn":
+        """``column`` as a map column of the table or view whose map identity is ``owner``."""
+        return replace(cls.mapped(column), owner=tuple(owner))
+
+    @property
+    def map_identity(self) -> tuple[str, ...]:
+        """Its holder's map identity, then its name."""
+        return (*self.owner, self.name)
+
+
+def _holding_columns(cls: type[_Mapped], canonical: Any) -> _Mapped:
+    """A table or view on a map, built from its canonical object, holding its columns as
+    MapColumns in its own ``columns`` (#1678) -- each a DatabaseColumn still, so the
+    object's column lookup, keys and DDL read them unchanged."""
+    held = BaseMapObject.mapped.__func__(cls, canonical)
+    return replace(held, columns=tuple(MapColumn.owned(one, held.map_identity)
+                                       for one in held.columns))
+
+
 @dataclass(frozen=True)
 class MapTable(DatabaseTable, BaseMapObject):
     """A table on a map: its live structure, its published index knowledge, its mapping state."""
@@ -230,6 +266,7 @@ class MapTable(DatabaseTable, BaseMapObject):
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
     lineage_identity = property(_lineage_identity)
+    mapped = classmethod(_holding_columns)
 
     @property
     def opens(self) -> bool:
@@ -249,6 +286,7 @@ class MapViewObject(DatabaseView, BaseMapObject):
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
     lineage_identity = property(_lineage_identity)
+    mapped = classmethod(_holding_columns)
 
     @property
     def opens(self) -> bool:

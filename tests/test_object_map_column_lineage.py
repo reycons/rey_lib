@@ -13,7 +13,10 @@ from typing import Any
 import pytest
 
 from rey_lib.control.control import Control
+from rey_lib.db.database_objects import DatabaseColumn
 from rey_lib.errors.error_utils import ConfigError
+from rey_lib.inferred_architecture.map_objects import MapColumn
+from rey_lib.inferred_architecture.map_relationship import ForeignKeyColumn
 from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 from tests.schema_objects import schema_objects
@@ -520,6 +523,62 @@ def test_a_selected_row_lights_what_it_feeds_collapsed_boxes_included() -> None:
     assert flow["highlight"] == ["downstream"]
     assert ["Downstream", "1 on the map; 1 columns in 1 objects beyond it"] in (
         projected["details"]["rows"])
+
+
+@pytest.mark.parametrize("opened, selected, related, box", [
+    # Outgoing: the key's column, its referenced column -- the referenced table open.
+    (["trades", "books"], "db:12", "db:21", "table:books"),
+    # Incoming: the referenced column, the column that references it.
+    (["trades", "books"], "db:21", "db:12", "table:trades"),
+    # The referenced table collapsed: the line ends at its box, which is lit.
+    (["trades"], "db:12", "table:books", "table:books"),
+])
+def test_a_selected_column_lights_its_foreign_keys_and_the_columns_they_relate(
+    opened: list[str], selected: str, related: str, box: str,
+) -> None:
+    """#1678: selecting a column keeps its lineage highlighting and dimming as it was and
+    additionally lights its foreign keys -- incoming and outgoing -- and the columns they
+    relate, as relationships (first), never as lineage (upstream / downstream)."""
+    held, _ = _map()
+    held.focus(opened=opened)
+    held.projection()
+
+    held.click(selected)
+    projected = held.projection()
+
+    assert _node(projected, selected)["highlight"] == ["focus"]
+    assert _node(projected, related)["highlight"] == ["first"]
+    assert _node(projected, box)["highlight"] in (["first"],)
+    line = next(e for e in projected["edges"] if e["id"] == "fk_column:table:trades:trades_book_fk:0:0")
+    assert line["highlight"] == ["first"]
+    # Every column the selection does not relate stays dimmed, as before.
+    unrelated = {"db:11", "db:13", "db:14", "db:22"} & {n["id"] for n in projected["nodes"]}
+    assert all(_node(projected, one)["highlight"] == ["subdued"] for one in unrelated)
+
+
+def test_a_column_is_its_tables_map_object_and_relationships_end_at_it() -> None:
+    """#1678: a table holds its columns as MapColumns -- each a DatabaseColumn still, its
+    inherited facts and DDL unchanged -- one map object per column, the published index
+    node resolving to it, and a foreign-key pair's ends the two MapColumns."""
+    held, _ = _map()
+    held.focus(opened=["trades", "books"])
+    held.projection()
+
+    column = held.object_named("db:12")
+    trades = held.object_named("table:trades")
+    assert isinstance(column, MapColumn) and isinstance(column, DatabaseColumn)
+    assert column.map_identity == ("risk", "trades", "table", "", "book_id")
+    assert trades.column("book_id") is column
+    assert all(isinstance(one, MapColumn) for one in trades.columns)
+    plain = DatabaseColumn(name=column.name, type=column.type, nullable=column.nullable,
+                           default=column.default, ordinal=column.ordinal, ddl=column.ddl,
+                           identity=column.identity)
+    assert column.to_dict() == plain.to_dict()
+    pair = next(one for one in held.relationships_of(column, ForeignKeyColumn.KIND))
+    assert held.ends(pair) == (column, held.object_named("db:21"))
+    # A column the map does not hold resolves to nothing; a non-column node is unnamed.
+    assert held.column_at("risk", "books", "missing") is None
+    assert held.name_column("db:99", ("risk", "nowhere", "table", ""), "x") is False
 
 
 def _selected_columns(projected: dict[str, Any]) -> set[str]:

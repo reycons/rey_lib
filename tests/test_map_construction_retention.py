@@ -21,7 +21,8 @@ from rey_lib.db.database_objects import (
 from rey_lib.errors.error_utils import AppError, DatabaseError
 from rey_lib.inferred_architecture import object_map as module
 from rey_lib.inferred_architecture.map_objects import (
-    MapClass, MapCodeFunction, MapFunction, MapIndexedDatabaseObject, MapIndexObject, MapTable,
+    MapClass, MapCodeFunction, MapColumn, MapFunction, MapIndexedDatabaseObject, MapIndexObject,
+    MapTable,
 )
 from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
 from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity
@@ -100,12 +101,16 @@ def _held(held: ObjectMap, name: str) -> Any:
 
 
 def test_every_object_of_the_schema_read_is_held_as_its_live_extension() -> None:
-    """Each table is its MapTable, named by its name and its drawn id; built from the read."""
+    """Each table is its MapTable, named by its name and its drawn id; built from the read.
+    Its columns are map objects it holds (#1678): each held once, the table's own."""
     held = _schema()
     run = _held(held, "run")
     assert type(run) is MapTable and _held(held, "table:run") is run
     assert run.identity is held._database.table("run").identity
-    assert {type(one) for one in held._objects.values()} == {MapTable}
+    assert {type(one) for one in held._objects.values()} == {MapTable, MapColumn}
+    tables = [one for one in held._objects.values() if type(one) is MapTable]
+    assert {one.map_identity: one for one in held._objects.values() if type(one) is MapColumn} == {
+        column.map_identity: column for table in tables for column in table.columns}
 
 
 def test_overloads_are_two_objects_by_their_signatures() -> None:
