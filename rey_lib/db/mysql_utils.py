@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import mysql.connector
 from mysql.connector import Error as MySQLError
@@ -30,8 +30,6 @@ __all__ = [
 	"insert",
 	"update",
 	"delete",
-	"call_proc",
-	"call_proc_with_output",
 	"load_sql",
 	"fetch_rows",
 	"get_table_columns",
@@ -272,39 +270,6 @@ def delete(conn: Any, schema: str, table: str, criteria: dict[str, Any]) -> int:
 		return int(core_connection(conn).execute(statement).rowcount)
 	except SQLAlchemyError as exc:
 		raise DatabaseError(f"delete failed for {schema}.{table}: {_reason(exc)}") from None
-
-
-def call_proc(
-	conn: Any,
-	proc_name: str,
-	params: Optional[list[Any]] = None,
-) -> Any:
-	from rey_lib.db._sqlalchemy import is_sqlalchemy_connection, raw_dbapi_connection
-
-	p = params or []
-	driver_conn = raw_dbapi_connection(conn) if is_sqlalchemy_connection(conn) else conn
-	cursor = driver_conn.cursor(dictionary=True)
-
-	try:
-		cursor.callproc(proc_name, p)
-		_logger.debug("call_proc: %s", proc_name)
-		return cursor
-
-	except MySQLError as exc:
-		cursor.close()
-		raise DatabaseError(f"Stored procedure '{proc_name}' failed: {_reason(exc)}") from None
-
-
-def call_proc_with_output(
-	conn: mysql.connector.MySQLConnection,
-	proc_name: str,
-	named_input_params: list[tuple[str, Any]],
-	output_param_specs: list[tuple[str, str]],
-) -> dict[str, Any]:
-	raise UnsupportedDatabaseCapabilityError(
-		"MySQL call_proc_with_output is not implemented yet. "
-		"Use call_proc() or add a MySQL OUT-param implementation when needed."
-	)
 
 
 def get_table_columns(conn: Any, schema: str, table: str) -> list[str]:

@@ -69,8 +69,6 @@ def _with_backend(monkeypatch: pytest.MonkeyPatch, backend: Any) -> None:
 # unexercised. Most are reached by the adapter method of the same name; the two
 # primitives are reached through the adapter operations built from them.
 _CALLS: dict[str, tuple[str, tuple]] = {
-    "call_proc": ("call_proc", ("some_proc", None)),
-    "call_proc_with_output": ("call_proc_with_output", ("some_proc", [], [])),
     "get_table_columns": ("get_table_columns", ("schema", "table")),
     "bulk_insert": ("bulk_insert", ("schema", "table", [], ["a"])),
     # One-row and targeted table DML (backlog database.table_dml_surface).
@@ -243,18 +241,22 @@ class TestSupportIsResolvedNotListed:
 
         assert "get_table_colunms" in str(raised.value)
 
-    def test_the_real_postgres_module_still_has_the_known_gaps(self) -> None:
-        """The out-of-scope half: their failure MODE is fixed, not their absence.
+    def test_the_retired_stored_procedure_calls_are_gone(self) -> None:
+        """#1681 S3: call_proc and call_proc_with_output had no callers and are retired.
 
-        call_proc and call_proc_with_output are genuinely absent
-        from postgres_utils and this row does not add them. They now refuse by
-        name. Asserting it here keeps "declared unsupported" honest -- if one
-        is implemented later, this fails and says so.
+        Routines are called through DatabaseProcedure / DatabaseFunction; nothing
+        offers the positional stored-procedure calls any more.
         """
-        from rey_lib.db import postgres_utils
+        from rey_lib.db import (
+            bigquery_utils, duckdb_utils, mysql_utils, postgres_utils, sqlserver_utils,
+        )
 
         for capability in ("call_proc", "call_proc_with_output"):
-            assert not hasattr(postgres_utils, capability)
+            assert not hasattr(DBAdapter, capability)
+            assert capability not in adapter_module._PROVIDER_CONTRACT_CAPABILITIES
+            for provider in (bigquery_utils, duckdb_utils, mysql_utils, postgres_utils,
+                             sqlserver_utils):
+                assert not hasattr(provider, capability), provider.__name__
 
     def test_the_postgres_load_path_is_complete(self) -> None:
         """What a load reaches the provider for, now that the table owns its DDL.

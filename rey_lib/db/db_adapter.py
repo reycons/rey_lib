@@ -136,8 +136,6 @@ _PROVIDER_METADATA_CAPABILITIES: dict[str, frozenset[str]] = {
 # missing implementation is already absorbed by that loop.
 _PROVIDER_CONTRACT_CAPABILITIES = frozenset(
     {
-        "call_proc",
-        "call_proc_with_output",
         "get_table_columns",
         "bulk_insert",
         # Optional by design, and the only two here that are. A provider
@@ -1011,71 +1009,6 @@ class DBAdapter:
     # ------------------------------------------------------------------
     # Stored procedures
     # ------------------------------------------------------------------
-
-    def call_proc(
-        self,
-        conn: Any,
-        proc_name: str,
-        params: Optional[list[Any]] = None,
-    ) -> Any:
-        """
-        Execute a stored procedure by name with positional parameters.
-
-        Parameters
-        ----------
-        conn : Any
-            Open backend connection.
-        proc_name : str
-            Fully-qualified procedure name.
-        params : Optional[list[Any]]
-            Positional input parameters; ``None`` for zero-parameter procs.
-
-        Returns
-        -------
-        Any
-            Backend-specific cursor or result handle.
-
-        Raises
-        ------
-        UnsupportedDatabaseCapabilityError
-            If the connection's provider has no stored-procedure support.
-        """
-        call = self._require_provider_capability(conn, "call_proc")
-        return call(conn, proc_name, params)
-
-    def call_proc_with_output(
-        self,
-        conn: Any,
-        proc_name: str,
-        named_inputs: list[tuple[str, Any]],
-        output_specs: list[tuple[str, str]],
-    ) -> dict[str, Any]:
-        """
-        Execute a stored procedure and capture named OUTPUT parameter values.
-
-        Parameters
-        ----------
-        conn : Any
-            Open backend connection.
-        proc_name : str
-            Fully-qualified procedure name.
-        named_inputs : list[tuple[str, Any]]
-            Input parameters as ``(name, value)`` pairs in declaration order.
-        output_specs : list[tuple[str, str]]
-            Output parameters as ``(name, sql_type)`` pairs.
-
-        Returns
-        -------
-        dict[str, Any]
-            Output parameter values keyed by parameter name.
-
-        Raises
-        ------
-        UnsupportedDatabaseCapabilityError
-            If the connection's provider has no stored-procedure support.
-        """
-        call = self._require_provider_capability(conn, "call_proc_with_output")
-        return call(conn, proc_name, named_inputs, output_specs)
 
     # ------------------------------------------------------------------
     # Function and procedure execution (PostgreSQL control database)
