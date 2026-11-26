@@ -20,7 +20,13 @@ import pytest
 from tests.conftest import make_run_log, start_test_run
 
 from rey_lib.db._sqlalchemy import ReyConnection
-from rey_lib.db.postgres_utils import execute_named_sql
+from rey_lib.db.database_query import StatementResult
+
+
+def _assert_run(executes, conn, sql, params, mode):
+    """The mapped statement reached DatabaseQuery.run's canonical call once (#1683)."""
+    executes.assert_called_once_with(conn, sql, params=params, limit=None,
+                                     result_mode=mode, commit=False)
 from rey_lib.db.procedure_map import (
     ProcedureMap,
     execute_operation,
@@ -419,11 +425,12 @@ def test_operation_mapped_sql_scalar(run_log):
     run_ctx = SimpleNamespace()
     with patch("rey_lib.db.procedure_map.get_procedure_map", return_value=m), \
          patch("rey_lib.db.procedure_map._db") as db:
-        db.execute_sql.return_value = 99
+        db.execute_statements.return_value = [
+            StatementResult(columns=["staging_id"], rows=[{"staging_id": 99}])]
         result = execute_operation(object(), run_log, conn, "data_engine",
                                    {"execution_target": "mapped_sql", "binding": "load_staging"},
                                    {"row_key": "K"}, run_ctx)
-    db.execute_sql.assert_called_once_with(
+    _assert_run(db.execute_statements,
         conn, "INSERT INTO staging VALUES (:row_key) RETURNING staging_id", {"row_key": "K"},
         "scalar_result")
     assert result["outputs"] == {"staging_id": 99} and run_ctx.staging_id == 99
@@ -435,9 +442,9 @@ def test_operation_adhoc_no_return(run_log):
               "sql_text": "DELETE FROM staging WHERE batch_id = :batch_id",
               "input": {"batch_id": "batch_id"}}
     with patch("rey_lib.db.procedure_map._db") as db:
-        db.execute_sql.return_value = None
+        db.execute_statements.return_value = []
         result = execute_operation(object(), run_log, conn, "control", config, {"batch_id": 5})
-    db.execute_sql.assert_called_once_with(
+    _assert_run(db.execute_statements,
         conn, "DELETE FROM staging WHERE batch_id = :batch_id", {"batch_id": 5}, "no_return")
     assert result["execution_target"] == "adhoc_sql" and result["result_mode"] == "no_return"
 
@@ -445,7 +452,8 @@ def test_operation_adhoc_no_return(run_log):
 def test_operation_adhoc_dataset_returns_rows(run_log):
     conn = object()
     with patch("rey_lib.db.procedure_map._db") as db:
-        db.execute_sql.return_value = [{"id": 1}, {"id": 2}]
+        db.execute_statements.return_value = [
+            StatementResult(columns=["id"], rows=[{"id": 1}, {"id": 2}])]
         result = execute_operation(object(), run_log, conn, "control",
                                    {"execution_target": "adhoc_sql",
                                     "result_mode": "dataset_result",
@@ -461,7 +469,8 @@ def test_mapped_sql_logs_dataset_row_count_without_raw_sql(run_log, tmp_path: Pa
             result_mode="dataset_result", inp={"row_key": "row_key"})]}
     with patch("rey_lib.db.procedure_map.get_procedure_map", return_value=m), \
          patch("rey_lib.db.procedure_map._db") as db:
-        db.execute_sql.return_value = [{"id": 1}, {"id": 2}]
+        db.execute_statements.return_value = [
+            StatementResult(columns=["id"], rows=[{"id": 1}, {"id": 2}])]
         execute_operation(ctx, run_log, conn, "data_engine",
                           {"execution_target": "mapped_sql", "binding": "find_rows"},
                           {"row_key": 5})
@@ -482,7 +491,7 @@ def test_sql_failure_logs_sanitized_failure_evidence(run_log, tmp_path: Path):
               "sql_text": "DELETE FROM t WHERE api_key = :api_key",
               "input": {"api_key": "api_key"}}
     with patch("rey_lib.db.procedure_map._db") as db:
-        db.execute_sql.side_effect = RuntimeError("connection failed")
+        db.execute_statements.side_effect = RuntimeError("connection failed")
         with pytest.raises(RuntimeError, match="connection failed"):
             execute_operation(ctx, run_log, conn, "control", config, {"api_key": "SECRET"})
 
@@ -514,111 +523,6 @@ def test_adhoc_interpolation_fails_closed(run_log):
     with patch("rey_lib.db.procedure_map._db"):
         with pytest.raises(ConfigError, match="interpolate"):
             execute_operation(object(), run_log, conn, "control", config, {"batch_id": 5})
-
-
-# ---------------------------------------------------------------------------
-# Named-SQL adapter primitive (postgres backend)
-# ---------------------------------------------------------------------------
-
-class _FakeCursor:
-    def __init__(self, one=None, all_rows=None, description=None):
-        self._one = one
-        self._all = all_rows or []
-        self.description = description
-        self.executed: list[tuple] = []
-
-    def first(self):
-        return self._one
-
-    def mappings(self):
-        return self
-
-    def all(self):
-        columns = [item[0] for item in (self.description or [])]
-        return [dict(zip(columns, row)) for row in self._all]
-
-
-class _FakeCore:
-    def __init__(self, cursor):
-        self._cursor = cursor
-        self.committed = False
-        self.rolledback = False
-
-    def execute(self, sql, params=None):
-        self._cursor.executed.append((str(sql), params))
-        return self._cursor
-
-    def commit(self):
-        self.committed = True
-
-    def rollback(self):
-        self.rolledback = True
-
-
-class _FakeEngine:
-    def dispose(self):
-        pass
-
-
-class _FakeConn(ReyConnection):
-    def __init__(self, cursor):
-        self.core = _FakeCore(cursor)
-        super().__init__("postgres", _FakeEngine(), self.core)
-
-    @property
-    def committed(self):
-        return self.core.committed
-
-    @property
-    def rolledback(self):
-        return self.core.rolledback
-
-
-def test_named_sql_scalar_binds_named_params():
-    cur = _FakeCursor(one=(42,))
-    conn = _FakeConn(cur)
-    value = execute_named_sql(conn, "SELECT f(:run_id, :name)",
-                              {"run_id": "R", "name": "N"}, "scalar_result")
-    assert value == 42
-    sql, params = cur.executed[0]
-    assert sql == "SELECT f(:run_id, :name)"
-    assert params == {"run_id": "R", "name": "N"}
-    # One bound statement on an autocommit connection needs no commit.
-    assert not conn.committed
-
-
-def test_named_sql_leaves_type_casts_alone():
-    cur = _FakeCursor(one=(1,))
-    execute_named_sql(_FakeConn(cur), "SELECT (:x)::text", {"x": "1"}, "scalar_result")
-    assert cur.executed[0][0] == "SELECT (:x)::text"
-
-
-def test_named_sql_scalar_no_row_fails_closed():
-    conn = _FakeConn(_FakeCursor(one=None))
-    with pytest.raises(DatabaseError, match="none was returned"):
-        execute_named_sql(conn, "SELECT f()", {}, "scalar_result")
-    # Nothing to undo: the failure opened no transaction.
-    assert not conn.rolledback
-
-
-def test_named_sql_scalar_multiple_values_fails_closed():
-    conn = _FakeConn(_FakeCursor(one=(1, 2)))
-    with pytest.raises(DatabaseError, match="one value"):
-        execute_named_sql(conn, "SELECT 1, 2", {}, "scalar_result")
-
-
-def test_named_sql_dataset_returns_dict_rows():
-    cur = _FakeCursor(all_rows=[(1, "a"), (2, "b")], description=[("id",), ("name",)])
-    rows = execute_named_sql(_FakeConn(cur), "SELECT id, name FROM t WHERE b = :b",
-                             {"b": 1}, "dataset_result")
-    assert rows == [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
-
-
-def test_named_sql_no_return_returns_none_without_committing():
-    conn = _FakeConn(_FakeCursor())
-    assert execute_named_sql(conn, "DELETE FROM t WHERE b = :b", {"b": 1}, "no_return") is None
-    # The write is already durable: the connection is in AUTOCOMMIT.
-    assert not conn.committed
 
 
 # ---------------------------------------------------------------------------

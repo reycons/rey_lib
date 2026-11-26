@@ -249,8 +249,8 @@ class TestDispatch:
 
         class _Backend:
             @staticmethod
-            def execute_statements(conn: Any, sql: str, *, limit: int, result_mode: str,
-                                   commit: bool) -> list[StatementResult]:
+            def execute_statements(conn: Any, sql: str, *, params: dict, limit: int,
+                                   result_mode: str, commit: bool) -> list[StatementResult]:
                 return several
 
         monkeypatch.setattr(db_adapter, "_backend", lambda provider: _Backend)
@@ -584,6 +584,120 @@ class TestTheGenericPathDeclinesWhatItCannotDo:
         with pytest.raises(UnsupportedDatabaseCapabilityError, match="does not execute with"):
             DBAdapter().execute_statements(_Conn(cursor), "any sql", limit=10, **options)
         assert cursor.executed == []
+
+
+class _BoundCursor:
+    """A driver cursor answering one result, recording each statement and its values."""
+
+    def __init__(self, rows: list[tuple[Any, ...]], columns: list[str]) -> None:
+        self.rows = rows
+        self.description = [(name,) for name in columns] if columns else None
+        self.rowcount = -1
+        self.executed: list[tuple[str, Any]] = []
+        self.closed = False
+
+    def execute(self, sql: str, params: Any = None) -> None:
+        self.executed.append((sql, params))
+
+    def fetchone(self) -> Any:
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self.rows)
+
+    def fetchmany(self, size: int) -> list[tuple[Any, ...]]:
+        return self.rows[:size]
+
+    def nextset(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _bound(monkeypatch: pytest.MonkeyPatch, cursor: _BoundCursor, sql: str,
+           params: dict[str, Any], **options: Any) -> list[StatementResult]:
+    """The PostgreSQL provider binding on the psycopg dialect, over a known cursor."""
+    from sqlalchemy.dialects.postgresql import psycopg as dialect
+
+    from rey_lib.db import _sqlalchemy, postgres_utils
+
+    monkeypatch.setattr(_sqlalchemy, "raw_dbapi_connection",
+                        lambda conn: SimpleNamespace(cursor=lambda: cursor))
+    monkeypatch.setattr(_sqlalchemy, "core_connection",
+                        lambda conn: SimpleNamespace(dialect=dialect.dialect()))
+    return postgres_utils.execute_statements(object(), sql, params=params, **options)
+
+
+class TestPostgresBinding:
+    """#1683: named parameters bound on the one cursor path, as execute_named_sql bound them."""
+
+    def test_named_binds_become_the_drivers_and_values_travel_separately(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _BoundCursor([(42,)], ["f"])
+
+        results = _bound(monkeypatch, cursor, "SELECT f(:run_id, :name)",
+                         {"run_id": "R", "name": "N"}, limit=None, result_mode="scalar_result")
+
+        assert cursor.executed == [("SELECT f(%(run_id)s, %(name)s)",
+                                    {"run_id": "R", "name": "N"})]
+        assert results[0].rows == [{"f": 42}]
+
+    def test_type_casts_are_not_binds(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cursor = _BoundCursor([("1",)], ["x"])
+
+        _bound(monkeypatch, cursor, "SELECT (:x)::text", {"x": "1"}, limit=None,
+               result_mode="scalar_result")
+
+        assert cursor.executed[0][0] == "SELECT (%(x)s)::text"
+
+    def test_a_percent_sign_is_escaped_only_where_values_are_bound(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _BoundCursor([("5%",)], ["p"])
+
+        _bound(monkeypatch, cursor, "SELECT '5%', :a", {"a": 1}, limit=1)
+
+        assert cursor.executed[0][0] == "SELECT '5%%', %(a)s"
+
+    def test_a_bind_without_a_value_is_refused_before_anything_runs(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _BoundCursor([], [])
+
+        with pytest.raises(DatabaseError, match=r"no value was given for bind\(s\) \['b'\]"):
+            _bound(monkeypatch, cursor, "SELECT :a, :b", {"a": 1}, limit=1)
+        assert cursor.executed == []
+
+    @pytest.mark.parametrize("rows, columns, refusal", [
+        ([], ["f"], "none was returned"),
+        ([(1, 2)], ["a", "b"], "one value"),
+    ])
+    def test_scalar_result_keeps_its_checks(
+        self, monkeypatch: pytest.MonkeyPatch, rows: list, columns: list, refusal: str,
+    ) -> None:
+        with pytest.raises(DatabaseError, match=refusal):
+            _bound(monkeypatch, _BoundCursor(rows, columns), "SELECT :a", {"a": 1},
+                   limit=None, result_mode="scalar_result")
+
+    def test_every_row_where_no_limit_is_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        cursor = _BoundCursor([(1,), (2,), (3,)], ["id"])
+
+        results = _bound(monkeypatch, cursor, "SELECT :b", {"b": 1}, limit=None)
+
+        assert results[0].rows == [{"id": 1}, {"id": 2}, {"id": 3}]
+
+    def test_a_mapping_is_adapted_as_this_provider_binds_it(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The values pass through _adapt_parameters, as execute_named_sql passed them."""
+        cursor = _BoundCursor([], [])
+
+        _bound(monkeypatch, cursor, "SELECT :doc", {"doc": {"a": 1}}, result_mode="no_return",
+               limit=None)
+
+        assert cursor.executed[0][1] == {"doc": '{"a": 1}'}
 
 
 class TestTheDriver:

@@ -47,13 +47,15 @@ class _Adapter:
         self.rows = rows if rows is not None else []
         self.queries: list[tuple[str, dict]] = []
 
-    def execute_sql(self, _conn, sql, params, _mode):
+    def execute_statements(self, _conn, sql, *, params, limit, result_mode, commit):
+        from rey_lib.db.database_query import StatementResult
+
         if "f_index_population_dimensions" in sql:
-            return [{"population_kind": population, "dimension": dimension}
-                    for population, names in _VOCABULARY.items()
-                    for dimension in names]
+            return [StatementResult(columns=[], rows=[
+                {"population_kind": population, "dimension": dimension}
+                for population, names in _VOCABULARY.items() for dimension in names])]
         self.queries.append((sql, params))
-        return self.rows
+        return [StatementResult(columns=[], rows=list(self.rows))]
 
 
 class TestTheVocabularyIsTheContract:

@@ -375,7 +375,8 @@ def execute_statements(
     conn: Any,
     sql_text: str,
     *,
-    limit: int = 1_000,
+    params: dict[str, Any] | None = None,
+    limit: int | None = 1_000,
     result_mode: str = "dataset_result",
     commit: bool = False,
 ) -> list[Any]:
@@ -395,6 +396,14 @@ def execute_statements(
     PostgreSQL returns a response sequence per command. Psycopg 3 exposes every
     one of them through ``nextset``; psycopg2 exposed only the last and raised
     from ``nextset``, which is the whole of what this migration changed.
+
+    ``params`` (#1683) are bound by name: SQLAlchemy compiles the text's ``:name``
+    binds for this driver -- never ``::type`` casts -- and the values, adapted as
+    this provider binds them (a mapping or list as jsonb), travel separately on
+    the same cursor. Without parameters the text is sent exactly as written.
+    ``limit=None`` reads every row. ``result_mode="scalar_result"`` answers one
+    result holding the first row's single value, refused when there is no row or
+    more than one value.
 
     ``result_mode="no_return"`` executes the text and collects nothing: no set is
     traversed and the answer is empty. Psycopg 3 raises from ``execute`` for a
@@ -431,12 +440,17 @@ def execute_statements(
             # no BEGIN there, but PostgreSQL honours one sent as a statement.
             cursor.execute("BEGIN")
             began = True
-        cursor.execute(sql_text)
-        collected: list[Any] = []
+        if params:
+            statement, bound = _bound_statement(conn, sql_text, params)
+            cursor.execute(statement, bound)
+        else:
+            cursor.execute(sql_text)
+        collected: list[Any] = [_scalar(cursor)] if result_mode == "scalar_result" else []
         while result_mode == "dataset_result" and (_advanced(cursor) if collected else True):
             description = getattr(cursor, "description", None) or []
             columns = [str(column[0]) for column in description]
-            values = cursor.fetchmany(max(1, int(limit))) if columns else []
+            values = (cursor.fetchall() if limit is None
+                      else cursor.fetchmany(max(1, int(limit)))) if columns else []
             collected.append(StatementResult(
                 columns=columns,
                 rows=[dict(zip(columns, row)) for row in values],
@@ -551,87 +565,43 @@ def _statement_glimpse(sql_text: str) -> str:
     return said if len(said) <= _STATEMENT_GLIMPSE else f"{said[:_STATEMENT_GLIMPSE]}..."
 
 
-def execute_named_sql(
-    conn: Any,
-    sql_text: str,
-    named_params: dict[str, Any],
-    result_mode: str,
-) -> Any:
+def _bound_statement(conn: Any, sql_text: str,
+                     params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """The text with its ``:name`` binds compiled for this driver, and the values to bind.
+
+    SQLAlchemy reads the binds (``::type`` casts are not binds) and writes them in
+    the driver's own style; the values are adapted as this provider binds them.
+
+    Raises:
+        DatabaseError: If the text names a bind no value was given for. Nothing
+            has been executed; the message names the binds, never a value.
     """
-    Execute parameter-bound SQL text and return a value per ``result_mode``.
+    from sqlalchemy import text
 
-    Named ``:param`` placeholders (never ``::type`` casts) are bound safely by
-    SQLAlchemy Core; values are always bound and never interpolated.
-
-    Parameters
-    ----------
-    conn : Any
-        Open Rey connection handle.
-    sql_text : str
-        SQL statement with ``:name`` bind placeholders.
-    named_params : dict[str, Any]
-        Bind name → value (jsonb values are serialised).
-    result_mode : str
-        ``no_return`` (commit, return None), ``scalar_result`` (return one
-        value), or ``dataset_result`` (return list[dict] rows).
-
-    Returns
-    -------
-    Any
-        None, a scalar, or a list of column→value dict rows.
-
-    Raises
-    ------
-    DatabaseError
-        On execution failure, an unsupported result_mode, or a scalar_result
-        that returns no row / more than one value.
-    """
-    serialised = _adapt_parameters(named_params or {})
     from rey_lib.db._sqlalchemy import core_connection
 
-    try:
-        from sqlalchemy import text
+    compiled = text(sql_text).compile(dialect=core_connection(conn).dialect)
+    missing = sorted(set(compiled.params) - set(params))
+    if missing:
+        raise DatabaseError(f"postgres_utils: no value was given for bind(s) {missing}.")
+    return compiled.string, _adapt_parameters(params)
 
-        # The estate's database boundary. Stated before control crosses it,
-        # because what the driver raises says what went wrong and never what
-        # was being attempted -- and the error boundary that finally catches it
-        # is further still from knowing.
-        #
-        # Identify and locate, not replay: the statement's opening and the
-        # names of its binds. Bound values are deliberately absent; they are
-        # the literals this is careful not to write to disk.
-        _logger.debug(
-            "attempting database execute mode=%s binds=%s statement=%s",
-            result_mode, sorted(serialised), _statement_glimpse(sql_text),
-        )
-        result = core_connection(conn).execute(text(sql_text), serialised)
-        if result_mode == "no_return":
-            return None
-        if result_mode == "scalar_result":
-            row = result.first()
-            if row is None:
-                raise DatabaseError(
-                    "execute_named_sql: scalar_result expected a row but none was returned."
-                )
-            if len(row) > 1:
-                raise DatabaseError(
-                    "execute_named_sql: scalar_result expected one "
-                    f"value but {len(row)} were returned."
-                )
-            return row[0]
-        if result_mode == "dataset_result":
-            rows = [dict(row) for row in result.mappings().all()]
-            return rows
-        raise DatabaseError(
-            f"execute_named_sql: unsupported result_mode '{result_mode}'."
-        )
-    except DatabaseError:
-        raise
-    except Exception as exc:
-        raise DatabaseError(
-            f"postgres_utils: execute_named_sql failed: {_reason(exc)}"
-        ) from None
 
+def _scalar(cursor: Any) -> Any:
+    """The first row's single value as one result; refused when there is none or several."""
+    from rey_lib.db.database_query import StatementResult
+
+    description = getattr(cursor, "description", None) or []
+    row = cursor.fetchone() if description else None
+    if row is None:
+        raise DatabaseError("postgres_utils: scalar_result expected a row but none was returned.")
+    if len(row) > 1:
+        raise DatabaseError(
+            f"postgres_utils: scalar_result expected one value but {len(row)} were returned."
+        )
+    column = str(description[0][0])
+    return StatementResult(columns=[column], rows=[{column: row[0]}],
+                           row_count=_affected(cursor), column_kinds=_column_kinds(description))
 
 # ---------------------------------------------------------------------------
 # Bulk load
@@ -667,9 +637,8 @@ def bulk_insert(
     NULL would both lose that and violate a NOT NULL column. Provider detail,
     decided in the provider.
 
-    Sent in batches, not one statement and not one per row. It does not commit
-    -- it takes the same path ``execute_named_sql`` does and inherits the same
-    behaviour.
+    Sent in batches, not one statement and not one per row. It does not commit:
+    the session is AUTOCOMMIT, as for every statement on it.
 
     **Why a batch size at all.** The estate stages roughly 95,000 rows in one
     indexing run, 86% of them reference edges. Handed over as a single

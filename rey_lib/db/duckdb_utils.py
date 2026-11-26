@@ -38,6 +38,7 @@ from typing import Any, NamedTuple, Optional
 import duckdb
 
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
+from rey_lib.errors.error_utils import UnsupportedDatabaseCapabilityError
 from rey_lib.files.file_utils import read_text_file
 from rey_lib.logs import AppLogger
 from rey_lib.errors.error_utils import StateError
@@ -341,7 +342,8 @@ def execute_statements(
     conn: duckdb.DuckDBPyConnection,
     sql_text: str,
     *,
-    limit: int = 1_000,
+    params: dict[str, Any] | None = None,
+    limit: int | None = 1_000,
     result_mode: str = "dataset_result",
     commit: bool = False,
 ) -> list[Any]:
@@ -354,6 +356,8 @@ def execute_statements(
 
     ``result_mode="no_return"`` executes the text and collects nothing; DuckDB
     raises from ``execute`` for a failure in any statement of the text.
+    ``limit=None`` reads every row. Bound parameters and ``scalar_result`` are
+    not executed here (#1683) and are declined before anything runs.
 
     ``commit=True`` (#656) runs the text in a transaction the execution owns:
     begun before the text, committed when it succeeds, rolled back when it
@@ -366,6 +370,11 @@ def execute_statements(
     """
     from rey_lib.db.database_query import StatementResult
 
+    if params or result_mode == "scalar_result":
+        raise UnsupportedDatabaseCapabilityError(
+            "duckdb_utils: bound parameters and scalar_result are not executed by "
+            "execute_statements; nothing was executed."
+        )
     if commit:
         _begin_owned_transaction(conn)
     try:
@@ -373,7 +382,8 @@ def execute_statements(
         answer: list[Any] = []
         if result_mode == "dataset_result":
             columns = [str(column[0]) for column in result.description or []]
-            values = result.fetchmany(max(1, int(limit))) if columns else []
+            values = (result.fetchall() if limit is None
+                      else result.fetchmany(max(1, int(limit)))) if columns else []
             count = result.rowcount
             answer = [StatementResult(
                 columns=columns,

@@ -152,9 +152,7 @@ class TestLifetime:
 
         with patch.object(connection_module, "_db") as adapter:
             adapter.get_connection.return_value = "live-handle"
-            control.execute("SELECT 1", {}, "scalar_result")
-            control.execute("SELECT 2", {}, "scalar_result")
-            control.execute("SELECT 3", {}, "no_return")
+            assert [control.handle() for _ in range(3)] == ["live-handle"] * 3
 
         assert adapter.get_connection.call_count == 1
 
@@ -199,17 +197,13 @@ class TestLifetime:
 class TestProviderBehaviourStaysUnderneath:
     """Connection delegates; it does not reimplement a provider."""
 
-    def test_operations_delegate_to_the_adapter(self) -> None:
+    def test_a_connection_executes_nothing_itself(self) -> None:
         shared = _ctx().shared_connections["control"]
 
-        with patch.object(connection_module, "_db") as adapter:
-            adapter.get_connection.return_value = "h"
-            shared.execute("SELECT 1", {"a": 1}, "scalar_result")
-
-        adapter.execute_sql.assert_called_once_with("h", "SELECT 1", {"a": 1},
-                                                    "scalar_result")
-        # Routine calls are the canonical routine objects' own (backlog 822);
-        # a connection no longer decides a routine's invocation shape.
+        # SQL runs through DatabaseQuery.run (#1683) and routine calls are the
+        # canonical routine objects' own (backlog 822): a connection owns its
+        # session, not execution.
+        assert not hasattr(shared, "execute")
         assert not hasattr(shared, "call_routine")
 
     def test_the_module_imports_no_provider_backend(self) -> None:

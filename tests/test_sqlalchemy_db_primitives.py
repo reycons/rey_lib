@@ -139,35 +139,6 @@ def test_postgres_query_rows_preserves_public_result_shape() -> None:
     assert str(core.executed[0][0]) == "SELECT * FROM records"
 
 
-@pytest.mark.parametrize(
-    ("mode", "result", "expected"),
-    [
-        ("no_return", _Result(), None),
-        ("scalar_result", _Result(rows=[(17,)]), 17),
-        (
-            "dataset_result",
-            _Result(mappings=[{"Record Id": 17, "Status": "ready"}]),
-            [{"Record Id": 17, "Status": "ready"}],
-        ),
-    ],
-)
-def test_postgres_named_sql_preserves_modes_without_committing(
-    mode: str, result: _Result, expected: Any
-) -> None:
-    conn, core, _engine = _connection(result)
-
-    actual = postgres_utils.execute_named_sql(
-        conn, "SELECT :record_id", {"record_id": 17}, mode
-    )
-
-    assert actual == expected
-    # Neither: the connection is in AUTOCOMMIT, so one bound statement needs no
-    # transaction lifecycle around it.
-    assert core.commits == 0
-    assert core.rollbacks == 0
-    assert core.executed[0][1] == {"record_id": 17}
-
-
 def test_postgres_query_rows_failure_needs_no_recovery() -> None:
     """A failed read leaves the shared connection usable, with nothing to undo.
 

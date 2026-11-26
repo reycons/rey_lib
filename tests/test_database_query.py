@@ -23,15 +23,21 @@ from rey_lib.errors.error_utils import DatabaseError, UnsupportedDatabaseCapabil
 
 
 class _Adapter:
-    """Answers with the rows it is given, recording what was asked."""
+    """Answers run with one result holding the rows it is given; records what was asked.
+
+    ``rows=None`` is a driver that exposes no result at all.
+    """
 
     def __init__(self, rows: Any = None) -> None:
         self.rows = rows
-        self.asked: list[tuple[Any, str, dict, str]] = []
+        self.asked: list[tuple[Any, str, dict, Any, str, bool]] = []
 
-    def execute_sql(self, conn: Any, statement: str, params: dict, mode: str) -> Any:
-        self.asked.append((conn, statement, params, mode))
-        return self.rows
+    def execute_statements(self, conn: Any, statement: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool) -> list:
+        self.asked.append((conn, statement, params, limit, result_mode, commit))
+        if self.rows is None:
+            return []
+        return [StatementResult(columns=[], rows=list(self.rows))]
 
 
 def test_the_statement_and_its_parameters_pass_through_once_in_dataset_mode() -> None:
@@ -39,7 +45,9 @@ def test_the_statement_and_its_parameters_pass_through_once_in_dataset_mode() ->
 
     DatabaseQuery("SELECT :a", {"a": 1, "b": None}).rows(conn, adapter)
 
-    assert adapter.asked == [(conn, "SELECT :a", {"a": 1, "b": None}, "dataset_result")]
+    # Through run (#1683): bound by name, every row, nothing committed.
+    assert adapter.asked == [(conn, "SELECT :a", {"a": 1, "b": None}, None,
+                              "dataset_result", False)]
 
 
 def test_a_query_without_parameters_binds_none() -> None:
@@ -103,10 +111,11 @@ class _Executor:
             raise self.statements
         return self.statements
 
-    def execute_statements(self, conn: Any, text: str, *, limit: Any, result_mode: str,
-                           commit: bool) -> list:
-        # The canonical contract (#656): every parameter, every call.
-        bounds = {"limit": limit, "result_mode": result_mode, "commit": commit}
+    def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool) -> list:
+        # The canonical contract (#656, #1683): every parameter, every call.
+        bounds = {"params": params, "limit": limit, "result_mode": result_mode,
+                  "commit": commit}
         self.asked.append(("execute_statements", conn, text, bounds))
         if self.raises:
             raise self.raises
@@ -131,7 +140,7 @@ class TestRunAndPage:
 
         assert answer == tuple(results)
         assert executor.asked == [
-            ("execute_statements", conn, "SELECT 1; CALL p()", {"limit": 10, "result_mode": "dataset_result", "commit": False}),
+            ("execute_statements", conn, "SELECT 1; CALL p()", {"params": {}, "limit": 10, "result_mode": "dataset_result", "commit": False}),
         ]
 
     def test_run_passes_every_execution_parameter_on_every_call(self) -> None:
@@ -144,15 +153,15 @@ class TestRunAndPage:
 
         assert executor.asked == [
             ("execute_statements", conn, "the text",
-             {"limit": None, "result_mode": "no_return", "commit": True}),
+             {"params": {}, "limit": None, "result_mode": "no_return", "commit": True}),
             ("execute_statements", conn, "the text",
-             {"limit": 3, "result_mode": "dataset_result", "commit": True}),
+             {"params": {}, "limit": 3, "result_mode": "dataset_result", "commit": True}),
         ]
 
     @pytest.mark.parametrize("arguments, refusal", [
-        ({}, "up to a limit"),
         ({"result_mode": "no_return", "limit": 1}, "takes no limit"),
-        ({"result_mode": "scalar_result", "limit": 1}, "does not answer result_mode"),
+        ({"result_mode": "scalar_result", "limit": 1}, "takes no limit"),
+        ({"result_mode": "page", "limit": 1}, "does not answer result_mode"),
         ({"limit": 1, "commit": "yes"}, "boolean"),
     ])
     def test_run_refuses_what_it_does_not_answer_before_anything_runs(
@@ -193,15 +202,29 @@ class TestRunAndPage:
         with pytest.raises(type(raised)):
             query.run(object(), limit=1, adapter=_Executor(raises=raised))
 
-    def test_parameters_they_cannot_bind_are_refused_never_dropped(self) -> None:
-        executor = _Executor()
+    def test_run_binds_parameters_and_page_still_refuses_them(self) -> None:
+        """#1683: run passes the query's parameters to be bound; page binds none yet."""
+        executor, conn = _Executor(results=[]), object()
         query = DatabaseQuery("SELECT :a", {"a": 1})
 
-        with pytest.raises(DatabaseError, match=r"DatabaseQuery.run .*\['a'\]"):
-            query.run(object(), limit=1, adapter=executor)
+        query.run(conn, limit=1, adapter=executor)
+        assert executor.asked == [("execute_statements", conn, "SELECT :a", {
+            "params": {"a": 1}, "limit": 1, "result_mode": "dataset_result", "commit": False})]
         with pytest.raises(DatabaseError, match=r"DatabaseQuery.page .*\['a'\]"):
-            query.page(object(), offset=0, limit=1, adapter=executor)
-        assert executor.asked == []  # refused before anything ran
+            query.page(conn, offset=0, limit=1, adapter=executor)
+        assert len(executor.asked) == 1  # page refused before anything ran
+
+    def test_scalar_result_and_every_row_reach_the_adapter_as_asked(self) -> None:
+        """#1683: scalar_result takes no limit; dataset_result with limit=None is every row."""
+        executor, conn = _Executor(results=[]), object()
+
+        DatabaseQuery("the text").run(conn, result_mode="scalar_result", adapter=executor)
+        DatabaseQuery("the text").run(conn, adapter=executor)
+
+        assert [asked[3] for asked in executor.asked] == [
+            {"params": {}, "limit": None, "result_mode": "scalar_result", "commit": False},
+            {"params": {}, "limit": None, "result_mode": "dataset_result", "commit": False},
+        ]
 
 
 def test_the_result_records_have_one_home() -> None:
@@ -402,7 +425,7 @@ class TestTheLiveQuery:
                                pageable=False).execute()
 
         assert executor.asked[0][0] == "execute_statements"
-        assert executor.asked[0][3] == {"limit": module.RESULT_ROW_LIMIT, "result_mode": "dataset_result", "commit": False}
+        assert executor.asked[0][3] == {"params": {}, "limit": module.RESULT_ROW_LIMIT, "result_mode": "dataset_result", "commit": False}
         assert {k: v for k, v in answer.items() if k not in ("output", "statistics")} == {
             "pageable": False,
             "results": [
@@ -502,9 +525,10 @@ class _Script(_Executor):
         super().__init__(statements=statements)  # type: ignore[arg-type]
         self.answers = answers
 
-    def execute_statements(self, conn: Any, text: str, *, limit: Any, result_mode: str,
-                           commit: bool) -> list:
-        bounds = {"limit": limit, "result_mode": result_mode, "commit": commit}
+    def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool) -> list:
+        bounds = {"params": params, "limit": limit, "result_mode": result_mode,
+                  "commit": commit}
         self.asked.append(("execute_statements", conn, text, bounds))
         answer = self.answers[text]
         if isinstance(answer, Exception):
@@ -536,7 +560,7 @@ class TestTheScript:
         answer = query.execute()
 
         assert [(asked[2], asked[3]) for asked in executor.asked] == [
-            ("s1", {"limit": 1_000, "result_mode": "dataset_result", "commit": False}), ("s2", {"limit": 1_000, "result_mode": "dataset_result", "commit": False}), ("s3", {"limit": 1_000, "result_mode": "dataset_result", "commit": False})]
+            ("s1", {"params": {}, "limit": 1_000, "result_mode": "dataset_result", "commit": False}), ("s2", {"params": {}, "limit": 1_000, "result_mode": "dataset_result", "commit": False}), ("s3", {"params": {}, "limit": 1_000, "result_mode": "dataset_result", "commit": False})]
         first, second, third = answer["results"]
         assert first["rows"] == _rows(200)
         assert first["paging"] == {"offset": 0, "limit": 200, "total_row_count": 450,

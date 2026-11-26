@@ -286,12 +286,6 @@ class Connection:
         AppLogger(__name__).debug("connection: releasing the idle session of %s", self._name)
         return bool(releaser())
 
-    # -- operations ---------------------------------------------------------
-
-    def execute(self, sql_text: str, named_params: dict[str, Any],
-                result_mode: str) -> Any:
-        """Execute parameter-bound SQL text through the provider backend."""
-        return _db.execute_sql(self.handle(), sql_text, named_params, result_mode)
 
     # -- user-managed definitions (config.user_and_connection_domain_objects) -----
     #

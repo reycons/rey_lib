@@ -567,11 +567,17 @@ def _execute_sql(
     rows: Optional[list[dict[str, Any]]] = None
     execution_target = "adhoc_sql" if name == "adhoc_sql" else "mapped_sql"
     try:
-        data = _db.execute_sql(conn, sql_text, named_params, result_mode)
+        # The canonical execution path (#1683): bound by name, the result mode as mapped.
+        from rey_lib.db.database_query import DatabaseQuery  # noqa: PLC0415
+
+        results = DatabaseQuery(sql_text, named_params).run(
+            conn, result_mode=result_mode, adapter=_db,
+        )
         if result_mode == "scalar_result":
-            outputs = _apply_output(data, output, values, run_ctx)
+            outputs = _apply_output(next(iter(results[0].rows[0].values())), output,
+                                    values, run_ctx)
         elif result_mode == "dataset_result":
-            rows = data
+            rows = [dict(row) for row in results[0].rows] if results else []
     except Exception as exc:
         log_sql_execution(run_log,
             sql_label=name,

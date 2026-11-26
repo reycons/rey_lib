@@ -254,7 +254,8 @@ def _execute_statements_over_dbapi(
     conn: Any,
     sql_text: str,
     *,
-    limit: int,
+    params: dict[str, Any],
+    limit: int | None,
     result_mode: str,
     commit: bool,
     provider: str,
@@ -273,16 +274,17 @@ def _execute_statements_over_dbapi(
     A driver that exposes one after the batch returns one, and that is an
     answer rather than a shortfall.
 
-    Takes the canonical parameters. Executing without collecting (``no_return``)
-    and an execution-owned transaction (``commit``) are not provided on this
-    path: generic DBAPI cannot promise that a failure in a later statement is
+    Takes the canonical parameters. Bound parameters, ``scalar_result``,
+    executing without collecting (``no_return``) and an execution-owned
+    transaction (``commit``) are not provided on this path: generic DBAPI cannot promise that a failure in a later statement is
     raised without traversing, nor own a transaction on every driver. Either is
     declined before the statement executes (#656).
     """
-    if result_mode != "dataset_result" or commit:
+    if result_mode != "dataset_result" or commit or params:
         raise UnsupportedDatabaseCapabilityError(
             f"DBAdapter: provider '{provider}' does not execute with "
-            f"result_mode={result_mode!r}, commit={commit!r}."
+            f"result_mode={result_mode!r}, commit={commit!r}"
+            f"{', bound parameters' if params else ''}."
         )
     cursor = None
     try:
@@ -345,7 +347,7 @@ def _advanced(cursor: Any) -> bool:
     return bool(nextset()) if callable(nextset) else False
 
 
-def _result_from_cursor(cursor: Any, *, limit: int) -> StatementResult:
+def _result_from_cursor(cursor: Any, *, limit: int | None) -> StatementResult:
     """One cursor's current result, normalized.
 
     No description means the statement returned no rows -- which is what DDL and
@@ -353,7 +355,8 @@ def _result_from_cursor(cursor: Any, *, limit: int) -> StatementResult:
     """
     description = getattr(cursor, "description", None) or []
     columns = [str(column[0]) for column in description]
-    values = cursor.fetchmany(max(1, int(limit))) if columns else []
+    values = (cursor.fetchall() if limit is None
+              else cursor.fetchmany(max(1, int(limit)))) if columns else []
     return StatementResult(
         columns=columns,
         rows=[dict(zip(columns, row)) for row in values],
@@ -457,38 +460,12 @@ class DBAdapter:
     # Query
     # ------------------------------------------------------------------
 
-    def execute_sql(
-        self,
-        conn:         Any,
-        sql_text:     str,
-        named_params: dict[str, Any],
-        result_mode:  str,
-    ) -> Any:
-        """Execute parameter-bound SQL text and return a value per result_mode.
-
-        Named ``:param`` placeholders are bound safely (never interpolated).
-        ``result_mode`` is ``no_return`` (None), ``scalar_result`` (one value),
-        or ``dataset_result`` (list of column→value dict rows). Used by the
-        shared mapped-SQL / ad hoc SQL execution path.
-
-        Raises
-        ------
-        NotImplementedError
-            If the connection's provider has no named-SQL support.
-        """
-        backend = _backend(self._provider_for_conn(conn))
-        if not hasattr(backend, "execute_named_sql"):
-            raise UnsupportedDatabaseCapabilityError(
-                f"DBAdapter: provider '{self._provider_for_conn(conn)}' "
-                "does not support execute_named_sql."
-            )
-        return backend.execute_named_sql(conn, sql_text, named_params, result_mode)
-
     def execute_statements(
         self,
         conn: Any,
         sql_text: str,
         *,
+        params: dict[str, Any] | None = None,
         limit: int | None = 1_000,
         result_mode: str = "dataset_result",
         commit: bool = False,
@@ -511,9 +488,12 @@ class DBAdapter:
         Args:
             conn: Open connection handle.
             sql_text: The SQL to execute, exactly as written.
-            limit: The most rows to read from any one result; None where
-                nothing is collected.
+            params: Values bound by name (``:name``), never interpolated
+                (#1683); empty or None executes the text as written.
+            limit: The most rows to read from any one result; None for every
+                row, and where nothing is collected.
             result_mode: ``dataset_result`` collects every result;
+                ``scalar_result`` the first row's single value (#1683);
                 ``no_return`` executes and collects nothing (#656).
             commit: Whether the execution owns its transaction (#656): committed
                 on success, its work rolled back on failure, a caller's
@@ -537,11 +517,11 @@ class DBAdapter:
             # A provider whose batch semantics, result advancement or
             # command-only results differ answers for itself. Which drivers
             # those are is measured, never assumed from a method existing.
-            return list(own(conn, sql_text, limit=limit, result_mode=result_mode,
-                            commit=commit))
+            return list(own(conn, sql_text, params=dict(params or {}), limit=limit,
+                            result_mode=result_mode, commit=commit))
         return _execute_statements_over_dbapi(
-            conn, sql_text, limit=limit, result_mode=result_mode, commit=commit,
-            provider=provider,
+            conn, sql_text, params=dict(params or {}), limit=limit,
+            result_mode=result_mode, commit=commit, provider=provider,
         )
 
     def split_statements(self, conn: Any, sql_text: str) -> Optional[list[str]]:

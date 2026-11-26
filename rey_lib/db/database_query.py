@@ -625,12 +625,11 @@ class DatabaseQuery:
         """Run the statement on ``conn`` and return its rows, in the order returned.
 
         Each row is a plain dictionary of column to value; no rows -- including
-        a driver answering nothing at all -- is an empty tuple.
+        a driver answering nothing at all -- is an empty tuple. Executed through
+        ``run`` (#1683): ``params`` bound by name, every row of the first result.
         """
-        read = _adapter(adapter).execute_sql(
-            conn, self.statement, dict(self.params), "dataset_result",
-        )
-        return tuple(dict(row) for row in (read or []))
+        results = self.run(conn, limit=None, adapter=adapter)
+        return tuple(dict(row) for row in results[0].rows) if results else ()
 
     def run(
         self,
@@ -643,11 +642,17 @@ class DatabaseQuery:
     ) -> tuple[StatementResult, ...]:
         """Run the text as written: the canonical SQL execution entry point (#656).
 
+        ``params`` (the query's own) are bound by name -- ``:name`` in the text,
+        never interpolated; a query without parameters runs exactly as written.
+
         ``result_mode`` says whether and how results are collected:
         ``dataset_result`` (the default) returns every result the text produced,
-        in order, at most ``limit`` rows from each -- a statement that returns no
-        rows is still a result; ``no_return`` executes the text, collects nothing
-        and returns an empty tuple, and takes no ``limit``.
+        in order, at most ``limit`` rows from each, or every row where ``limit``
+        is None -- a statement that returns no rows is still a result;
+        ``scalar_result`` returns one result holding the first row's single
+        value, refused when there is no row or more than one value;
+        ``no_return`` executes the text, collects nothing and returns an empty
+        tuple. Neither of the last two takes a ``limit``.
 
         ``commit`` says whether the execution owns its transaction (#1665). True:
         the provider runs the text in a transaction of the execution's own,
@@ -660,28 +665,24 @@ class DatabaseQuery:
         transaction with the caller exactly as before.
 
         Raises:
-            DatabaseError: If the query carries parameters, the result mode or
-                its limit is not one this answers, or execution fails.
+            DatabaseError: If the result mode or its limit is not one this
+                answers, or execution fails.
             UnsupportedDatabaseCapabilityError: If the provider does not execute
-                with the requested result mode or commit; nothing has run.
+                with the requested parameters, result mode or commit; nothing
+                has run.
         """
-        self._unbound("run")
-        if result_mode == "dataset_result":
-            if limit is None:
-                raise DatabaseError(
-                    "DatabaseQuery.run collects results only up to a limit, and none was given."
-                )
-        elif result_mode == "no_return":
-            if limit is not None:
-                raise DatabaseError(
-                    "DatabaseQuery.run collects nothing for no_return, so it takes no limit."
-                )
-        else:
+        if result_mode not in ("dataset_result", "scalar_result", "no_return"):
             raise DatabaseError(f"DatabaseQuery.run does not answer result_mode {result_mode!r}.")
+        if result_mode != "dataset_result" and limit is not None:
+            raise DatabaseError(
+                f"DatabaseQuery.run collects no rows up to a limit for {result_mode}, "
+                "so it takes no limit."
+            )
         if not isinstance(commit, bool):
             raise DatabaseError("DatabaseQuery.run requires commit to be a boolean.")
         return tuple(_adapter(adapter).execute_statements(
-            conn, self.statement, limit=limit, result_mode=result_mode, commit=commit,
+            conn, self.statement, params=dict(self.params), limit=limit,
+            result_mode=result_mode, commit=commit,
         ))
 
     def page(
