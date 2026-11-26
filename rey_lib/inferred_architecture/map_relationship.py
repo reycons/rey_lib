@@ -6,13 +6,17 @@ the governed reads state, never how it is drawn.
       ForeignKey                    (b) a foreign key the schema read states
       ForeignKeyColumn              (c) one column pair of such a foreign key
       Derivation                    (d) one derivation step the lineage reads state
+      ArchitectureRelationship      (e) a relationship between two logical objects (#1699)
+      AreaLink                      (f) a link between two architecture areas (#1699)
 
 **Identity.** Deterministic and canonical: the index's own id for what the index
-states, the foreign key's own identity and its columns' for a key -- never a drawn
-node id. The Map retains each by it (#1491 Q4): met again, it is the same object.
+states, the foreign key's own identity and its columns' for a key, the published ids
+of the objects or areas an architecture relationship joins -- never a drawn node id.
+The Map retains each by it (#1491 Q4): met again, it is the same object.
 
 **Ends.** The canonical identities of what it joins: the index's node ids for what
-the index states; (schema, table) and (schema, table, column) for a key.
+the index states; (schema, table) and (schema, table, column) for a key; a logical
+object's or an area's own canonical identity for an architecture relationship.
 
 **Not here.** How a relationship is drawn -- its pill, its halves, its marks, its
 rows and its drawn id -- is the presentation's (#1493); a column flow is a drawn
@@ -25,11 +29,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from rey_lib.db.postgres_references import CREATE_OPERATIONS, WRITE_OPERATIONS
+from rey_lib.inferred_architecture.architecture_objects import (
+    ArchitectureArea, ArchitectureObject,
+)
 
 if TYPE_CHECKING:
     from rey_lib.db.database_objects import DatabaseForeignKey
 
-__all__ = ["Derivation", "ForeignKey", "ForeignKeyColumn", "IndexReference", "MapRelationship"]
+__all__ = ["AreaLink", "ArchitectureRelationship", "Derivation", "ForeignKey",
+           "ForeignKeyColumn", "IndexReference", "MapRelationship"]
 
 
 @dataclass(frozen=True)
@@ -217,3 +225,97 @@ class Derivation(MapRelationship):
     def details(self) -> dict[str, Any]:
         return {"reference_kind": self.reference_kind, "source": self.source,
                 "target": self.target, "evidence": [dict(one) for one in self.evidence]}
+
+
+@dataclass(frozen=True)
+class ArchitectureRelationship(MapRelationship):
+    """(e) One published relationship between two logical objects
+    (``code.f_object_map_relationships``, #1699): the objects it links, in its direction,
+    whether it is direct, and the entries that establish it."""
+
+    KIND: ClassVar[str] = "architecture_relationship"
+
+    #: The canonical objects it links, from one to the other, and their keys.
+    object_id: int
+    linked_object_id: int
+    object_key: str = ""
+    linked_object_key: str = ""
+    #: Whether it is direct, as published.
+    is_direct: bool = False
+    #: The entries that establish it, as published.
+    entry_count: int | None = None
+    entry_code_symbol_ids: tuple[int, ...] = ()
+
+    @classmethod
+    def read(cls, row: dict[str, Any]) -> "ArchitectureRelationship":
+        """The relationship one relationships-read row publishes, by its own ids."""
+        count = row.get("entry_count")
+        return cls(object_id=int(row["canonical_object_id"]),
+                   linked_object_id=int(row["linked_canonical_object_id"]),
+                   object_key=str(row.get("object_key") or ""),
+                   linked_object_key=str(row.get("linked_object_key") or ""),
+                   is_direct=bool(row.get("is_direct")),
+                   entry_count=None if count is None else int(count),
+                   entry_code_symbol_ids=tuple(int(one) for one in
+                                               row.get("entry_code_symbol_ids") or ()))
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return self.KIND, self.object_id, self.linked_object_id
+
+    @property
+    def source(self) -> tuple[str, int]:
+        return ArchitectureObject.KIND, self.object_id
+
+    @property
+    def target(self) -> tuple[str, int]:
+        return ArchitectureObject.KIND, self.linked_object_id
+
+    def details(self) -> dict[str, Any]:
+        return {"object_key": self.object_key, "linked_object_key": self.linked_object_key,
+                "is_direct": self.is_direct, "entry_count": self.entry_count,
+                "entry_code_symbol_ids": list(self.entry_code_symbol_ids)}
+
+
+@dataclass(frozen=True)
+class AreaLink(MapRelationship):
+    """(f) One published link between two architecture areas
+    (``code.f_object_map_area_links``, #1699): the areas it joins, in its direction, and
+    how many relationships -- and how many direct ones -- cross it."""
+
+    KIND: ClassVar[str] = "area_link"
+
+    #: The areas it joins, from one to the other, and their labels.
+    from_area_id: int
+    to_area_id: int
+    from_area_label: str = ""
+    to_area_label: str = ""
+    #: The relationships that cross it, and the direct ones among them, as published.
+    relationship_count: int = 0
+    direct_relationship_count: int = 0
+
+    @classmethod
+    def read(cls, row: dict[str, Any]) -> "AreaLink":
+        """The link one area-links-read row publishes, by its own ids."""
+        return cls(from_area_id=int(row["from_area_id"]), to_area_id=int(row["to_area_id"]),
+                   from_area_label=str(row.get("from_area_label") or ""),
+                   to_area_label=str(row.get("to_area_label") or ""),
+                   relationship_count=int(row["relationship_count"]),
+                   direct_relationship_count=int(row["direct_relationship_count"]))
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return self.KIND, self.from_area_id, self.to_area_id
+
+    @property
+    def source(self) -> tuple[str, int]:
+        return ArchitectureArea.KIND, self.from_area_id
+
+    @property
+    def target(self) -> tuple[str, int]:
+        return ArchitectureArea.KIND, self.to_area_id
+
+    def details(self) -> dict[str, Any]:
+        return {"from_area_label": self.from_area_label, "to_area_label": self.to_area_label,
+                "relationship_count": self.relationship_count,
+                "direct_relationship_count": self.direct_relationship_count}

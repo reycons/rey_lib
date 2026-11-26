@@ -30,7 +30,8 @@ from rey_lib.inferred_architecture.map_presentation import (
     MapPresentation,
 )
 from rey_lib.inferred_architecture.map_relationship import (
-    Derivation, ForeignKey, ForeignKeyColumn, IndexReference,
+    AreaLink, ArchitectureRelationship, Derivation, ForeignKey, ForeignKeyColumn,
+    IndexReference,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
@@ -528,19 +529,20 @@ class ObjectReading(ReadingCommon):
         index row (#1491)."""
         return next((pair for pair in self.scope()[1] if pair[0]["id"] == edge_id), None)
 
-    def _read_edge_evidence(self, row: dict[str, Any] | None) -> list[dict[str, Any]]:
+    def _read_edge_evidence(self, relationship: Any) -> list[dict[str, Any]]:
         """Read supporting call sites through the existing canonical-region view --
-        evidence for this reading's lines, from its placements (#1482 C3)."""
-        if row is None or self.control is None:
+        evidence for this reading's lines, from its held relationship (#1699): a
+        relationship's own objects, an area link's areas' placements (#1482 C3)."""
+        if relationship is None or self.control is None:
             raise AppError("This map has no configured index connection for relationship evidence.")
-        if "canonical_object_id" in row:
-            sources = [row["canonical_object_id"]]
-            targets = [row["linked_canonical_object_id"]]
+        if isinstance(relationship, ArchitectureRelationship):
+            sources = [relationship.object_id]
+            targets = [relationship.linked_object_id]
         else:
             sources = sorted({p["canonical_object_id"] for p in self.read.get("placements", [])
-                              if p["inferred_architecture_area_id"] == row["from_area_id"]})
+                              if p["inferred_architecture_area_id"] == relationship.from_area_id})
             targets = sorted({p["canonical_object_id"] for p in self.read.get("placements", [])
-                              if p["inferred_architecture_area_id"] == row["to_area_id"]})
+                              if p["inferred_architecture_area_id"] == relationship.to_area_id})
         if not sources or not targets:
             return []
         return [dict(r) for r in self.control.object_map_edge_evidence(sources, targets)]
@@ -738,18 +740,16 @@ class ObjectReading(ReadingCommon):
 
     def _boundary_ends(self, relations: list[_Mapped]) -> dict[str, tuple[str, str, str, str]]:
         """For each line of an area's screen that reaches another area (#1633): that area's
-        node, and the object there the relationship's row names -- its id, label and
-        evaluation, as the held object states them."""
+        node, and the object there its held relationship links (#1699) -- its id, label
+        and evaluation, as the held object states them."""
         inside = set(self._area_members(self.screen["area_id"]))
         ends: dict[str, tuple[str, str, str, str]] = {}
-        for relation, row in relations:
-            if row is None:
-                continue
+        for relation, relationship in relations:
             for end in (relation["source"], relation["target"]):
                 if not end.startswith(_AREA):
                     continue
-                other = (row["linked_canonical_object_id"]
-                         if row["canonical_object_id"] in inside else row["canonical_object_id"])
+                other = (relationship.linked_object_id if relationship.object_id in inside
+                         else relationship.object_id)
                 name = f"{_CLAIM}{other}"
                 if self.map.holds_object(name):
                     held = self.map.object_named(name)
@@ -770,8 +770,9 @@ class ObjectReading(ReadingCommon):
         return tuple(self.map.object_named(f"{_AREA}{area_id}").members)
 
     def _estate_scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
-        """Every area, in its published order (#1633), and every area-to-area link --
-        each beside the row it maps. An area's objects are on its own screen."""
+        """Every area, in its published order (#1633), beside the row it maps, and every
+        area-to-area link beside its held AreaLink (#1699). An area's objects are on its
+        own screen."""
         rows = {row["inferred_architecture_area_id"]: row for row in self.read.get("areas", [])}
         areas = sorted((self.map.object_named(f"{_AREA}{area_id}") for area_id in rows),
                        key=lambda area: (area.sort_order, area.area_id))
@@ -779,10 +780,12 @@ class ObjectReading(ReadingCommon):
             "id": f"{_AREA}{area.area_id}", "kind": "area", "area_id": area.area_id,
             "label": area.label, "role": "" if area.members else "empty",
         }, rows[area.area_id]) for area in areas]
+        links = [self.map.hold_relationship(AreaLink.read(row))
+                 for row in self.read.get("area_links", [])]
         relations: list[_Mapped] = [({
-            "id": f"link:{link['from_area_id']}:{link['to_area_id']}", "kind": "link",
-            "source": f"{_AREA}{link['from_area_id']}", "target": f"{_AREA}{link['to_area_id']}",
-        }, link) for link in self.read.get("area_links", [])]
+            "id": f"link:{link.from_area_id}:{link.to_area_id}", "kind": "link",
+            "source": f"{_AREA}{link.from_area_id}", "target": f"{_AREA}{link.to_area_id}",
+        }, link) for link in links]
         return elements, relations
 
     @staticmethod
@@ -795,10 +798,17 @@ class ObjectReading(ReadingCommon):
         }, claim)
 
     @staticmethod
-    def _relationship(row: dict[str, Any], relation_id: str, source: str,
+    def _relationship(relationship: ArchitectureRelationship, relation_id: str, source: str,
                       target: str) -> _Mapped:
+        """One drawn line of a held relationship (#1699), beside it."""
         return ({"id": relation_id, "kind": "relationship", "source": source,
-                 "target": target}, row)
+                 "target": target}, relationship)
+
+    def _relationships(self) -> list[ArchitectureRelationship]:
+        """The published relationships between logical objects, each held by the map as
+        its one relationship object (#1699); the read's rows only construct them."""
+        return [self.map.hold_relationship(ArchitectureRelationship.read(row))
+                for row in self.read.get("relationships", [])]
 
     def _area_scope(self, area_id: int) -> tuple[list[_Mapped], list[_Mapped]]:
         """One area's claims and their links.
@@ -835,20 +845,22 @@ class ObjectReading(ReadingCommon):
             return [f"{_AREA}{other}" for other in elsewhere]
 
         relations: list[_Mapped] = []
-        for row in self.read.get("relationships", []):
-            source_id, target_id = row["canonical_object_id"], row["linked_canonical_object_id"]
+        for relationship in self._relationships():
+            source_id, target_id = relationship.object_id, relationship.linked_object_id
             relation_id = f"relationship:{source_id}:{target_id}"
             if source_id in inside and target_id in inside:
                 relations.append(self._relationship(
-                    row, relation_id, f"{_CLAIM}{source_id}", f"{_CLAIM}{target_id}"))
+                    relationship, relation_id, f"{_CLAIM}{source_id}", f"{_CLAIM}{target_id}"))
             elif source_id in inside:
                 for target in outside(target_id):
                     relations.append(self._relationship(
-                        row, f"{relation_id}:{target}", f"{_CLAIM}{source_id}", target))
+                        relationship, f"{relation_id}:{target}", f"{_CLAIM}{source_id}",
+                        target))
             elif target_id in inside:
                 for source in outside(source_id):
                     relations.append(self._relationship(
-                        row, f"{relation_id}:{source}", source, f"{_CLAIM}{target_id}"))
+                        relationship, f"{relation_id}:{source}", source,
+                        f"{_CLAIM}{target_id}"))
         return list(elements.values()), relations
 
     def _object_scope(self, claim_id: int) -> tuple[list[_Mapped], list[_Mapped]]:
@@ -858,15 +870,15 @@ class ObjectReading(ReadingCommon):
         if claim_id in claims:
             elements[f"{_CLAIM}{claim_id}"] = self._claim_element(claims[claim_id], "focus")
         relations: list[_Mapped] = []
-        for row in self.read.get("relationships", []):
-            ends = (row["canonical_object_id"], row["linked_canonical_object_id"])
+        for relationship in self._relationships():
+            ends = (relationship.object_id, relationship.linked_object_id)
             if claim_id not in ends:
                 continue
             for end in ends:
                 if end != claim_id and end in claims:
                     elements[f"{_CLAIM}{end}"] = self._claim_element(claims[end])
             relations.append(self._relationship(
-                row, f"relationship:{ends[0]}:{ends[1]}", f"{_CLAIM}{ends[0]}",
+                relationship, f"relationship:{ends[0]}:{ends[1]}", f"{_CLAIM}{ends[0]}",
                 f"{_CLAIM}{ends[1]}"))
         return list(elements.values()), relations
 
@@ -876,14 +888,16 @@ class ObjectReading(ReadingCommon):
         indexed evidence; else the focused claim's own row."""
         edge = self._mapped_edge(self.map.selected or "")
         if edge is not None:
-            element, row = edge
+            element, relationship = edge
             names = {n["id"]: n.get("label", n["id"]) for n, _ in self.scope()[0]}
             inspection = self.edge_inspection
             inspected = inspection is not None and inspection["id"] == element["id"]
+            # Its ends as its held relationship's details name them (#1699), else drawn.
+            stated = relationship.details()
             return presentation.evidence_details(
                 element["kind"],
-                (row or {}).get("object_key") or names.get(element["source"]),
-                (row or {}).get("linked_object_key") or names.get(element["target"]),
+                stated.get("object_key") or names.get(element["source"]),
+                stated.get("linked_object_key") or names.get(element["target"]),
                 inspection["evidence"] if inspected else None)
         if self.screen.get("level") != "object":
             return None

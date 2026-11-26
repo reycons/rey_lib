@@ -16,6 +16,7 @@ import pytest
 from rey_lib.content import Content
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.inferred_architecture import object_map as module
+from rey_lib.inferred_architecture.map_relationship import AreaLink, ArchitectureRelationship
 from rey_lib.inferred_architecture.readings import FlowReading
 from rey_lib.inferred_architecture.object_map import DATA_FLOW_PROJECTION
 from rey_lib.inferred_architecture import (
@@ -195,6 +196,29 @@ def test_the_area_screen_holds_its_claims_and_their_links() -> None:
     assert next(e for e in projected["edges"] if e["id"] == "relationship:1:3:area:20")[
         "target"] == "row:claim:3@area:20"
     assert [step["value"] for step in projected["path"]] == ["estate", "area:10"]
+
+
+def test_every_architecture_line_is_its_held_relationship_ending_at_held_objects() -> None:
+    """#1699: each line of the estate and of an area's screen is drawn from the one
+    relationship object the map holds for it -- an AreaLink, an ArchitectureRelationship
+    -- never from a read row; its ends resolve to the held areas and logical objects
+    through ObjectMap.ends; a relationship drawn as two lines is still one object."""
+    held = _architecture()
+    held.projection()
+    link = held.relationship(("area_link", 10, 20))
+    assert isinstance(link, AreaLink)
+    assert held.ends(link) == (held.object_named("area:10"), held.object_named("area:20"))
+    assert [relationship for _, relationship in held._reading.scope()[1]] == [link]
+
+    held.focus(level="area", area_id=10, hidden_relationships=[])
+    held.projection()
+    lines = held._reading.scope()[1]
+    assert all(isinstance(one, ArchitectureRelationship)
+               and held.relationship(one.identity) is one for _, one in lines)
+    leaving = held.relationship(("architecture_relationship", 1, 3))
+    assert held.ends(leaving) == (held.object_named("claim:1"), held.object_named("claim:3"))
+    assert [line["id"] for line, one in lines if one is leaving] == ["relationship:1:3:area:20"]
+    assert held.relationship(("architecture_relationship", 1, 3)).is_direct is False
 
 
 def test_double_clicking_a_claim_drills_into_it_with_its_neighbours_and_details() -> None:

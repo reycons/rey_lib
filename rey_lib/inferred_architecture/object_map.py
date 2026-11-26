@@ -308,13 +308,14 @@ class ObjectMap:
 
     def ends(self, relationship: MapRelationship) -> tuple[Any, Any]:
         """The map objects a relationship joins (#1678): a column pair of a foreign key its
-        two MapColumns, a lineage step the objects its published nodes resolve to; an end
-        the map holds no object for is None."""
+        two MapColumns, a lineage step the objects its published nodes resolve to, an
+        architecture relationship or area link (#1699) the logical objects or areas its
+        canonical identities name; an end the map holds no object for is None."""
         def resolve(end: Any) -> Any:
             if isinstance(end, tuple) and len(end) == 3:
                 return self.column_at(*end)
             held = self._drawn.get(str(end))
-            return self._objects.get(held) if held is not None else None
+            return self._objects.get(held if held is not None else end)
         return resolve(relationship.source), resolve(relationship.target)
 
     def relationships_of(self, held: BaseMapObject, kind: str) -> tuple[MapRelationship, ...]:

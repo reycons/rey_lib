@@ -13,7 +13,8 @@ from pathlib import Path
 import rey_lib.inferred_architecture as package
 from rey_lib.db.database_objects import DatabaseForeignKey, DatabaseObjectIdentity
 from rey_lib.inferred_architecture.map_relationship import (
-    Derivation, ForeignKey, ForeignKeyColumn, IndexReference, MapRelationship,
+    AreaLink, ArchitectureRelationship, Derivation, ForeignKey, ForeignKeyColumn,
+    IndexReference, MapRelationship,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 from tests.test_object_map import _schema
@@ -70,6 +71,28 @@ def test_a_derivation_is_the_lineage_reads_own_step() -> None:
     assert step.details()["reference_kind"] == "derivation_input"
 
 
+def test_architecture_relationships_are_their_reads_own_relationships() -> None:
+    """#1699: a relationship between logical objects and a link between areas, each read
+    from its published row -- identity, direction, counts and keys kept -- its ends the
+    canonical identities of the objects or areas it joins, never a drawn id."""
+    linked = ArchitectureRelationship.read({
+        "canonical_object_id": 1, "object_key": "rey_lib:Alpha",
+        "linked_canonical_object_id": 3, "linked_object_key": "rey_lib:Gamma",
+        "is_direct": False, "entry_count": 2, "entry_code_symbol_ids": [71, 72]})
+    link = AreaLink.read({"from_area_id": 10, "from_area_label": "Core", "to_area_id": 20,
+                          "to_area_label": "Edge", "relationship_count": 3,
+                          "direct_relationship_count": 1})
+    assert linked.identity == ("architecture_relationship", 1, 3)
+    assert (linked.source, linked.target) == (("canonical_object", 1), ("canonical_object", 3))
+    assert linked.details() == {"object_key": "rey_lib:Alpha",
+                                "linked_object_key": "rey_lib:Gamma", "is_direct": False,
+                                "entry_count": 2, "entry_code_symbol_ids": [71, 72]}
+    assert link.identity == ("area_link", 10, 20)
+    assert (link.source, link.target) == (("inferred_architecture_area", 10),
+                                          ("inferred_architecture_area", 20))
+    assert (link.relationship_count, link.direct_relationship_count) == (3, 1)
+
+
 def test_the_map_retains_one_relationship_per_identity() -> None:
     """A relationship met again is the one the map already holds (#1491 Q4)."""
     held = _schema()
@@ -82,7 +105,8 @@ def test_the_map_retains_one_relationship_per_identity() -> None:
 
 def test_every_concrete_relationship_states_the_common_contract() -> None:
     """Identity, ends and details on every concrete relationship."""
-    for concrete in (IndexReference, ForeignKey, ForeignKeyColumn, Derivation):
+    for concrete in (IndexReference, ForeignKey, ForeignKeyColumn, Derivation,
+                     ArchitectureRelationship, AreaLink):
         assert issubclass(concrete, MapRelationship)
         for member in ("identity", "source", "target", "details"):
             assert member in concrete.__dict__, (concrete.__name__, member)

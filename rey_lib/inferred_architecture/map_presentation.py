@@ -541,14 +541,15 @@ class MapPresentation:
                      ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """The reading's scope drawn: on an area or object screen each claim with its
         evaluation outcome and each relationship whether it is direct; on the estate each
-        area with its claim and relationship counts and each link its weight. Each
-        element keeps the reading's semantic identity."""
+        area with its claim and relationship counts and each link its weight -- each line
+        as its held relationship states it (#1699). Each element keeps the reading's
+        semantic identity."""
         if level in ("area", "object"):
             nodes = [element if row is None or element["kind"] != "claim" else
                      {**element, "outcome": row.get("evaluation_outcome") or "unevaluated"}
                      for element, row in elements]
-            edges = [{**relation, "direct": bool(row.get("is_direct"))}
-                     for relation, row in relations]
+            edges = [{**line, "direct": relationship.is_direct}
+                     for line, relationship in relations]
             return nodes, edges
         # The estate: each area with its published counts and its purpose statement (#1633:
         # the statement is its panel header's rollover hint), each link its weight.
@@ -557,9 +558,9 @@ class MapPresentation:
                   "crossing_relationship_count": row["crossing_relationship_count"],
                   "statement": row.get("statement") or ""}
                  for element, row in elements]
-        edges = [{**relation, "weight": row["relationship_count"],
-                  "direct": bool(row["direct_relationship_count"])}
-                 for relation, row in relations]
+        edges = [{**line, "weight": link.relationship_count,
+                  "direct": bool(link.direct_relationship_count)}
+                 for line, link in relations]
         return nodes, edges
 
     # -- an operation's data flow (#1642) --------------------------------------------------
