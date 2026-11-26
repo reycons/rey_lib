@@ -3029,14 +3029,41 @@ def _called(routine: Any, conn: Any, arguments: dict[str, Any], shape: Any, adap
     A required input is one the provider says has no default; an unknown
     default is not treated as required.
     """
-    from rey_lib.db.routine_call import RoutineCall  # noqa: PLC0415
+    from rey_lib.db.routine_call import InvocationShape, RoutineCall  # noqa: PLC0415
 
     _check_arguments(routine, arguments)
     qualified = f"{routine.identity.schema}.{routine.identity.name}"
     _logger.debug("database_objects: calling %s as %s", qualified, shape.value)
-    return adapter.call_routine(
+    statement, params = adapter.call_routine(
         conn, RoutineCall(routine=qualified, shape=shape, arguments=dict(arguments)),
     )
+    try:
+        # Executed through the canonical entry point (#1689): every row of a
+        # row-returning function, the first row of anything else.
+        results = DatabaseQuery(statement, params).run(
+            conn, limit=None if shape is InvocationShape.ROW_FUNCTION else 1, adapter=adapter,
+        )
+    except DatabaseError as exc:
+        raise DatabaseError(
+            f"database_objects: {shape.value} call failed for '{qualified}': {exc}"
+        ) from exc
+    return _routine_answer(shape, results)
+
+
+def _routine_answer(shape: Any, results: tuple[Any, ...]) -> Any:
+    """What a routine call answers, by its shape, as the provider always read it (#1689).
+
+    A row-returning function's rows; a scalar function's value (None with no
+    row); a procedure's OUT row (None when it returns none).
+    """
+    from rey_lib.db.routine_call import InvocationShape  # noqa: PLC0415
+
+    rows = [dict(row) for row in results[0].rows] if results else []
+    if shape is InvocationShape.ROW_FUNCTION:
+        return rows
+    if shape is InvocationShape.SCALAR_FUNCTION:
+        return next(iter(rows[0].values())) if rows else None
+    return rows[0] if rows else None
 
 
 def _parameters(listed: Any) -> tuple[DatabaseParameter, ...] | None:

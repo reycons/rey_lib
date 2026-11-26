@@ -313,7 +313,13 @@ class TestExecution:
 
         def call_routine(self, conn: Any, call: Any) -> Any:
             self.calls.append(call)
-            return "answer"
+            return "rendered", {}
+
+        def execute_statements(self, conn: Any, statement: Any, **_bounds: Any) -> list:
+            """DatabaseQuery.run's dispatch (#1689): one result row, {"r": "answer"}."""
+            from rey_lib.db.database_query import StatementResult
+
+            return [StatementResult(columns=["r"], rows=[{"r": "answer"}], row_count=None)]
 
     @staticmethod
     def _entry(name: str, params=(), signature: str = "", returns_rows=None) -> dict[str, Any]:
@@ -349,18 +355,19 @@ class TestExecution:
         with pytest.raises(ConfigError, match="overloaded"):
             DatabaseFunction.resolve(object(), "control.f_rate", adapter)
 
-    @pytest.mark.parametrize(("build", "returns_rows", "shape"), [
-        (DatabaseProcedure, None, InvocationShape.PROCEDURE),
-        (DatabaseFunction, False, InvocationShape.SCALAR_FUNCTION),
-        (DatabaseFunction, True, InvocationShape.ROW_FUNCTION),
+    @pytest.mark.parametrize(("build", "returns_rows", "shape", "answer"), [
+        (DatabaseProcedure, None, InvocationShape.PROCEDURE, {"r": "answer"}),
+        (DatabaseFunction, False, InvocationShape.SCALAR_FUNCTION, "answer"),
+        (DatabaseFunction, True, InvocationShape.ROW_FUNCTION, [{"r": "answer"}]),
     ])
-    def test_the_routine_decides_its_own_shape(self, build, returns_rows, shape) -> None:
+    def test_the_routine_decides_its_own_shape(self, build, returns_rows, shape,
+                                               answer) -> None:
         adapter = self._Adapter()
         extra = {} if build is DatabaseProcedure else {"returns_rows": returns_rows}
         routine = build(identity=DatabaseRoutineIdentity(
             connection="", catalog="", schema="control", name="r", signature=""),
             parameters=(), **extra)
-        assert routine.call("conn", {}, adapter) == "answer"
+        assert routine.call("conn", {}, adapter) == answer
         assert adapter.calls[0].routine == "control.r" and adapter.calls[0].shape is shape
 
     def test_a_function_that_never_said_what_it_returns_is_not_invoked(self) -> None:

@@ -53,7 +53,7 @@ class TestNamedNotation:
         counted across call sites.
         """
         source = POSTGRES.read_text(encoding="utf-8")
-        assert "def render_and_execute(" in source, (
+        assert "def render_call(" in source, (
             "postgres_utils has no renderer; this guard has lost its subject"
         )
         assert re.search(r'f"\{key\}\s*=>\s*:\{key\}"', source), (
@@ -104,7 +104,7 @@ class TestTheGuardReadsRealCode:
             for node in ast.parse(source).body
             if isinstance(node, ast.FunctionDef)
         }
-        assert "render_and_execute" in names, (
-            "postgres_utils no longer defines render_and_execute; this guard is "
+        assert "render_call" in names, (
+            "postgres_utils no longer defines render_call; this guard is "
             "pointing at code that moved."
         )

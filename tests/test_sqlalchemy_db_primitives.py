@@ -192,20 +192,21 @@ def test_postgres_query_rows_failure_needs_no_recovery() -> None:
 
 
 def test_postgres_function_and_procedure_use_bound_core_execution() -> None:
-    conn, core, _engine = _connection(_Result(rows=[(41,)]))
+    from rey_lib.db.database_query import DatabaseQuery
 
-    scalar = postgres_utils.render_and_execute(
-        conn,
-        RoutineCall("control.start_run", InvocationShape.SCALAR_FUNCTION,
-                    {"payload": {"id": 7}}),
-    )
-    postgres_utils.render_and_execute(
-        conn,
-        RoutineCall("control.finish_run", InvocationShape.PROCEDURE,
-                    {"run_id": 41}),
-    )
+    conn, core, _engine = _connection(_Result(columns=("start_run",), rows=[(41,)]))
 
-    assert scalar == 41
+    # Rendered by the provider, executed through DatabaseQuery.run (#1689).
+    rendered = [
+        postgres_utils.render_call(conn, RoutineCall(
+            "control.start_run", InvocationShape.SCALAR_FUNCTION, {"payload": {"id": 7}})),
+        postgres_utils.render_call(conn, RoutineCall(
+            "control.finish_run", InvocationShape.PROCEDURE, {"run_id": 41})),
+    ]
+    (scalar,) = DatabaseQuery(*rendered[0]).run(conn, limit=1)
+    DatabaseQuery(*rendered[1]).run(conn, limit=1)
+
+    assert scalar.rows == [{"start_run": 41}]
     # Arguments are stated by name: the procedure map binds parameter names, so
     # the rendered call names them and the binding's order is not a contract.
     assert [str(call[0]) for call in core.executed] == [

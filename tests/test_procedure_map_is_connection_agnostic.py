@@ -167,9 +167,15 @@ class TestOneMapRunsAgainstTwoConnections:
                              {"name": "p_batch_name", "ordinal": 1, "type": "text",
                               "mode": "IN", "has_default": False, "default": None}]}]
 
-            def call_routine(self, conn: Any, call: Any) -> int:
+            def call_routine(self, conn: Any, call: Any) -> Any:
                 seen.append((call.routine, conn))
-                return 1
+                return "rendered", {}
+
+            def execute_statements(self, conn: Any, statement: Any, **_bounds: Any) -> list:
+                """DatabaseQuery.run's dispatch (#1689): the function's one value."""
+                from rey_lib.db.database_query import StatementResult
+
+                return [StatementResult(columns=["v"], rows=[{"v": 1}], row_count=None)]
 
         # Connection opens the handle; the map resolves the canonical routine
         # on it and the routine executes there. The map itself renders nothing.

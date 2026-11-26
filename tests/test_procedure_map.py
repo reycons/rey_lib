@@ -229,7 +229,18 @@ class _Catalog:
 
     def call_routine(self, conn, call):
         self.calls.append((conn, call))
-        return self.answer
+        return "rendered", {}
+
+    def execute_statements(self, conn, statement, *, params, limit, result_mode, commit,
+                           offset, order_by, filters, read_only, inserted_key):
+        """DatabaseQuery.run's dispatch (#1689): the answer as the routine's result rows."""
+        from rey_lib.db.database_query import StatementResult
+
+        answer = self.answer
+        rows = (list(answer) if isinstance(answer, list) else [dict(answer)]
+                if isinstance(answer, dict) else [] if answer is None else [{"value": answer}])
+        return [StatementResult(columns=list(rows[0]) if rows else [], rows=rows,
+                                row_count=None)]
 
 
 def _routine(qualified, kind="function", params=(), returns_rows=False):

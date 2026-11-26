@@ -22,9 +22,10 @@ Public API
 ----------
 get_connection(db_cfg, ctx=None)
     Return an internal-compatible Rey connection handle.
-render_and_execute(conn, call)
-    Render one normalized RoutineCall in this dialect and execute it. The
-    invocation shape is decided by the connector; this only writes it.
+render_call(conn, call)
+    Render one normalized RoutineCall in this dialect; it is executed through
+    DatabaseQuery.run. The invocation shape is decided by the connector; this
+    only writes it.
 is_truncation_error(exc)
     Return True when exc is a PostgreSQL string truncation error.
 """
@@ -49,7 +50,7 @@ __all__ = [
     "get_connection",
     "get_current_database",
     "list_database_objects",
-    "render_and_execute",
+    "render_call",
     "is_truncation_error",
 ]
 
@@ -254,8 +255,8 @@ _STATEMENT = {
 }
 
 
-def render_and_execute(conn: Any, call: RoutineCall) -> Any:
-    """Render one normalized routine call in PostgreSQL and execute it.
+def render_call(conn: Any, call: RoutineCall) -> tuple[Any, dict[str, Any]]:
+    """Render one normalized routine call in PostgreSQL: the statement and its values.
 
     Arguments are stated by name -- ``name => :name`` -- because the procedure
     map binds parameter names. Passing them positionally made the map's order
@@ -263,6 +264,11 @@ def render_and_execute(conn: Any, call: RoutineCall) -> Any:
     the wrong order put every value in the next parameter's slot, and one
     naming a parameter the routine does not declare failed with "procedure does
     not exist" instead of saying which name was wrong.
+
+    Rendered here and executed by the routine through ``DatabaseQuery.run``
+    (#1689), on the SQLAlchemy session this provider's statements run on. No
+    commit and no rollback: one routine call is one statement, and the
+    connection is in AUTOCOMMIT.
 
     Parameters
     ----------
@@ -274,43 +280,15 @@ def render_and_execute(conn: Any, call: RoutineCall) -> Any:
 
     Returns
     -------
-    Any
-        A procedure's OUT row (or None), a scalar function's value, or a
-        row-returning function's rows -- whichever its shape produces.
-
-    Raises
-    ------
-    DatabaseError
-        If execution fails.
+    tuple
+        The rendered statement and its adapted parameter values.
     """
-    from rey_lib.db._sqlalchemy import core_connection
     from sqlalchemy import text
 
     serialised = _adapt_parameters(call.arguments)
     arguments = ", ".join(f"{key} => :{key}" for key in serialised)
     sql = _STATEMENT[call.shape].format(routine=call.routine, arguments=arguments)
-    try:
-        result = core_connection(conn).execute(text(sql), serialised)
-        if call.shape is InvocationShape.ROW_FUNCTION:
-            answer: Any = [dict(row) for row in result.mappings().all()]
-        elif call.shape is InvocationShape.SCALAR_FUNCTION:
-            row = result.first()
-            answer = row[0] if row else None
-        else:
-            # A procedure with no OUT parameters returns no row at all, and
-            # asking such a result for one raises rather than returning empty.
-            row = result.mappings().first() if result.returns_rows else None
-            answer = dict(row) if row is not None else None
-        # No commit and no rollback: one routine call is one statement, and the
-        # connection is in AUTOCOMMIT. A procedure's own writes are inside that
-        # single call and are atomic without help from here.
-        return answer
-    except Exception as exc:
-        raise DatabaseError(
-            f"postgres_utils: {call.shape.value} call failed for "
-            f"'{call.routine}': {_reason(exc)}"
-        ) from None
-
+    return text(sql), serialised
 
 #: The PostgreSQL types whose values are structured documents: json, jsonb.
 _DOCUMENT_TYPE_OIDS = frozenset({114, 3802})
@@ -573,11 +551,12 @@ def _execute_built(
 ) -> list[Any]:
     """Run a statement this provider's builders produced, on the session they always used.
 
-    Its values are already bound in it. It commits nothing: the transaction is
-    the session's, as it was when the builder executed it itself (#1687).
+    Its values are bound in it, or given by name beside it (a rendered routine
+    call, #1689). It commits nothing: the transaction is the session's, as it
+    was when the builder executed it itself (#1687).
 
     Raises:
-        UnsupportedDatabaseCapabilityError: For parameters beside the statement,
+        UnsupportedDatabaseCapabilityError: For positional parameters,
             scalar_result or commit; nothing was executed.
         DatabaseError: If the statement fails.
     """
@@ -586,13 +565,14 @@ def _execute_built(
     from rey_lib.db._sqlalchemy import core_connection
     from rey_lib.db.database_query import StatementResult
 
-    if params or result_mode == "scalar_result" or commit:
+    if (params and not isinstance(params, dict)) or result_mode == "scalar_result" or commit:
         raise UnsupportedDatabaseCapabilityError(
-            "postgres_utils: a built statement carries its own values and is executed "
+            "postgres_utils: a built statement takes only named values and is executed "
             "without scalar_result or commit; nothing was executed."
         )
     try:
-        result = core_connection(conn).execute(statement)
+        session = core_connection(conn)
+        result = session.execute(statement, params) if params else session.execute(statement)
         try:
             columns = ([str(name) for name in result.keys()]
                        if result.returns_rows and result_mode == "dataset_result" else [])
@@ -1422,7 +1402,7 @@ def _routine_invocation(
     splits anything.
 
     **Named notation where every carried argument has a name.** That is how
-    calls are already written in this module: ``render_and_execute`` states the
+    calls are already written in this module: ``render_call`` states the
     reason, and it holds for a template just as much -- a name says what to
     fill in, and order stops being load-bearing. Positional is the fallback for
     a routine whose arguments are unnamed, and both cast every argument, which

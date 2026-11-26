@@ -903,16 +903,18 @@ class DBAdapter:
     # ------------------------------------------------------------------
 
     def call_routine(self, conn: Any, call: RoutineCall) -> Any:
-        """Execute one normalized routine call on whichever provider this is.
+        """One normalized routine call, rendered by whichever provider this is (#1689).
 
-        One dispatch, not one per statement form. What the call *is* was
-        decided by the connector; this only finds the backend that speaks the
-        dialect and hands it over. A provider that cannot render a routine call
-        says so by name rather than by a missing attribute.
+        Construction only: the answer is the rendered statement and its values,
+        executed by the routine through ``DatabaseQuery.run``. One dispatch, not
+        one per statement form. What the call *is* was decided by the connector;
+        this only finds the backend that speaks the dialect and hands it over. A
+        provider that cannot render a routine call says so by name rather than
+        by a missing attribute.
         """
         provider = self._provider_for_conn(conn)
         backend = _backend(provider)
-        render = getattr(backend, "render_and_execute", None)
+        render = getattr(backend, "render_call", None)
         if render is None:
             raise UnsupportedDatabaseCapabilityError(
                 f"DBAdapter: provider '{provider}' renders no routine calls."
