@@ -455,6 +455,41 @@ def test_a_table_of_another_schema_is_held_and_drawn_as_any_table(
     assert held.object_named("db:9") is column
 
 
+def test_the_whole_views_actions_act_on_another_schemas_held_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1707: the whole view's Show all columns, Column connections and Header connections
+    -- each the focus the projection declares -- are accepted when a foreign key reaches
+    another schema's held table, and act on it as on the schema's own tables."""
+    code = schema_objects({"tables": [
+        {"identity": {"schema": "code", "name": "installation"},
+         "columns": [{"name": "installation_id", "type": "bigint", "nullable": False,
+                      "ordinal": 1}],
+         "primary_key": None, "foreign_keys": []}]},
+        connection="rey apps", catalog="rey_apps", schema="code")
+    monkeypatch.setattr(module.DatabaseSchema, "read", lambda *args: code)
+
+    class _Control:
+        def object_map_column_lineage(self, *args: Any) -> dict[str, Any]:
+            return {"columns": [], "transforms": [], "edges": [], "upstream": [],
+                    "downstream": []}
+
+    held = _schema(connection=SimpleNamespace(handle=lambda: "handle", name="rey apps"),
+                   control=_Control())
+    external = "external:code.installation"
+
+    def declared(on: str) -> dict[str, Any]:
+        return next(a["command"]["focus"] for a in held.projection()["actions"]
+                    if a.get("role", {}).get("on") == on)
+
+    held.focus(**declared("opened"))
+    assert external in held.flagged("opened")
+    assert next(n for n in held.projection()["nodes"] if n["id"] == external)["expanded"]
+    for on in ("hidden_connections", "hidden_relationships"):
+        held.focus(**declared(on))
+        assert external in held.flagged(on) and "table:run" in held.flagged(on)
+
+
 def test_a_map_with_no_live_connection_draws_another_schemas_table_as_its_reference() -> None:
     """#1668: with no live connection there is no listing to read the other schema from;
     the table a foreign key reaches is drawn as the reference the key states."""

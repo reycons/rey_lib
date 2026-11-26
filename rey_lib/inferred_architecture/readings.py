@@ -2103,6 +2103,16 @@ class SchemaReading(ReadingCommon):
             step = {"value": node, "label": label, "focus": {"node": node}}
         names = self._table_names()
         openable = set(names) | {f"{_TABLE}{name}" for name in names}
+        # A table of another schema a foreign key reaches, held as any table (#1668, #1707):
+        # on the overview it opens, its lines hide and its neighbours show as the schema's
+        # own tables do.
+        schema = self.subject.get("schema")
+        external = ({f"{_EXTERNAL}{key.referenced_schema}.{key.referenced_table}"
+                     for one in self._tables() for key in one.foreign_keys
+                     if key.referenced_schema != schema or key.referenced_table not in names}
+                    if step is None else set())
+        external = {one for one in external if self.map.holds_object(one)}
+        openable |= external
         if step is not None and not column:
             openable |= {n["id"] for n in context["nodes"] if self._opens(n)}
         unknown = sorted(set(opened) - openable)
@@ -2110,7 +2120,7 @@ class SchemaReading(ReadingCommon):
             raise ConfigError(f"This schema holds no table or view {unknown}.")
         # Objects whose column or header lines are hidden (#1426): objects on
         # this screen.
-        drawn = {f"{_TABLE}{name}" for name in names} | (
+        drawn = {f"{_TABLE}{name}" for name in names} | external | (
             {n["id"] for n in context["nodes"]} if step is not None and not column else set())
         hidden_lines: dict[str, list[str]] = {}
         for key in [key for _, key in _HIDDEN_LINES] + ["shown_neighbours"]:
