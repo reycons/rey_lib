@@ -591,8 +591,17 @@ class ObjectReading(ReadingCommon):
         presentation.drop_hidden_lines(nodes, edges, set(), unrelated)
         hints, summaries, evaluations = self._panel_facts(nodes, level)
         classes: set[str] = set()
+        # An estate area that holds objects opens in place through its +/- (#1654): its
+        # opened state, as the map holds it, shows its objects as its rows.
+        openable: set[str] = set()
+        opened: set[str] = set()
         if level == "estate":
             presentation.architecture_tiers(nodes, edges)
+            openable = {node["id"] for node in nodes if node["kind"] == "area"
+                        and self.map.holds_object(node["id"])
+                        and self.map.object_named(node["id"]).opens}
+            opened = self.map.flagged("opened") & openable
+            presentation.area_rows(nodes, {area: self._area_held(area) for area in sorted(opened)})
         elif level == "area":
             presentation.boundary_rows(nodes, edges, self._boundary_ends(relations))
             classes = self._class_panels(presentation, nodes, edges, hints)
@@ -600,7 +609,8 @@ class ObjectReading(ReadingCommon):
         # area's box supports its own relationship action (#1646).
         presentation.architecture_panels(
             nodes, unrelated, hints, summaries, evaluations,
-            controlled={node["id"] for node in nodes if node["kind"] == "area"})
+            controlled={node["id"] for node in nodes if node["kind"] == "area"},
+            openable=openable, opened=opened)
         # A logical object's box is a logical object, never its class (#1650): it states its
         # governed kind, whether drawn as its class's box or alone.
         for node in nodes:
@@ -745,6 +755,15 @@ class ObjectReading(ReadingCommon):
                     held = self.map.object_named(name)
                     ends[relation["id"]] = (end, name, held.label, held.evaluation_outcome)
         return ends
+
+    def _area_held(self, area: str) -> list[tuple[str, str, str]]:
+        """What an opened estate area shows in place (#1654): each object placed in it,
+        in its held object's order -- its id, label and evaluation, as the held object
+        states them; an object the map does not hold is not drawn."""
+        names = (f"{_CLAIM}{member}" for member in self.map.object_named(area).members)
+        return [(name, self.map.object_named(name).label,
+                 self.map.object_named(name).evaluation_outcome)
+                for name in names if self.map.holds_object(name)]
 
     def _area_members(self, area_id: int) -> tuple[int, ...]:
         """The objects placed in an area, as its held object states them."""

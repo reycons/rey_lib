@@ -1162,10 +1162,51 @@ def test_every_area_is_a_panel_with_its_label_and_its_statement_as_rollover() ->
     assert boxes["area:10"]["title"] == "Core"
     # The purpose statement is the header's rollover, never drawn text.
     assert boxes["area:10"]["hint"] == "The core objects."
-    assert {box for box, one in boxes.items()
-            if [a["kind"] for a in one["actions"]] == ["relations"]} == set(boxes)
+    # An area holding objects also opens in place through the +/- (#1654); an empty one
+    # supports only its relationship action.
+    assert {box: [a["kind"] for a in one["actions"]] for box, one in boxes.items()} == {
+        "area:10": ["toggle", "relations"], "area:20": ["toggle", "relations"],
+        "area:30": ["relations"]}
     # No part of a box is projected: its header and controls are the Console's.
     assert not [n for n in nodes if n["kind"] in ("header", "relations", "controls")]
+
+
+def test_an_estate_area_opens_in_place_through_its_toggle_and_closes_again() -> None:
+    """#1654: the +/- on an area opens it where it is -- its objects its rows, each a press
+    on its object -- and closes it; nothing else on the estate changes."""
+    object_map = _architecture()
+    before = object_map.projection()
+    toggle = next(a for n in before["nodes"] if n["id"] == "area:10" for a in n["actions"]
+                  if a["kind"] == "toggle")
+    assert toggle["expanded"] is False
+
+    object_map.click(toggle["id"])
+    opened = object_map.projection()
+    area = next(n for n in opened["nodes"] if n["id"] == "area:10")
+    assert area["expanded"] is True
+    rows = [n for n in opened["nodes"] if n.get("parent") == "area:10"]
+    assert rows and all(n["kind"] == "column" for n in rows)
+    # The screen stays the estate.
+    assert opened["path"] == before["path"]
+
+    object_map.click(toggle["id"])
+    closed = object_map.projection()
+    assert next(n for n in closed["nodes"] if n["id"] == "area:10")["expanded"] is False
+    assert not [n for n in closed["nodes"] if n.get("parent") == "area:10"]
+
+
+def test_an_opened_area_row_is_its_object() -> None:
+    """#1654: a double-click on an opened area's row is a double-click on the object it is."""
+    by_row, by_object = _architecture(), _architecture()
+    for one in (by_row, by_object):
+        one.click(next(a["id"] for n in one.projection()["nodes"] if n["id"] == "area:10"
+                       for a in n["actions"] if a["kind"] == "toggle"))
+    row = next(n for n in by_row.projection()["nodes"] if n.get("parent") == "area:10"
+               and n["kind"] == "column")
+    logical = row["id"][len("row:"):].split("@")[0]
+    by_object.projection()
+    assert by_row.double_click(row["id"]) == by_object.double_click(logical)
+    assert by_row.projection()["path"] == by_object.projection()["path"]
 
 
 def test_the_estate_tiers_follow_published_dependency_direction_with_a_shelf() -> None:

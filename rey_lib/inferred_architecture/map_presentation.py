@@ -399,7 +399,9 @@ class MapPresentation:
                             hints: dict[str, str] | None = None,
                             summaries: dict[str, str] | None = None,
                             evaluations: dict[str, dict[str, int]] | None = None,
-                            controlled: set[str] | None = None) -> None:
+                            controlled: set[str] | None = None,
+                            openable: set[str] | None = None,
+                            opened: set[str] | None = None) -> None:
         """Every area and logical object one panel (#1633), in the database panels'
         language: a header row with its label -- its published description (``hints``:
         an area's purpose statement, an object's responsibility) as the header's rollover,
@@ -407,15 +409,20 @@ class MapPresentation:
         its objects' evaluations counted (``evaluations``), and -- on the ``controlled``
         boxes, every box where None -- the relationship action, which hides or restores
         that box's lines (``unrelated``: the objects whose relationships are hidden, as the
-        reading states them). The Console's map box draws the box."""
+        reading states them). An ``openable`` box also supports the +/- a table's box
+        does (#1654): it opens in place to show what it holds, or closes (``opened``: the
+        boxes the reading states are open). The Console's map box draws the box."""
         hints = hints or {}
         summaries = summaries or {}
+        openable = openable or set()
+        opened = opened or set()
         for node in list(nodes):
             # A logical object already a box of its class (er_headers) keeps that one.
             if node.get("parent") or node["kind"] not in ("area", "claim") or "title" in node:
                 continue
+            is_open = node["id"] in openable and node["id"] in opened
             node["expandable"] = True
-            node["expanded"] = False
+            node["expanded"] = is_open
             node["title"] = node.get("label") or ""
             hint = hints.get(node["id"]) or node.get("statement") or ""
             if hint:
@@ -426,10 +433,30 @@ class MapPresentation:
             counts = (evaluations or {}).get(node["id"])
             if counts:
                 node["evaluation"] = dict(counts)
-            node["actions"] = ([self._action(
-                node["id"], "relations", "hide_relationships", 0,
+            if controlled is not None and node["id"] not in controlled:
+                node["actions"] = []
+                continue
+            toggle = ([self._action(node["id"], "toggle", "toggle_object_columns", 0,
+                                    is_open, expanded=is_open)]
+                      if node["id"] in openable else [])
+            node["actions"] = [*toggle, self._action(
+                node["id"], "relations", "hide_relationships", len(toggle),
                 node["id"] not in unrelated, hidden=node["id"] in unrelated)]
-                if controlled is None or node["id"] in controlled else [])
+
+    def area_rows(self, nodes: list[dict[str, Any]],
+                  held: dict[str, list[tuple[str, str, str]]]) -> None:
+        """On the estate (#1654), each opened area shows what it holds in place: a row per
+        object placed in it -- ``held``: for each opened area's node, ``(object id,
+        label, evaluation)`` in its published order -- each row standing for its object,
+        so a press on it is that object's. An object placed in several areas is a row in
+        each (#1636 ruling): one held object, never a primary area invented. The rows
+        follow the box's evaluation bar."""
+        for area, objects in held.items():
+            for at, (logical, label, outcome) in enumerate(objects, start=3):
+                row = f"{_ROW}{logical}@{area}"
+                nodes.append({"id": row, "kind": "column", "parent": area, "label": label,
+                              "outcome": outcome, "ordinal": at})
+                self._stands(row, logical)
 
     @staticmethod
     def architecture_tiers(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
