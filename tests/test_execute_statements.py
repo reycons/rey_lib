@@ -234,7 +234,8 @@ class TestDispatch:
 
         class _Backend:
             @staticmethod
-            def execute_statements(conn: Any, sql: str, *, limit: int) -> list[StatementResult]:
+            def execute_statements(conn: Any, sql: str, *, limit: int, result_mode: str,
+                                   commit: bool) -> list[StatementResult]:
                 return several
 
         monkeypatch.setattr(db_adapter, "_backend", lambda provider: _Backend)
@@ -400,6 +401,158 @@ class TestPostgresTraversal:
         _postgres(cursor, monkeypatch)
 
         assert cursor.closed
+
+
+class _Session:
+    """A driver session with a transaction status, as Psycopg 3 reports it."""
+
+    def __init__(self, cursor: "_Statements", status: str = "IDLE") -> None:
+        import psycopg
+
+        self._statuses = psycopg.pq.TransactionStatus
+        self.info = SimpleNamespace(transaction_status=self._statuses[status])
+        self._cursor = cursor
+        cursor.session = self
+        self.rolled_back = 0
+
+    def cursor(self) -> "_Statements":
+        return self._cursor
+
+    def set(self, status: str) -> None:
+        self.info.transaction_status = self._statuses[status]
+
+    def rollback(self) -> None:
+        self.rolled_back += 1
+        self.set("IDLE")
+
+
+class _Statements(_Advancing):
+    """A cursor that moves its session's transaction status as PostgreSQL would."""
+
+    session: _Session
+
+    def __init__(self, sets: Any, fails: bool = False, leaves: str = "") -> None:
+        super().__init__(sets)
+        self.fails, self.leaves, self.advanced = fails, leaves, 0
+
+    def execute(self, sql: str) -> None:
+        super().execute(sql)
+        if sql == "BEGIN":
+            self.session.set("INTRANS")
+        elif sql == "COMMIT":
+            self.session.set("IDLE")
+        elif self.fails:
+            self.session.set("INERROR")
+            raise RuntimeError("the text failed")
+        elif self.leaves:
+            self.session.set(self.leaves)
+
+    def nextset(self) -> bool | None:
+        self.advanced += 1
+        return super().nextset()
+
+
+def _postgres_session(session: _Session, monkeypatch: pytest.MonkeyPatch,
+                      **options: Any) -> list[StatementResult]:
+    """The postgres provider on a session whose transaction status is known (#656)."""
+    from rey_lib.db import _sqlalchemy, postgres_utils
+
+    monkeypatch.setattr(_sqlalchemy, "raw_dbapi_connection", lambda conn: session)
+    return postgres_utils.execute_statements(object(), "the text", limit=10, **options)
+
+
+class TestPostgresResultModeAndCommit:
+    """no_return collects nothing; commit brackets the text in its own transaction (#656)."""
+
+    def test_no_return_executes_once_and_traverses_nothing(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _Statements([(["a"], [(1,)]), (["b"], [(2,)])])
+
+        assert _postgres_session(_Session(cursor), monkeypatch, result_mode="no_return") == []
+        assert cursor.executed == ["the text"] and cursor.advanced == 0
+
+    def test_commit_begins_runs_the_text_and_commits(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _Statements([([], [])])
+        session = _Session(cursor)
+
+        _postgres_session(session, monkeypatch, result_mode="no_return", commit=True)
+
+        assert cursor.executed == ["BEGIN", "the text", "COMMIT"]
+        assert session.info.transaction_status.name == "IDLE" and session.rolled_back == 0
+
+    def test_a_transaction_the_text_ended_itself_is_not_committed_again(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _Statements([([], [])], leaves="IDLE")
+
+        _postgres_session(_Session(cursor), monkeypatch, result_mode="no_return", commit=True)
+
+        assert cursor.executed == ["BEGIN", "the text"]
+
+    def test_a_failed_text_is_rolled_back_and_reported_sanitised(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _Statements([([], [])], fails=True)
+        session = _Session(cursor)
+
+        with pytest.raises(DatabaseError, match=r"execution failed: RuntimeError$"):
+            _postgres_session(session, monkeypatch, result_mode="no_return", commit=True)
+        assert cursor.executed == ["BEGIN", "the text"]
+        assert session.rolled_back == 1 and cursor.closed
+
+    def test_an_open_owned_transaction_is_rolled_back_when_collection_fails(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The text ran and the owned transaction is still open (INTRANS, not INERROR)
+        when the failure comes: it is rolled back and never committed (#656)."""
+        class _BreaksWhileCollecting(_Statements):
+            def nextset(self) -> bool:
+                raise RuntimeError("the connection went away")
+
+        cursor = _BreaksWhileCollecting([(["a"], [(1,)]), (["b"], [(2,)])])
+        session = _Session(cursor)
+
+        with pytest.raises(DatabaseError, match=r"execution failed: RuntimeError$"):
+            _postgres_session(session, monkeypatch, commit=True)
+        assert cursor.executed == ["BEGIN", "the text"]  # no COMMIT
+        assert session.rolled_back == 1
+        assert session.info.transaction_status.name == "IDLE"
+
+    @pytest.mark.parametrize("held", ["INTRANS", "INERROR"])
+    def test_a_session_already_holding_a_transaction_is_refused_untouched(
+        self, monkeypatch: pytest.MonkeyPatch, held: str,
+    ) -> None:
+        cursor = _Statements([([], [])])
+        session = _Session(cursor, status=held)
+
+        with pytest.raises(DatabaseError, match="already holds a transaction"):
+            _postgres_session(session, monkeypatch, result_mode="no_return", commit=True)
+        assert cursor.executed == [] and session.rolled_back == 0
+        assert session.info.transaction_status.name == held
+
+    def test_the_default_is_unchanged_no_begin_and_no_commit(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cursor = _Statements([(["a"], [(1,)])])
+
+        assert len(_postgres_session(_Session(cursor), monkeypatch)) == 1
+        assert cursor.executed == ["the text"]
+
+
+class TestTheGenericPathDeclinesWhatItCannotDo:
+    """A provider without its own execution declines result_mode and commit (#656)."""
+
+    @pytest.mark.parametrize("options", [{"result_mode": "no_return"}, {"commit": True}])
+    def test_declined_before_anything_runs(self, options: dict[str, Any]) -> None:
+        from rey_lib.errors.error_utils import UnsupportedDatabaseCapabilityError
+
+        cursor = _Advancing([(["a"], [(1,)])])
+        with pytest.raises(UnsupportedDatabaseCapabilityError, match="does not execute with"):
+            DBAdapter().execute_statements(_Conn(cursor), "any sql", limit=10, **options)
+        assert cursor.executed == []
 
 
 class TestTheDriver:

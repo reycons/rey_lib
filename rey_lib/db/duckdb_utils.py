@@ -342,27 +342,84 @@ def execute_statements(
     sql_text: str,
     *,
     limit: int = 1_000,
+    result_mode: str = "dataset_result",
+    commit: bool = False,
 ) -> list[Any]:
     """Run on the caller's session and return DuckDB's last exposed result.
 
     DuckDB's cursor() opens another transaction context. Executing on the
     supplied connection preserves its transaction, temporary objects and
-    lifetime; this operation neither commits nor closes the caller's session.
+    lifetime; by default this operation neither commits nor closes the
+    caller's session.
+
+    ``result_mode="no_return"`` executes the text and collects nothing; DuckDB
+    raises from ``execute`` for a failure in any statement of the text.
+
+    ``commit=True`` (#656) runs the text in a transaction the execution owns:
+    begun before the text, committed when it succeeds, rolled back when it
+    fails. A connection already holding a caller transaction is refused before
+    anything runs and that transaction is left untouched. Transaction control in
+    the text is DuckDB's to answer: a ``BEGIN`` inside the owned transaction is
+    refused by DuckDB, which fails the text and rolls it back; a ``COMMIT``
+    ends the owned transaction early, and what it committed stays committed if
+    a later statement fails.
     """
     from rey_lib.db.database_query import StatementResult
 
+    if commit:
+        _begin_owned_transaction(conn)
     try:
         result = conn.execute(sql_text)
-        columns = [str(column[0]) for column in result.description or []]
-        values = result.fetchmany(max(1, int(limit))) if columns else []
-        count = result.rowcount
-        return [StatementResult(
-            columns=columns,
-            rows=[dict(zip(columns, row)) for row in values],
-            row_count=count if count >= 0 else None,
-        )]
+        answer: list[Any] = []
+        if result_mode == "dataset_result":
+            columns = [str(column[0]) for column in result.description or []]
+            values = result.fetchmany(max(1, int(limit))) if columns else []
+            count = result.rowcount
+            answer = [StatementResult(
+                columns=columns,
+                rows=[dict(zip(columns, row)) for row in values],
+                row_count=count if count >= 0 else None,
+            )]
+        if commit:
+            # Commits the owned transaction; quiet when the text already ended it.
+            conn.commit()
+        return answer
+    except duckdb.Error as exc:
+        if commit:
+            _roll_back_owned_transaction(conn)
+        raise DatabaseError(f"duckdb_utils: execution failed: {_reason(exc)}") from None
+
+
+def _begin_owned_transaction(conn: duckdb.DuckDBPyConnection) -> None:
+    """Begin the execution's own transaction, or refuse a caller's that is open.
+
+    DuckDB states no transaction status; it refuses to begin a transaction inside
+    one, and that refusal is the answer -- the caller's transaction is not touched.
+
+    Raises:
+        DatabaseError: When the connection holds a transaction, or cannot begin one.
+    """
+    try:
+        conn.execute("BEGIN TRANSACTION")
+    except duckdb.TransactionException:
+        raise DatabaseError(
+            "duckdb_utils: a commit was requested on a connection that already holds a "
+            "transaction; nothing was executed and that transaction is left as it was."
+        ) from None
     except duckdb.Error as exc:
         raise DatabaseError(f"duckdb_utils: execution failed: {_reason(exc)}") from None
+
+
+def _roll_back_owned_transaction(conn: duckdb.DuckDBPyConnection) -> None:
+    """Roll back the owned transaction after a failure; none left open is no failure.
+
+    The text may have ended the owned transaction itself (``COMMIT``) before it
+    failed; DuckDB then has nothing to roll back, and says so.
+    """
+    try:
+        conn.rollback()
+    except duckdb.TransactionException:
+        _logger.debug("duckdb_utils: the failed text left no transaction to roll back")
 
 
 def bulk_insert(

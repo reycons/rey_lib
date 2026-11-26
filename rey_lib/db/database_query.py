@@ -624,18 +624,56 @@ class DatabaseQuery:
         return tuple(dict(row) for row in (read or []))
 
     def run(
-        self, conn: Any, *, limit: int, adapter: Any = None,
+        self,
+        conn: Any,
+        *,
+        limit: int | None = None,
+        result_mode: str = "dataset_result",
+        commit: bool = False,
+        adapter: Any = None,
     ) -> tuple[StatementResult, ...]:
-        """Run the text as written and return every result it produced, in order.
+        """Run the text as written: the canonical SQL execution entry point (#656).
 
-        ``limit`` is the most rows read from any one result. A statement that
-        returns no rows is still a result.
+        ``result_mode`` says whether and how results are collected:
+        ``dataset_result`` (the default) returns every result the text produced,
+        in order, at most ``limit`` rows from each -- a statement that returns no
+        rows is still a result; ``no_return`` executes the text, collects nothing
+        and returns an empty tuple, and takes no ``limit``.
+
+        ``commit`` says whether the execution owns its transaction (#1665). True:
+        the provider runs the text in a transaction of the execution's own,
+        commits it when the text succeeds and rolls back that transaction's work
+        when it fails; a connection already holding a caller transaction is
+        refused before anything runs, and that transaction is left untouched.
+        Work the text itself explicitly commits before a later failure stays
+        committed -- the guarantee covers the execution-owned transaction, not
+        the text's own transaction control. False, the default, leaves the
+        transaction with the caller exactly as before.
 
         Raises:
-            DatabaseError: If the query carries parameters, or execution fails.
+            DatabaseError: If the query carries parameters, the result mode or
+                its limit is not one this answers, or execution fails.
+            UnsupportedDatabaseCapabilityError: If the provider does not execute
+                with the requested result mode or commit; nothing has run.
         """
         self._unbound("run")
-        return tuple(_adapter(adapter).execute_statements(conn, self.statement, limit=limit))
+        if result_mode == "dataset_result":
+            if limit is None:
+                raise DatabaseError(
+                    "DatabaseQuery.run collects results only up to a limit, and none was given."
+                )
+        elif result_mode == "no_return":
+            if limit is not None:
+                raise DatabaseError(
+                    "DatabaseQuery.run collects nothing for no_return, so it takes no limit."
+                )
+        else:
+            raise DatabaseError(f"DatabaseQuery.run does not answer result_mode {result_mode!r}.")
+        if not isinstance(commit, bool):
+            raise DatabaseError("DatabaseQuery.run requires commit to be a boolean.")
+        return tuple(_adapter(adapter).execute_statements(
+            conn, self.statement, limit=limit, result_mode=result_mode, commit=commit,
+        ))
 
     def page(
         self,

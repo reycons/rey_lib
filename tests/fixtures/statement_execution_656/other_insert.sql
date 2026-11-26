@@ -1,0 +1,1 @@
+INSERT INTO cf VALUES (2, 9);

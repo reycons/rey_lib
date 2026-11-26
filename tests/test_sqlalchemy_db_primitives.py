@@ -168,49 +168,6 @@ def test_postgres_named_sql_preserves_modes_without_committing(
     assert core.executed[0][1] == {"record_id": 17}
 
 
-def test_postgres_run_sql_brackets_its_script_in_a_sql_transaction() -> None:
-    """run_sql owns the one real atomicity contract in this layer.
-
-    The connection is in AUTOCOMMIT, where SQLAlchemy emits no BEGIN, so the
-    transaction is sent as PostgreSQL statements. A multi-statement script must
-    apply whole or not at all.
-    """
-    conn, core, _engine = _connection()
-
-    postgres_utils.run_sql(conn, "CREATE TABLE a(); CREATE TABLE b();")
-
-    issued = [str(statement) for statement, _ in core.executed]
-    assert issued[0] == "BEGIN"
-    assert issued[-1] == "COMMIT"
-    # Not the handle's methods: those drive SQLAlchemy's bookkeeping, which is
-    # not what is managing this transaction.
-    assert core.commits == 0
-
-
-def test_postgres_run_sql_rolls_back_its_script_and_wraps_the_error() -> None:
-    conn, core, _engine = _connection()
-    issued: list[str] = []
-    original = core.exec_driver_sql
-
-    def only_the_script_fails(statement: Any, params: Any = None) -> Any:
-        issued.append(str(statement))
-        if str(statement) not in {"BEGIN", "COMMIT", "ROLLBACK"}:
-            raise RuntimeError("boom")
-        return original(statement, params)
-
-    core.exec_driver_sql = only_the_script_fails  # type: ignore[method-assign]
-
-    with pytest.raises(DatabaseError, match="run_sql failed: RuntimeError$"):
-        postgres_utils.run_sql(conn, "DELETE FROM records")
-
-    assert issued[0] == "BEGIN"
-    assert issued[-1] == "ROLLBACK"
-    assert "COMMIT" not in issued
-    # Not the handle's methods: SQLAlchemy's bookkeeping is not what is
-    # managing this transaction.
-    assert core.rollbacks == 0
-
-
 def test_postgres_query_rows_failure_needs_no_recovery() -> None:
     """A failed read leaves the shared connection usable, with nothing to undo.
 

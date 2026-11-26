@@ -256,6 +256,9 @@ def _execute_statements_over_dbapi(
     sql_text: str,
     *,
     limit: int,
+    result_mode: str,
+    commit: bool,
+    provider: str,
 ) -> list[StatementResult]:
     """Execute over the DBAPI cursor the generic path already uses.
 
@@ -270,7 +273,18 @@ def _execute_statements_over_dbapi(
 
     A driver that exposes one after the batch returns one, and that is an
     answer rather than a shortfall.
+
+    Takes the canonical parameters. Executing without collecting (``no_return``)
+    and an execution-owned transaction (``commit``) are not provided on this
+    path: generic DBAPI cannot promise that a failure in a later statement is
+    raised without traversing, nor own a transaction on every driver. Either is
+    declined before the statement executes (#656).
     """
+    if result_mode != "dataset_result" or commit:
+        raise UnsupportedDatabaseCapabilityError(
+            f"DBAdapter: provider '{provider}' does not execute with "
+            f"result_mode={result_mode!r}, commit={commit!r}."
+        )
     cursor = None
     try:
         # Control leaves Rey here. What the driver raises says what went wrong
@@ -446,45 +460,6 @@ class DBAdapter:
     # Query
     # ------------------------------------------------------------------
 
-    def run_sql(
-        self,
-        conn:     Any,
-        sql_text: str,
-        params:   Optional[list[Any]] = None,
-    ) -> Any:
-        """Execute ad hoc SQL text (e.g. a generated DDL file) and commit.
-
-        Delegates to the backend's ``run_sql`` implementation. Use for raw
-        SQL where a named query or stored procedure is not appropriate, such
-        as applying generated DDL files.
-
-        Parameters
-        ----------
-        conn : Any
-            Open backend connection.
-        sql_text : str
-            SQL statement(s) to execute.
-        params : Optional[list[Any]]
-            Positional query parameters, or ``None`` for parameterless SQL.
-
-        Returns
-        -------
-        Any
-            Backend-specific result (e.g. rows affected for DDL).
-
-        Raises
-        ------
-        NotImplementedError
-            If the connection's provider has no ad hoc SQL support.
-        """
-        backend = _backend(self._provider_for_conn(conn))
-        if not hasattr(backend, "run_sql"):
-            raise UnsupportedDatabaseCapabilityError(
-                f"DBAdapter: provider '{self._provider_for_conn(conn)}' "
-                "does not support run_sql."
-            )
-        return backend.run_sql(conn, sql_text, params)
-
     def execute_sql(
         self,
         conn:         Any,
@@ -517,7 +492,9 @@ class DBAdapter:
         conn: Any,
         sql_text: str,
         *,
-        limit: int = 1_000,
+        limit: int | None = 1_000,
+        result_mode: str = "dataset_result",
+        commit: bool = False,
     ) -> list[StatementResult]:
         """Execute SQL text as written and return every result it produced.
 
@@ -537,12 +514,23 @@ class DBAdapter:
         Args:
             conn: Open connection handle.
             sql_text: The SQL to execute, exactly as written.
-            limit: The most rows to read from any one result.
+            limit: The most rows to read from any one result; None where
+                nothing is collected.
+            result_mode: ``dataset_result`` collects every result;
+                ``no_return`` executes and collects nothing (#656).
+            commit: Whether the execution owns its transaction (#656): committed
+                on success, its work rolled back on failure, a caller's
+                transaction refused untouched. False leaves the transaction to
+                the caller, as it always has.
 
         Returns:
-            One :class:`StatementResult` per result the driver exposed.
+            One :class:`StatementResult` per result the driver exposed; none for
+            ``no_return``.
 
         Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not execute
+                with the requested result mode or commit. Raised before the
+                statement is executed.
             DatabaseError: If execution fails.
         """
         provider = self._provider_for_conn(conn)
@@ -552,8 +540,12 @@ class DBAdapter:
             # A provider whose batch semantics, result advancement or
             # command-only results differ answers for itself. Which drivers
             # those are is measured, never assumed from a method existing.
-            return list(own(conn, sql_text, limit=limit))
-        return _execute_statements_over_dbapi(conn, sql_text, limit=limit)
+            return list(own(conn, sql_text, limit=limit, result_mode=result_mode,
+                            commit=commit))
+        return _execute_statements_over_dbapi(
+            conn, sql_text, limit=limit, result_mode=result_mode, commit=commit,
+            provider=provider,
+        )
 
     def split_statements(self, conn: Any, sql_text: str) -> Optional[list[str]]:
         """The text's statements, in order, where the provider can divide it (#1418).

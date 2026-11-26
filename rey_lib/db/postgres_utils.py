@@ -311,74 +311,6 @@ def render_and_execute(conn: Any, call: RoutineCall) -> Any:
         ) from None
 
 
-# ---------------------------------------------------------------------------
-# Ad hoc SQL execution
-# ---------------------------------------------------------------------------
-
-
-def run_sql(
-    conn: Any,
-    sql_text: str,
-    params: Optional[list[Any]] = None,
-) -> int:
-    """
-    Execute an ad hoc SQL statement (or script) and commit.
-
-    Used for executing generated DDL files where a named query or stored
-    procedure is not appropriate. Execution still goes through the managed
-    connection obtained from get_connection(). The whole text is sent as a
-    single execute() call, so multi-statement DDL scripts run in one
-    transaction and are committed together.
-
-    Parameters
-    ----------
-    conn : Any
-        Open Rey connection handle.
-    sql_text : str
-        SQL statement(s) to execute.
-    params : Optional[list[Any]]
-        Positional query parameters, or None for parameterless DDL.
-
-    Returns
-    -------
-    int
-        Number of rows affected by the last statement (cursor.rowcount), or
-        -1 when the backend does not report a row count.
-
-    Raises
-    ------
-    DatabaseError
-        If execution fails. The transaction is rolled back before raising.
-    """
-    from rey_lib.db._sqlalchemy import core_connection
-
-    core = core_connection(conn)
-    # The one operation with a real atomicity contract, so the one place
-    # transaction language belongs. Issued as SQL because the connection is in
-    # AUTOCOMMIT: SQLAlchemy emits no BEGIN there, but PostgreSQL honours one
-    # sent as a statement.
-    try:
-        core.exec_driver_sql("BEGIN")
-        try:
-            parameters = tuple(params) if params else None
-            result = core.exec_driver_sql(sql_text, parameters)
-            rowcount = result.rowcount
-            core.exec_driver_sql("COMMIT")
-            return rowcount
-        except Exception:
-            # The script failed. A rollback that also fails must not replace
-            # the reason the script did.
-            try:
-                core.exec_driver_sql("ROLLBACK")
-            except Exception:  # noqa: BLE001 -- the original error is the answer
-                pass
-            raise
-    except Exception as exc:
-        raise DatabaseError(
-            f"postgres_utils: run_sql failed: {_reason(exc)}"
-        ) from None
-
-
 def query_rows(
     conn: Any,
     sql_text: str,
@@ -443,6 +375,8 @@ def execute_statements(
     sql_text: str,
     *,
     limit: int = 1_000,
+    result_mode: str = "dataset_result",
+    commit: bool = False,
 ) -> list[Any]:
     """Execute SQL text as written and return every result set it exposes.
 
@@ -460,18 +394,45 @@ def execute_statements(
     PostgreSQL returns a response sequence per command. Psycopg 3 exposes every
     one of them through ``nextset``; psycopg2 exposed only the last and raised
     from ``nextset``, which is the whole of what this migration changed.
+
+    ``result_mode="no_return"`` executes the text and collects nothing: no set is
+    traversed and the answer is empty. Psycopg 3 raises from ``execute`` for a
+    failure in any statement of the text (#656), so nothing is missed by not
+    advancing.
+
+    ``commit=True`` runs the text in a transaction the execution owns (#656): a
+    ``BEGIN`` on the shared AUTOCOMMIT session, committed when the text succeeds,
+    rolled back when it fails. A session already holding a caller transaction is
+    refused before anything runs and that transaction is left untouched.
+    Transaction control in the text is PostgreSQL's to answer: a ``BEGIN``
+    inside the owned transaction is ignored with a warning, so the text stays in
+    it; a ``COMMIT`` ends the owned transaction early, and what it committed
+    stays committed if a later statement fails.
     """
     from rey_lib.db._sqlalchemy import raw_dbapi_connection
     from rey_lib.db.database_query import StatementResult
 
     driver = None
     cursor = None
-    try:
+    began = False
+    if commit:
         driver = raw_dbapi_connection(conn)
+        if driver.info.transaction_status != _psycopg().pq.TransactionStatus.IDLE:
+            raise DatabaseError(
+                "postgres_utils: a commit was requested on a session that already holds "
+                "a transaction; nothing was executed and that transaction is left as it was."
+            )
+    try:
+        driver = driver or raw_dbapi_connection(conn)
         cursor = driver.cursor()
+        if commit:
+            # Issued as SQL because the session is AUTOCOMMIT: the driver sends
+            # no BEGIN there, but PostgreSQL honours one sent as a statement.
+            cursor.execute("BEGIN")
+            began = True
         cursor.execute(sql_text)
         collected: list[Any] = []
-        while _advanced(cursor) if collected else True:
+        while result_mode == "dataset_result" and (_advanced(cursor) if collected else True):
             description = getattr(cursor, "description", None) or []
             columns = [str(column[0]) for column in description]
             values = cursor.fetchmany(max(1, int(limit))) if columns else []
@@ -486,13 +447,19 @@ def execute_statements(
                     "postgres_utils: the driver reported more than "
                     f"{_MAX_RESULT_SETS} result sets from one execution."
                 )
+        if began and driver.info.transaction_status == _psycopg().pq.TransactionStatus.INTRANS:
+            # The text may have ended the transaction itself; only one still open
+            # is committed, so no COMMIT is sent to a session holding none.
+            cursor.execute("COMMIT")
         return collected
     except Exception as exc:
         # AUTOCOMMIT normally leaves no transaction to clear. The caller's
         # text may explicitly BEGIN one: recover only that failed transaction,
         # so the shared session remains usable without hiding the original error.
+        # A transaction this call began is undone whatever its state.
         state = getattr(getattr(driver, "info", None), "transaction_status", None)
-        if state is not None and state == _psycopg().pq.TransactionStatus.INERROR:
+        status = _psycopg().pq.TransactionStatus
+        if state is not None and (state == status.INERROR or (began and state == status.INTRANS)):
             try:
                 driver.rollback()
             except Exception:  # noqa: BLE001 -- keep the original execution failure
