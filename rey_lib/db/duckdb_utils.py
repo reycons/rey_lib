@@ -49,9 +49,6 @@ __all__ = [
     "get_connection",
     "get_current_database",
     "list_database_objects",
-    "execute",
-    "fetch",
-    "run_sql",
     "execute_statements",
     "load_sql",
     "bulk_insert",
@@ -223,62 +220,6 @@ def get_connection(db_cfg: Any = None, *, ctx: Any = None) -> duckdb.DuckDBPyCon
         raise DatabaseError(f"duckdb_utils: failed to open '{target}': {_reason(exc)}") from None
 
 
-def execute(
-    conn: duckdb.DuckDBPyConnection,
-    sql_name: str,
-    params: Optional[list[Any]] = None,
-) -> Any:
-    """
-    Execute a named SQL query and return the raw DuckDB result.
-
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Open DuckDB connection.
-    sql_name : str
-        SQL filename stem without .sql extension (e.g. 'insert_trade').
-    params : Optional[list[Any]]
-        Positional query parameters.
-
-    Returns
-    -------
-    Any
-        Raw DuckDB result. Call .fetchall(), .fetchone(), or check
-        .rowcount depending on the query type.
-
-    Raises
-    ------
-    KeyError
-        If sql_name is not found in the loaded SQL dict.
-    """
-    return conn.execute(load_sql(sql_name), params or [])
-
-
-def fetch(
-    conn: duckdb.DuckDBPyConnection,
-    sql_name: str,
-    params: Optional[list[Any]] = None,
-) -> list[tuple]:
-    """
-    Execute a named SQL query and return all rows as raw tuples.
-
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Open DuckDB connection.
-    sql_name : str
-        SQL filename stem without .sql extension.
-    params : Optional[list[Any]]
-        Positional query parameters.
-
-    Returns
-    -------
-    list[tuple]
-        All result rows as tuples. Empty list if no rows matched.
-    """
-    return conn.execute(load_sql(sql_name), params or []).fetchall()
-
-
 def load_sql(name: str) -> str:
     """
     Return the preloaded SQL string for a named query.
@@ -307,35 +248,6 @@ def load_sql(name: str) -> str:
             f"Available: {sorted(_SQL.keys())}"
         )
     return _SQL[name]
-
-
-def run_sql(
-    conn: duckdb.DuckDBPyConnection,
-    sql_text: str,
-    params: Optional[list[Any]] = None,
-) -> Any:
-    """
-    Execute an ad hoc SQL statement and return the raw DuckDB result.
-
-    Use for diagnostic, introspection, or user-supplied SQL where a named
-    query file is not appropriate. Execution still goes through the managed
-    connection obtained from get_connection().
-
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Open DuckDB connection.
-    sql_text : str
-        SQL statement to execute.
-    params : Optional[list[Any]]
-        Positional query parameters.
-
-    Returns
-    -------
-    Any
-        Raw DuckDB result.
-    """
-    return conn.execute(sql_text, params or [])
 
 
 def execute_statements(
