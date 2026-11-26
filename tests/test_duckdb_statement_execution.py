@@ -188,3 +188,30 @@ def test_results_are_bounded_and_use_the_existing_statement_result():
         # DuckDB exposes the batch's final result, not nextset results.
         assert results == (StatementResult(columns=["value"], rows=[{"value": 0}, {"value": 1}]),)
         assert DatabaseQuery("SELECT 8 AS value").run(conn, limit=1)[0].rows == [{"value": 8}]
+
+
+_COUNTS = Path(__file__).parent / "fixtures" / "duckdb_count_1686"
+
+
+def _count_text(name: str) -> str:
+    """One fixture statement for the affected-count cases (#1686)."""
+    return (_COUNTS / f"{name}.sql").read_text()
+
+
+def test_a_row_changing_statement_reports_its_affected_count():
+    with duckdb.connect(":memory:") as conn:
+        DatabaseQuery(_count_text("table")).run(conn, limit=1)
+        (filled,) = DatabaseQuery(_count_text("fill")).run(conn, limit=1)
+        (updated,) = DatabaseQuery(_count_text("update")).run(conn, limit=1)
+
+        assert (filled.row_count, updated.row_count) == (3, 2)
+
+
+def test_a_query_whose_column_is_named_count_reports_no_affected_count():
+    """A column named Count is a query's answer, not a count of changed rows (#1686)."""
+    with duckdb.connect(":memory:") as conn:
+        (named,) = DatabaseQuery(_count_text("count_alias")).run(conn, limit=1)
+        (plain,) = DatabaseQuery(_count_text("select")).run(conn, limit=1)
+
+        assert named.rows == [{"Count": 41}] and named.row_count is None
+        assert plain.row_count is None

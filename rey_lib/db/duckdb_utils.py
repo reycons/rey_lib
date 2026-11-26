@@ -385,9 +385,9 @@ def execute_statements(
             values = (result.fetchall() if limit is None
                       else result.fetchmany(max(1, int(limit)))) if columns else []
             count = result.rowcount
-            if count < 0 and columns == ["Count"] and values:
-                # DuckDB reports -1 and answers a DML statement with a one-row
-                # Count result instead (#1686): that is its affected count.
+            if count < 0 and columns == ["Count"] and values and _changes_rows(conn, sql_text):
+                # DuckDB reports -1 and answers a row-changing statement with a
+                # one-row Count result instead (#1686): that is its affected count.
                 count = int(values[0][0])
             answer = [StatementResult(
                 columns=columns,
@@ -402,6 +402,22 @@ def execute_statements(
         if commit:
             _roll_back_owned_transaction(conn)
         raise DatabaseError(f"duckdb_utils: execution failed: {_reason(exc)}") from None
+
+
+#: The statements DuckDB answers with a one-row Count of the rows they changed.
+_ROW_CHANGING_STATEMENTS = frozenset({
+    duckdb.StatementType.INSERT, duckdb.StatementType.UPDATE, duckdb.StatementType.DELETE,
+})
+
+
+def _changes_rows(conn: duckdb.DuckDBPyConnection, sql_text: str) -> bool:
+    """Whether DuckDB's own parser says the text's last statement changes rows (#1686).
+
+    A column named Count is not evidence on its own: a query may name one. The
+    statement type is DuckDB's, read from its parser; nothing here reads the text.
+    """
+    statements = conn.extract_statements(sql_text)
+    return bool(statements) and statements[-1].type in _ROW_CHANGING_STATEMENTS
 
 
 def _begin_owned_transaction(conn: duckdb.DuckDBPyConnection) -> None:
