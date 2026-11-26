@@ -2864,7 +2864,7 @@ class SchemaReading(ReadingCommon):
             # A column's published node resolves to its one map object, held by its table
             # or view (#1678); a member that is no held column stays its published member.
             if kind == "column":
-                self.map.name_column(str(node), (owner.schema, owner.name, owner.object_type,
+                self.map.name_member(str(node), (owner.schema, owner.name, owner.object_type,
                                                  owner.signature), str(name))
 
     def derivation_paths(self, read: dict[str, Any], ends: dict[str, Any],

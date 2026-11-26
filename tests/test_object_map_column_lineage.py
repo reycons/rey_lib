@@ -578,7 +578,7 @@ def test_a_column_is_its_tables_map_object_and_relationships_end_at_it() -> None
     assert held.ends(pair) == (column, held.object_named("db:21"))
     # A column the map does not hold resolves to nothing; a non-column node is unnamed.
     assert held.column_at("risk", "books", "missing") is None
-    assert held.name_column("db:99", ("risk", "nowhere", "table", ""), "x") is False
+    assert held.name_member("db:99", ("risk", "nowhere", "table", ""), "x") is False
 
 
 def _selected_columns(projected: dict[str, Any]) -> set[str]:

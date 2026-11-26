@@ -424,6 +424,11 @@ def test_a_table_of_another_schema_is_held_and_drawn_as_any_table(
     hidden = next(n for n in held.projection()["nodes"]
                   if n["id"] == "external:code.installation")
     assert next(a for a in hidden["actions"] if a["kind"] == "relations")["hidden"] is True
+    # #1695: its columns are map objects it holds, as any table's are, its node naming them.
+    column = held.column_at("code", "installation", "installation_id")
+    assert column is not None and column.owner == ("code", "installation", "table", "")
+    assert held.name_member("db:9", column.owner, "installation_id") is True
+    assert held.object_named("db:9") is column
 
 
 def test_a_map_with_no_live_connection_draws_another_schemas_table_as_its_reference() -> None:

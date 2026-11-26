@@ -15,14 +15,14 @@ from typing import Any
 import pytest
 
 from rey_lib.db.database_objects import (
-    DatabaseFunction, DatabaseObjectIdentity, DatabaseRoutineIdentity, DatabaseSchema,
-    DatabaseTable,
+    DatabaseColumn, DatabaseFunction, DatabaseObjectIdentity, DatabaseRoutineIdentity,
+    DatabaseSchema, DatabaseTable, DatabaseView,
 )
 from rey_lib.errors.error_utils import AppError, DatabaseError
 from rey_lib.inferred_architecture import object_map as module
 from rey_lib.inferred_architecture.map_objects import (
     MapClass, MapCodeFunction, MapColumn, MapFunction, MapIndexedDatabaseObject, MapIndexObject,
-    MapTable,
+    MapTable, MapViewObject,
 )
 from rey_lib.inferred_architecture.object_map import SCHEMA_PROJECTION, ObjectMap
 from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity
@@ -111,6 +111,25 @@ def test_every_object_of_the_schema_read_is_held_as_its_live_extension() -> None
     tables = [one for one in held._objects.values() if type(one) is MapTable]
     assert {one.map_identity: one for one in held._objects.values() if type(one) is MapColumn} == {
         column.map_identity: column for table in tables for column in table.columns}
+
+
+def test_a_view_holds_its_columns_as_map_objects_named_by_their_nodes() -> None:
+    """#1695: a listed view is its MapViewObject holding its columns as MapColumns, as a
+    table does -- each held once, the view's own -- and a column's published node resolves
+    to it through the one member-naming path."""
+    identity = DatabaseObjectIdentity(connection="c", catalog="rey", schema="s", name="v")
+    view = DatabaseView(identity=identity, columns=(
+        DatabaseColumn(name="total", type="numeric", nullable=True, default=None, ordinal=1),))
+    held = ObjectMap({"kind": "database_schema", "connection": "c", "catalog": "rey",
+                      "schema": "s"}, SCHEMA_PROJECTION,
+                     DatabaseSchema(connection="c", catalog="rey", schema="s", views=(view,)))
+    mapped = held._objects[("s", "v", "view", "")]
+    column = held._objects[("s", "v", "view", "", "total")]
+
+    assert type(mapped) is MapViewObject and type(column) is MapColumn
+    assert mapped.columns == (column,) and mapped.column("total") is column
+    assert held.name_member("db:7", mapped.map_identity, "total") is True
+    assert held.object_named("db:7") is column
 
 
 def test_overloads_are_two_objects_by_their_signatures() -> None:

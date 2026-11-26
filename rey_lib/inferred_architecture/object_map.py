@@ -270,13 +270,14 @@ class ObjectMap:
         """The indexed member this map holds by its node; None when it holds none."""
         return self._members.get(node)
 
-    def name_column(self, node: str, owner: tuple[str, ...], name: str) -> bool:
-        """Resolve a published index node for a column (``db:N``) to its one map object
-        (#1678): the MapColumn ``name`` of the held table or view whose map identity is
-        ``owner``, named by the node as hold_method names a method row. Returns whether
-        the map holds that column; a node it does not stays only its published member."""
+    def name_member(self, node: str, owner: tuple[str, ...], name: str) -> bool:
+        """Resolve a published index node for a member (``db:N``) to its one map object
+        (#1678, #1695): the member ``name`` the held object whose map identity is
+        ``owner`` holds -- a table's or view's MapColumn -- named by the node as
+        hold_method names a method row. The one member-naming path. Returns whether the
+        map holds that member; a node it does not stays only its published member."""
         identity = (*owner, name)
-        if not isinstance(self._objects.get(identity), MapColumn):
+        if not isinstance(self._objects.get(identity), BaseMapObject):
             return False
         self._drawn[str(node)] = identity
         return True
