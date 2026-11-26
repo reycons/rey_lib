@@ -238,6 +238,8 @@ class File:
         self._working_text: str | None = None
         self._original_bytes: bytes | None = None
         self._editing_limit = 0
+        # Allow LLM (#1647): governed LLM access to this file only; off until the human enables it.
+        self._allow_llm = False
         self._location: dict[str, int] | None = None
         self._focus_revision = 0
 
@@ -518,6 +520,28 @@ class File:
                 self._original_bytes = original
             self._editing_limit = max_bytes
         self._editing = enabled
+
+    def allow_llm_projection(self) -> dict[str, Any]:
+        """Declare the Allow LLM toggle and whether governed LLM access is enabled (#1647)."""
+        return {"enabled": self._allow_llm,
+                "actions": [{"role": {"act": "toggle", "on": "file_allow_llm"},
+                             "command": {"command": "set_file_allow_llm",
+                                         "enabled": not self._allow_llm}}]}
+
+    def set_allow_llm(self, enabled: bool) -> None:
+        """Enable or revoke governed LLM access to this file alone (#1647)."""
+        if not isinstance(enabled, bool):
+            raise AppError("Allow LLM requires a boolean.")
+        self._allow_llm = enabled
+
+    def require_allow_llm(self) -> None:
+        """Refuse governed LLM access unless Allow LLM is enabled for this file (#1647).
+
+        Raises:
+            AppError: When Allow LLM is off for this file.
+        """
+        if not self._allow_llm:
+            raise AppError(f"Allow LLM is off for '{self.path.name}'; the LLM may not access it.")
 
     def edit_text(self, text: str) -> None:
         """Change this live object's working text. Only Save writes the file."""

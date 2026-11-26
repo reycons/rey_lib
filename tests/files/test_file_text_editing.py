@@ -42,6 +42,28 @@ def test_save_preserves_bom_and_refuses_external_changes(tmp_path):
     assert held.content(100).text == "another"
 
 
+def test_allow_llm_is_off_by_default_independent_of_edit_and_revocable(tmp_path):
+    """#1647: Allow LLM belongs to the held File; Edit and viewing are unaffected."""
+    path = tmp_path / "example.py"
+    path.write_bytes(b"old\n")
+    held = File(path)
+    assert held.allow_llm_projection() == {"enabled": False, "actions": [{
+        "role": {"act": "toggle", "on": "file_allow_llm"},
+        "command": {"command": "set_file_allow_llm", "enabled": True}}]}
+    with pytest.raises(AppError, match="Allow LLM is off"):
+        held.require_allow_llm()
+    held.set_allow_llm(True)
+    held.require_allow_llm()
+    assert held.allow_llm_projection()["actions"][0]["command"]["enabled"] is False
+    assert not held.editing_projection(100)["enabled"]
+    assert held.content(100).text == "old\n"
+    held.set_allow_llm(False)
+    with pytest.raises(AppError, match="Allow LLM is off"):
+        held.require_allow_llm()
+    with pytest.raises(AppError, match="boolean"):
+        held.set_allow_llm("yes")
+
+
 @pytest.mark.parametrize("name,raw,limit", [
     ("large.txt", b"too large", 3),
     ("binary.txt", b"a\x00b", 100),
