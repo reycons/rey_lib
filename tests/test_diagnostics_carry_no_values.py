@@ -189,7 +189,7 @@ def test_a_driver_failure_is_stored_as_its_category_not_its_message() -> None:
     assert SECRET in str(native.value)
 
     with pytest.raises(DatabaseError) as raised:
-        duckdb_utils.execute_statement(conn, statement)
+        duckdb_utils.execute_statements(conn, statement)
 
     stored = _stored(raised.value)
     assert SECRET not in stored and "ConversionException" in stored

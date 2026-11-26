@@ -65,7 +65,15 @@ class ConnectorPrimitives:
             for name, physical in self.__dict__.get("declared", {}).get((schema, table), [])
         ]
 
-    def execute_statement(self, conn: Any, sql_text: str) -> int:
+    def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool, offset: Any, order_by: Any,
+                           filters: Any, read_only: bool) -> list:
+        """DatabaseQuery.run's dispatch (#1686): the statement, its count as one result."""
+        from rey_lib.db.database_query import StatementResult
+
+        return [StatementResult(columns=[], rows=[], row_count=self._statement(conn, sql_text))]
+
+    def _statement(self, conn: Any, sql_text: str) -> int:
         self.__dict__.setdefault("statements", []).append(sql_text)
         created = _CREATE.match(sql_text)
         if created:

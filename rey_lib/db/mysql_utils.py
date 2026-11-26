@@ -258,31 +258,62 @@ def quote_identifier(value: str) -> str:
 	return "`" + value.replace("`", "``") + "`"
 
 
-def execute_statement(conn: Any, sql_text: str) -> int:
-	"""Run one statement on this connection and return what it touched.
+def execute_statements(
+	conn: Any,
+	sql_text: str,
+	*,
+	params: dict[str, Any] | None = None,
+	limit: int | None = 1_000,
+	result_mode: str = "dataset_result",
+	commit: bool = False,
+) -> list[Any]:
+	"""Run the text on the connection's SQLAlchemy session and return its result (#1686).
 
-	The provider half of ``DatabaseTable.delete_all_rows`` and ``drop``: the
-	table writes the statement, this runs it the way this driver runs one.
-	It does NOT commit -- whether the statement sits in a transaction is the
-	connection's, and is the caller's to manage.
+	Executed through the session (``exec_driver_sql``), so a statement begins
+	the session's own transaction and the caller's ``commit`` and ``rollback``
+	end it: the connection is not autocommit, and the transaction stays the
+	caller's. Nothing is committed here.
 
-	Args:
-		conn: Open connection handle.
-		sql_text: One complete statement, already composed by the adapter.
-
-	Returns:
-		The driver's affected-row count, as it reported it (a statement with
-		no row count, such as DDL, reports what the driver reports for it).
+	One result per execution: the session exposes the statement's result and
+	its affected-row count. ``limit=None`` reads every row. Bound parameters,
+	``scalar_result``, ``no_return`` and an execution-owned transaction
+	(``commit``) are not executed here, as on the generic path MySQL used
+	before, and are declined before anything runs.
 
 	Raises:
+		UnsupportedDatabaseCapabilityError: For params, scalar_result,
+			no_return or commit; nothing was executed.
 		DatabaseError: If the statement fails.
 	"""
 	from rey_lib.db._sqlalchemy import core_connection
+	from rey_lib.db.database_query import StatementResult
+	from sqlalchemy.exc import SQLAlchemyError
 
+	if params or result_mode != "dataset_result" or commit:
+		raise UnsupportedDatabaseCapabilityError(
+			"mysql_utils: bound parameters, scalar_result, no_return and commit are not "
+			"executed by execute_statements; nothing was executed."
+		)
+	session = core_connection(conn)
 	try:
-		return int(core_connection(conn).exec_driver_sql(sql_text).rowcount)
-	except Exception as exc:
-		raise DatabaseError(f"execute_statement failed: {_reason(exc)}") from None
+		result = session.exec_driver_sql(sql_text)
+		try:
+			columns = [str(name) for name in result.keys()] if result.returns_rows else []
+			values = (result.fetchall() if limit is None
+					  else result.fetchmany(max(1, int(limit)))) if columns else []
+			count = int(result.rowcount)
+		finally:
+			result.close()
+	except SQLAlchemyError as exc:
+		# The driver's own failure beneath SQLAlchemy's wrapper, as the read path
+		# has always reported it: its class, error number and SQLSTATE.
+		driver_failure = getattr(exc, "orig", None) or exc
+		raise DatabaseError(f"mysql_utils: execution failed: {_reason(driver_failure)}") from None
+	return [StatementResult(
+		columns=columns,
+		rows=[dict(zip(columns, row)) for row in values],
+		row_count=count if count >= 0 else None,
+	)]
 
 
 def fetch_rows(conn: Any, sql_text: str, params: dict[str, Any]) -> list[dict[str, Any]]:

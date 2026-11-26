@@ -30,7 +30,14 @@ class _Provider:
         self._count = count
         self._fail = fail
 
-    def execute_statement(self, _conn: Any, sql_text: str) -> int:
+    def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool) -> list:
+        """The provider's canonical execution (#1686): the statement, its count as one result."""
+        from rey_lib.db.database_query import StatementResult
+
+        return [StatementResult(columns=[], rows=[], row_count=self._statement(conn, sql_text))]
+
+    def _statement(self, _conn: Any, sql_text: str) -> int:
         if self._fail is not None:
             raise self._fail
         self.statements.append(sql_text)
@@ -154,31 +161,6 @@ class TestColumnNamesAreTheTables:
 
         assert names == ["a", "b"]
         assert asked == [(schema_asked, "test3")]
-
-
-class TestPostgresRunsOneStatement:
-    """Postgres's half: the statement as given, its count, no commit."""
-
-    def test_the_statement_runs_as_given_and_its_count_is_returned(
-        self, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        ran: list[str] = []
-
-        class _Result:
-            rowcount = 42
-
-        class _Core:
-            def exec_driver_sql(self, sql_text: str) -> _Result:
-                ran.append(sql_text)
-                return _Result()
-
-            def commit(self) -> None:
-                raise AssertionError("execute_statement must not commit")
-
-        monkeypatch.setattr("rey_lib.db._sqlalchemy.core_connection", lambda _c: _Core())
-
-        assert postgres_utils.execute_statement(object(), 'DELETE FROM "a"."b"') == 42
-        assert ran == ['DELETE FROM "a"."b"']
 
 
 class TestDuckdbAgainstTheRealDriver:

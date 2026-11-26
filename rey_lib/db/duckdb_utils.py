@@ -385,6 +385,10 @@ def execute_statements(
             values = (result.fetchall() if limit is None
                       else result.fetchmany(max(1, int(limit)))) if columns else []
             count = result.rowcount
+            if count < 0 and columns == ["Count"] and values:
+                # DuckDB reports -1 and answers a DML statement with a one-row
+                # Count result instead (#1686): that is its affected count.
+                count = int(values[0][0])
             answer = [StatementResult(
                 columns=columns,
                 rows=[dict(zip(columns, row)) for row in values],
@@ -938,35 +942,6 @@ def quote_identifier(name: str) -> str:
     is load-bearing rather than defensive.
     """
     return '"' + str(name).replace('"', '""') + '"'
-
-
-def execute_statement(conn: duckdb.DuckDBPyConnection, sql_text: str) -> int:
-    """Run one statement on this connection and return what it touched.
-
-    The provider half of ``DatabaseTable.delete_all_rows`` and ``drop``: the
-    table writes the statement, this runs it the way DuckDB runs one. It
-    does NOT commit -- DuckDB's statements are atomic on their own unless the
-    caller opened a transaction, which stays the caller's.
-
-    DuckDB answers a DML statement with a one-row result holding its count; a
-    statement with no such result, such as DDL, touched no rows and is 0.
-
-    Args:
-        conn: Open DuckDB connection.
-        sql_text: One complete statement, already composed by the adapter.
-
-    Returns:
-        The rows the statement affected.
-
-    Raises:
-        DatabaseError: If the statement fails.
-    """
-    try:
-        result = conn.execute(sql_text)
-        row = result.fetchone() if result.description else None
-    except duckdb.Error as exc:
-        raise DatabaseError(f"execute_statement failed: {_reason(exc)}") from None
-    return int(row[0]) if row else 0
 
 
 #: A named ``:name`` parameter -- never a ``::`` cast or part of a word.

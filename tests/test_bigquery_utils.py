@@ -348,7 +348,6 @@ class TestRefusals:
     """What the provider does not implement is refused by name, not by AttributeError."""
 
     @pytest.mark.parametrize("call, arguments", [
-        ("execute_statement", ("statement",)),
         ("insert", ("schema", "table", {"a": 1})),
         ("update", ("schema", "table", {"a": 1}, {"b": 2})),
         ("delete", ("schema", "table", {"b": 2})),
@@ -358,13 +357,15 @@ class TestRefusals:
             getattr(DBAdapter(), call)(_open(), *arguments)
 
     def test_the_provider_is_read_only_by_scope(self) -> None:
-        """The four write operations are deliberately absent (backlog 1365).
+        """The three DML write operations are deliberately absent (backlog 1365).
 
         BigQuery is a read-only data source here. Asserting the absence keeps
         "declared unsupported" honest, as the postgres known-gaps test does: if
         one is implemented later, this fails and says so.
         """
-        for capability in ("execute_statement", "insert", "update", "delete"):
+        # execute_statement is retired (#1686): statements run through
+        # DatabaseQuery.run, and Google IAM is the read-only boundary (#1365).
+        for capability in ("insert", "update", "delete"):
             assert not hasattr(bigquery_utils, capability), capability
 
 

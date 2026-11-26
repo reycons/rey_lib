@@ -85,7 +85,6 @@ _CALLS: dict[str, tuple[str, tuple]] = {
     "quote_identifier": ("quote_identifier", ("name",)),
     # How a statement names one relation, where its provider writes its own (1365).
     "relation_reference": ("relation_reference", ("catalog", "schema", "name")),
-    "execute_statement": ("execute_statement", ("DELETE FROM t",)),
     # What a catalog says about one table, for DatabaseTable.read_ddl (backlog 695).
     "table_column_catalog": ("table_column_catalog", ("schema", "table")),
     "table_native_definition": ("table_native_definition", ("schema", "table")),
@@ -270,7 +269,6 @@ class TestSupportIsResolvedNotListed:
             "get_table_columns",
             "bulk_insert",
             "quote_identifier",
-            "execute_statement",
             "fetch_rows",
         ):
             assert hasattr(postgres_utils, capability)
@@ -293,7 +291,7 @@ class TestEveryProviderHasThePrimitives:
 
     @pytest.mark.parametrize("provider", ["postgres", "mysql", "duckdb", "sqlserver"])
     @pytest.mark.parametrize("primitive", [
-        "quote_identifier", "execute_statement", "fetch_rows",
+        "quote_identifier", "fetch_rows",
         # Table DML (backlog database.table_dml_surface): every provider in this slice.
         "insert", "update", "delete",
     ])

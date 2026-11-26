@@ -2,7 +2,7 @@
 
 No database is opened. A connector double answers the four primitives
 ``DatabaseTable`` uses -- ``provider``, ``quote_identifier`` (each provider's
-real one), ``execute_statement`` and ``table_exists`` (698) -- and records what it was
+real one), ``execute_statements`` and ``table_exists`` (698, #1686) -- and records what it was
 asked, so what is asserted is what the TABLE decided for each provider.
 """
 
@@ -69,7 +69,15 @@ class _Connector:
     def quote_identifier(self, _conn: Any, name: str) -> str:
         return _QUOTE[self._provider](name)
 
-    def execute_statement(self, _conn: Any, sql_text: str) -> int:
+    def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool, offset: Any, order_by: Any,
+                           filters: Any, read_only: bool) -> list:
+        """DatabaseQuery.run's dispatch (#1686): the statement, its count as one result."""
+        from rey_lib.db.database_query import StatementResult
+
+        return [StatementResult(columns=[], rows=[], row_count=self._statement(conn, sql_text))]
+
+    def _statement(self, _conn: Any, sql_text: str) -> int:
         if self.fail is not None:
             raise self.fail
         self.statements.append(sql_text)

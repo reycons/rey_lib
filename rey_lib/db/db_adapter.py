@@ -143,14 +143,13 @@ _PROVIDER_CONTRACT_CAPABILITIES = frozenset(
         # remains the guaranteed way to load anything, so support is an
         # opportunity rather than a requirement.
         "insert_from_path",
-        # THE TWO PRIMITIVES DatabaseTable's statements are built from -- its
+        # THE PRIMITIVE DatabaseTable's statements are spelled with -- its
         # `drop` and `delete_all_rows` are written ONCE (backlog 722), and
         # need from a provider only what genuinely differs: how it spells
-        # an identifier, and how its driver runs one statement on a connection
-        # and counts what it touched. Required, not optional: a provider
-        # without them fails the contract test rather than a load.
+        # an identifier. They run through DatabaseQuery.run (#1686). Required,
+        # not optional: a provider without it fails the contract test rather
+        # than a load.
         "quote_identifier",
-        "execute_statement",
         # How a statement names one relation, where the provider writes it
         # differently from schema.name (backlog 1365): BigQuery resolves a
         # dataset.table against the execution project, not the data project.
@@ -924,14 +923,6 @@ class DBAdapter:
         return self._require_provider_capability(conn, "relation_reference")(
             conn, catalog, schema, name,
         )
-
-    def execute_statement(self, conn: Any, sql_text: str) -> int:
-        """Run one statement on the connection; the provider's affected count. No commit.
-
-        Raises:
-            UnsupportedDatabaseCapabilityError: If the provider cannot.
-        """
-        return self._require_provider_capability(conn, "execute_statement")(conn, sql_text)
 
     def table_column_catalog(
         self, conn: Any, schema: str, table: str, *, database_name: str = "",

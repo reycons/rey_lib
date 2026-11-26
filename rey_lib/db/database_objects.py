@@ -18,7 +18,8 @@ canonical table object (backlog 690): it owns what a table's existence means,
 creating one from a Rey logical schema, and widening a column -- the table DDL
 and the provider differences in it -- reaching the database only through the
 connector's primitives (``DBAdapter.provider`` / ``quote_identifier`` /
-``execute_statement`` / ``table_exists``), with every column type from
+``table_exists``) and running its statements through ``DatabaseQuery.run``
+(#1686), with every column type from
 ``DatabaseType``. An operation is handed the connection; the object never keeps
 one, so the same value is what the Console's tree draws.
 """
@@ -32,6 +33,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Iterable, Mapping
 
 from rey_lib.config.applications import allowed_values
 from rey_lib.data.logical_type import LogicalType
+from rey_lib.db.database_query import DatabaseQuery
 from rey_lib.db.database_type import DatabaseType
 from rey_lib.errors.error_utils import (
     ConfigError,
@@ -1308,8 +1310,9 @@ class DatabaseTable(DatabaseObject):
         may be refused, or may reach further. This does not decide it, and a
         caller that needs to know must ask the database it is talking to.
 
-        ``DROP TABLE``, with no ``CASCADE``, through the connector's
-        ``quote_identifier`` and ``execute_statement``. It does not commit.
+        ``DROP TABLE``, with no ``CASCADE``, spelled by the connector's
+        ``quote_identifier`` and run through ``DatabaseQuery.run`` (#1686). It
+        does not commit.
 
         Raises:
             DatabaseError: Naming the table, if the drop fails.
@@ -1341,8 +1344,9 @@ class DatabaseTable(DatabaseObject):
 
         ``DELETE FROM`` is the same statement on every provider; only the
         spelling of the name and the running of the statement differ, and
-        those are the connector's ``quote_identifier`` and
-        ``execute_statement``. It does not commit: whether the statement sits
+        those are the connector's ``quote_identifier`` and the provider's
+        execution behind ``DatabaseQuery.run`` (#1686). It does not commit:
+        whether the statement sits
         in a transaction is the connection's, and is the caller's to manage.
 
         Returns:
@@ -2643,7 +2647,7 @@ def _atomic_call(
         _run(adapter, conn, identity, statements)
     except DatabaseError:
         try:
-            adapter.execute_statement(conn, "ROLLBACK")
+            DatabaseQuery("ROLLBACK").run(conn, result_mode="no_return", adapter=adapter)
         except DatabaseError as rollback_exc:
             _logger.debug("Nothing to roll back for %s: %s", _named(identity), rollback_exc)
         raise
@@ -2683,15 +2687,20 @@ def _sql_text(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _run(adapter: Any, conn: Any, identity: DatabaseObjectIdentity, statement: str) -> int:
-    """Run one table statement, naming the table where it fails.
+def _run(
+    adapter: Any, conn: Any, identity: DatabaseObjectIdentity, statement: str,
+) -> int | None:
+    """Run one table statement through DatabaseQuery.run, naming the table where it fails.
 
-    Returns the engine's own count, carried as the provider reported it.
+    Executed on the caller's transaction, committing nothing (#1686). Returns
+    the engine's own count as the provider reported it in the last result's
+    ``row_count``; None where the provider reported none.
     """
     try:
-        return adapter.execute_statement(conn, statement)
+        results = DatabaseQuery(statement).run(conn, limit=1, adapter=adapter)
     except DatabaseError as exc:
         raise DatabaseError(f"{_named(identity)}: {exc}") from exc
+    return results[-1].row_count if results else None
 
 # -- reading ----------------------------------------------------------------
 # A schema read once into the objects that describe it (backlog 684): moved

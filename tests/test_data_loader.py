@@ -83,7 +83,7 @@ class _Adapter(ConnectorPrimitives):
         self.calls.append("table_exists")
         return table in self.staged if table.endswith(_STAGE) else self._exists
 
-    def execute_statement(self, conn, sql_text: str) -> int:
+    def _statement(self, conn, sql_text: str) -> int:
         """DROP and DELETE arrive as DatabaseTable writes them (backlog 722);
         a promotion as replace_rows / replace_table write it (backlog 516)."""
         for kind, opening in (("replace_rows", "WITH removed AS (DELETE FROM "),
@@ -108,7 +108,7 @@ class _Adapter(ConnectorPrimitives):
                     else:
                         self._exists = False
                 return 0
-        return super().execute_statement(conn, sql_text)
+        return super()._statement(conn, sql_text)
 
     def get_table_columns(self, _conn, _schema, _table) -> list[str]:
         self.calls.append("get_table_columns")

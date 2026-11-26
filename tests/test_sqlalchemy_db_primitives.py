@@ -72,6 +72,9 @@ class _Result:
         row = self.first()
         return row[0] if row else None
 
+    def close(self) -> None:
+        """The session's result is closed once read (#1686)."""
+
 
 class _DriverCursor:
     """The fake driver's cursor over the same fake result the core connection answers."""
@@ -395,10 +398,12 @@ def test_mysql_connection_retries_with_existing_backoff(
 
 
 def test_mysql_query_error_is_normalized() -> None:
-    conn, core, _engine = _connection(provider="mysql")
-    core.failure = RuntimeError("bad query")
+    from sqlalchemy.exc import OperationalError
 
-    with pytest.raises(DatabaseError, match="DBAdapter: execution failed: RuntimeError$"):
+    conn, core, _engine = _connection(provider="mysql")
+    core.failure = OperationalError("SELECT broken", {}, RuntimeError("bad query"))
+
+    with pytest.raises(DatabaseError, match="mysql_utils: execution failed: RuntimeError$"):
         _read(conn, "SELECT broken")
 
 

@@ -161,7 +161,15 @@ class _Connector:
     def get_table_columns(self, _conn: Any, _schema: str, _table: str) -> list[str]:
         return ["a", "b"]
 
-    def execute_statement(self, _conn: Any, sql_text: str) -> int:
+    def execute_statements(self, conn: Any, sql_text: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool, offset: Any, order_by: Any,
+                           filters: Any, read_only: bool) -> list:
+        """DatabaseQuery.run's dispatch (#1686): the statement, its count as one result."""
+        from rey_lib.db.database_query import StatementResult
+
+        return [StatementResult(columns=[], rows=[], row_count=self._statement(conn, sql_text))]
+
+    def _statement(self, _conn: Any, sql_text: str) -> int:
         self.statements.append(sql_text)
         if self._fail_on and sql_text.startswith(self._fail_on):
             raise DatabaseError("refused")

@@ -3062,33 +3062,6 @@ def quote_identifier(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def execute_statement(conn: Any, sql_text: str) -> int:
-    """Run one statement on this connection and return what it touched.
-
-    The provider half of ``DatabaseTable.delete_all_rows`` and ``drop``: the
-    table writes the statement, this runs it the way this driver runs one.
-    It does NOT commit -- whether the statement sits in a transaction is the
-    connection's, and is the caller's to manage.
-
-    Args:
-        conn: Open connection handle.
-        sql_text: One complete statement, already composed by the adapter.
-
-    Returns:
-        The driver's affected-row count, as it reported it (a statement with
-        no row count, such as DDL, reports what the driver reports for it).
-
-    Raises:
-        DatabaseError: If the statement fails.
-    """
-    from rey_lib.db._sqlalchemy import core_connection
-
-    try:
-        return int(core_connection(conn).exec_driver_sql(sql_text).rowcount)
-    except Exception as exc:
-        raise DatabaseError(f"execute_statement failed: {_reason(exc)}") from None
-
-
 def fetch_rows(conn: Any, sql_text: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     """Run one read query with named ``:name`` parameters and return its rows.
 
