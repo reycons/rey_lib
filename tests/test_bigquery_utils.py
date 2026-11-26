@@ -282,7 +282,7 @@ class TestReading:
     def test_a_bounded_select_returns_at_most_its_limit(self) -> None:
         conn = _open()
 
-        columns, rows = DBAdapter().query_rows(conn, QUERY, limit=2)
+        columns, rows = _read(conn, QUERY, limit=2)
 
         assert columns == ["state", "year"]
         assert rows == [{"state": "TX", "year": 1910}, {"state": "CA", "year": 1911}]
@@ -475,3 +475,14 @@ class TestPaging:
 
         assert not isinstance(raised.value, UnsupportedDatabaseCapabilityError)
         assert "bytes billed" not in str(raised.value)
+
+
+def _read(conn, sql_text, *, limit=1_000):
+    """A read through DatabaseQuery.read -- run's path (#1684) -- as (columns, rows).
+
+    The default bound is the one the retired DBAdapter.query_rows had.
+    """
+    from rey_lib.db.database_query import DatabaseQuery
+
+    answer = DatabaseQuery(sql_text).read(conn, limit=limit)
+    return answer.columns, answer.rows

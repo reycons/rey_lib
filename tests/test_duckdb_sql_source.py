@@ -506,7 +506,7 @@ def test_the_shared_adapter_dispatches_to_duckdb() -> None:
         SimpleNamespace(provider="duckdb", database=MEMORY_DATABASE)
     )
     try:
-        columns, rows = adapter.query_rows(conn, "SELECT 1 AS answer")
+        columns, rows = _read(conn, "SELECT 1 AS answer")
         assert columns == ["answer"]
         assert rows == [{"answer": 1}]
     finally:
@@ -736,3 +736,14 @@ def test_a_nested_object_stays_one_column(tmp_path: Path) -> None:
         )
 
     assert [str(column) for column in result.columns] == ["id", "meta", "tags"]
+
+
+def _read(conn, sql_text, *, limit=1_000):
+    """A read through DatabaseQuery.read -- run's path (#1684) -- as (columns, rows).
+
+    The default bound is the one the retired DBAdapter.query_rows had.
+    """
+    from rey_lib.db.database_query import DatabaseQuery
+
+    answer = DatabaseQuery(sql_text).read(conn, limit=limit)
+    return answer.columns, answer.rows

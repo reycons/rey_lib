@@ -49,7 +49,6 @@ __all__ = [
     "get_current_database",
     "list_database_objects",
     "render_and_execute",
-    "query_rows",
     "is_truncation_error",
 ]
 
@@ -310,40 +309,6 @@ def render_and_execute(conn: Any, call: RoutineCall) -> Any:
             f"postgres_utils: {call.shape.value} call failed for "
             f"'{call.routine}': {_reason(exc)}"
         ) from None
-
-
-def query_rows(
-    conn: Any,
-    sql_text: str,
-    *,
-    limit: int | None = 1_000,
-) -> tuple[list[str], list[dict[str, Any]]]:
-    """Execute one read query and normalize its result.
-
-    ``limit=None`` returns every row. A load reading its source has no
-    bound to name, and naming a large one instead silently truncates the
-    day the result outgrows it.
-    """
-    from rey_lib.db._sqlalchemy import core_connection
-
-    try:
-        from sqlalchemy import text
-
-        result = core_connection(conn).execute(text(sql_text))
-        columns = [str(column) for column in result.keys()]
-        if not columns:
-            return columns, []
-        values = (
-            result.fetchall() if limit is None
-            else result.fetchmany(max(1, int(limit)))
-        )
-        return columns, [dict(zip(columns, row)) for row in values]
-    except Exception as exc:
-        # No rollback: the connection is in AUTOCOMMIT, so a failed read leaves
-        # no transaction to clear and the next consumer is unaffected. The
-        # rollback that used to be here existed only to undo the implicit
-        # transaction this contract removed.
-        raise DatabaseError(f"DBAdapter: query failed: {_reason(exc)}") from None
 
 
 #: The PostgreSQL types whose values are structured documents: json, jsonb.

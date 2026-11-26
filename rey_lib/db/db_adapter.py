@@ -262,10 +262,9 @@ def _execute_statements_over_dbapi(
 ) -> list[StatementResult]:
     """Execute over the DBAPI cursor the generic path already uses.
 
-    The starting implementation for providers already reading through
-    ``cursor.execute`` / ``description`` / ``fetchmany``. It reuses those
-    mechanics; the behaviour is not the same as ``query_rows``, because this
-    normalizes a result that returned nothing and answers with a list.
+    The implementation for providers reading through ``cursor.execute`` /
+    ``description`` / ``fetchmany``: it normalizes a result that returned nothing
+    and answers with a list. ``DatabaseQuery.read`` reads through it too (#1684).
 
     **One execute, then every result that execution exposes.** The batch already
     ran; what was missing was reading past the first set, which capped this path
@@ -621,64 +620,6 @@ class DBAdapter:
             filters=filters,
             **({"read_only": True} if read_only else {}),
         )
-
-    def query_rows(
-        self,
-        conn: Any,
-        sql_text: str,
-        *,
-        limit: int | None = 1_000,
-    ) -> tuple[list[str], list[dict[str, Any]]]:
-        """Run one read query and return its columns with at most ``limit`` rows.
-
-        ``limit=None`` returns EVERY row, which is a different act from a
-        larger number: a reader previewing a result asks for a bound, and a
-        consumer that must have all of it -- a load reading its source -- has
-        no bound to name. Naming a big one instead would be a guess that
-        silently truncates when the result outgrows it.
-
-        It is this rather than a second function because "read this query" is
-        one act, and two spellings of it would be one mechanism implemented
-        twice.
-
-        NOT ``execute_page``. That is a reader's paging control and every
-        provider caps it -- 500 rows -- so reading a whole source through it
-        would be thousands of round trips against a bound designed to protect
-        a grid.
-        """
-        try:
-            provider = self._provider_for_conn(conn)
-        except ConfigError:
-            provider = ""
-        if provider in {"postgres", "mysql"}:
-            backend = _backend(provider)
-            if hasattr(backend, "query_rows"):
-                return backend.query_rows(conn, sql_text, limit=limit)
-
-        cursor = None
-        try:
-            _logger.debug(
-                "attempting dbapi read provider=%s limit=%s statement=%s",
-                provider or "(unresolved)", limit, _glimpse(sql_text),
-            )
-            cursor = conn.cursor()
-            cursor.execute(sql_text)
-            columns = [str(column[0]) for column in (cursor.description or [])]
-            if not columns:
-                return columns, []
-            values = (
-                cursor.fetchall() if limit is None
-                else cursor.fetchmany(max(1, int(limit)))
-            )
-            return columns, [dict(zip(columns, row)) for row in values]
-        except Exception as exc:
-            _logger.debug(
-                "dbapi read failed for statement=%s", _glimpse(sql_text),
-            )
-            raise DatabaseError(f"DBAdapter: query failed: {_reason(exc)}") from None
-        finally:
-            if cursor is not None and hasattr(cursor, "close"):
-                cursor.close()
 
     # ------------------------------------------------------------------
     # Provider-neutral metadata

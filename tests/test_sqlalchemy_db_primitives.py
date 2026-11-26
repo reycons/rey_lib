@@ -73,6 +73,35 @@ class _Result:
         return row[0] if row else None
 
 
+class _DriverCursor:
+    """The fake driver's cursor over the same fake result the core connection answers."""
+
+    def __init__(self, core: "_CoreConnection") -> None:
+        self._core = core
+        self.description: Any = None
+        self.rowcount = -1
+
+    def execute(self, statement: Any, params: Any = None) -> None:
+        self._core.executed.append((statement, params))
+        if self._core.failure is not None:
+            raise self._core.failure
+        result = self._core.result
+        self.description = [(name, None) for name in result.keys()] or None
+        self.rowcount = result.rowcount
+
+    def fetchmany(self, limit: int) -> list[tuple[Any, ...]]:
+        return self._core.result.fetchmany(limit)
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self._core.result.fetchall()
+
+    def nextset(self) -> None:
+        return None
+
+    def close(self) -> None:
+        pass
+
+
 class _CoreConnection:
     def __init__(self, result: _Result | None = None) -> None:
         self.result = result or _Result()
@@ -81,6 +110,9 @@ class _CoreConnection:
         self.rollbacks = 0
         self.closed = False
         self.failure: Exception | None = None
+        # The driver beneath, as raw_dbapi_connection reaches it (#1684).
+        self.connection = SimpleNamespace(
+            driver_connection=SimpleNamespace(cursor=lambda: _DriverCursor(self)))
 
     def execute(self, statement: Any, params: Any = None) -> _Result:
         self.executed.append((statement, params))
@@ -132,7 +164,7 @@ def test_postgres_query_rows_preserves_public_result_shape() -> None:
         _Result(columns=("id", "Display Name"), rows=[(1, "Alpha"), (2, "Beta")])
     )
 
-    columns, rows = DBAdapter().query_rows(conn, "SELECT * FROM records", limit=1)
+    columns, rows = _read(conn, "SELECT * FROM records", limit=1)
 
     assert columns == ["id", "Display Name"]
     assert rows == [{"id": 1, "Display Name": "Alpha"}]
@@ -149,8 +181,8 @@ def test_postgres_query_rows_failure_needs_no_recovery() -> None:
     conn, core, _engine = _connection()
     core.failure = RuntimeError("no such table")
 
-    with pytest.raises(DatabaseError, match="query failed: RuntimeError$"):
-        postgres_utils.query_rows(conn, "SELECT * FROM nope")
+    with pytest.raises(DatabaseError, match="execution failed: RuntimeError$"):
+        _read(conn, "SELECT * FROM nope")
 
     assert core.rollbacks == 0
     assert core.commits == 0
@@ -268,7 +300,7 @@ def test_mysql_query_rows_preserves_dict_shapes() -> None:
     )
     conn, _core, _engine = _connection(result, provider="mysql")
 
-    columns, rows = DBAdapter().query_rows(conn, "SELECT * FROM records", limit=10)
+    columns, rows = _read(conn, "SELECT * FROM records", limit=10)
 
     assert columns == ["Record Id", "Status"]
     assert rows == [{"Record Id": 8, "Status": "ready"}]
@@ -366,8 +398,8 @@ def test_mysql_query_error_is_normalized() -> None:
     conn, core, _engine = _connection(provider="mysql")
     core.failure = RuntimeError("bad query")
 
-    with pytest.raises(DatabaseError, match="DBAdapter: query failed: RuntimeError$"):
-        DBAdapter().query_rows(conn, "SELECT broken")
+    with pytest.raises(DatabaseError, match="DBAdapter: execution failed: RuntimeError$"):
+        _read(conn, "SELECT broken")
 
 
 def test_shared_inspector_normalizes_schema_metadata() -> None:
@@ -500,7 +532,7 @@ def test_postgres_query_rows_unbounded_returns_every_row() -> None:
         _Result(columns=("id",), rows=[(1,), (2,), (3,)])
     )
 
-    columns, rows = DBAdapter().query_rows(
+    columns, rows = _read(
         conn, "SELECT id FROM records", limit=None
     )
 
@@ -513,7 +545,7 @@ def test_mysql_query_rows_unbounded_returns_every_row() -> None:
         _Result(columns=("id",), rows=[(1,), (2,), (3,)]), provider="mysql"
     )
 
-    columns, rows = DBAdapter().query_rows(
+    columns, rows = _read(
         conn, "SELECT id FROM records", limit=None
     )
 
@@ -553,3 +585,14 @@ def test_postgres_execution_recovers_only_a_failed_transaction(
 
     assert str(failed.value) == "postgres_utils: execution failed: RuntimeError"
     assert calls == (["rollback", "close"] if state_name == "INERROR" else ["close"])
+
+
+def _read(conn, sql_text, *, limit=1_000):
+    """A read through DatabaseQuery.read -- run's path (#1684) -- as (columns, rows).
+
+    The default bound is the one the retired DBAdapter.query_rows had.
+    """
+    from rey_lib.db.database_query import DatabaseQuery
+
+    answer = DatabaseQuery(sql_text).read(conn, limit=limit)
+    return answer.columns, answer.rows

@@ -35,14 +35,16 @@ class _Adapter:
         self.rows = rows if rows is not None else []
         self.asked: list[int | None] = []
 
-    def query_rows(
-        self, conn: Any, sql_text: str, *, limit: int | None = 1_000,
-    ) -> tuple[list[str], list[dict[str, Any]]]:
+    def execute_statements(
+        self, conn: Any, sql_text: str, *, params: dict, limit: Any, result_mode: str,
+        commit: bool,
+    ) -> list:
+        from rey_lib.db.database_query import StatementResult
+
         self.asked.append(limit)
         self.statement = sql_text
-        if limit is None:
-            return self.columns, list(self.rows)
-        return self.columns, list(self.rows[:limit])
+        rows = list(self.rows) if limit is None else list(self.rows[:limit])
+        return [StatementResult(columns=list(self.columns), rows=rows)]
 
 
 #: The primitive DatabaseQuery resolves while a test runs.
@@ -92,7 +94,7 @@ class TestWhatItReads:
     def test_reading_is_unbounded(self) -> None:
         """THE DEFECT THIS EXISTS FOR.
 
-        ``query_rows`` defaults to 1,000 rows -- a reader's preview. A load
+        A reader's preview names a bound of 1,000 rows. A load
         reading its source through that bound loses every row past it and says
         nothing, so the source asks for no bound at all.
         """

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from rey_lib.db.db_adapter import DBAdapter
 
 
 def test_query_rows_returns_named_rows_and_closes_its_cursor() -> None:
@@ -25,6 +24,8 @@ def test_query_rows_returns_named_rows_and_closes_its_cursor() -> None:
             self.closed = True
 
     class Connection:
+        provider = "sqlserver"
+
         def __init__(self) -> None:
             self.cursor_instance = Cursor()
 
@@ -32,7 +33,7 @@ def test_query_rows_returns_named_rows_and_closes_its_cursor() -> None:
             return self.cursor_instance
 
     connection = Connection()
-    columns, rows = DBAdapter().query_rows(
+    columns, rows = _read(
         connection, "SELECT id, name FROM records", limit=25
     )
 
@@ -72,6 +73,8 @@ def test_an_unbounded_read_fetches_everything_and_asks_for_no_limit() -> None:
             pass
 
     class Connection:
+        provider = "sqlserver"
+
         def __init__(self) -> None:
             self.cursor_instance = Cursor()
 
@@ -79,7 +82,7 @@ def test_an_unbounded_read_fetches_everything_and_asks_for_no_limit() -> None:
             return self.cursor_instance
 
     connection = Connection()
-    columns, rows = DBAdapter().query_rows(
+    columns, rows = _read(
         connection, "SELECT id FROM records", limit=None
     )
 
@@ -110,12 +113,25 @@ def test_a_statement_with_no_columns_is_not_read_at_all() -> None:
             pass
 
     class Connection:
+        provider = "sqlserver"
+
         def cursor(self) -> Cursor:
             return Cursor()
 
-    columns, rows = DBAdapter().query_rows(
+    columns, rows = _read(
         Connection(), "CREATE TABLE t (a INT)", limit=None
     )
 
     assert columns == []
     assert rows == []
+
+
+def _read(conn, sql_text, *, limit=1_000):
+    """A read through DatabaseQuery.read -- run's path (#1684) -- as (columns, rows).
+
+    The default bound is the one the retired DBAdapter.query_rows had.
+    """
+    from rey_lib.db.database_query import DatabaseQuery
+
+    answer = DatabaseQuery(sql_text).read(conn, limit=limit)
+    return answer.columns, answer.rows

@@ -239,16 +239,17 @@ def test_the_result_records_have_one_home() -> None:
 
 
 class _Reader:
-    """Answers query_rows as a provider does, recording what was asked."""
+    """Answers run as a provider does for a read, recording what was asked (#1684)."""
 
     def __init__(self, columns: list[str], rows: list[dict[str, Any]]) -> None:
         self.columns, self.rows = columns, rows
         self.asked: list[tuple[Any, str, int | None]] = []
 
-    def query_rows(self, conn: Any, text: str, *, limit: int | None = 1_000) -> tuple:
+    def execute_statements(self, conn: Any, text: str, *, params: dict, limit: Any,
+                           result_mode: str, commit: bool) -> list:
         self.asked.append((conn, text, limit))
         kept = self.rows if limit is None else self.rows[:limit]
-        return self.columns, kept
+        return [StatementResult(columns=list(self.columns), rows=list(kept), row_count=9)]
 
 
 class TestRead:
@@ -285,7 +286,7 @@ class TestRead:
         assert reader.asked == []
 
     def test_a_real_engine_answers_through_the_provider_fallback(self) -> None:
-        """DuckDB reads through the DB-API path query_rows keeps for it."""
+        """DuckDB reads through its own execute_statements, on the caller's session."""
         import duckdb
 
         conn = duckdb.connect(":memory:")

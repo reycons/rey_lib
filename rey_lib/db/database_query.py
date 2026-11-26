@@ -727,6 +727,8 @@ class DatabaseQuery:
         which would silently truncate the day the result outgrew it.
         ``limit=n`` stops after ``n``. Every provider that reads answers it.
 
+        Executed through ``run`` (#1684): the first result's columns and rows.
+
         Returns:
             The one result, as the canonical ``StatementResult``. ``row_count``
             is None: a read affects nothing, so there is no count to report.
@@ -735,8 +737,9 @@ class DatabaseQuery:
             DatabaseError: If the query carries parameters, or execution fails.
         """
         self._unbound("read")
-        columns, rows = _adapter(adapter).query_rows(conn, self.statement, limit=limit)
-        return StatementResult(columns=list(columns), rows=list(rows))
+        results = self.run(conn, limit=limit, adapter=adapter)
+        first = results[0] if results else StatementResult(columns=[], rows=[])
+        return StatementResult(columns=list(first.columns), rows=list(first.rows))
 
     def _unbound(self, mode: str) -> None:
         """Refuse parameters a mode cannot bind, rather than run without them."""
