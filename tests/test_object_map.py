@@ -1629,6 +1629,47 @@ def test_the_data_flow_tab_draws_only_the_movement_the_index_establishes(
     assert projected["notice"] == ""
 
 
+def test_every_data_flow_row_and_passing_is_its_held_object(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1700: each Data Flow row is its one held map object -- a declared input its
+    MapCodeParameter, an assigned local its MapLocalVariable holding every published
+    assignment site of it, a return its MapReturnSite -- owned by its operation; each
+    established passing is its held ArgumentPass, its ends the held source and the
+    parameter (or callee) it lands on. A local assigned twice is one object, one row."""
+    from rey_lib.inferred_architecture.map_objects import (
+        MapCodeParameter, MapLocalVariable, MapReturnSite,
+    )
+    from rey_lib.inferred_architecture.map_relationship import ArgumentPass
+    from rey_lib.repository_map.index_object import CODE_SYMBOL, IndexIdentity
+
+    twice = {"source_line": 9, "source_column": 8, "target_kind": "name",
+             "target_chain": "rows", "attribute_name": None, "is_augmented": True}
+    held = _data_flow_map(monkeypatch, {**_LOAD, "assignments": [*_LOAD["assignments"], twice]})
+    projected = _operation_screen(held)
+    load, save = IndexIdentity(CODE_SYMBOL, 771), IndexIdentity(CODE_SYMBOL, 881)
+
+    rows = held.object_named("assigned:771:rows")
+    assert type(rows) is MapLocalVariable and rows.map_identity == (load, "local_variable", "rows")
+    assert [site.source_line for site in rows.assignments] == [5, 9]
+    assert [node["label"] for node in projected["nodes"]
+            if node.get("parent") == "symbol:771"].count("rows =") == 1
+    mode = held.object_named("input:771:mode")
+    assert type(mode) is MapCodeParameter and mode.owner == load and mode.annotation == "str"
+    assert held.object_named("input:881:mode").owner == save
+    assert type(held.object_named("returned:771:0")) is MapReturnSite
+    # The lines are unchanged; each passing is its held relationship.
+    assert {(edge["source"], edge["target"]) for edge in projected["edges"]} == {
+        ("assigned:771:rows", "symbol:881"), ("input:771:mode", "input:881:mode")}
+    positional = held.relationship(("argument_pass", 1, 0))
+    keyword = held.relationship(("argument_pass", 1, 1))
+    assert isinstance(positional, ArgumentPass) and positional.argument.expression == "rows"
+    assert held.ends(positional) == (rows, held.object_named("symbol:881"))
+    assert held.ends(keyword) == (mode, held.object_named("input:881:mode"))
+    # A reassigned input and a literal pass nothing established: no relationship.
+    assert held.relationship(("argument_pass", 1, 3)) is None
+    assert held.relationship(("argument_pass", 1, 2)) is None
+
+
 def test_a_callee_opens_its_own_data_flow_and_the_operation_its_physical_map(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """#1642: a callee's panel opens that operation's Data Flow, the path keeps the way

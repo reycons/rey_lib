@@ -28,6 +28,9 @@ from rey_lib.db.database_objects import data_type_category, parameter_role
 from rey_lib.db.postgres_references import (
     CREATE_OPERATIONS, VALUE, carries_forward, derivation_place, expression_head,
 )
+from rey_lib.inferred_architecture.map_objects import (
+    MapCodeParameter, MapLocalVariable, MapReturnSite,
+)
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, ForeignKeyColumn, IndexReference,
 )
@@ -99,12 +102,8 @@ _KEY_FLAGS: Final = ("primary_key", "foreign_key", "unique")
 #: among its Outputs -- the output role -- yet never a parameter.
 _RETURN: Final = "return"
 _OUTPUT_ROLE: Final = "output"
-#: What each Data Flow row is a fact of (#1642), as the reading states it.
-_INPUT_FACT: Final = "input"
 #: The kind a declared input's row states (#1650), as a member row states method.
 _PARAMETER: Final = "parameter"
-_ASSIGNED_FACT: Final = "assigned"
-_RETURNED_FACT: Final = "returned"
 #: The node kinds drawn as a table's or view's box (decision (d)).
 _OPENABLE: Final = frozenset({"table", "view"})
 #: The shape / colour key of each reading's screen.
@@ -565,33 +564,38 @@ class MapPresentation:
 
     # -- an operation's data flow (#1642) --------------------------------------------------
 
-    def data_flow(self, panels: list[tuple[str, str, str, list[tuple[str, str, str, Any]]]],
+    def data_flow(self, panels: list[tuple[str, str, str, list[tuple[str, Any]], Any]],
                   lines: list[tuple[str, str, str]],
                   ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """An operation's Data Flow drawn in the Object Map's own parts (#1642): each
-        operation the reading states a panel -- its header row and a row per fact -- and
-        each movement the reading established a call line from the row it leaves to the
-        row, or the box, it reaches. ``panels`` are ``(id, label, object_type,
-        facts)``, each fact ``(row id, kind, name, annotation)`` -- an input reads
-        ``name: annotation``, an assigned local ``name =``, a return ``return name``;
+        operation the reading states a panel -- its header row and a row per held fact
+        object (#1700) -- and each movement the reading established a call line from the
+        row it leaves to the row, or the box, it reaches. ``panels`` are ``(id, label,
+        object_type, rows, returns)``, each row ``(row id, held object)``: a declared
+        input (MapCodeParameter) reads ``name: annotation``, an assigned local
+        (MapLocalVariable) ``name =``, a return (MapReturnSite) ``return name: returns``;
         ``lines`` are ``(id, source, target)``. Rows are selected, never drilled. The
         Console's map box draws each box."""
         nodes: list[dict[str, Any]] = []
-        for panel, label, object_type, facts in panels:
+        for panel, label, object_type, rows, returns in panels:
             nodes.append({"id": panel, "kind": "code", "label": label, "expandable": True,
                           "expanded": True, "title": label, "object_type": object_type,
                           "actions": []})
-            for ordinal, (row, kind, name, annotation) in enumerate(facts, start=1):
-                text = (f"{name} =" if kind == _ASSIGNED_FACT
-                        else f"return {name}" if kind == _RETURNED_FACT else name)
+            for ordinal, (row, held) in enumerate(rows, start=1):
                 # An input or a return reads with its annotation exactly as written.
-                if annotation and kind != _ASSIGNED_FACT:
-                    text = f"{text}: {annotation}"
+                if isinstance(held, MapLocalVariable):
+                    text = f"{held.name} ="
+                elif isinstance(held, MapReturnSite):
+                    text = f"return {held.value_chain or held.value_kind or ''}"
+                    text = f"{text}: {returns}" if returns else text
+                else:
+                    text = f"{held.name}: {held.annotation}" if held.annotation else held.name
                 nodes.append({"id": row, "kind": "column", "role": "member", "parent": panel,
                               "label": text, "ordinal": ordinal,
                               # An input row is a parameter (#1650): its kind, as a member
                               # row states method.
-                              **({"member_kind": _PARAMETER} if kind == _INPUT_FACT else {})})
+                              **({"member_kind": _PARAMETER}
+                                 if isinstance(held, MapCodeParameter) else {})})
                 self.drawn_ids.add(row)
         edges = [{"id": line, "kind": "call", "direct": True, "source": source,
                   "target": target} for line, source, target in lines]

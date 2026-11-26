@@ -8,6 +8,7 @@ the governed reads state, never how it is drawn.
       Derivation                    (d) one derivation step the lineage reads state
       ArchitectureRelationship      (e) a relationship between two logical objects (#1699)
       AreaLink                      (f) a link between two architecture areas (#1699)
+      ArgumentPass                  (g) an argument passing a value into a call (#1700)
 
 **Identity.** Deterministic and canonical: the index's own id for what the index
 states, the foreign key's own identity and its columns' for a key, the published ids
@@ -35,8 +36,9 @@ from rey_lib.inferred_architecture.architecture_objects import (
 
 if TYPE_CHECKING:
     from rey_lib.db.database_objects import DatabaseForeignKey
+    from rey_lib.repository_map.index_object import IndexArgument
 
-__all__ = ["AreaLink", "ArchitectureRelationship", "Derivation", "ForeignKey",
+__all__ = ["AreaLink", "ArchitectureRelationship", "ArgumentPass", "Derivation", "ForeignKey",
            "ForeignKeyColumn", "IndexReference", "MapRelationship"]
 
 
@@ -275,6 +277,45 @@ class ArchitectureRelationship(MapRelationship):
         return {"object_key": self.object_key, "linked_object_key": self.linked_object_key,
                 "is_direct": self.is_direct, "entry_count": self.entry_count,
                 "entry_code_symbol_ids": list(self.entry_code_symbol_ids)}
+
+
+@dataclass(frozen=True)
+class ArgumentPass(MapRelationship):
+    """(g) One published argument passing a value into a resolved call (#1700): the call's
+    own relationship and its argument exactly as written (IndexArgument), from the input
+    or local variable that is the value's one source to the callee's parameter its
+    keyword names, else to the callee. A line drawing several passes is the drawing's,
+    never a relationship."""
+
+    KIND: ClassVar[str] = "argument_pass"
+
+    #: The published relationship of the call it is an argument of.
+    code_relationship_id: int
+    #: The argument, as published.
+    argument: IndexArgument
+    #: The canonical identities of its ends: the source the map holds for the value, and
+    #: the parameter it lands on or the callee.
+    from_end: Any
+    to_end: Any
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return self.KIND, self.code_relationship_id, self.argument.ordinal
+
+    @property
+    def source(self) -> Any:
+        return self.from_end
+
+    @property
+    def target(self) -> Any:
+        return self.to_end
+
+    def details(self) -> dict[str, Any]:
+        return {"code_relationship_id": self.code_relationship_id,
+                "ordinal": self.argument.ordinal, "keyword": self.argument.keyword,
+                "argument_form": self.argument.argument_form,
+                "argument_kind": self.argument.argument_kind,
+                "expression": self.argument.expression}
 
 
 @dataclass(frozen=True)

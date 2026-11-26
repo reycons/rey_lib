@@ -12,6 +12,9 @@ never a wrapper around the subject, never a second object for it:
     MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject)
     MapDatabaseMember(IndexedDatabaseMember, BaseMapObject)  (#1698: a member with no live one)
     MapIndexObject(IndexObject, BaseMapObject)
+    MapCodeParameter(IndexParameter, BaseMapObject)  (#1700: an operation's declared input)
+    MapReturnSite(IndexReturnSite, BaseMapObject)    (#1700: one of its returns)
+    MapLocalVariable(BaseMapObject)  (#1700: a local it assigns, holding its IndexAssignments)
     MapArchitectureArea(ArchitectureArea, BaseMapObject)    (#1633)
     MapArchitectureObject(ArchitectureObject, BaseMapObject)
 
@@ -48,7 +51,8 @@ from rey_lib.inferred_architecture.architecture_objects import (
     ArchitectureArea, ArchitectureObject,
 )
 from rey_lib.repository_map.index_object import (
-    IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject, IndexProperty,
+    IndexAssignment, IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject,
+    IndexParameter, IndexProperty, IndexReturnSite,
 )
 from rey_lib.repository_map.indexed_database_object import (
     IndexedDatabaseMember, IndexedDatabaseObject,
@@ -56,8 +60,8 @@ from rey_lib.repository_map.indexed_database_object import (
 
 __all__ = [
     "BaseMapObject", "MapArchitectureArea", "MapArchitectureObject",
-    "MapClass", "MapCodeFunction", "MapColumn", "MapDatabaseMember", "MapFile", "MapFunction",
-    "MapIndexObject",
+    "MapClass", "MapCodeFunction", "MapCodeParameter", "MapColumn", "MapDatabaseMember",
+    "MapFile", "MapFunction", "MapIndexObject", "MapLocalVariable", "MapReturnSite",
     "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapParameter", "MapProcedure",
     "MapProperty",
     "MapTable", "MapViewObject",
@@ -487,6 +491,66 @@ class MapProperty(IndexProperty, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexProperty
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+
+
+@dataclass(frozen=True)
+class MapCodeParameter(IndexParameter, BaseMapObject):
+    """A code operation's declared input on a map (#1700): its published parameter --
+    name, place, kind and annotation exactly as written -- held by the operation that
+    declares it, a caller's argument landing on it by name."""
+
+    SUBJECT: ClassVar[type] = IndexParameter
+    KIND: ClassVar[str] = "parameter"
+
+    #: The map identity of the operation that declares it.
+    owner: IndexIdentity | None = field(default=None, kw_only=True)
+
+    map_identity = property(lambda self: (self.owner, self.KIND, self.name))
+
+
+@dataclass(frozen=True)
+class MapReturnSite(IndexReturnSite, BaseMapObject):
+    """One published return of a code operation on a map (#1700): what it states it
+    returns, held by its operation by its published ordinal."""
+
+    SUBJECT: ClassVar[type] = IndexReturnSite
+    KIND: ClassVar[str] = "return_site"
+
+    #: The map identity of the operation it returns from.
+    owner: IndexIdentity | None = field(default=None, kw_only=True)
+
+    map_identity = property(lambda self: (self.owner, self.KIND, self.ordinal))
+
+
+@dataclass(frozen=True)
+class MapLocalVariable(BaseMapObject):
+    """A local variable a code operation assigns, on a map (#1700): the one map object
+    an assigned-local row stands for, identified by its operation and its name. It holds
+    every published assignment site of it (IndexAssignment, code.assignment_vw), in
+    published order, each with its own evidence -- the grouping of its operation's
+    assignments by target is its own, never the presentation's. No published domain
+    class is the variable itself."""
+
+    KIND: ClassVar[str] = "local_variable"
+
+    #: The map identity of the operation that assigns it, and its name as assigned.
+    owner: IndexIdentity
+    name: str
+    #: Its published assignment sites.
+    assignments: tuple[IndexAssignment, ...] = ()
+
+    map_identity = property(lambda self: (self.owner, self.KIND, self.name))
+
+    @classmethod
+    def assigned_in(cls, owner: IndexIdentity,
+                    assignments: tuple[IndexAssignment, ...]) -> tuple["MapLocalVariable", ...]:
+        """The local variables ``assignments`` assign in the operation ``owner`` names --
+        one per target, in the order each is first assigned, each holding all its sites."""
+        sites: dict[str, list[IndexAssignment]] = {}
+        for one in assignments:
+            sites.setdefault(one.target_chain, []).append(one)
+        return tuple(cls(owner=owner, name=name, assignments=tuple(found))
+                     for name, found in sites.items())
 
 
 @dataclass(frozen=True)

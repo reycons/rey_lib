@@ -18,20 +18,20 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from rey_lib.db.database_objects import (
     DatabaseChildIdentity, DatabaseObjectListing, DatabaseSchema,
 )
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
-from rey_lib.inferred_architecture.map_objects import MapFile
+from rey_lib.inferred_architecture.map_objects import BaseMapObject, MapFile, MapLocalVariable
 from rey_lib.inferred_architecture.map_presentation import (
-    _ASSIGNED_FACT, _FLOW_AWAIT, _HIDDEN_LINES, _INPUT_FACT, _RETURNED_FACT,
-    MapPresentation,
+    _FLOW_AWAIT, _HIDDEN_LINES, MapPresentation,
 )
 from rey_lib.inferred_architecture.map_relationship import (
-    AreaLink, ArchitectureRelationship, Derivation, ForeignKey, ForeignKeyColumn,
-    IndexReference,
+    AreaLink, ArchitectureRelationship, ArgumentPass, Derivation, ForeignKey,
+    ForeignKeyColumn, IndexReference,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
@@ -952,7 +952,7 @@ class DataFlowReading(ObjectReading):
             return super().scope()
         panels, lines = self._data_flow()
         return ([({"id": panel, "kind": "code", "label": label}, None)
-                 for panel, label, _, _ in panels],
+                 for panel, label, *_ in panels],
                 [({"id": line, "kind": "call", "source": source, "target": target}, None)
                  for line, source, target in lines])
 
@@ -1028,7 +1028,7 @@ class DataFlowReading(ObjectReading):
         """The focused operation: the map's held object of its published symbol."""
         return self.map.object_named(f"{_SYMBOL}{self.screen['code_symbol_id']}")
 
-    def _data_flow(self) -> tuple[list[tuple[str, str, str, list[tuple[str, str, str, Any]]]],
+    def _data_flow(self) -> tuple[list[tuple[str, str, str, list[tuple[str, BaseMapObject]], Any]],
                                   list[tuple[str, str, str]]]:
         """What the index establishes for the focused operation (#1642): its panel -- its
         declared inputs, its assigned locals and its returns, each a fact (row id, kind,
@@ -1040,53 +1040,77 @@ class DataFlowReading(ObjectReading):
         the call is not published. A keyword names the parameter it lands on; a
         positional argument reaches the callee, never a parameter the index does not
         bind it to. An assignment's value and a return's call are not published, so no
-        line is drawn for them."""
+        line is drawn for them.
+
+        Each fact is its held map object (#1700) -- a declared input its MapCodeParameter,
+        an assigned local its MapLocalVariable (holding every assignment site of it), a
+        return its MapReturnSite -- named by the row it is drawn as; each passing its held
+        ArgumentPass. Each panel is ``(id, label, object_type, rows, returns)``: its rows
+        ``(row id, held object)`` for the presentation to render, ``returns`` the
+        operation's published returns annotation; each line ``(id, source, target)``."""
         operation = self._operation()
+        owner = operation.map_identity
         own = f"{_SYMBOL}{operation.code_symbol_id}"
-        facts: list[tuple[str, str, str, Any]] = []
-        inputs: dict[str, str] = {}
-        assigned: dict[str, str] = {}
+        rows: list[tuple[str, BaseMapObject]] = []
+        inputs: dict[str, tuple[str, BaseMapObject]] = {}
+        assigned: dict[str, tuple[str, BaseMapObject]] = {}
         for parameter in operation.parameters:
             row = f"{_INPUT}{operation.code_symbol_id}:{parameter.name}"
-            facts.append((row, _INPUT_FACT, parameter.name, parameter.annotation))
-            inputs.setdefault(parameter.name, row)
-        for assignment in operation.assignments:
-            row = f"{_ASSIGNED}{operation.code_symbol_id}:{assignment.target_chain}"
-            if row not in {one[0] for one in facts}:
-                facts.append((row, _ASSIGNED_FACT, assignment.target_chain, None))
-            assigned.setdefault(assignment.target_chain, row)
+            held = self._hold_input(parameter, owner, row)
+            rows.append((row, held))
+            inputs.setdefault(held.name, (row, held))
+        for local in MapLocalVariable.assigned_in(owner, operation.assignments):
+            row = f"{_ASSIGNED}{operation.code_symbol_id}:{local.name}"
+            held = self.map.hold_object(local, row)
+            rows.append((row, held))
+            assigned[held.name] = (row, held)
         # Each passed name's one established source; a name both input and assigned has none.
-        sources = {name: row for name, row in (*inputs.items(), *assigned.items())
+        sources = {name: one for name, one in (*inputs.items(), *assigned.items())
                    if not (name in inputs and name in assigned)}
         for site in operation.return_sites:
             if not site.has_value:
                 continue
-            facts.append((f"{_RETURNED}{operation.code_symbol_id}:{site.ordinal}", _RETURNED_FACT,
-                          site.value_chain or site.value_kind or "", operation.returns_annotation))
-        panels: dict[str, tuple[str, str, str, list[tuple[str, str, str, Any]]]] = {
-            own: (own, operation.dotted_identity, operation.symbol_kind, facts)}
+            row = f"{_RETURNED}{operation.code_symbol_id}:{site.ordinal}"
+            rows.append((row, self.map.hold_object(replace(BaseMapObject.of(site), owner=owner),
+                                                   row)))
+        panels: dict[str, tuple[str, str, str, list[tuple[str, BaseMapObject]], Any]] = {
+            own: (own, operation.dotted_identity, operation.symbol_kind, rows,
+                  operation.returns_annotation)}
         lines: dict[str, tuple[str, str, str]] = {}
         for relationship in operation.outgoing:
             target = relationship.target_code_symbol_id
             if target is None:
                 continue
             callee = f"{_SYMBOL}{target}"
-            named = {parameter.name for parameter in relationship.target_parameters}
+            # The callee is a code symbol, as its operation is: its identity is the same kind.
+            reached = replace(owner, id=int(target))
+            named = {parameter.name: parameter for parameter in relationship.target_parameters}
             for argument in relationship.arguments:
                 source = sources.get(argument.expression or "")
                 if argument.argument_kind != _EXPRESSION or source is None:
                     continue
                 if callee not in panels:
                     panels[callee] = (callee, relationship.target_identity,
-                                      relationship.target_kind,
-                                      [(f"{_INPUT}{target}:{parameter.name}", _INPUT_FACT,
-                                        parameter.name, parameter.annotation)
-                                       for parameter in relationship.target_parameters])
-                lands = (f"{_INPUT}{target}:{argument.keyword}"
-                         if argument.keyword and argument.keyword in named else callee)
-                line = f"{_PASSES}{source}>{lands}"
-                lines.setdefault(line, (line, source, lands))
+                                      relationship.target_kind, [
+                                          (row, self._hold_input(parameter, reached, row))
+                                          for parameter in relationship.target_parameters
+                                          for row in (f"{_INPUT}{target}:{parameter.name}",)],
+                                      None)
+                lands, landing = callee, reached
+                if argument.keyword and argument.keyword in named:
+                    lands = f"{_INPUT}{target}:{argument.keyword}"
+                    landing = self._hold_input(named[argument.keyword], reached, lands).map_identity
+                self.map.hold_relationship(ArgumentPass(
+                    code_relationship_id=relationship.code_relationship_id, argument=argument,
+                    from_end=source[1].map_identity, to_end=landing))
+                line = f"{_PASSES}{source[0]}>{lands}"
+                lines.setdefault(line, (line, source[0], lands))
         return list(panels.values()), list(lines.values())
+
+    def _hold_input(self, parameter: Any, owner: Any, row: str) -> BaseMapObject:
+        """A declared input as the map's one MapCodeParameter of its operation (#1700),
+        named by the row it is drawn as."""
+        return self.map.hold_object(replace(BaseMapObject.of(parameter), owner=owner), row)
 
 
 class FlowReading(ReadingCommon):
