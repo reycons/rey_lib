@@ -413,6 +413,21 @@ class TestTheLiveQuery:
             "row_limit": 1_000,
         }
 
+    def test_results_not_collected_are_stated_where_it_happened(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#1664: the answer and the output say later results were not collected."""
+        executor = _Executor(results=[
+            StatementResult(columns=[], rows=[], row_count=1),
+            StatementResult(columns=[], rows=[], row_count=1, collection_truncated=True)])
+        monkeypatch.setattr(module, "_adapter", lambda _adapter: executor)
+
+        answer = DatabaseQuery("the text", connection=_Connection(), pageable=False).execute()
+
+        assert "collection_truncated" not in answer["results"][0]
+        assert answer["results"][1]["collection_truncated"] is True
+        assert "executed but not collected" in answer["output"]["text"]
+
     def test_execution_content_describes_actual_results_without_another_execution(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

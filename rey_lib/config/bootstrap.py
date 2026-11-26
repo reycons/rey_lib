@@ -530,6 +530,9 @@ def ai_query_operations(
                         "rows": [json_value(row) for row in result.rows],
                         "row_count": result.row_count,
                         "at_row_limit": len(result.rows) >= limit,
+                        # Stated only where it happened (#1664): later results not collected.
+                        **({"collection_truncated": True}
+                           if result.collection_truncated else {}),
                     }
                     for result in results
                 ],

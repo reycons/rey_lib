@@ -207,18 +207,33 @@ class TestDispatch:
         with pytest.raises(DatabaseError):
             _executed(_Breaks([(["a"], [(1,)])]))
 
-    def test_a_driver_that_never_finishes_is_refused_rather_than_spun_on(
+    def test_a_driver_that_never_finishes_is_not_followed_past_the_ceiling(
         self,
     ) -> None:
         # DBAPI says nextset answers true or None. One that answers true
-        # forever would spin this loop inside a request thread; it is reported
-        # as the broken driver it is.
+        # forever would spin this loop inside a request thread; collection stops
+        # at the ceiling and says it stopped (#1664) -- it is not reported as a
+        # failed execution.
+        from rey_lib.db.db_adapter import _MAX_RESULT_SETS
+
         class _Endless(_Cursor):
             def nextset(self) -> bool:
                 return True
 
-        with pytest.raises(DatabaseError, match="never says it has finished"):
-            _executed(_Endless([(["a"], [(1,)])]))
+        results = _executed(_Endless([(["a"], [(1,)])]))
+
+        assert len(results) == _MAX_RESULT_SETS
+        assert results[-1].collection_truncated
+        assert not any(one.collection_truncated for one in results[:-1])
+
+    def test_exactly_the_ceiling_is_collected_whole(self) -> None:
+        """#1664: the ceiling stops collection only when more results remain."""
+        from rey_lib.db.db_adapter import _MAX_RESULT_SETS
+
+        results = _executed(_Advancing([(["a"], [(n,)]) for n in range(_MAX_RESULT_SETS)]))
+
+        assert len(results) == _MAX_RESULT_SETS
+        assert not any(one.collection_truncated for one in results)
 
     def test_a_provider_that_claims_several_answers_with_several(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -386,15 +401,31 @@ class TestPostgresTraversal:
         with pytest.raises(DatabaseError):
             _postgres(_Breaks([(["a"], [(1,)])]), monkeypatch)
 
-    def test_a_driver_that_never_finishes_is_refused(
+    def test_results_beyond_the_ceiling_are_not_collected_and_that_is_stated(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        class _Endless(_Cursor):
-            def nextset(self) -> bool:
-                return True
+        """#1664: a collection bound, not a failed execution."""
+        from rey_lib.db.postgres_utils import _MAX_RESULT_SETS
 
-        with pytest.raises(DatabaseError, match="more than"):
-            _postgres(_Endless([(["a"], [(1,)])]), monkeypatch)
+        results = _postgres(
+            _Advancing([(["a"], [(n,)]) for n in range(_MAX_RESULT_SETS + 1)]), monkeypatch,
+        )
+
+        assert len(results) == _MAX_RESULT_SETS
+        assert results[-1].collection_truncated
+        assert not any(one.collection_truncated for one in results[:-1])
+
+    def test_exactly_the_ceiling_is_collected_whole(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from rey_lib.db.postgres_utils import _MAX_RESULT_SETS
+
+        results = _postgres(
+            _Advancing([(["a"], [(n,)]) for n in range(_MAX_RESULT_SETS)]), monkeypatch,
+        )
+
+        assert len(results) == _MAX_RESULT_SETS
+        assert not any(one.collection_truncated for one in results)
 
     def test_the_cursor_is_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         cursor = _Advancing([(["a"], [(1,)])])

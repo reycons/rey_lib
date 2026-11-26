@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+from dataclasses import replace
 from typing import Any, Callable, Optional
 
 from rey_lib.db.database_query import PageResult, StatementResult
@@ -300,16 +301,15 @@ def _execute_statements_over_dbapi(
         while _advanced(cursor) if collected else True:
             collected.append(_result_from_cursor(cursor, limit=limit))
             if len(collected) >= _MAX_RESULT_SETS:
-                _logger.debug(
-                    "driver reported more than %s result sets for statement=%s",
-                    _MAX_RESULT_SETS, _glimpse(sql_text),
-                )
-                raise DatabaseError(
-                    "DBAdapter: the driver reported more than "
-                    f"{_MAX_RESULT_SETS} result sets from one execution, which "
-                    "is a driver that never says it has finished rather than a "
-                    "batch that large."
-                )
+                # A collection bound, not an execution failure (#1664). A driver that
+                # never says it has finished is not followed past the ceiling either.
+                if _advanced(cursor):
+                    collected[-1] = replace(collected[-1], collection_truncated=True)
+                    _logger.warning(
+                        "DBAdapter: results beyond %s from one execution were not "
+                        "collected; the execution completed", _MAX_RESULT_SETS,
+                    )
+                break
         return collected
     except Exception as exc:
         _logger.debug(
@@ -321,13 +321,12 @@ def _execute_statements_over_dbapi(
             cursor.close()
 
 
-#: How many result sets one execution may expose before this stops believing the
-#: driver.
+#: How many result sets are collected from one execution.
 #:
-#: Not a limit on a batch. DBAPI says ``nextset`` answers true or None, and a
-#: driver that answers true forever would spin this loop inside a request thread
-#: with nothing to show for it. Reaching this is a broken driver, and it is
-#: reported as one rather than hung on.
+#: Not a limit on a batch: the execution has already run. DBAPI says ``nextset``
+#: answers true or None, and a driver that answers true forever would spin this
+#: loop inside a request thread. Collection stops here and the last result
+#: collected says later results were not collected (#1664).
 _MAX_RESULT_SETS = 256
 
 

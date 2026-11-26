@@ -135,6 +135,10 @@ class StatementResult:
     #: A neutral kind per column, where the provider stated one. See
     #: ``PageResult.column_kinds``.
     column_kinds: dict[str, str] = field(default_factory=dict)
+    #: True on the last result collected when the execution exposed more results
+    #: than a provider collects from one execution (#1664). The execution itself
+    #: completed; only the results after this one were not collected.
+    collection_truncated: bool = False
 
 
 @dataclass
@@ -495,6 +499,8 @@ class DatabaseQuery:
                     "rows": list(result.rows),
                     "row_count": result.row_count,
                     "at_row_limit": len(result.rows) >= RESULT_ROW_LIMIT,
+                    # Stated only where it happened (#1664): later results not collected.
+                    **({"collection_truncated": True} if result.collection_truncated else {}),
                 }
                 for result in results
             ],
@@ -602,6 +608,9 @@ class DatabaseQuery:
                 if one["at_row_limit"]:
                     facts.append(f"Row limit reached: {RESULT_ROW_LIMIT}; more rows unknown")
                     summary += f" Row limit reached ({RESULT_ROW_LIMIT}); more rows unknown."
+                if one.get("collection_truncated"):
+                    facts.append("Results after this one were executed but not collected")
+                    summary += " Results after this one were executed but not collected."
             summaries.append(summary)
             statistics.append(Content(f"Result {at}", "\n".join(facts), "text").projection()["content"])
         return {

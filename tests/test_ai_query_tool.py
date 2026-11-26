@@ -142,6 +142,24 @@ class TestComposition:
         assert answer["results"][0]["at_row_limit"] is True
         assert answer["row_limit"] == 1
 
+    def test_results_not_collected_are_stated_on_the_last_result_only(
+        self, operations: dict, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#1664: the execution completed; later results were not collected, and it says so."""
+        def run(self: Any, conn: Any, *, limit: int, adapter: Any = None) -> tuple:
+            return (StatementResult(columns=[], rows=[], row_count=1),
+                    StatementResult(columns=[], rows=[], row_count=1,
+                                    collection_truncated=True))
+
+        monkeypatch.setattr(database_query.DatabaseQuery, "run", run)
+
+        answer = operations["llm_reader"]["database.query"](
+            {"sql": "the statement"}, _task().tools[0],
+        )
+
+        assert "collection_truncated" not in answer["results"][0]
+        assert answer["results"][1]["collection_truncated"] is True
+
     def test_a_tool_stating_no_limit_is_refused(self, operations: dict, ran: list) -> None:
         unlimited = AITool(name="query", capability_key="database.query")
 

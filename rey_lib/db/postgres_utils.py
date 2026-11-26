@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Callable, Iterable, Optional
 
@@ -443,10 +444,16 @@ def execute_statements(
                 column_kinds=_column_kinds(description),
             ))
             if len(collected) >= _MAX_RESULT_SETS:
-                raise DatabaseError(
-                    "postgres_utils: the driver reported more than "
-                    f"{_MAX_RESULT_SETS} result sets from one execution."
-                )
+                # A collection bound, not an execution failure (#1664): the text has
+                # executed; what lies beyond the ceiling is not collected, and the
+                # last result collected says so.
+                if _advanced(cursor):
+                    collected[-1] = replace(collected[-1], collection_truncated=True)
+                    _logger.warning(
+                        "postgres_utils: results beyond %s from one execution were not "
+                        "collected; the execution completed", _MAX_RESULT_SETS,
+                    )
+                break
         if began and driver.info.transaction_status == _psycopg().pq.TransactionStatus.INTRANS:
             # The text may have ended the transaction itself; only one still open
             # is committed, so no COMMIT is sent to a session holding none.
