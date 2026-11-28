@@ -20,7 +20,7 @@ import threading
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 from rey_lib.ai.content import AIContentKind
 from rey_lib.ai.conversation import AIConversation
@@ -109,6 +109,62 @@ _MAX_TOOL_CORRECTIONS = 2
 #: a completed investigation. A second invalid answer fails a structured task; an
 #: enveloped task's reaches the conversation, undelivered (#1714).
 _MAX_OUTPUT_CORRECTIONS = 1
+
+
+def _pydantic_usage(usage: Any) -> AIUsage:
+    """Pydantic AI's token counts as AIUsage (#1754), each in the library's own meaning.
+
+    Its ``input_tokens`` already includes the cached tokens (the library normalizes
+    every provider to that), so the effective input is ``input_tokens`` itself and
+    the cache counts are not added again. The library reports an unreported count
+    as 0; that 0 is kept as given. Its ``cost`` is a price-table estimate and is
+    not read.
+    """
+    return AIUsage(
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_read_tokens=usage.cache_read_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+        effective_input_tokens=usage.input_tokens,
+    )
+
+
+def _sdk_usage(spent: Mapping[str, Any] | None) -> AIUsage:
+    """One Claude Agent SDK query's token counts as AIUsage (#1754).
+
+    The SDK's ``usage`` keeps the provider's meaning: ``input_tokens`` is the
+    uncached input, and the cache reads and writes are reported beside it, so the
+    effective input is the three together. A count the SDK did not report is None,
+    and so is the effective input that would need it. ``total_cost_usd`` is not read.
+    """
+    given = dict(spent or {})
+
+    def count(name: str) -> int | None:
+        value = given.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    uncached = count("input_tokens")
+    read = count("cache_read_input_tokens")
+    write = count("cache_creation_input_tokens")
+    return AIUsage(
+        input_tokens=uncached,
+        output_tokens=count("output_tokens"),
+        cache_read_tokens=read,
+        cache_write_tokens=write,
+        effective_input_tokens=(None if None in (uncached, read, write)
+                                else uncached + read + write),
+    )
+
+
+def _accumulated(parts: Sequence[AIUsage]) -> AIUsage:
+    """Several queries' usage added field by field (#1754): unknown where any part is."""
+    def added(name: str) -> int | None:
+        values = [getattr(one, name) for one in parts]
+        return None if not values or None in values else sum(values)
+
+    return AIUsage(**{name: added(name) for name in (
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+        "effective_input_tokens")})
 
 
 def _undelivered(task: AITask, attempt: AIAttempt) -> AIOutput:
@@ -750,14 +806,16 @@ class AI:
                     tell if observe is not None or record is not None else None,
                     execution_id,
                 )
-            except AIOutputError:
+            except AIOutputError as invalid:
                 # THE CONTRACT GOVERNS DELIVERY, NOT WHETHER THE READER IS ANSWERED
                 # (#1714): an enveloped answer still incompatible after its correction
                 # reaches the conversation as markdown saying why, never its destination.
                 if not enveloped or not attempts or not attempts[-1].raw_output:
                     raise
                 output = _undelivered(task, attempts[-1])
-                usage, tool_calls, tool_results = AIUsage(), (), ()
+                # What the engine measured is kept (#1754); unknown when it gave none.
+                usage = getattr(invalid, "usage", None) or AIUsage()
+                tool_calls, tool_results = (), ()
             else:
                 # A DECLINED ARTIFACT IS A FAILED TASK, never a completed one: the
                 # model's REJECTED note is its refusal, said as the task's failure.
@@ -1009,7 +1067,12 @@ class AI:
             UsageLimitExceeded,
             UserError,
         )
-        from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
+        from pydantic_ai.messages import (
+            ModelResponse,
+            RetryPromptPart,
+            ToolCallPart,
+            ToolReturnPart,
+        )
 
         key = task.task_key or "(default)"
 
@@ -1073,7 +1136,13 @@ class AI:
                     event_stream_handler=relay if tell is not None else None,
                     cancellation_token=token,
                 )
-            output = self._parse_task_output(task, schema, run.output)
+            used = _pydantic_usage(run.usage)
+            try:
+                output = self._parse_task_output(task, schema, run.output)
+            except AIOutputError as invalid:
+                # What was consumed goes with the refusal (#1754), as the tries do.
+                invalid.usage = used
+                raise
             # The run's tool exchange, from its own messages in their order --
             # as _translated states it for an observer: a result is failed where
             # the owner refused the call (ToolFailed) or it was sent back for
@@ -1116,19 +1185,23 @@ class AI:
                     f"AI task '{key}' exhausted its tool-correction allowance: {refused}",
                     cause=error,
                 ) from error
-            raise AIOutputError(
+            refusal = AIOutputError(
                 f"AI task '{key}' produced no output that satisfies its contract.",
                 cause=error,
-            ) from error
+            )
+            # The run ended without its own total: the responses it kept carry what
+            # each request consumed; their token counts are added field by field
+            # (#1754) -- tokens only, never the library's cost accumulation.
+            refusal.usage = _accumulated([
+                _pydantic_usage(message.usage) for message in exchanged or ()
+                if isinstance(message, ModelResponse)])
+            raise refusal from error
         except ModelAPIError as error:
             raise AIProviderError(
                 f"The engine for AI task '{key}' refused or could not be reached.",
                 cause=error,
             ) from error
-        return output, AIUsage(
-            input_tokens=int(run.usage.input_tokens or 0),
-            output_tokens=int(run.usage.output_tokens or 0),
-        ), exchange
+        return output, used, exchange
 
     def _run_claude_agent_sdk(
         self,
@@ -1232,6 +1305,9 @@ class AI:
         async def converse(client: Any) -> tuple[AIOutput, AIUsage]:
             """Ask, then correct in the same session until the answer is valid."""
             corrections = _MAX_OUTPUT_CORRECTIONS
+            # Each query's own usage (#1754): the SDK reports it per query, so the
+            # correction queries are added to the first, never re-read as a total.
+            queries: list[AIUsage] = []
             used = AIUsage()
             message = prompt
             calls.clear()
@@ -1257,11 +1333,8 @@ class AI:
                     raise AIProviderError(
                         f"The engine for AI task '{key}' ended without a result."
                     )
-                spent = dict(outcome.usage or {})
-                used = AIUsage(
-                    input_tokens=used.input_tokens + int(spent.get("input_tokens") or 0),
-                    output_tokens=used.output_tokens + int(spent.get("output_tokens") or 0),
-                )
+                queries.append(_sdk_usage(outcome.usage))
+                used = _accumulated(queries)
                 if outcome.is_error:
                     if outcome.subtype == "error_max_turns":
                         raise AIExecutionError(f"AI task '{key}' reached a usage limit.")
@@ -1281,10 +1354,13 @@ class AI:
                     return self._parse_task_output(task, schema, answer), used
                 except AIOutputError as invalid:
                     if corrections <= 0:
-                        raise AIOutputError(
+                        refusal = AIOutputError(
                             f"AI task '{key}' produced no output that satisfies its "
                             "contract.", cause=invalid,
-                        ) from invalid
+                        )
+                        # Every query's consumption goes with the refusal (#1754).
+                        refusal.usage = used
+                        raise refusal from invalid
                     corrections -= 1
                     message = str(invalid)
 

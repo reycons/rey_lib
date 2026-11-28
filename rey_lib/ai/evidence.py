@@ -195,8 +195,9 @@ def result_of(task: Any, result: Any, *, task_run_id: str = "") -> dict[str, Any
         # What the model answered, exactly as received, and every try before it.
         "raw_output": str(getattr(output, "raw", "") or ""),
         "attempts": [_attempt(one) for one in getattr(execution, "attempts", ())],
-        "usage": {"input_tokens": int(result.usage.input_tokens),
-                  "output_tokens": int(result.usage.output_tokens)},
+        # As the engine reported them; null where it reported none (#1754).
+        "usage": {"input_tokens": result.usage.input_tokens,
+                  "output_tokens": result.usage.output_tokens},
         "tool_calls": [_plain(call) for call in result.tool_calls],
         "tool_results": [_plain(answer) for answer in result.tool_results],
         # An answer whose artifact could not be delivered says so (#1714).

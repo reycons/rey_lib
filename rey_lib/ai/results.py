@@ -101,18 +101,37 @@ class AIOutput:
 
 @dataclass(frozen=True)
 class AIUsage:
-    """What the execution consumed, where the provider reports it.
+    """The tokens an execution consumed, as its engine reports them (#1754).
 
-    Zero means "not reported", as the old envelope also meant. No accounting
-    guarantee is invented on top of a provider that does not give one.
+    Token consumption only -- never cost. A reported zero is a measurement; None
+    means the engine did not report it. Each field keeps its engine's meaning:
+
+    - ``input_tokens``: the input as the engine counts it. For Pydantic AI it
+      already includes the cached tokens; for the Claude Agent SDK it is the
+      uncached input only.
+    - ``cache_read_tokens``, ``cache_write_tokens``: input read from, and written
+      to, the provider's prompt cache.
+    - ``effective_input_tokens``: all input the model received, each cached token
+      counted once -- Pydantic AI's ``input_tokens``; the Claude Agent SDK's
+      uncached input plus cache read plus cache write.
+    - ``output_tokens``: the output.
+
+    Pydantic AI reports an unreported token count as 0, so there a 0 cannot be
+    told from "not reported"; its value is kept as the library gives it.
     """
 
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    effective_input_tokens: int | None = None
 
     @property
-    def total_tokens(self) -> int:
-        return self.input_tokens + self.output_tokens
+    def total_tokens(self) -> int | None:
+        """Effective input plus output; unknown when either is."""
+        if self.effective_input_tokens is None or self.output_tokens is None:
+            return None
+        return self.effective_input_tokens + self.output_tokens
 
 
 @dataclass(frozen=True)
