@@ -16,7 +16,9 @@ import pytest
 from rey_lib.content import Content
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.inferred_architecture import object_map as module
-from rey_lib.inferred_architecture.map_relationship import AreaLink, ArchitectureRelationship
+from rey_lib.inferred_architecture.map_relationship import (
+    AreaLink, ArchitectureRelationship, ForeignKeyColumn,
+)
 from rey_lib.inferred_architecture.readings import FlowReading
 from rey_lib.inferred_architecture.object_map import DATA_FLOW_PROJECTION
 from rey_lib.inferred_architecture import (
@@ -488,6 +490,50 @@ def test_the_whole_views_actions_act_on_another_schemas_held_table(
     for on in ("hidden_connections", "hidden_relationships"):
         held.focus(**declared(on))
         assert external in held.flagged(on) and "table:run" in held.flagged(on)
+
+
+def test_a_key_into_another_schema_has_its_column_pairs_held_and_drawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1716: a foreign key that reaches another schema's held table has its column pairs
+    held by the reading, whatever is expanded; opened, each pair is drawn from the held
+    relationship to the other schema's table -- at its box here, the read stating no
+    column rows."""
+    code = schema_objects({"tables": [
+        {"identity": {"schema": "code", "name": "installation"},
+         "columns": [{"name": "installation_id", "type": "bigint", "nullable": False,
+                      "ordinal": 1}],
+         "primary_key": None, "foreign_keys": []}]},
+        connection="rey apps", catalog="rey_apps", schema="code")
+    monkeypatch.setattr(module.DatabaseSchema, "read", lambda *args: code)
+
+    class _Control:
+        def object_map_column_lineage(self, *args: Any) -> dict[str, Any]:
+            return {"columns": [], "transforms": [], "edges": [], "upstream": [],
+                    "downstream": []}
+
+    held = _schema(connection=SimpleNamespace(handle=lambda: "handle", name="rey apps"),
+                   control=_Control())
+    external = "external:code.installation"
+    held.projection()
+    # Held before anything is opened: the object model is not the display's.
+    column = held.column_at("code", "installation", "installation_id")
+    assert column is not None
+    pairs = held.relationships_of(column, ForeignKeyColumn.KIND)
+    assert [(p.key.name, p.column, p.referenced_column) for p in pairs] == [
+        ("run_log_installation_fk", "installation_id", "installation_id")]
+
+    opened = next(a["command"]["focus"] for a in held.projection()["actions"]
+                  if a.get("role", {}).get("on") == "opened")
+    held.focus(**opened)
+    projected = held.projection()
+    line = next(e for e in projected["edges"]
+                if e["id"] == "fk_column:table:run_log:run_log_installation_fk:1:0")
+    assert (line["from"], line["to"]) == ("table:run_log", external)
+    assert (line["constraint"], line["columns"], line["referenced_columns"]) == (
+        "run_log_installation_fk", ["installation_id"], ["installation_id"])
+    # Still the one pair the map holds once drawn.
+    assert held.relationships_of(column, ForeignKeyColumn.KIND) == pairs
 
 
 def test_a_map_with_no_live_connection_draws_another_schemas_table_as_its_reference() -> None:
