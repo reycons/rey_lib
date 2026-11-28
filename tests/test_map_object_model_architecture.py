@@ -21,6 +21,7 @@ import rey_lib.inferred_architecture as package
 from rey_lib.inferred_architecture.map_objects import (
     BaseMapObject, MapColumn, MapDatabaseMember, MapParameter,
 )
+from rey_lib.inferred_architecture.map_presentation import RelationshipPill
 from rey_lib.inferred_architecture.map_relationship import IndexReference, MapRelationship
 from rey_lib.inferred_architecture.object_map import ObjectMap
 from tests import test_object_map as maps
@@ -260,6 +261,25 @@ def test_presentation_never_constructs_or_holds_a_relationship() -> None:
             or (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
                 and node.func.value.id in kinds)))
     assert found == []
+
+
+def test_a_relationship_pill_is_its_own_presentation_object() -> None:
+    """#1745 Slice B, rule item 9: a relationship pill is a presentation object, never held
+    -- RelationshipPill owns its id, its half lines and what it is drawn as; MapPresentation
+    composes pills and builds none of their parts itself: no node keyed by its relationship,
+    no pill id spelled, no half-line map of its own."""
+    found = sorted(
+        f"{owner}.{function}:{node.lineno}"
+        for node, owner, function in _owners(_tree("map_presentation.py"))
+        if owner != "RelationshipPill" and (
+            (isinstance(node, ast.Dict) and any(isinstance(key, ast.Constant)
+                                                and key.value == "relationship"
+                                                for key in node.keys))
+            or (isinstance(node, ast.Constant) and node.value in ("pill:", ":to-pill", ":from-pill"))
+            or (isinstance(node, ast.Attribute) and node.attr == "pill_lines"
+                and isinstance(node.ctx, ast.Store))))
+    assert found == []
+    assert not issubclass(RelationshipPill, (BaseMapObject, MapRelationship))
 
 
 def test_presentation_never_interprets_an_elements_published_row() -> None:

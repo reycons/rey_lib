@@ -66,14 +66,6 @@ _COLUMN_FLOW_EDGE: Final = "column_flow:"
 _FK_COLUMN_EDGE: Final = "fk_column:"
 #: The toolbar toggle that shows derivation detail (#1426, the user's ruling).
 _DERIVATION_DETAIL_LABEL: Final = "Transforms"
-#: A relationship line's pill (#1477): its id is the line's, prefixed; its two
-#: halves are the line's id with these suffixes.
-_PILL: Final = "pill:"
-_FROM_PILL: Final = ":to-pill"
-_TO_PILL: Final = ":from-pill"
-#: The role of a pill that is a relationship (a call, a read, a reference): drawn
-#: without the transform's icon. A pill whose operations change data has none.
-_RELATIONSHIP_PILL: Final = "relationship"
 #: The operation a line with none published reads as: Python code invoking a
 #: routine calls it; a routine's read selects.
 _PILL_KIND_LABELS: Final = {"invoke": "call", "read": "select"}
@@ -144,6 +136,59 @@ _OBJECT_LEGEND: Final = (
 )
 
 
+class RelationshipPill:
+    """One relationship line's pill (#1477, #1745): a presentation object -- never held by
+    ObjectMap -- standing for the held relationship whose line it is drawn on.
+
+    It owns its presentation identity (its id and its two half lines' ids), its
+    relationship association (the line it draws and the held relationship's identity) and
+    its presentation properties (its label, and its role: a relationship whose operations
+    change no data -- a call, a read, a reference -- is drawn without the transform's
+    icon). MapPresentation composes pills; what a pill is drawn as is the pill's own.
+    """
+
+    #: Its id is the line's, prefixed; its two halves are the line's id with a suffix:
+    #: in from the line's source, out to the line's target.
+    PREFIX: ClassVar[str] = "pill:"
+    INTO: ClassVar[str] = ":to-pill"
+    OUT_OF: ClassVar[str] = ":from-pill"
+    #: The role of a pill whose relationship changes no data.
+    ROLE: ClassVar[str] = "relationship"
+
+    def __init__(self, line: dict[str, Any], relationship: tuple[Any, ...], label: str,
+                 changes_data: bool) -> None:
+        """The pill on ``line`` -- the held ``relationship``'s, by its identity --
+        labelled ``label``; ``changes_data`` as the relationship states it."""
+        self.line = line
+        self.relationship = relationship
+        self.label = label
+        self.changes_data = changes_data
+
+    @property
+    def id(self) -> str:
+        """Its presentation id: the line's, prefixed."""
+        return f"{self.PREFIX}{self.line['id']}"
+
+    @property
+    def half_ids(self) -> tuple[str, str]:
+        """Its two half lines' ids: in from the line's source, out to its target."""
+        return f"{self.line['id']}{self.INTO}", f"{self.line['id']}{self.OUT_OF}"
+
+    def node(self) -> dict[str, Any]:
+        """The node it is drawn as: the transform node, inline on its line."""
+        return {"id": self.id, "kind": "transform", "relationship": self.line["id"],
+                "label": self.label, **({"role": self.ROLE} if not self.changes_data else {})}
+
+    def halves(self) -> list[dict[str, Any]]:
+        """Its line's two halves through it, each the line's facts but its operations."""
+        into, out_of = self.half_ids
+        halves = [{**self.line, "id": into, "target": self.id},
+                  {**self.line, "id": out_of, "source": self.id}]
+        for half in halves:
+            half.pop("operations", None)
+        return halves
+
+
 class MapPresentation:
     """The drawn parts of one projection of one Map, and the answers gestures on them
     need -- built per projection by the reading that projects, never kept."""
@@ -164,10 +209,9 @@ class MapPresentation:
         #: Each drawn control to what it is and the object it is on: (control kind, object)
         #: -- what pressing it means is the reading's (#1552).
         self.controls: dict[str, tuple[str, str]] = {}
-        #: Each pill (#1477) to the line it draws and the relationship it is.
-        self.pills: dict[str, dict[str, Any]] = {}
-        #: Each half line of a pill to the pill it is.
-        self.pill_lines: dict[str, str] = {}
+        #: The relationship pills drawn (#1477, #1745), by id: each its own presentation
+        #: object -- its identity, its relationship and its line, what it is drawn as.
+        self.pills: dict[str, RelationshipPill] = {}
         #: The column rows drawn: a double-click focuses one.
         self.column_rows: set[str] = set()
         #: Each drawn lineage line to the relationship it is (#1551): a derivation step,
@@ -823,7 +867,7 @@ class MapPresentation:
 
         def ends(edge: dict[str, Any]) -> set[str]:
             """A line's ends -- through a pill, its whole line's -- and their objects."""
-            whole = next((self.pills[one]["edge"] for one in (edge["source"], edge["target"])
+            whole = next((self.pills[one].line for one in (edge["source"], edge["target"])
                           if one in self.pills), edge)
             drawn = {whole["source"], whole["target"]}
             return drawn | {owner.get(end, end) for end in drawn}
@@ -940,7 +984,6 @@ class MapPresentation:
         two halves through the pill. Only object-to-object lines between drawn
         database or code objects: column lines are untouched."""
         self.pills = {}
-        self.pill_lines = {}
         drawn = {node["id"]: node for node in nodes if not node.get("parent")
                  and node.get("kind") != "transform"}
         # A line may end at a panel's row -- a Python member's (#1461): its object is
@@ -957,23 +1000,20 @@ class MapPresentation:
                     or not any(self._routine(one["id"]) for one in ends)):
                 kept.append(edge)
                 continue
-            pill = f"{_PILL}{edge['id']}"
             created = str(ends[1].get("kind") or "")
-            nodes.append({"id": pill, "kind": "transform", "relationship": edge["id"],
-                          "label": " · ".join(self._operation_label(one, created)
-                                              for one in held.operations)
-                          or self._operation_label(_PILL_KIND_LABELS.get(edge["kind"],
-                                                                         edge["kind"])),
-                          **({"role": _RELATIONSHIP_PILL} if not held.changes_data else {})})
-            halves = [{**edge, "id": f"{edge['id']}{_FROM_PILL}", "target": pill},
-                      {**edge, "id": f"{edge['id']}{_TO_PILL}", "source": pill}]
-            for half in halves:
-                half.pop("operations", None)
-                self.pill_lines[half["id"]] = pill
-            kept.extend(halves)
-            self.pills[pill] = {"edge": edge, "relationship": held.identity}
-            self.drawn_ids |= {pill, *(half["id"] for half in halves)}
+            label = (" · ".join(self._operation_label(one, created) for one in held.operations)
+                     or self._operation_label(_PILL_KIND_LABELS.get(edge["kind"], edge["kind"])))
+            pill = RelationshipPill(edge, held.identity, label, held.changes_data)
+            nodes.append(pill.node())
+            kept.extend(pill.halves())
+            self.pills[pill.id] = pill
+            self.drawn_ids |= {pill.id, *pill.half_ids}
         edges[:] = kept
+
+    @property
+    def pill_lines(self) -> dict[str, str]:
+        """Each half line of a drawn pill to the pill it is -- each pill's own answer."""
+        return {half: pill.id for pill in self.pills.values() for half in pill.half_ids}
 
     def _routine(self, node_id: str) -> bool:
         """Whether a relationship's drawn end is a routine (#1489): its held mapped
@@ -984,11 +1024,11 @@ class MapPresentation:
         """A selected pill's relationship and the statements responsible for it (#1477),
         as the relationship states them; None when no pill is selected."""
         selected = self.map.selected or ""
-        held = self.pills.get(selected)
-        if held is None:
+        pill = self.pills.get(selected)
+        if pill is None:
             return None
-        edge = held["edge"]
-        statements = self.map.relationship(held["relationship"]).details()["statements"]
+        edge = pill.line
+        statements = self.map.relationship(pill.relationship).details()["statements"]
         names = {node["id"]: node.get("label", node["id"]) for node in nodes}
         label = next((node["label"] for node in nodes if node["id"] == selected), "")
         rows = [["Relationship", label],
