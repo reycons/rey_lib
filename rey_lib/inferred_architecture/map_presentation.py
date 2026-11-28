@@ -32,7 +32,7 @@ from rey_lib.inferred_architecture.map_objects import (
     MapApplication, MapCodeParameter, MapLocalVariable, MapReturnSite,
 )
 from rey_lib.inferred_architecture.map_relationship import (
-    Derivation, ForeignKeyColumn, IndexReference,
+    Derivation, IndexReference, MapRelationship,
 )
 
 if TYPE_CHECKING:
@@ -1060,13 +1060,16 @@ class MapPresentation:
                        routines: set[str], external: dict[tuple[str, str], str],
                        traverse: Callable[..., list[tuple[tuple[str, ...],
                                                           tuple[Derivation, ...]]]],
-                       rows: dict[str, Any]) -> dict[str, Any]:
+                       rows: dict[str, Any],
+                       pairs: dict[tuple[str, int], tuple[MapRelationship, ...]],
+                       ) -> dict[str, Any]:
         """Draw the expanded tables' and views' column rows, and the lines that reach
         them, from the reading's lineage ``read`` and the facts it resolved: each
         column's type and keys through their owners (``columns_known``), the drawn
         object of each database identity (``owners``), the opened objects whose
-        members are parameters (``routines``), and the drawn element of each table
-        outside the schema (``external``). Returns what was drawn: ``columns``,
+        members are parameters (``routines``), the drawn element of each table
+        outside the schema (``external``), and the held column pairs of each opened
+        table's keys (``pairs``, #1716). Returns what was drawn: ``columns``,
         ``transforms``, ``lines``, ``display`` (each column to where it is drawn),
         ``used`` and ``names``.
 
@@ -1125,7 +1128,7 @@ class MapPresentation:
         lines = self.derivation_edges(traverse(read, display, columns, transforms),
                                       display, shown)
         lines.update(self._foreign_key_edges(edges, rows, identities, expanded, display,
-                                             row_of, external))
+                                             row_of, external, pairs))
         used = {end for edge in lines.values() for end in (edge["from"], edge["to"])}
         drawn_transforms = [{k: v for k, v in one.items() if k != "within"}
                             for key, one in transforms.items() if key in shown and key in used]
@@ -1231,12 +1234,15 @@ class MapPresentation:
     def _foreign_key_edges(self, edges: list[dict[str, Any]], rows: dict[str, Any],
                            identities: dict[str, tuple[str, str, str]], expanded: set[str],
                            display: dict[str, str], row_of: dict[Any, str],
-                           external: dict[tuple[str, str], str]) -> dict[str, dict[str, Any]]:
+                           external: dict[tuple[str, str], str],
+                           pairs: dict[tuple[str, int], tuple[MapRelationship, ...]],
+                           ) -> dict[str, dict[str, Any]]:
         """A foreign key with an expanded end, drawn per column pair instead of per object
-        (#1426): each pair the map's relationship (#1491), its two ends the MapColumns the
-        map resolves it to (#1678), each drawn at its column's row (``row_of``) or at its
-        object's box when collapsed; both ends collapsed, the object-level key stays.
-        ``external`` names the drawn element of each table outside the map's schema."""
+        (#1426): each pair the map's relationship (#1491) the reading holds (#1716,
+        ``pairs``, by drawn table and key), its two ends the MapColumns the map resolves it
+        to (#1678), each drawn at its column's row (``row_of``) or at its object's box when
+        collapsed; both ends collapsed, the object-level key stays. ``external`` names the
+        drawn element of each table outside the map's schema."""
         by_identity = {identity: element_id for element_id, identity in identities.items()}
         ends = {edge["id"] for edge in edges}
         drawn: dict[str, dict[str, Any]] = {}
@@ -1250,8 +1256,7 @@ class MapPresentation:
                 if target is None or (source not in expanded and target not in expanded):
                     continue
                 replaced |= {(source, target), (target, source)}
-                for pair, relationship in enumerate(ForeignKeyColumn.pairs(key)):
-                    held = self.map.hold_relationship(relationship)
+                for pair, held in enumerate(pairs.get((source, index), ())):
                     facts = held.details()
                     # Its ends are the map's MapColumns (#1678); drawn at their rows.
                     first, second = self.map.ends(held)

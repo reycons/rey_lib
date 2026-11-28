@@ -2493,6 +2493,10 @@ class SchemaReading(ReadingCommon):
                                          "label": f"{key.referenced_schema}.{key.referenced_table}"},
                                         None)
                 self.map.hold_relationship(ForeignKey(key))
+                # Its column pairs are the map's relationships as the key is (#1716): held
+                # by the reading; the presentation draws those an expanded end shows.
+                for pair in ForeignKeyColumn.pairs(key):
+                    self.map.hold_relationship(pair)
                 relations.append(({
                     "id": f"fk:{name}:{key.name}:{index}", "kind": "foreign_key",
                     "source": f"{_TABLE}{name}", "target": target,
@@ -2663,6 +2667,12 @@ class SchemaReading(ReadingCommon):
         # The foreign keys are their tables' own (DatabaseTable.foreign_keys).
         rows = {element_id: one for element_id, one in held.items()
                 if hasattr(one, "foreign_keys")}
+        # Each of their keys' column pairs, the one the map holds (#1716) -- a table of
+        # another schema's held here too: by key, in its order, as presentation draws them.
+        pairs = {(element_id, index): tuple(self.map.hold_relationship(one)
+                                            for one in ForeignKeyColumn.pairs(key))
+                 for element_id, row in rows.items() if row is not None
+                 for index, key in enumerate(row.foreign_keys)}
         known = {column["id"]: self._known_column(held[owner], column["id"], column["column"])
                  for column in read.get("columns") or []
                  if (owner := owner_of.get((column["schema"], column["name"],
@@ -2678,7 +2688,7 @@ class SchemaReading(ReadingCommon):
                            for edge in edges)}
         drawn = presentation.column_lineage(nodes, edges, expanded, identities, read, known,
                                             detail, owners, routines, external,
-                                            self.derivation_paths, rows)
+                                            self.derivation_paths, rows, pairs)
         self._retain(presentation)
         selected = self.map.selected
         if selected not in self.lineage_ids:

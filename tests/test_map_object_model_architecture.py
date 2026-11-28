@@ -246,6 +246,22 @@ def test_presentation_never_interprets_a_relationships_published_row() -> None:
     assert _row_facts("map_presentation.py") & RELATIONSHIP_ROW_FACTS == set()
 
 
+def test_presentation_never_constructs_or_holds_a_relationship() -> None:
+    """Rule items 5 and 7 (#1716): a relationship is the reading's to construct and
+    register through ObjectMap; the presentation draws the ones held -- it calls no
+    hold_relationship and builds no relationship, by its class or a classmethod of it."""
+    kinds = {one.__name__ for one in [MapRelationship, *_subclasses(MapRelationship)]}
+    found = sorted(
+        f"{function}:{node.lineno}"
+        for node, _, function in _owners(_tree("map_presentation.py"))
+        if isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr == "hold_relationship")
+            or (isinstance(node.func, ast.Name) and node.func.id in kinds)
+            or (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in kinds)))
+    assert found == []
+
+
 def test_presentation_never_interprets_an_elements_published_row() -> None:
     """Rule item 7: an area's and a logical object's facts come from their held objects
     (#1702)."""
