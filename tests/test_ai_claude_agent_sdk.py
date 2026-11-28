@@ -255,8 +255,11 @@ class TestStructuredAndCorrection:
 
 
 #: The answer run 7322 gave (#1396): a valid envelope behind narration, in a code fence.
-_NARRATED = ("I have enough from my queries. Let me compose it.\n\n```json\n"
-             + enveloped("# Slides") + "\n```")
+#: An answer with no artifact a text-only destination accepts: it needs correcting.
+_NARRATED = "I have enough from my queries. Here are your slides, described in prose."
+#: One envelope behind narration and inside a fence: formatting, recovered (#1714).
+_ENVELOPE_NARRATED = ("I have enough from my queries. Let me compose it.\n\n```json\n"
+                      + enveloped("# Slides") + "\n```")
 
 
 def _envelope_result(raw: str) -> ResultMessage:
@@ -277,7 +280,11 @@ def _investigation() -> list[Any]:
 
 
 class TestEnvelopeCorrection:
-    """#1396: one correction of a malformed envelope, in the same session."""
+    """#1396: one correction of a malformed envelope, in the same session.
+
+    Held on a destination that does not accept markdown: there a narrated answer is
+    no artifact and is corrected; where markdown is accepted it is the answer (#1714).
+    """
 
     def test_the_governed_allowance_is_one_correction(self) -> None:
         assert ai_module._MAX_OUTPUT_CORRECTIONS == 1
@@ -287,7 +294,7 @@ class TestEnvelopeCorrection:
     ) -> None:
         sessions = _Sessions([*_investigation(), _envelope_result(_NARRATED)],
                              [_envelope_result(enveloped("# Slides"))])
-        task = _task()
+        task = _task(artifact_types=("text",))
 
         result = _ai(sessions, monkeypatch,
                      corrections=ai_module._MAX_OUTPUT_CORRECTIONS).execute_task(task)
@@ -309,28 +316,48 @@ class TestEnvelopeCorrection:
         assert attempts[1].raw_output == enveloped("# Slides")
         assert result.output.raw == enveloped("# Slides")
 
-    def test_two_malformed_envelopes_fail(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        sessions = _Sessions([_envelope_result(_NARRATED)], [_envelope_result(_NARRATED)])
-        task = _task()
-
-        with pytest.raises(AIOutputError, match="satisfies its contract") as raised:
-            _ai(sessions, monkeypatch,
-                corrections=ai_module._MAX_OUTPUT_CORRECTIONS).execute_task(task)
-
-        assert task.status == AITask.FAILED
-        assert len(sessions.queries) == 2
-        assert [one.failed for one in raised.value.attempts] == [True, True]
-
-    def test_validation_is_unchanged_a_corrected_answer_must_still_be_an_envelope(
+    def test_two_malformed_answers_reach_the_conversation_undelivered(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # The correction is validated exactly as the first answer: prose is refused.
+        """After its one correction, the answer is the reader's, never its destination's."""
+        sessions = _Sessions([_envelope_result(_NARRATED)], [_envelope_result(_NARRATED)])
+        task = _task(artifact_types=("text",))
+
+        result = _ai(sessions, monkeypatch,
+                     corrections=ai_module._MAX_OUTPUT_CORRECTIONS).execute_task(task)
+
+        assert task.status == AITask.COMPLETED
+        assert len(sessions.queries) == 2
+        assert [one.failed for one in result.execution.attempts] == [True, True]
+        assert result.media_type == "text/markdown" and result.text.endswith(_NARRATED)
+        assert result.output.notes[0].startswith("UNDELIVERED: ")
+
+    def test_an_envelope_behind_narration_completes_without_a_correction(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Formatting, absorbed (#1714): the narrated envelope is the answer."""
+        sessions = _Sessions([_envelope_result(_ENVELOPE_NARRATED)])
+
+        result = _ai(sessions, monkeypatch,
+                     corrections=ai_module._MAX_OUTPUT_CORRECTIONS).execute_task(
+                         _task(artifact_types=("text",)))
+
+        assert result.text == "# Slides" and len(sessions.queries) == 1
+
+    def test_validation_is_unchanged_a_corrected_answer_is_never_delivered_as_text(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The correction is validated exactly as the first answer: prose is no text
+        # artifact, so it reaches the conversation and not the destination.
         sessions = _Sessions([_envelope_result(_NARRATED)],
                              [_envelope_result("Here are your slides.")])
 
-        with pytest.raises(AIOutputError):
-            _ai(sessions, monkeypatch,
-                corrections=ai_module._MAX_OUTPUT_CORRECTIONS).execute_task(_task())
+        result = _ai(sessions, monkeypatch,
+                     corrections=ai_module._MAX_OUTPUT_CORRECTIONS).execute_task(
+                         _task(artifact_types=("text",)))
+
+        assert result.media_type == "text/markdown"
+        assert result.output.notes[0].startswith("UNDELIVERED: ")
 
 
 class TestEvents:

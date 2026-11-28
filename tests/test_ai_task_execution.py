@@ -271,8 +271,11 @@ def test_pydantic_execution_receives_the_task_budget(monkeypatch: pytest.MonkeyP
 
 
 #: The answer run 7322 gave (#1396): a valid envelope behind narration, in a code fence.
-_NARRATED = ("I have enough from my queries. Let me compose it.\n\n```json\n"
-             + enveloped("# Slides") + "\n```")
+#: An answer with no artifact a text-only destination accepts: it needs correcting.
+_NARRATED = "I have enough from my queries. Here are your slides, described in prose."
+#: One envelope behind narration and inside a fence: formatting, recovered (#1714).
+_ENVELOPE_NARRATED = ("I have enough from my queries. Let me compose it.\n\n```json\n"
+                      + enveloped("# Slides") + "\n```")
 
 
 class _Investigating:
@@ -318,7 +321,8 @@ class TestEnvelopeCorrection:
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         engine = _Investigating(_NARRATED, enveloped("# Slides"))
-        ai, calls, task, operations = self._prepared(engine, monkeypatch)
+        ai, calls, task, operations = self._prepared(engine, monkeypatch,
+                                                   artifact_types=("text",))
 
         result = ai.execute_task(task, operations)
 
@@ -333,15 +337,20 @@ class TestEnvelopeCorrection:
         assert attempts[0].raw_output == _NARRATED
         assert attempts[1].raw_output == enveloped("# Slides")
 
-    def test_two_malformed_envelopes_fail(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_two_malformed_answers_reach_the_conversation_undelivered(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """After its one correction, the answer is the reader's (#1714)."""
         engine = _Investigating(_NARRATED, _NARRATED)
-        ai, calls, task, operations = self._prepared(engine, monkeypatch)
+        ai, calls, task, operations = self._prepared(engine, monkeypatch,
+                                                   artifact_types=("text",))
 
-        with pytest.raises(AIOutputError):
-            ai.execute_task(task, operations)
+        result = ai.execute_task(task, operations)
 
-        assert task.status == AITask.FAILED
+        assert task.status == AITask.COMPLETED
         assert calls == [{"sql": "select 1"}]
+        assert result.media_type == "text/markdown" and result.text.endswith(_NARRATED)
+        assert result.output.notes[0].startswith("UNDELIVERED: ")
 
     def test_a_correction_counts_against_the_governed_turn_limit(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -349,7 +358,8 @@ class TestEnvelopeCorrection:
         # Two requests allowed: the tool call and the refused answer use both, so the
         # correction would be a third and the run stops at its budget.
         engine = _Investigating(_NARRATED, enveloped("# Slides"))
-        ai, _calls, task, operations = self._prepared(engine, monkeypatch, max_turns=2)
+        ai, _calls, task, operations = self._prepared(engine, monkeypatch, max_turns=2,
+                                                      artifact_types=("text",))
 
         with pytest.raises(AIExecutionError, match="usage limit"):
             ai.execute_task(task, operations)

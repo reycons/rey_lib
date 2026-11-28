@@ -497,6 +497,15 @@ class TestAcceptance:
     def test_no_artifact_is_refused(self) -> None:
         assert _destined().acceptance("source.statement", None).accepted is False
 
+    def test_an_undelivered_answer_is_never_applied_whatever_its_type(self) -> None:
+        """Shown to the reader, never given to a destination (#1714)."""
+        refused = _destined().acceptance("source.statement", {
+            "text": "SELECT 1", "media_type": "text/x-sql",
+            "notes": ["UNDELIVERED: not an sql artifact"]})
+        assert refused.accepted is False
+        assert refused.reason == (
+            "The answer was not delivered to source.statement: not an sql artifact")
+
 
 # -- the AI's conversation about this application's subject, read (#1343 step 4) ----
 

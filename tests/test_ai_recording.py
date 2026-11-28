@@ -436,7 +436,8 @@ def test_a_successful_envelope_records_its_content_and_its_raw_response(
 
 def test_a_correction_keeps_the_response_it_corrected(monkeypatch: pytest.MonkeyPatch) -> None:
     good = enveloped("It succeeded.")
-    _, evidence = _recorded(monkeypatch, "It succeeded, in prose.", good, corrections=1)
+    _, evidence = _recorded(monkeypatch, "It succeeded, in prose.", good, corrections=1,
+                            artifact_types=("text",))
 
     _, _, answered = evidence.appended[-1]
     assert answered["raw_output"] == good
@@ -445,16 +446,22 @@ def test_a_correction_keeps_the_response_it_corrected(monkeypatch: pytest.Monkey
     assert "JSON envelope" in answered["attempts"][0]["error"]
 
 
-def test_an_envelope_never_valid_fails_with_every_raw_response_kept(
+def test_an_answer_never_deliverable_records_its_delivery_failure_and_every_try(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    error, evidence = _recorded(monkeypatch, "prose", "still prose", corrections=1)
+    """The run log says the artifact was not delivered (#1714); every try is kept."""
+    error, evidence = _recorded(monkeypatch, "prose", "still prose", corrections=1,
+                               artifact_types=("text",))
 
-    assert error is not None
-    _, record_type, failed = evidence.appended[-1]
-    assert record_type == "LLM_ANALYSIS_FAILURE"
-    assert failed["raw_output"] == "still prose"
-    assert [(one["failed"], one["raw_output"]) for one in failed["attempts"]] == [
+    assert error is None
+    _, record_type, answered = evidence.appended[-1]
+    # A completed answer's record (this task is the log interpretation's), not a failure.
+    assert record_type == "LLM_INTERPRETATION"
+    assert answered["raw_output"] == "still prose"
+    assert answered["media_type"] == "text/markdown"
+    assert answered["artifact_delivery"]["delivered"] is False
+    assert answered["artifact_delivery"]["reason"]
+    assert [(one["failed"], one["raw_output"]) for one in answered["attempts"]] == [
         (True, "prose"), (True, "still prose")]
 
 

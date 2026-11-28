@@ -50,6 +50,7 @@ from rey_lib.ai.streaming import AIEvent, AIEventKind
 from rey_lib.ai.task import AITask
 from rey_lib.ai.tools import AIToolCall, AIToolResult, AIToolSet, Operation
 from rey_lib.artifacts.envelope import (
+    UNDELIVERED_PREFIX,
     build_envelope_instruction,
     extract_declared_artifact,
     media_type_for,
@@ -105,8 +106,31 @@ def _headless_claude(key: str) -> tuple[str, str]:
 _MAX_TOOL_CORRECTIONS = 2
 #: How many times an answer that fails its contract is handed back to the model, in
 #: the same session (#1396): one correction, so a formatting fault does not throw away
-#: a completed investigation; a second invalid answer fails.
+#: a completed investigation. A second invalid answer fails a structured task; an
+#: enveloped task's reaches the conversation, undelivered (#1714).
 _MAX_OUTPUT_CORRECTIONS = 1
+
+
+def _undelivered(task: AITask, attempt: AIAttempt) -> AIOutput:
+    """The model's last answer for the conversation, when its artifact cannot be delivered.
+
+    Markdown, opening with why it was not delivered and what its destination
+    accepts; the answer follows -- an envelope's content where one can be read, the
+    answer as given otherwise. Its UNDELIVERED note keeps it from every destination
+    (ApplicationAI.acceptance) and is what the run log records (#1714).
+    """
+    reason = str(attempt.error or "").strip() or "its artifact is not one its destination accepts"
+    accepts = ", ".join(task.artifact_types) or "the artifact its destination requires"
+    shown = str(attempt.raw_output or "")
+    try:
+        shown = extract_declared_artifact(shown)[1]
+    except ArtifactEnvelopeError:
+        pass
+    text = (f"**This answer was not delivered to its destination.** The destination "
+            f"accepts {accepts}, and the answer could not be delivered as that: "
+            f"{reason}\n\n---\n\n{shown}")
+    return AIOutput(text=text, media_type=media_type_for("markdown"),
+                    notes=(f"{UNDELIVERED_PREFIX}: {reason}",), raw=str(attempt.raw_output))
 
 #: The two representations a configured engine may be permitted to receive.
 _ACCESS_MODES = frozenset({"redacted", "unredacted"})
@@ -599,7 +623,11 @@ class AI:
                 already running -- refused before anything about it changes.
             AIExecutionError: when called inside a running event loop, or a
                 usage limit stops the run.
-            AIOutputError: when the output never satisfied its contract.
+            AIOutputError: when a structured output never satisfied its contract,
+                or the model declined its artifact. An enveloped task whose answer
+                stays incompatible after its correction completes instead (#1714):
+                its answer is markdown marked UNDELIVERED, for the conversation and
+                never its destination.
             AIProviderError: when the engine refused or could not be reached.
             AIConfigurationError: when the engine or the run cannot be set up,
                 its execution mechanism is one AI does not run, or a tool's
@@ -685,18 +713,29 @@ class AI:
             toolset = AIToolSet(task.tools, bound)
             # Streamed only for an observer: without one the run is exactly the
             # unstreamed request it always was.
-            output, usage, (tool_calls, tool_results) = step(
-                task, prompt, schema, toolset, token,
-                tell if observe is not None or record is not None else None, execution_id,
-            )
-            # A DECLINED ARTIFACT IS A FAILED TASK, never a completed one: the model's
-            # REJECTED note is its refusal, said as the task's failure.
-            declined = rejection_reason_from_notes(list(output.notes))
-            if declined is not None:
-                self._attempt(task, failed=True, error=f"declined: {declined}",
-                              raw_output=output.raw)
-                raise AIOutputError(f"AI task '{key}' declined: {declined}")
-            self._attempt(task, raw_output=output.raw)
+            try:
+                output, usage, (tool_calls, tool_results) = step(
+                    task, prompt, schema, toolset, token,
+                    tell if observe is not None or record is not None else None,
+                    execution_id,
+                )
+            except AIOutputError:
+                # THE CONTRACT GOVERNS DELIVERY, NOT WHETHER THE READER IS ANSWERED
+                # (#1714): an enveloped answer still incompatible after its correction
+                # reaches the conversation as markdown saying why, never its destination.
+                if not enveloped or not attempts or not attempts[-1].raw_output:
+                    raise
+                output = _undelivered(task, attempts[-1])
+                usage, tool_calls, tool_results = AIUsage(), (), ()
+            else:
+                # A DECLINED ARTIFACT IS A FAILED TASK, never a completed one: the
+                # model's REJECTED note is its refusal, said as the task's failure.
+                declined = rejection_reason_from_notes(list(output.notes))
+                if declined is not None:
+                    self._attempt(task, failed=True, error=f"declined: {declined}",
+                                  raw_output=output.raw)
+                    raise AIOutputError(f"AI task '{key}' declined: {declined}")
+                self._attempt(task, raw_output=output.raw)
         except AICancelled:
             # A withdrawal, not a fault: the task records it as its own outcome
             # and nothing is reported at ERROR.

@@ -58,6 +58,11 @@ ARTIFACT_MEDIA_TYPES: dict[str, str] = {
 # a notes entry that starts with this prefix. The reason follows the prefix.
 REJECTION_PREFIX = "REJECTED"
 
+# An answer whose artifact could not be delivered to its destination carries a notes
+# entry starting with this prefix (#1714): it is shown to the reader, never applied.
+# The reason follows the prefix.
+UNDELIVERED_PREFIX = "UNDELIVERED"
+
 # Artifact types whose extracted content must be plain code/data — no Markdown
 # fencing and no leftover JSON-envelope wrapper. Other types (markdown, text,
 # html) pass through unvalidated.
@@ -365,6 +370,10 @@ def extract_artifact_envelope(
     elif not isinstance(content, str):
         content = str(content)
     content = content.strip()
+    if (expected_type in _STRICT_ARTIFACT_TYPES and content.startswith("```")
+            and content.endswith("```") and content.count("```") == 2):
+        # One outer fence around strict content is formatting (#1714).
+        content = _strip_outer_fence(content)
 
     _validate_content(content, expected_type)
 
@@ -381,16 +390,30 @@ def extract_declared_artifact(raw_response: str, permitted: Sequence[str] = (),
     is then extracted and validated exactly as :func:`extract_artifact_envelope`
     does for that type.
 
+    An answer that is not a JSON envelope, for a destination that accepts markdown,
+    is that markdown artifact (#1714, user 2026-11-28): a plain-markdown answer is
+    not refused over its container.
+
     Raises
     ------
     ArtifactEnvelopeError
-        When the response is not a JSON envelope, declares no type or one the
-        estate does not define, or its content fails validation for that type.
+        When the response is not a JSON envelope and its destination does not
+        accept markdown, declares no type or one the estate does not define, or
+        its content fails validation for that type.
     """
     text = _strip_outer_fence((raw_response or "").strip())
     try:
         envelope = loads_llm_json(text)
     except (json.JSONDecodeError, ValueError) as exc:
+        # Formatting is absorbed where the artifact is unambiguous (#1714): one
+        # envelope behind narration or inside a fence is that envelope; a plain
+        # answer is markdown where markdown is accepted.
+        envelope = _embedded_envelope(raw_response or "")
+        answer = (raw_response or "").strip()
+        if envelope is None and answer and "markdown" in _permitted(permitted):
+            return "markdown", answer, []
+        if envelope is not None:
+            return _declared(envelope, permitted)
         raise ArtifactEnvelopeError(
             "LLM response extraction failed. Expected a JSON envelope declaring its "
             f"'{ARTIFACT_TYPE_FIELD}'. The raw response was preserved for review. "
@@ -400,6 +423,11 @@ def extract_declared_artifact(raw_response: str, permitted: Sequence[str] = (),
             "Return only the JSON envelope: nothing before or after it, and no code "
             "fence around it."
         ) from exc
+    return _declared(envelope, permitted)
+
+
+def _declared(envelope: Any, permitted: Sequence[str]) -> tuple[str, str, list[Any]]:
+    """An envelope's declared type, checked against ``permitted``, with its content."""
     if not isinstance(envelope, dict):
         raise ArtifactEnvelopeError(
             "LLM response extraction failed. The JSON response was not an envelope "
@@ -415,6 +443,37 @@ def extract_declared_artifact(raw_response: str, permitted: Sequence[str] = (),
         )
     content, notes = extract_artifact_envelope(envelope, declared)
     return declared, content, notes
+
+
+def _embedded_envelope(text: str) -> Optional[dict[str, Any]]:
+    """The one envelope inside ``text``, or None when there is none or more than one.
+
+    The model's own envelope, written behind narration or inside a fence: every JSON
+    object in the text that declares an artifact type and carries content. More than
+    one is ambiguous and recovers nothing.
+    """
+    decoder = json.JSONDecoder(strict=False)
+    found: list[dict[str, Any]] = []
+    index = text.find("{")
+    while index >= 0:
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except (json.JSONDecodeError, ValueError):
+            index = text.find("{", index + 1)
+            continue
+        if isinstance(value, dict) and ARTIFACT_TYPE_FIELD in value and CONTENT_FIELD in value:
+            found.append(value)
+        index = text.find("{", end)
+    return found[0] if len(found) == 1 else None
+
+
+def undelivered_reason_from_notes(notes: Sequence[Any]) -> Optional[str]:
+    """Why an answer's artifact was not delivered, when ``notes`` says so (#1714)."""
+    for note in notes or []:
+        if isinstance(note, str) and note.strip().upper().startswith(UNDELIVERED_PREFIX):
+            reason = note.strip()[len(UNDELIVERED_PREFIX):].lstrip(": ").strip()
+            return reason or "the artifact could not be delivered to its destination"
+    return None
 
 
 def rejection_reason_from_notes(notes: list[Any]) -> Optional[str]:

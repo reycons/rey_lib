@@ -81,8 +81,24 @@ class TestExtraction:
         assert extract_declared_artifact(raw) == ("sql", "SELECT 1", ["one row"])
 
     def test_strict_content_is_validated_as_its_declared_type(self) -> None:
+        # A fence inside the statement is not formatting: refused.
         with pytest.raises(ArtifactEnvelopeError, match="Markdown fencing"):
-            extract_declared_artifact(enveloped("```sql\nSELECT 1\n```", "sql"))
+            extract_declared_artifact(enveloped("SELECT 1\n```\nSELECT 2\n```", "sql"))
+
+    def test_strict_content_inside_one_outer_fence_is_that_content(self) -> None:
+        """One outer fence around strict content is formatting (#1714)."""
+        assert extract_declared_artifact(
+            enveloped("```sql\nSELECT 1\n```", "sql"), ("sql",))[1] == "SELECT 1"
+
+    def test_one_envelope_behind_narration_is_that_envelope(self) -> None:
+        """The model's own envelope, wherever it sits (#1714), for any destination."""
+        narrated = "Here it is.\n\n```json\n" + enveloped("SELECT 1", "sql") + "\n```\nDone."
+        assert extract_declared_artifact(narrated, ("sql",)) == ("sql", "SELECT 1", [])
+
+    def test_two_envelopes_are_ambiguous_and_recover_nothing(self) -> None:
+        both = enveloped("SELECT 1", "sql") + "\nor\n" + enveloped("SELECT 2", "sql")
+        with pytest.raises(ArtifactEnvelopeError):
+            extract_declared_artifact(both, ("sql",))
 
     def test_markdown_content_may_carry_fences(self) -> None:
         body = "Run:\n```sql\nSELECT 1\n```"
@@ -92,8 +108,15 @@ class TestExtraction:
                                      '{"content": "no type"}'],
                              ids=["not-json", "not-an-object", "unknown-type", "no-type"])
     def test_anything_else_is_refused(self, raw: str) -> None:
+        # A destination that does not accept markdown: prose is no artifact there.
         with pytest.raises(ArtifactEnvelopeError):
-            extract_declared_artifact(raw)
+            extract_declared_artifact(raw, ("sql",))
+
+    @pytest.mark.parametrize("permitted", [(), ("markdown", "text")], ids=["any", "markdown"])
+    def test_a_plain_markdown_answer_is_its_markdown_artifact(self, permitted: tuple) -> None:
+        """Not refused over its container (#1714): the reader gets the answer."""
+        answer = "## Diagnosis\n\nThe view runs as its caller.\n\n```sql\nSELECT 1\n```"
+        assert extract_declared_artifact(answer + "\n", permitted) == ("markdown", answer, [])
 
 
 class TestOnTheExecutionPath:
@@ -124,23 +147,41 @@ class TestOnTheExecutionPath:
     def test_an_unreadable_envelope_is_corrected_before_it_fails(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        ai, sent = _ai(monkeypatch, "just prose", enveloped("fixed"), corrections=1)
+        ai, sent = _ai(monkeypatch, "just prose", enveloped("SELECT 1", "sql"), corrections=1)
 
-        result = ai.execute_task(_task())
+        result = ai.execute_task(_task(artifact_types=("sql",)))
 
         # Asked twice: the answer, then the correction it was sent back for.
-        assert result.text == "fixed" and len(sent) == 2
+        assert result.text == "SELECT 1" and len(sent) == 2
 
-    def test_an_envelope_never_corrected_fails_the_task(
+    def test_an_answer_never_corrected_reaches_the_conversation_undelivered(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """The contract governs delivery, not whether the reader is answered (#1714)."""
         ai, _sent = _ai(monkeypatch, "just prose")
+        task = _task(artifact_types=("sql",))
+
+        result = ai.execute_task(task)
+
+        assert task.status == AITask.COMPLETED
+        assert result.media_type == "text/markdown"
+        assert result.text.startswith("**This answer was not delivered to its destination.**")
+        assert "accepts sql" in result.text and result.text.endswith("just prose")
+        assert result.output.notes[0].startswith("UNDELIVERED: ")
+        assert result.output.raw == "just prose"
+
+    def test_a_plain_markdown_answer_completes_the_task_as_markdown(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Run 10500's first answer (#1714): plain markdown, taken as it is."""
+        ai, sent = _ai(monkeypatch, "## Diagnosis\n\nIt is the grants.")
         task = _task()
 
-        with pytest.raises(AIOutputError):
-            ai.execute_task(task)
+        result = ai.execute_task(task)
 
-        assert task.status == AITask.FAILED
+        assert (result.text, result.media_type) == ("## Diagnosis\n\nIt is the grants.",
+                                                    "text/markdown")
+        assert len(sent) == 1 and task.status == AITask.COMPLETED
 
     def test_a_task_with_structured_output_keeps_its_contract_and_no_envelope(
         self, monkeypatch: pytest.MonkeyPatch,

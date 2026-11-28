@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailableError
-from rey_lib.artifacts.envelope import permitted_artifact_types
+from rey_lib.artifacts.envelope import permitted_artifact_types, undelivered_reason_from_notes
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
 from rey_lib.run.app_channel import IO_REQUEST_SECONDS
@@ -275,6 +275,11 @@ class ApplicationAI:
                 "application declares no media type for it."))
         if not isinstance(answer, Mapping):
             return AIAcceptance(False, reason="The task's answer is no artifact.")
+        undelivered = undelivered_reason_from_notes(answer.get("notes") or ())
+        if undelivered is not None:
+            # Shown to the reader, never applied (#1714): the destination is unchanged.
+            return AIAcceptance(False, reason=(
+                f"The answer was not delivered to {destination}: {undelivered}"))
         media_type = str(answer.get("media_type") or "")
         if media_type not in accepts:
             return AIAcceptance(False, reason=(

@@ -193,10 +193,21 @@ def result_of(task: Any, result: Any, *, task_run_id: str = "") -> dict[str, Any
                   "output_tokens": int(result.usage.output_tokens)},
         "tool_calls": [_plain(call) for call in result.tool_calls],
         "tool_results": [_plain(answer) for answer in result.tool_results],
+        # An answer whose artifact could not be delivered says so (#1714).
+        **_delivery_of(output),
         "prompt_digest": str(getattr(result.evidence, "prompt_digest", "") or ""),
         "started_at": str(getattr(execution, "started_at", "") or ""),
         "ended_at": str(getattr(execution, "ended_at", "") or ""),
     }, task, task_run_id)
+
+
+def _delivery_of(output: Any) -> dict[str, Any]:
+    """The artifact delivery failure an answer carries, or nothing (#1714)."""
+    from rey_lib.artifacts.envelope import undelivered_reason_from_notes  # noqa: PLC0415
+
+    reason = undelivered_reason_from_notes(tuple(getattr(output, "notes", ()) or ()))
+    return {} if reason is None else {"artifact_delivery": {"delivered": False,
+                                                            "reason": reason}}
 
 
 def failure_of(task: Any, status: str, error: str,
