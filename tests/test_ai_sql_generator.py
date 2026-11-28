@@ -55,7 +55,8 @@ class _Control:
 
     def ai_configuration(self, installation: str) -> list[dict[str, Any]]:
         return [
-            # The engine and temperature are the installation's (#1341).
+            # The task configures no engine of its own: the installation's default
+            # applies (#1741); the temperature is the installation's (#1341).
             {"default_profile_key": "local_precision", "default_instruction_key": None,
              "default_temperature": 0, "default_representation": None,
              "default_connection_name": None, "default_composed_first": False,

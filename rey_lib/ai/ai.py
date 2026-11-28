@@ -145,8 +145,8 @@ _CHOICE_OF_SETTING = {"profile_id": "profile_key", "instruction_id": "instructio
                       "temperature": "temperature", "representation": "representation",
                       "connection": "connection", "max_turns": "max_turns"}
 #: The settings only the installation's default scope states (#1341): every task
-#: inherits them; only the engine may be chosen again, for the session.
-_DEFAULT_ONLY_SETTINGS = ("profile_id", "temperature")
+#: inherits them. The engine is not one of them (#1741): a task may configure its own.
+_DEFAULT_ONLY_SETTINGS = ("temperature",)
 #: Save, declared while an edit is unsaved: the command that persists the settings.
 _SAVE_SETTINGS_ACTION = {"role": {"act": "save", "on": "settings"},
                          "command": {"command": "save_settings"}}
@@ -476,8 +476,8 @@ class AI:
         if scope not in scopes:
             raise AISelectionError(f"This installation's AI settings hold no scope {scope!r}.")
         if scope != _DEFAULT_SCOPE and field in _DEFAULT_ONLY_SETTINGS:
-            raise AIRequestError("Engine and temperature are set on the installation's "
-                                 "defaults; every task inherits them.")
+            raise AIRequestError("Temperature is set on the installation's defaults; "
+                                 "every task inherits it.")
         if field == "max_turns" and scope == _DEFAULT_SCOPE and AITask.turn_limit(value) is None:
             raise AIRequestError("The default maximum AI turns must be a positive integer.")
         scopes[scope][field] = self._offered_setting(control, installation, field, value)
@@ -501,10 +501,11 @@ class AI:
             for field in _EDITABLE_SETTINGS:
                 self._offered_setting(control, installation, field, scopes[scope][field])
         for scope in changed:
-            # A task states no engine or temperature (#1341): its save keeps both NULL.
+            # A task states no temperature (#1341): its save keeps it NULL. Its engine is
+            # its own (#1741): stated, or NULL where it inherits.
             default = scope == _DEFAULT_SCOPE
             values = {
-                "profile_key": (scopes[scope]["profile_id"] or None) if default else None,
+                "profile_key": scopes[scope]["profile_id"] or None,
                 "instruction_key": scopes[scope]["instruction_id"] or None,
                 "temperature": scopes[scope]["temperature"] if default else None,
                 "max_turns": scopes[scope]["max_turns"],
@@ -570,7 +571,9 @@ class AI:
         """What a new task takes from this session's unsaved edits, as its choices.
 
         Only a value whose effective working setting differs from the effective
-        governed one: the governed rows already carry the rest.
+        governed one: the governed rows already carry the rest. Never the engine
+        (#1741): an unsaved engine edit applies at its own level
+        (``_unsaved_engines``), never as an explicit choice.
         """
         working = self._working_settings.get(installation)
         governed = self._governed_settings.get(installation)
@@ -581,7 +584,24 @@ class AI:
         return {
             choice: now[field]
             for field, choice in _CHOICE_OF_SETTING.items()
-            if now[field] != before[field] and now[field] not in ("", None)
+            if field != "profile_id"
+            and now[field] != before[field] and now[field] not in ("", None)
+        }
+
+    def _unsaved_engines(self, installation: str) -> dict[str, str]:
+        """This session's unsaved engine edits, each at its own level (#1741).
+
+        By scope as hydration takes them -- a task_key, or ``""`` for the default
+        scope -- and only where the working engine differs from the governed one;
+        a task's empty value is an edit back to inheriting.
+        """
+        working = self._working_settings.get(installation) or {}
+        governed = self._governed_settings.get(installation) or {}
+        return {
+            ("" if scope == _DEFAULT_SCOPE else scope): str(values.get("profile_id") or "")
+            for scope, values in working.items()
+            if str(values.get("profile_id") or "")
+            != str((governed.get(scope) or {}).get("profile_id") or "")
         }
 
     def execute_task(
@@ -1187,6 +1207,9 @@ class AI:
             max_turns=task.max_turns,
             output_format={"type": "json_schema", "schema": schema} if structured else None,
             include_partial_messages=tell is not None,
+            # THE PROFILE'S REASONING EFFORT (#1741), as hydration validated it against
+            # the installed SDK; a profile stating none passes none, as before.
+            **({"effort": task.effort} if task.effort else {}),
         )
 
         async def withdraw(client: Any) -> None:
@@ -1494,10 +1517,12 @@ class AI:
             AIConfigurationError: as ``AITask.from_governed`` does.
         """
         self._refuse_unknown(facts)
-        # The session's unsaved edits, beneath anything the caller chose (#1191).
+        # The session's unsaved edits, beneath anything the caller chose (#1191); an
+        # unsaved engine edit at its own level, never as a choice (#1741).
         facts = {**self._unsaved_choices(installation, str(facts.get("task_key") or "")),
                  **facts}
-        task = AITask.from_governed(control, installation, **facts)
+        task = AITask.from_governed(control, installation, **facts,
+                                    unsaved_engines=self._unsaved_engines(installation))
         self._tasks[task.id] = task
         return task
 
@@ -1572,6 +1597,7 @@ class AI:
         facts = {name: changes.get(name, getattr(current, name)) for name in self._TASK_FACTS}
         task = AITask.from_governed(
             control, current.installation, task_id=current.id, **facts, **choices,
+            unsaved_engines=self._unsaved_engines(current.installation),
         )
         self._tasks[task.id] = task
         return task
@@ -1745,9 +1771,9 @@ def _stated_scopes(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any
     scopes = {_DEFAULT_SCOPE: stated(first, "default_")}
     for row in listed:
         if row.get("task_key"):
-            # A task's retired per-task engine and temperature are never read (#1341).
-            scopes[str(row["task_key"])] = {**stated(row, "task_"),
-                                            "profile_id": "", "temperature": None}
+            # A task's retired per-task temperature is never read (#1341); its engine
+            # is its own (#1741).
+            scopes[str(row["task_key"])] = {**stated(row, "task_"), "temperature": None}
     return scopes
 
 

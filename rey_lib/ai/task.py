@@ -32,7 +32,7 @@ import yaml
 from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, ClassVar, Mapping, Sequence
+from typing import Any, ClassVar, Mapping, Sequence, get_args
 
 from rey_lib.ai.content import AIContentKind, AIInput
 from rey_lib.ai.errors import AIConfigurationError
@@ -62,6 +62,9 @@ class AITask:
         composed_first: Whether this task is composed before it runs. An
             interaction fact of the task, carried and not interpreted here.
         profile_key: Which governed engine was chosen, for evidence.
+        effort: The reasoning effort the engine's profile states in its options
+            (#1741), for an engine run through the Claude Agent SDK; empty when
+            the profile states none, so the engine's own default applies.
         model_identifier: The engine as its execution mechanism names it --
             ``<provider>:<model>`` for Pydantic AI, the Claude model for the
             Claude Agent SDK. Required: a task reaches one engine.
@@ -126,6 +129,7 @@ class AITask:
     composed_first: bool = False
 
     profile_key: str = ""
+    effort: str = ""
     model_identifier: str
     execution_mechanism: str = "pydantic_ai"
     base_url: str = ""
@@ -240,6 +244,7 @@ class AITask:
         application_id: int | None = None,
         origin_id: str = "",
         task_id: str = "",
+        unsaved_engines: Mapping[str, str] | None = None,
     ) -> "AITask":
         """One unit of work, hydrated from this installation's governed rows.
 
@@ -251,6 +256,9 @@ class AITask:
         The subject's experience is read with them (#1344 bounded recall) only where
         the caller named its application and subject and the task's governed limits
         both permit recall: a limit of 0 retrieves nothing.
+
+        ``unsaved_engines`` are the session's unsaved engine edits, as
+        :meth:`hydrate` takes them.
 
         Raises:
             AIConfigurationError: as :meth:`hydrate` does.
@@ -274,7 +282,7 @@ class AITask:
             connection=connection, input=input, output=output,
             artifact_types=artifact_types,
             subject=subject, subject_reference=subject_reference,
-            origin_id=origin_id, task_id=task_id,
+            origin_id=origin_id, task_id=task_id, unsaved_engines=unsaved_engines,
         )
 
     @classmethod
@@ -301,6 +309,7 @@ class AITask:
         subject_reference: Mapping[str, Any] | None = None,
         origin_id: str = "",
         task_id: str = "",
+        unsaved_engines: Mapping[str, str] | None = None,
     ) -> "AITask":
         """The unit of work the governed rows state, with the caller's choices.
 
@@ -325,12 +334,24 @@ class AITask:
         and ``experience_token_limit`` (#1344), and a limit of 0 supplies nothing.
 
         Precedence, for every choice: the caller's override, then the task's
-        row, then the installation's defaults -- except the engine and the
-        temperature, which are the installation's alone (#1341): the caller's
-        choice, else the installation's default; a value in a task row's retired
-        per-task columns is never read. An override is an input here and
-        never an edit afterwards: a different choice is a different hydration. A
-        task key no row configures takes the default scope, as it always has.
+        row, then the installation's defaults. The engine follows it (#1741): the
+        explicit choice, then the task's configured engine (``task_profile_key``),
+        then the installation's default engine. The temperature is the
+        installation's alone (#1341): the caller's choice, else the installation's
+        default; a task row's retired per-task temperature is never read. An
+        override is an input here and never an edit afterwards: a different
+        choice is a different hydration. A task key no row configures takes the
+        default scope, as it always has.
+
+        ``unsaved_engines`` are the session's unsaved engine edits by scope -- a
+        task_key, or ``""`` for the default scope, as an empty task key is here --
+        each at its own level: a task's stands in for its configured engine
+        (empty: it inherits), the default's for the installation's default. They
+        are never a choice and never recorded as one.
+
+        An engine run through the Claude Agent SDK takes the reasoning effort its
+        profile's ``options`` state (#1741): only ``effort``, one of the values
+        the installed SDK declares. Empty ``options`` state none.
 
         Raises:
             AIConfigurationError: when the task is disabled, or names an engine
@@ -365,12 +386,17 @@ class AITask:
                 override or (row or {}).get(column) or group.get(column) or ""
             ).strip()
 
-        # THE ENGINE AND THE TEMPERATURE ARE THE INSTALLATION'S (#1341): the
-        # caller's choice -- the session's engine -- else the installation's
-        # default. A task row's per-task columns are retired and never read.
+        # THE ENGINE (#1741): the explicit choice, then the task's configured
+        # engine, then the installation's default -- each level as this session's
+        # unsaved edits state it, where they do.
+        unsaved = dict(unsaved_engines or {})
+        configured = (unsaved[key] if key and key in unsaved
+                      else (row or {}).get("task_profile_key"))
+        default_engine = unsaved.get("") or group.get("profile_key")
         engine = cls._engine(
-            engines, str(profile_key or group.get("profile_key") or "").strip(), key,
+            engines, str(profile_key or configured or default_engine or "").strip(), key,
         )
+        effort = cls._effort(engine, key)
         instruction = cls._instruction(
             instructions, chosen(instruction_key, "instruction_key"), key,
         )
@@ -435,6 +461,7 @@ class AITask:
             # for it, so a silent scope is false.
             composed_first=bool(scope.get("composed_first") or False),
             profile_key=str(engine.get("profile_key") or ""),
+            effort=effort,
             model_identifier=str(engine.get("model_identifier") or ""),
             # The column's own default where a row predates it, so a hydrated
             # engine runs exactly as its row states.
@@ -528,6 +555,52 @@ class AITask:
                 f"{where} chooses engine '{profile_key}', which is disabled."
             )
         return engine
+
+    @staticmethod
+    def _effort(engine: Mapping[str, Any], task_key: str) -> str:
+        """The reasoning effort the chosen engine's profile states (#1741), or "".
+
+        Read for an engine run through the Claude Agent SDK only: its profile's
+        ``options`` may state ``effort`` and nothing else, one of the values the
+        installed SDK declares (``claude_agent_sdk.types.EffortLevel``). Another
+        execution mechanism's options are not read here, as before.
+
+        Raises:
+            AIConfigurationError: when the options are not a mapping, state another
+                option, or an effort the installed SDK does not declare.
+        """
+        if str(engine.get("execution_mechanism") or "") != "claude_agent_sdk":
+            return ""
+        # Absent or NULL options state none; any other value must be a mapping -- a
+        # false-valued non-mapping ([], "", 0, false) is refused, never read as empty.
+        options = engine.get("options")
+        if options is None:
+            options = {}
+        where = (f"AI task '{task_key or '(default)'}' engine "
+                 f"'{engine.get('profile_key') or ''}'")
+        if not isinstance(options, Mapping):
+            raise AIConfigurationError(f"{where} states options that are not a mapping.")
+        other = sorted(str(name) for name in options if name != "effort")
+        if other:
+            raise AIConfigurationError(
+                f"{where} states options it does not take: {', '.join(other)}; "
+                "only effort is supported.")
+        if "effort" not in options:
+            return ""
+        try:
+            from claude_agent_sdk.types import EffortLevel  # noqa: PLC0415 -- the SDK's own
+        except ImportError as missing:
+            raise AIConfigurationError(
+                f"{where} states an effort, and the Claude Agent SDK is not installed here.",
+                cause=missing,
+            ) from missing
+        declared = get_args(EffortLevel)
+        effort = options["effort"]
+        if not isinstance(effort, str) or effort not in declared:
+            raise AIConfigurationError(
+                f"{where} states effort {effort!r}; the installed SDK declares "
+                f"{', '.join(declared)}.")
+        return effort
 
     @staticmethod
     def _instruction(

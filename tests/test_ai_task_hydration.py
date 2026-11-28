@@ -106,15 +106,38 @@ class TestScopes:
 
         assert task.temperature == 0.0
 
-    def test_a_task_rows_engine_and_temperature_are_not_read(self) -> None:
-        # Engine and temperature are the installation's alone (#1341).
-        rows = [dict(CONFIGURATION[0], profile_key="anthropic", temperature=0.9)]
+    def test_a_task_rows_engine_is_read_and_its_temperature_is_not(self) -> None:
+        # The task's configured engine (#1741); temperature is the installation's (#1341).
+        rows = [dict(CONFIGURATION[0], task_profile_key="anthropic", temperature=0.9)]
 
         task = AITask.hydrate(rows, ENGINES, INSTRUCTIONS, installation="local",
                               task_key="search_index")
 
-        assert task.profile_key == "local_testing"
+        assert task.profile_key == "anthropic"
         assert task.temperature == 0.2
+
+    def test_the_explicit_choice_outranks_the_tasks_engine(self) -> None:
+        rows = [dict(CONFIGURATION[0], task_profile_key="anthropic")]
+
+        task = AITask.hydrate(rows, ENGINES, INSTRUCTIONS, installation="local",
+                              task_key="search_index", profile_key="local_testing")
+
+        assert task.profile_key == "local_testing"
+
+    def test_unsaved_engines_stand_in_at_their_own_level(self) -> None:
+        rows = [dict(CONFIGURATION[0], task_profile_key="anthropic")]
+
+        def hydrated(unsaved: dict[str, str], **choices: object) -> str:
+            return AITask.hydrate(rows, ENGINES, INSTRUCTIONS, installation="local",
+                                  unsaved_engines=unsaved, **choices).profile_key
+
+        # The default's edit reaches the default scope, not a task with its own engine.
+        assert hydrated({"": "anthropic"}) == "anthropic"
+        assert hydrated({"": "local_testing"}, task_key="search_index") == "anthropic"
+        # The task's edit stands in for its engine; empty is an edit back to inheriting.
+        assert hydrated({"search_index": "local_testing"},
+                        task_key="search_index") == "local_testing"
+        assert hydrated({"search_index": ""}, task_key="search_index") == "local_testing"
 
     def test_a_task_no_row_configures_takes_the_default_scope(self) -> None:
         task = _hydrate(task_key="not_configured")
@@ -291,3 +314,51 @@ def test_turn_limit_is_governed_then_overridden_and_projected() -> None:
     assert chosen.choices["max_turns"] == 31
     assert "max_turns" not in task.choices
     assert chosen.projection()["max_turns"] == 31
+
+
+#: A Claude Agent SDK engine, as ai.ai_installation_vw.engines carries a profile row.
+_SDK = {"profile_key": "claude_profile", "model": "claude-sonnet-4-6", "credential_ref": "",
+        "endpoint": "", "timeout_seconds": None, "temperature": None,
+        "access_allowed": ["redacted"], "access_default": "redacted", "is_enabled": True,
+        "model_identifier": "claude-sonnet-4-6", "base_url": None,
+        "execution_mechanism": "claude_agent_sdk"}
+
+
+def _effort_of(engine: dict[str, object]) -> str:
+    return AITask.hydrate(CONFIGURATION, [*ENGINES, engine], INSTRUCTIONS,
+                          installation="local", profile_key=str(engine["profile_key"])).effort
+
+
+class TestProfileEffort:
+    """An engine profile's options state its reasoning effort (#1741)."""
+
+    def test_an_sdk_profiles_effort_is_carried(self) -> None:
+        from typing import get_args
+
+        from claude_agent_sdk.types import EffortLevel
+
+        for declared in get_args(EffortLevel):
+            assert _effort_of({**_SDK, "options": {"effort": declared}}) == declared
+
+    def test_empty_options_state_no_effort(self) -> None:
+        assert _effort_of({**_SDK, "options": {}}) == ""
+        assert _effort_of({**_SDK, "options": None}) == ""
+
+    def test_an_effort_the_sdk_does_not_declare_is_refused_naming_the_profile(self) -> None:
+        with pytest.raises(AIConfigurationError, match="claude_profile.*effort 'extreme'"):
+            _effort_of({**_SDK, "options": {"effort": "extreme"}})
+
+    def test_another_option_is_refused(self) -> None:
+        with pytest.raises(AIConfigurationError, match="does not take: thinking"):
+            _effort_of({**_SDK, "options": {"effort": "low", "thinking": {"type": "disabled"}}})
+
+    @pytest.mark.parametrize("options", [["low"], [], "", 0, False, "low"])
+    def test_options_that_are_not_a_mapping_are_refused(self, options: object) -> None:
+        # A false-valued non-mapping is refused too, never read as empty options.
+        with pytest.raises(AIConfigurationError, match="not a mapping"):
+            _effort_of({**_SDK, "options": options})
+
+    def test_another_mechanisms_options_are_not_read(self) -> None:
+        local = {**ENGINES[0], "profile_key": "local_effort", "options": {"effort": "low"}}
+
+        assert _effort_of(local) == ""

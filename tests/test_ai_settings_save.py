@@ -7,10 +7,11 @@ NULL, and a default never replaces a task's override. A new task hydrates
 with the working settings, unsaved edits included; a task already held keeps
 its configuration, and the AI is never replaced.
 
-Engine and temperature are the installation's alone (#1341): only the default
-scope edits and saves them; a task inherits both, cannot edit them, saves both
-as NULL, and a retired per-task value never reaches execution. Only the engine
-may be chosen again, for the session.
+Temperature is the installation's alone (#1341): only the default scope edits
+and saves it; a task inherits it, cannot edit it, saves it as NULL, and a retired
+per-task value never reaches execution. The engine is resolved in order (#1741):
+the explicit choice, the task's configured engine, the installation's default --
+and an unsaved engine edit applies at its own level, never as a choice.
 """
 
 from __future__ import annotations
@@ -35,8 +36,8 @@ class _Control:
         self.defaults: dict[str, Any] = {
             "profile_key": "anthropic", "instruction_key": None, "temperature": 0.2,
             "representation": "redacted", "connection_name": None, "max_turns": 8}
-        # search_index still carries a legacy per-task engine and temperature,
-        # retired by #1341: they are never read.
+        # search_index configures its own engine (#1741) and still carries a legacy
+        # per-task temperature, retired by #1341: it is never read.
         self.tasks: dict[str, dict[str, Any]] = {
             "search_index": {"profile_key": "local", "instruction_key": None,
                              "temperature": 0.9, "representation": None,
@@ -119,41 +120,39 @@ class TestAnEditIsSessionState:
                                          "field": "profile_id"}
         assert actions[0]["inputs"] == {"value": ["value"]}
 
-    def test_a_task_shows_its_own_values_and_inherits_engine_and_temperature(self) -> None:
+    def test_a_task_shows_its_own_engine_and_inherits_temperature(self) -> None:
         ai, control = _ai(), _Control()
 
         scope = _scope(ai, control, "search_index")
 
         assert scope["settings"]["connection"] == "llm_reader"
-        # The legacy per-task values are not shown as the task's own.
-        assert scope["settings"]["profile_id"] == ""
+        # Its own engine is shown as its own (#1741); the legacy temperature is not.
+        assert scope["settings"]["profile_id"] == "local"
         assert scope["settings"]["temperature"] is None
-        assert scope["effective"]["profile_id"] == "anthropic"
+        assert scope["effective"]["profile_id"] == "local"
         assert scope["effective"]["temperature"] == 0.2
 
-    def test_a_task_scope_declares_no_engine_or_temperature_edit(self) -> None:
+    def test_a_task_scope_declares_an_engine_edit_and_no_temperature_edit(self) -> None:
         ai, control = _ai(), _Control()
 
         actions = _scope(ai, control, "search_index")["actions"]
 
         assert [one["role"]["field"] for one in actions] == [
-            "instruction_id", "representation", "connection", "max_turns"]
+            "profile_id", "instruction_id", "representation", "connection", "max_turns"]
 
-    @pytest.mark.parametrize("field, value", [("profile_id", "other"), ("temperature", "0.7")])
-    def test_a_task_scope_refuses_an_engine_or_temperature_edit(
-            self, field: str, value: str) -> None:
+    def test_a_task_scope_refuses_a_temperature_edit(self) -> None:
         ai, control = _ai(), _Control()
         before = deepcopy(_scope(ai, control, "search_index")["settings"])
 
         with pytest.raises(AIRequestError, match="installation's defaults"):
-            ai.set_setting(control, "local", "search_index", field, value)
+            ai.set_setting(control, "local", "search_index", "temperature", "0.7")
 
         assert control.writes == []
         assert _scope(ai, control, "search_index")["settings"] == before
 
 
 class TestSaveKeepsInheritance:
-    def test_the_default_scope_saves_engine_and_temperature_and_every_task_inherits(
+    def test_the_default_scope_saves_engine_and_temperature_and_tasks_inherit_them(
             self) -> None:
         ai, control = _ai(), _Control()
 
@@ -164,9 +163,25 @@ class TestSaveKeepsInheritance:
         assert control.writes == [("default", "local")]
         assert control.defaults["profile_key"] == "other"
         assert control.defaults["temperature"] == 0.5
+        # Every task inherits the temperature; a task inherits the engine only
+        # where it configures none of its own.
+        assert _scope(ai, control, "generate_sql")["effective"]["profile_id"] == "other"
+        assert _scope(ai, control, "search_index")["effective"]["profile_id"] == "local"
         for task in ("search_index", "generate_sql"):
-            assert _scope(ai, control, task)["effective"]["profile_id"] == "other"
             assert _scope(ai, control, task)["effective"]["temperature"] == 0.5
+
+    def test_a_task_saves_its_own_engine_and_clearing_it_writes_null(self) -> None:
+        ai, control = _ai(), _Control()
+
+        ai.set_setting(control, "local", "generate_sql", "profile_id", "other")
+        ai.save_settings(control, "local")
+        assert control.tasks["generate_sql"]["profile_key"] == "other"
+        assert _scope(ai, control, "generate_sql")["effective"]["profile_id"] == "other"
+
+        ai.set_setting(control, "local", "generate_sql", "profile_id", "")
+        ai.save_settings(control, "local")
+        assert control.tasks["generate_sql"]["profile_key"] is None
+        assert _scope(ai, control, "generate_sql")["effective"]["profile_id"] == "anthropic"
 
     def test_saving_a_task_never_materializes_an_inherited_default(self) -> None:
         ai, control = _ai(), _Control()
@@ -180,7 +195,8 @@ class TestSaveKeepsInheritance:
         assert saved["instruction_key"] is None
         assert saved["max_turns"] is None
 
-    def test_saving_other_task_settings_recreates_no_engine_or_temperature(self) -> None:
+    def test_saving_other_task_settings_keeps_its_engine_and_recreates_no_temperature(
+            self) -> None:
         ai, control = _ai(), _Control()
 
         ai.set_setting(control, "local", "search_index", "connection", "rey_apps")
@@ -188,8 +204,8 @@ class TestSaveKeepsInheritance:
 
         saved = control.tasks["search_index"]
         assert saved["connection_name"] == "rey_apps"
-        # The legacy per-task engine and temperature are not written back.
-        assert saved["profile_key"] is None
+        # Its own engine is written back as its own; the legacy temperature is not.
+        assert saved["profile_key"] == "local"
         assert saved["temperature"] is None
 
     def test_clearing_an_override_writes_null_and_restores_inheritance(self) -> None:
@@ -252,7 +268,7 @@ class TestTheLiveAiAndItsTasksAreKept:
 
     def test_save_keeps_the_live_ai_and_every_task_it_holds(self) -> None:
         ai, control = _ai(), _Control()
-        held = ai.hydrate_task(control, "local", task_key="search_index")
+        held = ai.hydrate_task(control, "local", task_key="generate_sql")
         tasks = dict(ai._tasks)
 
         ai.set_setting(control, "local", "default", "profile_id", "other")
@@ -260,21 +276,26 @@ class TestTheLiveAiAndItsTasksAreKept:
 
         assert ai._tasks == tasks
         assert ai.task(held.id) is held and held.profile_key == "anthropic"
-        assert ai.hydrate_task(control, "local", task_key="search_index").profile_key == "other"
+        assert ai.hydrate_task(control, "local", task_key="generate_sql").profile_key == "other"
 
 
-class TestEngineAndTemperatureAreTheInstallations:
-    def test_a_legacy_per_task_engine_and_temperature_never_reach_execution(self) -> None:
+class TestEnginePrecedence:
+    """The explicit choice, then the task's engine, then the default (#1741) -- with no UI."""
+
+    def test_the_tasks_engine_reaches_execution_and_its_legacy_temperature_does_not(
+            self) -> None:
         control = _Control()
 
         task = AITask.from_governed(control, "local", "search_index")
 
-        assert control.tasks["search_index"]["profile_key"] == "local"
+        assert task.profile_key == "local"
         assert control.tasks["search_index"]["temperature"] == 0.9
-        assert task.profile_key == "anthropic"
         assert task.temperature == 0.2
 
-    def test_the_session_engine_overrides_the_installations_and_not_the_temperature(
+    def test_a_task_without_its_own_engine_takes_the_installations(self) -> None:
+        assert AITask.from_governed(_Control(), "local", "generate_sql").profile_key == "anthropic"
+
+    def test_the_explicit_choice_overrides_the_tasks_engine_and_not_the_temperature(
             self) -> None:
         control = _Control()
 
@@ -282,6 +303,44 @@ class TestEngineAndTemperatureAreTheInstallations:
 
         assert task.profile_key == "other"
         assert task.temperature == 0.2
+        assert task.choices["profile_key"] == "other"
+
+    def test_an_unsaved_default_engine_reaches_only_tasks_that_inherit(self) -> None:
+        ai, control = _ai(), _Control()
+
+        ai.set_setting(control, "local", "default", "profile_id", "other")
+
+        inheriting = ai.hydrate_task(control, "local", task_key="generate_sql")
+        own = ai.hydrate_task(control, "local", task_key="search_index")
+        assert inheriting.profile_key == "other"
+        assert own.profile_key == "local"
+        # Applied at its level, never as an explicit choice.
+        assert "profile_key" not in inheriting.choices
+        assert control.writes == []
+
+    def test_an_unsaved_task_engine_reaches_only_that_task(self) -> None:
+        ai, control = _ai(), _Control()
+
+        ai.set_setting(control, "local", "generate_sql", "profile_id", "other")
+
+        assert ai.hydrate_task(control, "local", task_key="generate_sql").profile_key == "other"
+        assert ai.hydrate_task(control, "local", task_key="search_index").profile_key == "local"
+        assert ai.hydrate_task(control, "local").profile_key == "anthropic"
+
+    def test_an_unsaved_cleared_task_engine_inherits_the_default(self) -> None:
+        ai, control = _ai(), _Control()
+
+        ai.set_setting(control, "local", "search_index", "profile_id", "")
+
+        assert ai.hydrate_task(control, "local", task_key="search_index").profile_key == "anthropic"
+
+    def test_the_explicit_choice_overrides_an_unsaved_task_engine(self) -> None:
+        ai, control = _ai(), _Control()
+        ai.set_setting(control, "local", "generate_sql", "profile_id", "local")
+
+        task = ai.hydrate_task(control, "local", task_key="generate_sql", profile_key="other")
+
+        assert task.profile_key == "other"
 
 
 class TestWorkbenchSelectionBelongsToTheAI:

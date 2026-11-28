@@ -220,6 +220,34 @@ class TestIsolation:
         assert options.cli_path == str(ai_module._HEADLESS_LAUNCHER)
         assert set(options.env) == {"REY_HEADLESS_CLAUDE_CLI"}
         assert options.env["REY_HEADLESS_CLAUDE_CLI"].endswith("/_bundled/claude")
+        # A profile stating no effort passes none: the engine's own default (#1741).
+        assert options.effort is None
+
+
+class TestProfileEffort:
+    def test_the_profiles_effort_reaches_the_cli(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The effort hydration took from the engine profile's options (#1741)."""
+        sessions = _Sessions([_result("Hello")])
+
+        _ai(sessions, monkeypatch).execute_task(_task(effort="low"))
+
+        assert sessions.options[0].effort == "low"
+
+    def test_hydration_carries_the_effort_to_execution(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        configuration = [{"default_profile_key": "reasoning_profile", "is_enabled": True,
+                          "task_key": "any", "tools": []}]
+        engines = [{"profile_key": "reasoning_profile", "is_enabled": True,
+                    "model_identifier": "claude-sonnet-4-6",
+                    "execution_mechanism": "claude_agent_sdk", "options": {"effort": "medium"}}]
+        task = AITask.hydrate(configuration, engines, [], installation="local",
+                              input=AIInput.prompt("What is this?"))
+        sessions = _Sessions([_result("Hello")])
+
+        _ai(sessions, monkeypatch).execute_task(task)
+
+        assert sessions.options[0].effort == "medium"
 
 
 class TestStructuredAndCorrection:
