@@ -432,16 +432,27 @@ class AI:
         scope = self._workbench_selection.get(installation, _DEFAULT_SCOPE)
         return "" if scope == _DEFAULT_SCOPE else scope
 
-    def workbench_task(self, control: Any, installation: str) -> AITask:
+    def workbench_task(self, control: Any, installation: str,
+                       profile_key: str = "") -> AITask:
         """The selected live task, with the working settings, never implicitly saved.
 
         The AI owns selection, default fallback, resolution and task lifetime.
         Reopening retains the task's identity and prompt. Changed settings edit
         that task through the existing hydration boundary; unrelated tasks stay as-is.
+
+        ``profile_key`` is the Workbench's explicit engine (#1741), or "" for none.
+        The scope's engine is never made a choice: it resolves at its own level, so
+        with no explicit engine the task's configured engine, else the
+        installation's default, applies -- unsaved engine edits included.
         """
         scope = self._workbench_selection.get(installation, _DEFAULT_SCOPE)
         effective = _effective(self._settings_of(control, installation), scope)
-        choices = {choice: effective[field] for field, choice in _CHOICE_OF_SETTING.items()}
+        choices = {choice: effective[field] for field, choice in _CHOICE_OF_SETTING.items()
+                   if field != "profile_id"}
+        choices["profile_key"] = str(profile_key or "")
+        # What the held task was made from: its choices and the unsaved engine edits
+        # it resolved, so a change of either edits it.
+        made = {"choices": dict(choices), "engines": self._unsaved_engines(installation)}
         key = (installation, scope)
         held = self._workbench_tasks.get(key)
         if held is None:
@@ -451,9 +462,9 @@ class AI:
             task = self.task(held[0])
             if task is None:
                 raise AISelectionError(f"This session holds no AI task {held[0]!r}.")
-            if held[1] != choices:
+            if held[1] != made:
                 task = self.rehydrate_task(control, task.id, choices)
-        self._workbench_tasks[key] = (task.id, dict(choices))
+        self._workbench_tasks[key] = (task.id, made)
         return task
 
     def set_setting(self, control: Any, installation: str, scope: str, field: str,

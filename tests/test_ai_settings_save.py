@@ -403,3 +403,48 @@ def test_turn_limit_save_inheritance_and_execution_hydration() -> None:
     assert ai.workbench_task(control, "local").max_turns == 21
     with pytest.raises(AIRequestError, match="positive integer"):
         ai.set_setting(control, "local", "default", "max_turns", "")
+
+
+class TestTheWorkbenchExplicitEngine:
+    """The Workbench's explicit engine outranks a task's; none lets it resolve (#1741)."""
+
+    def test_no_explicit_engine_runs_the_selected_tasks_own(self) -> None:
+        ai, control = _ai(), _Control()
+        ai.select_workbench_task(control, "local", "search_index")
+
+        task = ai.workbench_task(control, "local")
+
+        assert task.profile_key == "local"
+        assert "profile_key" not in task.choices
+
+    def test_the_explicit_engine_outranks_the_tasks_and_clearing_it_restores_it(self) -> None:
+        ai, control = _ai(), _Control()
+        ai.select_workbench_task(control, "local", "search_index")
+
+        explicit = ai.workbench_task(control, "local", profile_key="other")
+        cleared = ai.workbench_task(control, "local")
+
+        assert explicit.profile_key == "other"
+        assert cleared.id == explicit.id and cleared.profile_key == "local"
+        assert control.writes == []
+
+    def test_the_scopes_engine_is_never_made_an_explicit_choice(self) -> None:
+        ai, control = _ai(), _Control()
+
+        task = ai.workbench_task(control, "local")
+
+        assert task.profile_key == "anthropic"
+        assert "profile_key" not in task.choices
+
+    def test_an_unsaved_engine_edit_reaches_the_held_workbench_task_at_its_level(self) -> None:
+        ai, control = _ai(), _Control()
+        ai.select_workbench_task(control, "local", "generate_sql")
+        held = ai.workbench_task(control, "local")
+        assert held.profile_key == "anthropic"
+
+        ai.set_setting(control, "local", "generate_sql", "profile_id", "other")
+        edited = ai.workbench_task(control, "local")
+
+        assert edited.id == held.id and edited.profile_key == "other"
+        assert "profile_key" not in edited.choices
+        assert control.writes == []
