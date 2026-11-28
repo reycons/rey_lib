@@ -169,8 +169,11 @@ def test_the_log_package_carries_the_contract_beside_the_situation() -> None:
                          "RESULTS_SUMMARY", runtime=None)
 
     assert set(package) == {"analysis_name", "source_record_type", "instructions", "source",
-                            "task_id", "task_key", "model_identifier", "execution_mechanism"}
+                            "task_id", "task_key", "model_identifier", "execution_mechanism",
+                            "profile_key", "effort"}
     assert package["task_id"] == ""
+    # The engine as resolved (#1742): this stand-in names no profile and passes no effort.
+    assert (package["profile_key"], package["effort"]) == ("", None)
     assert package["task_key"] == ""
     assert package["model_identifier"] == ""
     assert package["execution_mechanism"] == ""

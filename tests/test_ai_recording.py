@@ -129,6 +129,9 @@ def test_the_package_is_recorded_before_the_engine_and_the_result_after(
         "task_id": task.id,
         "model_identifier": task.model_identifier,
         "execution_mechanism": task.execution_mechanism,
+        # The resolved profile, and no effort: this engine is not given one (#1742).
+        "profile_key": "local_testing",
+        "effort": None,
     }
     parent, _, answered = evidence.appended[1]
     assert parent == ORIGIN
@@ -137,6 +140,24 @@ def test_the_package_is_recorded_before_the_engine_and_the_result_after(
     assert answered["finish_reason"] == "completed"
     assert answered["execution_id"] == result.execution.execution_id
     assert answered["record_group"] == "results"
+
+
+def test_every_record_names_the_resolved_profile_and_the_effort_passed() -> None:
+    """profile_key and effort as execution resolved them, not as requested (#1742)."""
+    from rey_lib.ai.evidence import failure_of, package_of
+
+    sdk = _task(profile_key="reasoning_profile", model_identifier="claude-sonnet-4-6",
+                execution_mechanism="claude_agent_sdk", effort="low")
+    plain = _task(profile_key="claude_profile", model_identifier="claude-sonnet-4-6",
+                  execution_mechanism="claude_agent_sdk")
+    # An effort the pydantic_ai path never passes is never recorded as passed.
+    local = _task(effort="low")
+
+    for record in (package_of(sdk, None, "", None), failure_of(sdk, "failed", "x")):
+        assert (record["profile_key"], record["effort"]) == ("reasoning_profile", "low")
+    assert (package_of(plain, None, "", None)["profile_key"],
+            package_of(plain, None, "", None)["effort"]) == ("claude_profile", None)
+    assert package_of(local, None, "", None)["effort"] is None
 
 
 def test_any_other_task_records_an_analysis_result(monkeypatch: pytest.MonkeyPatch) -> None:

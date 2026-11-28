@@ -168,8 +168,10 @@ def test_the_package_pairs_the_tasks_contract_with_the_source_record(tmp_path: P
 
     package = package_of(_task(), summary, "RESULTS_SUMMARY", runtime=None)
 
+    # The engine as resolved closes every record (#1742).
     assert list(package) == ["analysis_name", "source_record_type", "instructions", "source",
-                             "task_key", "task_id", "model_identifier", "execution_mechanism"]
+                             "task_key", "task_id", "model_identifier", "execution_mechanism",
+                             "profile_key", "effort"]
     assert package["task_key"] == "log_interpretation"
     assert package["task_id"] == "task-1"
     assert package["model_identifier"] == "test-model"
@@ -207,4 +209,4 @@ def test_declared_references_are_loaded_through_the_one_loader(tmp_path: Path) -
                                       "content": "Read this first."}]
     assert list(package) == ["analysis_name", "source_record_type", "instructions",
                              "references", "source", "task_key", "task_id",
-                             "model_identifier", "execution_mechanism"]
+                             "model_identifier", "execution_mechanism", "profile_key", "effort"]

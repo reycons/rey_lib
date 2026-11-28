@@ -172,6 +172,12 @@ def _correlated(record: dict[str, Any], task: Any, task_run_id: str = "") -> dic
     record["task_key"] = str(getattr(task, "task_key", "") or "")
     record["model_identifier"] = str(getattr(task, "model_identifier", "") or "")
     record["execution_mechanism"] = str(getattr(task, "execution_mechanism", "") or "")
+    # THE ENGINE AS RESOLVED (#1742): the profile the executed task hydrated to, and the
+    # effort Rey passes to the SDK -- None when it passes none. What was passed, not what
+    # the provider applied, and never what a caller merely requested.
+    record["profile_key"] = str(getattr(task, "profile_key", "") or "")
+    passed = str(getattr(task, "effort", "") or "")
+    record["effort"] = (passed or None) if record["execution_mechanism"] == "claude_agent_sdk" else None
     return record
 
 
