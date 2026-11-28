@@ -600,7 +600,6 @@ class ObjectReading(ReadingCommon):
         openable: set[str] = set()
         opened: set[str] = set()
         if level == "estate":
-            presentation.architecture_tiers(nodes, edges)
             openable = {node["id"] for node in nodes if node["kind"] == "area"
                         and self.map.holds_object(node["id"])
                         and self.map.object_named(node["id"]).opens}

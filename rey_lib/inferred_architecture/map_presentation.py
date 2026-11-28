@@ -51,8 +51,7 @@ _LINKS: Final = "links:"
 _RELATIONS: Final = "relations:"
 #: The per-object visibility toggle for its immediate relations in this map.
 _NEIGHBOURS: Final = "neighbours:"
-#: An estate tier's label, and a boundary panel's row for another area's object (#1633).
-_TIER: Final = "tier:"
+#: A boundary panel's row for another area's object (#1633).
 _ROW: Final = "row:"
 #: Each header control that hides a kind of line (#1426), and the focus key that
 #: holds the objects whose lines of that kind are hidden: the connections control
@@ -459,50 +458,6 @@ class MapPresentation:
                 nodes.append({"id": row, "kind": "column", "parent": area, "label": label,
                               "outcome": outcome, "ordinal": at})
                 self._stands(row, logical)
-
-    @staticmethod
-    def architecture_tiers(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
-        """The estate's areas in tiers by published dependency direction (#1633): an area
-        sits above every area it has a published link to -- its tier the longest chain of
-        links below it -- and an area with no published link on a shelf of its own. Each
-        tier is labelled by what its links state, and each area and label carries its
-        ``layer`` (0 the top) for the layout to keep. Not an execution order: a link says
-        what an area's objects depend on, never when anything runs."""
-        areas = [node for node in nodes if node["kind"] == "area" and not node.get("parent")]
-        ids = {node["id"] for node in areas}
-        below: dict[str, set[str]] = {}
-        for edge in edges:
-            if edge["source"] in ids and edge["target"] in ids and edge["source"] != edge["target"]:
-                below.setdefault(edge["source"], set()).add(edge["target"])
-        linked = set(below) | {one for targets in below.values() for one in targets}
-
-        def depth(area: str, seen: frozenset[str] = frozenset()) -> int:
-            under = [one for one in below.get(area, ()) if one not in seen]
-            return 0 if not under else 1 + max(depth(one, seen | {area}) for one in under)
-
-        depths = {area: depth(area) for area in linked}
-        top = max(depths.values(), default=0)
-        layers = {area: top - value for area, value in depths.items()}
-        shelf = top + 1
-        relied = {area: sum(1 for source, targets in below.items() if area in targets)
-                  for area in linked}
-        labels: dict[int, str] = {}
-        for layer in range(top + 1):
-            members = [area for area, at in layers.items() if at == layer]
-            users = sum(relied[area] for area in members)
-            if layer == top and top > 0:
-                labels[layer] = f"Foundation — relied on by {users} links from above"
-            elif layer == 0:
-                labels[layer] = "Relies on the tiers below · relied on by none"
-            else:
-                labels[layer] = f"Relies on the tiers below · relied on by {users} links"
-        labels[shelf] = "No published relationships"
-        for node in areas:
-            node["layer"] = layers.get(node["id"], shelf)
-        for layer, label in labels.items():
-            if any(node["layer"] == layer for node in areas):
-                nodes.append({"id": f"{_TIER}{layer}", "kind": "tier", "label": label,
-                              "layer": layer})
 
     def boundary_rows(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
                       ends: dict[str, tuple[str, str, str, str]]) -> None:

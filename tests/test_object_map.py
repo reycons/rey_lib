@@ -80,9 +80,8 @@ def _ids(items: list[dict[str, Any]]) -> list[str]:
 
 def _objects(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The drawn objects -- areas and claims -- without their panels' parts (#1633:
-    each is a panel with a header row and its relationship control) or the estate's
-    tier labels."""
-    return [node for node in nodes if not node.get("parent") and node["kind"] != "tier"]
+    each is a panel with a header row and its relationship control)."""
+    return [node for node in nodes if not node.get("parent")]
 
 
 # -- reading ------------------------------------------------------------------
@@ -1398,17 +1397,13 @@ def test_an_opened_area_row_is_its_object() -> None:
     assert by_row.projection()["path"] == by_object.projection()["path"]
 
 
-def test_the_estate_tiers_follow_published_dependency_direction_with_a_shelf() -> None:
-    nodes = _architecture().projection()["nodes"]
-    layer = {n["id"]: n["layer"] for n in _objects(nodes)}
-
-    # Core relies on Edge (its published link): Core above, Edge below; Empty has no
-    # published relationship and stands on its own shelf.
-    assert layer == {"area:10": 0, "area:20": 1, "area:30": 2}
-    tiers = {n["layer"]: n["label"] for n in nodes if n["kind"] == "tier"}
-    assert tiers == {0: "Relies on the tiers below · relied on by none",
-                     1: "Foundation — relied on by 1 links from above",
-                     2: "No published relationships"}
+def test_the_estate_states_no_tiers_its_dependencies_are_its_lines() -> None:
+    """#1656 (#1633 amended): dependency tiers are no presentation requirement -- the
+    estate states no tier labels and no layer for the layout to keep; Core's published
+    reliance on Edge is its line."""
+    projected = _architecture().projection()
+    assert not [n for n in projected["nodes"] if n["kind"] == "tier" or "layer" in n]
+    assert ("area:10", "area:20") in {(e["source"], e["target"]) for e in projected["edges"]}
 
 
 def test_each_area_panel_states_its_objects_and_their_evaluations() -> None:

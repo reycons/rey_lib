@@ -29,8 +29,8 @@ from tests import test_object_map_column_lineage as lineage
 PACKAGE = Path(package.__file__).parent
 #: The map objects the user ruled have no domain class to extend (#1700, #1703).
 RULED_WITHOUT_DOMAIN = frozenset({"MapLocalVariable", "MapApplication"})
-#: Presentation's own drawn parts (rule item 9): estate tier labels, group headings.
-PRESENTATIONAL_KINDS = frozenset({"tier", "group"})
+#: Presentation's own drawn parts (rule item 9): group headings.
+PRESENTATIONAL_KINDS = frozenset({"group"})
 #: The classes that own selection: generations for every reading, lineage reach for the
 #: schema map and Column Zoom (rule item 8).
 SELECTION_OWNERS = frozenset({"ReadingCommon", "SchemaReading"})
