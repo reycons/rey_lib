@@ -879,8 +879,6 @@ class MapPresentation:
 
     # -- the code index's structure (#1773) --------------------------------------------
 
-    #: The frame an open container and its children are drawn in: its id, the container's.
-    FRAME: ClassVar[str] = "frame:"
     #: Each structural kind's icon, from the icon vocabulary; any other symbol kind is code.
     _STRUCTURE_ICONS: ClassVar[dict[str, str]] = {
         "repository": "folder", "package": "folder", "module": "module", "class": "class",
@@ -902,16 +900,9 @@ class MapPresentation:
         nodes: list[dict[str, Any]] = []
         for held, parent in shown:
             is_open = held.node_id in opened
-            # Drawn inside the frame of the open container holding it; an open container
-            # is itself drawn inside its own frame, its children beside it (nested frames).
-            inside = f"{self.FRAME}{parent}" if parent else None
-            if is_open:
-                frame = f"{self.FRAME}{held.node_id}"
-                nodes.append({"id": frame, "kind": "frame", "label": "", "box": held.node_id,
-                              **({"parent": inside} if inside else {})})
-                self._stands(frame, held.node_id)
-                self.drawn_ids.add(frame)
-                inside = frame
+            # Drawn inside the box of the open container holding it: an open container is
+            # one box -- its header, its control -- with its children's boxes inside it.
+            inside = parent
             nodes.append({
                 "id": held.node_id, "kind": "code", "role": held.kind, "label": held.label,
                 "title": held.label,

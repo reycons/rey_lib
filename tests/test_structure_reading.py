@@ -93,13 +93,12 @@ def test_a_repository_opens_in_place_and_its_dependencies_move_to_its_children()
     held.click(toggle["id"])
     projected = held.projection()
     boxes = _boxes(projected)
-    # Open, it is drawn in its own frame, its children inside the frame beside it; it stays
-    # drawn, open, with its identity and its control.
-    frames = {node["id"]: node for node in projected["nodes"] if node["kind"] == "frame"}
-    assert set(frames) == {"frame:repository:a"} and "parent" not in frames["frame:repository:a"]
-    assert {one: boxes[one]["parent"] for one in ("repository:a", "package:a/pkg", "module:1")} == {
-        "repository:a": "frame:repository:a", "package:a/pkg": "frame:repository:a",
-        "module:1": "frame:repository:a"}
+    # Open, it is one box -- its identity and its control -- with its children's boxes
+    # inside it; no frame, no second box of its own.
+    assert not [node for node in projected["nodes"] if node["kind"] == "frame"]
+    assert "parent" not in boxes["repository:a"]
+    assert {one: boxes[one]["parent"] for one in ("package:a/pkg", "module:1")} == {
+        "package:a/pkg": "repository:a", "module:1": "repository:a"}
     assert boxes["repository:a"]["expanded"] is True
     assert "parent" not in boxes["repository:b"]
     # Its relationships are its children's now -- never counted at both levels.
@@ -115,10 +114,11 @@ def test_nested_frames_follow_the_containment() -> None:
     held = _estate()
     held.focus(reading="structure", opened=["repository:a", "package:a/pkg"])
     projected = held.projection()
-    frames = {node["id"]: node.get("parent") for node in projected["nodes"] if node["kind"] == "frame"}
-    # The package's frame inside the repository's; its module inside the package's frame.
-    assert frames == {"frame:repository:a": None, "frame:package:a/pkg": "frame:repository:a"}
-    assert _boxes(projected)["module:2"]["parent"] == "frame:package:a/pkg"
+    boxes = _boxes(projected)
+    # The package's box inside the repository's; its module inside the package's box.
+    assert "parent" not in boxes["repository:a"]
+    assert boxes["package:a/pkg"]["parent"] == "repository:a"
+    assert boxes["module:2"]["parent"] == "package:a/pkg"
 
 
 def test_a_focus_names_the_open_containers_and_the_last_one_still_collapses() -> None:
