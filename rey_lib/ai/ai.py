@@ -20,7 +20,7 @@ import threading
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from rey_lib.ai.content import AIContentKind
 from rey_lib.ai.conversation import AIConversation
@@ -676,6 +676,7 @@ class AI:
         observe: Callable[[AIEvent], None] | None = None,
         *,
         record: Callable[[AIEvent], None] | None = None,
+        contextual: Collection[str] = (),
     ) -> AIResult:
         """Perform one hydrated unit of work (backlog 1020).
 
@@ -695,7 +696,11 @@ class AI:
         the run itself is the mechanism's private step. The task's governed
         tools are bound here to ``operations`` -- the runtime's
         ``capability_key -> operation`` mapping -- as this execution's
-        ``AIToolSet`` (backlog 1023); hydration never supplies them. Synchronous:
+        ``AIToolSet`` (backlog 1023); hydration never supplies them. A granted
+        tool whose capability is in ``contextual`` -- the estate's hosted
+        capability keys, as the caller classified them -- and that this execution
+        does not bind is not offered and does not stop the task; any other unbound
+        tool is a configuration error. Synchronous:
         every caller runs on a thread without an event loop, and from inside a
         running loop this refuses rather than starting one of its own.
 
@@ -715,8 +720,9 @@ class AI:
                 never its destination.
             AIProviderError: when the engine refused or could not be reached.
             AIConfigurationError: when the engine or the run cannot be set up,
-                its execution mechanism is one AI does not run, or a tool's
-                capability is bound to nothing.
+                its execution mechanism is one AI does not run, two of its tools
+                share a name, or a tool's capability is bound to nothing and is not
+                contextual.
             AICancelled: when :meth:`cancel_task` withdrew the work; the task
                 has recorded cancelled (backlog 1039).
         """
@@ -795,7 +801,7 @@ class AI:
                 **self._connection_operations.get(task.connection, {}),
                 **(operations or {}),
             }
-            toolset = AIToolSet(task.tools, bound)
+            toolset = AIToolSet(task.tools, bound, contextual)
             # Streamed only for an observer: without one the run is exactly the
             # unstreamed request it always was.
             try:
@@ -887,6 +893,7 @@ class AI:
         source_record_type: str = "",
         runtime: Any = None,
         observe: Callable[[AIEvent], None] | None = None,
+        contextual: Collection[str] = (),
     ) -> AIResult:
         """Run ``task`` as :meth:`execute_task` does, recording what was sent and what
         came back under the parent its caller supplied (#1305).
@@ -1009,7 +1016,8 @@ class AI:
                                       task_run_id=task_run_id))
         phases.enter("model")
         try:
-            result = self.execute_task(task, operations, observe=observer, **tracing)
+            result = self.execute_task(task, operations, observe=observer, **tracing,
+                                       **({"contextual": contextual} if contextual else {}))
         except AICancelled as withdrawn:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "cancelled", str(withdrawn),

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from rey_lib.ai.errors import AIConfigurationError, AIToolError
 from rey_lib.errors.error_utils import AppError
@@ -122,6 +122,16 @@ class AIToolSet:
     never the behaviour. One per execution, so the replay record is that
     execution's and nothing persists.
 
+    A task's granted tools are the most it may use, not what this execution
+    offers. A granted tool whose capability is ``contextual`` -- one a live
+    object hosts, as the estate's hosted capability keys classify it -- and that
+    this execution does not bind (a File's tools where no File is the subject) is
+    not offered to the model and does not stop the task. Any other unbound tool
+    -- no capability, an unknown one, or a binding the runtime should have made
+    -- is a configuration error, as it always was. An omitted tool is not offered
+    and cannot be invoked; every authorization and consent check stays with the
+    operation that binds it.
+
     It owns the set and coordinates every call: a tool's arguments are validated
     by the tool, a non-replay-safe tool runs at most once per identical
     arguments -- a repeat receives the first result -- and the set hands each
@@ -129,17 +139,26 @@ class AIToolSet:
 
     Raises:
         AIConfigurationError: on construction, when two tools share a name or a
-            tool's capability_key is bound to nothing in this runtime.
+            tool's capability_key is bound to nothing in this runtime and is not
+            a contextual capability.
     """
 
-    def __init__(self, tools: Sequence[AITool], operations: Mapping[str, Operation]) -> None:
+    def __init__(self, tools: Sequence[AITool], operations: Mapping[str, Operation],
+                 contextual: Collection[str] = ()) -> None:
         self._tools: dict[str, AITool] = {}
         self._operations: dict[str, Operation] = {}
+        names: set[str] = set()
         for tool in tools:
-            if tool.name in self._tools:
+            if tool.name in names:
                 raise AIConfigurationError(f"Two AI tools are offered as '{tool.name}'.")
+            names.add(tool.name)
             operation = operations.get(tool.capability_key) if tool.capability_key else None
             if operation is None:
+                if tool.capability_key and tool.capability_key in contextual:
+                    # A valid contextual capability this execution's context lacks.
+                    logger.debug("AI tool %s not offered: %s is not available here",
+                                 tool.name, tool.capability_key)
+                    continue
                 raise AIConfigurationError(
                     f"AI tool '{tool.name}' names capability "
                     f"'{tool.capability_key or '(none)'}', which this runtime does not bind."

@@ -106,6 +106,36 @@ class TestHydrationAndBinding:
         with pytest.raises(AIConfigurationError, match="'mystery' names capability '\\(none\\)'"):
             AIToolSet((tool,), {"database.query": _Owner()})
 
+    def test_a_contextual_capability_this_context_lacks_is_not_offered(self) -> None:
+        """Valid but unavailable here: omitted, and it cannot be invoked around that."""
+        toolset = AIToolSet(_hydrated().tools, {"database.query": _Owner()},
+                            contextual={"tree.children"})
+
+        assert [tool.name for tool in toolset.tools()] == ["run_query"]
+        with pytest.raises(AIToolError, match="No AI tool is offered as 'list_children'"):
+            toolset.invoke("list_children", {})
+
+    def test_an_unbound_capability_that_is_not_contextual_is_still_refused(self) -> None:
+        with pytest.raises(AIConfigurationError, match="'tree.children'.*does not bind"):
+            AIToolSet(_hydrated().tools, {"database.query": _Owner()},
+                      contextual={"file.text"})
+
+    def test_a_tool_naming_no_capability_is_refused_whatever_is_contextual(self) -> None:
+        tool = AITool(name="mystery", capability_key="", replay_safe=True)
+
+        with pytest.raises(AIConfigurationError, match="'mystery' names capability '\\(none\\)'"):
+            AIToolSet((tool,), {"database.query": _Owner()}, contextual={""})
+
+    def test_a_bound_contextual_capability_is_offered_and_invoked(self) -> None:
+        owner = _Owner()
+        toolset = AIToolSet(_hydrated().tools, {"database.query": _Owner(),
+                                                "tree.children": owner},
+                            contextual={"tree.children"})
+
+        assert [tool.name for tool in toolset.tools()] == ["run_query", "list_children"]
+        toolset.invoke("list_children", {"node": "root"})
+        assert len(owner.calls) == 1
+
     def test_two_tools_with_one_name_are_refused(self) -> None:
         tool = _hydrated().tools[0]
 
@@ -365,6 +395,19 @@ class TestThroughPydanticAI:
 
         assert task.status == AITask.FAILED
         assert engine.seen == []
+
+    def test_an_unavailable_contextual_tool_is_not_offered_and_the_task_runs(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        engine = _ScriptedEngine()
+        task = _hydrated()
+
+        result = _ai(engine, monkeypatch).execute_task(
+            task, {"database.query": _Owner()}, contextual={"tree.children"},
+        )
+
+        assert result.text == "done" and task.status == AITask.COMPLETED
+        assert [tool.name for tool in engine.seen[0].function_tools] == ["run_query"]
 
 
 def test_repeated_owner_refusals_stop_at_existing_correction_allowance(monkeypatch):
