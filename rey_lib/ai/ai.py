@@ -920,15 +920,17 @@ class AI:
         result or the failure go to the hosting application's own RunLog, as the
         traces do -- never under a parent made up for them -- each carrying the
         task_run_id (and the result its execution_id) that joins it to its task run.
-        An origin that is not an execution context is refused before the engine is called. A
+        An origin that is not an execution context is refused before the engine is called,
+        and so is a call with no ``evidence`` (#1753): every LLM execution passes
+        through the governed execution evidence, so none runs unrecorded. A
         write that fails is reported by the run log and changes nothing here: the
         answer, the events and the raised error are what ``execute_task`` gives.
         ``runtime`` only resolves the paths of the references the task's contract
         declares.
 
         Raises:
-            AIRequestError: When the origin is malformed or incomplete; and as
-                ``execute_task`` does.
+            AIRequestError: When the origin is malformed or incomplete, or no
+                ``evidence`` is given; and as ``execute_task`` does.
             AIError, AICancelled: As ``execute_task`` does, after the failure or
                 cancellation has been recorded.
         """
@@ -939,7 +941,10 @@ class AI:
         parent = recording.origin_of(task)
         task_run_id = task.run_id
         if evidence is None:
-            return self.execute_task(task, operations, observe=observe)
+            # No run log, no record: refused before the engine, never run unrecorded.
+            raise AIRequestError(
+                f"AI task '{task.task_key or '(default)'}' has no run log to record its "
+                "execution in; an LLM execution is never run unrecorded.")
         started = time.monotonic()
         phases = PhaseTimeline(started=started, phase="package")
         pending_tools: set[str] = set()

@@ -16,7 +16,7 @@ What it does not own:
     reading a catalog   DatabaseSchema's; the operations here only delegate
                         and serialize what came back
     other SQL work      autocomplete, commenting and contract-driven transforms
-                        are ordinary AI tasks, run through AI.execute_task
+                        are ordinary AI tasks, run through AI.execute_recorded
 
 It is not an AITool and no AI task calls it.
 """
@@ -66,6 +66,7 @@ class SQLGenerator:
         connection: str,
         conn: Any,
         adapter: Any = None,
+        evidence: Any = None,
     ) -> str:
         """The SQL the request asks for, generated and never executed.
 
@@ -76,6 +77,9 @@ class SQLGenerator:
             conn: An open connection on it, which the catalog owner reads
                 through. Opened and closed by the caller.
             adapter: The database adapter, where the caller supplies one.
+            evidence: The caller's run log, the vehicle its execution evidence is
+                recorded through (#1752): the package, the result or the failure,
+                as every LLM execution's are (AI.execute_recorded).
 
         Returns:
             The generated SQL text, as the contract returns it.
@@ -83,7 +87,7 @@ class SQLGenerator:
         Raises:
             AIRequestError: when there is nothing to generate from, or the
                 connection is not one a language model may use.
-            AIError: as AI.execute_task raises.
+            AIError: as AI.execute_recorded raises.
         """
         if not str(sql_with_instruction_block or "").strip():
             raise AIRequestError("SQL generation needs the reader's SQL and request.")
@@ -101,7 +105,9 @@ class SQLGenerator:
         )
         logger.debug("generating SQL for connection %s through task %s",
                      connection, self.TASK_KEY)
-        result = self._ai.execute_task(task, self._catalog(conn, connection, adapter))
+        # Through the governed execution evidence (#1752), never around it.
+        result = self._ai.execute_recorded(task, self._catalog(conn, connection, adapter),
+                                           evidence)
         return result.text
 
     def _catalog(self, conn: Any, connection: str, adapter: Any) -> dict[str, Operation]:

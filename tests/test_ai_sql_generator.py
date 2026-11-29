@@ -8,6 +8,8 @@ proved is that SQLGenerator delegates to it, not how it reads a database.
 
 from __future__ import annotations
 
+import json
+
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,7 +22,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
 from rey_lib.ai.ai import AI
 from tests.ai_answers import enveloped
@@ -28,6 +30,7 @@ from rey_lib.ai.errors import AIConfigurationError, AIRequestError
 from rey_lib.ai.sql_generator import SQLGenerator
 from rey_lib.db import database_objects
 from rey_lib.db import database_query
+from tests.test_ai_recording import _Evidence
 
 CATALOG_TOOLS = [
     {"tool_key": "list_schemas", "description": "List the schemas.",
@@ -85,16 +88,29 @@ class _Engine:
         self._calls = [("list_schemas", {}), ("read_schema", {"schema": "public"})]
         self.returned: list[Any] = []
         self.seen: list[AgentInfo] = []
-        self.model = FunctionModel(self._turn)
+        # Streamed too: a recorded execution with tools journals each tool event (#1752).
+        self.model = FunctionModel(self._turn, stream_function=self._stream)
 
-    def _turn(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    def _heard(self, messages: list[ModelMessage], info: AgentInfo) -> None:
         self.seen.append(info)
         if isinstance(messages[-1], ModelRequest):
             self.returned += [part.content for part in messages[-1].parts
                               if isinstance(part, ToolReturnPart)]
+
+    def _turn(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self._heard(messages, info)
         if self._calls:
             return ModelResponse(parts=[ToolCallPart(*self._calls.pop(0))])
         return ModelResponse(parts=[TextPart(enveloped(GENERATED, "sql"))])
+
+    async def _stream(self, messages: list[ModelMessage], info: AgentInfo) -> Any:
+        self._heard(messages, info)
+        if self._calls:
+            name, arguments = self._calls.pop(0)
+            yield {0: DeltaToolCall(name=name, json_args=json.dumps(arguments),
+                                    tool_call_id=f"call-{len(self._calls)}")}
+            return
+        yield enveloped(GENERATED, "sql")
 
 
 @pytest.fixture
@@ -153,7 +169,7 @@ class TestGeneration:
         engine = _Engine()
         generator, _ = _generator(engine, monkeypatch)
 
-        sql = generator.generate(REQUEST, connection="warehouse", conn="open-conn")
+        sql = generator.generate(REQUEST, connection="warehouse", conn="open-conn", evidence=_Evidence())
 
         assert sql == GENERATED
 
@@ -163,7 +179,7 @@ class TestGeneration:
         engine = _Engine()
         generator, built = _generator(engine, monkeypatch)
 
-        generator.generate(REQUEST, connection="warehouse", conn="open-conn")
+        generator.generate(REQUEST, connection="warehouse", conn="open-conn", evidence=_Evidence())
 
         assert built[0][0] == "ollama:qwen2.5-coder:32b"
         assert engine.seen[0].instructions == "Return the statement itself, as plain SQL."
@@ -177,7 +193,7 @@ class TestGeneration:
         engine = _Engine()
         generator, _ = _generator(engine, monkeypatch)
 
-        generator.generate(REQUEST, connection="warehouse", conn="open-conn")
+        generator.generate(REQUEST, connection="warehouse", conn="open-conn", evidence=_Evidence())
 
         assert catalog == [("list", "open-conn", "warehouse"),
                            ("read", "open-conn", "warehouse", "public")]
@@ -188,7 +204,7 @@ class TestGeneration:
         engine = _Engine()
         generator, _ = _generator(engine, monkeypatch)
 
-        generator.generate(REQUEST, connection="warehouse", conn="open-conn")
+        generator.generate(REQUEST, connection="warehouse", conn="open-conn", evidence=_Evidence())
 
         assert engine.returned[0] == ["public"]
         assert engine.returned[1] == {
@@ -205,7 +221,7 @@ class TestRefusals:
         generator, _ = _generator(_Engine(), monkeypatch)
 
         with pytest.raises(AIRequestError):
-            generator.generate("  ", connection="warehouse", conn="open-conn")
+            generator.generate("  ", connection="warehouse", conn="open-conn", evidence=_Evidence())
 
     def test_a_connection_a_model_may_not_use_is_refused_before_any_call(
         self, monkeypatch: pytest.MonkeyPatch, catalog: list,
@@ -214,7 +230,7 @@ class TestRefusals:
         generator, _ = _generator(engine, monkeypatch)
 
         with pytest.raises(AIRequestError, match="'payroll' is not one a language model"):
-            generator.generate(REQUEST, connection="payroll", conn="open-conn")
+            generator.generate(REQUEST, connection="payroll", conn="open-conn", evidence=_Evidence())
         assert engine.seen == []
         assert catalog == []
 
@@ -229,5 +245,32 @@ class TestRefusals:
         generator, _ = _generator(engine, monkeypatch, control=_Control(unbound))
 
         with pytest.raises(AIConfigurationError, match="database.drop"):
-            generator.generate(REQUEST, connection="warehouse", conn="open-conn")
+            generator.generate(REQUEST, connection="warehouse", conn="open-conn", evidence=_Evidence())
         assert engine.seen == []
+
+
+class TestEvidence:
+    """SQL generation is recorded as every LLM execution is (#1752), and never unrecorded."""
+
+    def test_the_generation_records_its_package_and_result(
+        self, monkeypatch: pytest.MonkeyPatch, catalog: list, nothing_executes: None,
+    ) -> None:
+        evidence = _Evidence()
+        generator, _ = _generator(_Engine(), monkeypatch)
+
+        generator.generate(REQUEST, connection="warehouse", conn="open-conn", evidence=evidence)
+
+        kinds = [kind for _, kind, _ in evidence.appended]
+        assert kinds[0] == "LLM_PACKAGE" and kinds[-1] == "LLM_ANALYSIS_RESULT"
+        _, _, result = evidence.appended[-1]
+        assert result["task_key"] == "generate_sql" and result["execution_id"]
+
+    def test_without_a_run_log_nothing_runs_unrecorded(
+        self, monkeypatch: pytest.MonkeyPatch, catalog: list,
+    ) -> None:
+        engine = _Engine()
+        generator, _ = _generator(engine, monkeypatch)
+
+        with pytest.raises(AIRequestError, match="never run unrecorded"):
+            generator.generate(REQUEST, connection="warehouse", conn="open-conn")
+        assert engine.seen == [] and catalog == []
