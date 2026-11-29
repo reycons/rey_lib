@@ -4,14 +4,16 @@ An edit changes the live AI's working settings and writes nothing. Save writes
 each changed scope's STATED values through Control and re-reads them. NULL is
 inheritance: a task value left unset stays NULL, clearing an override writes
 NULL, and a default never replaces a task's override. A new task hydrates
-with the working settings, unsaved edits included; a task already held keeps
-its configuration, and the AI is never replaced.
+with the working settings, unsaved edits included -- except the engine; the
+held Workbench task takes them when next opened, any other held task keeps its
+configuration, and the AI is never replaced.
 
 Temperature is the installation's alone (#1341): only the default scope edits
 and saves it; a task inherits it, cannot edit it, saves it as NULL, and a retired
 per-task value never reaches execution. The engine is resolved in order (#1741):
-the explicit choice, the task's configured engine, the installation's default --
-and an unsaved engine edit applies at its own level, never as a choice.
+the explicit choice, the task's saved engine, the installation's saved default.
+An unsaved engine edit takes no part in resolution at any level; its save does
+(#1760).
 """
 
 from __future__ import annotations
@@ -255,7 +257,7 @@ class TestTheOwnerValidates:
 
 
 class TestTheLiveAiAndItsTasksAreKept:
-    def test_a_new_task_takes_the_unsaved_edit_and_a_held_task_keeps_its_own(self) -> None:
+    def test_an_unsaved_engine_edit_reaches_neither_a_new_task_nor_a_held_one(self) -> None:
         ai, control = _ai(), _Control()
         held = ai.hydrate_task(control, "local", task_key="generate_sql")
         assert held.profile_key == "anthropic"
@@ -263,7 +265,7 @@ class TestTheLiveAiAndItsTasksAreKept:
         ai.set_setting(control, "local", "default", "profile_id", "other")
         fresh = ai.hydrate_task(control, "local", task_key="generate_sql")
 
-        assert fresh.profile_key == "other"
+        assert fresh.profile_key == "anthropic"
         assert ai.task(held.id) is held and held.profile_key == "anthropic"
 
     def test_save_keeps_the_live_ai_and_every_task_it_holds(self) -> None:
@@ -305,42 +307,85 @@ class TestEnginePrecedence:
         assert task.temperature == 0.2
         assert task.choices["profile_key"] == "other"
 
-    def test_an_unsaved_default_engine_reaches_only_tasks_that_inherit(self) -> None:
+    def test_an_unsaved_default_engine_reaches_no_task_until_it_is_saved(self) -> None:
         ai, control = _ai(), _Control()
 
         ai.set_setting(control, "local", "default", "profile_id", "other")
 
         inheriting = ai.hydrate_task(control, "local", task_key="generate_sql")
         own = ai.hydrate_task(control, "local", task_key="search_index")
-        assert inheriting.profile_key == "other"
+        assert inheriting.profile_key == "anthropic"
         assert own.profile_key == "local"
-        # Applied at its level, never as an explicit choice.
         assert "profile_key" not in inheriting.choices
         assert control.writes == []
 
-    def test_an_unsaved_task_engine_reaches_only_that_task(self) -> None:
+        ai.save_settings(control, "local")
+
+        assert ai.hydrate_task(control, "local", task_key="generate_sql").profile_key == "other"
+        assert ai.hydrate_task(control, "local", task_key="search_index").profile_key == "local"
+
+    def test_an_unsaved_task_engine_reaches_no_task_until_it_is_saved(self) -> None:
         ai, control = _ai(), _Control()
 
         ai.set_setting(control, "local", "generate_sql", "profile_id", "other")
+
+        assert ai.hydrate_task(control, "local", task_key="generate_sql").profile_key == "anthropic"
+
+        ai.save_settings(control, "local")
 
         assert ai.hydrate_task(control, "local", task_key="generate_sql").profile_key == "other"
         assert ai.hydrate_task(control, "local", task_key="search_index").profile_key == "local"
         assert ai.hydrate_task(control, "local").profile_key == "anthropic"
 
-    def test_an_unsaved_cleared_task_engine_inherits_the_default(self) -> None:
+    def test_an_unsaved_cleared_task_engine_keeps_the_saved_one_until_it_is_saved(
+            self) -> None:
         ai, control = _ai(), _Control()
 
         ai.set_setting(control, "local", "search_index", "profile_id", "")
 
+        assert ai.hydrate_task(control, "local", task_key="search_index").profile_key == "local"
+
+        ai.save_settings(control, "local")
+
         assert ai.hydrate_task(control, "local", task_key="search_index").profile_key == "anthropic"
 
-    def test_the_explicit_choice_overrides_an_unsaved_task_engine(self) -> None:
+    def test_the_explicit_choice_overrides_the_saved_task_engine_and_an_unsaved_edit(
+            self) -> None:
         ai, control = _ai(), _Control()
-        ai.set_setting(control, "local", "generate_sql", "profile_id", "local")
+        ai.set_setting(control, "local", "search_index", "profile_id", "anthropic")
 
-        task = ai.hydrate_task(control, "local", task_key="generate_sql", profile_key="other")
+        task = ai.hydrate_task(control, "local", task_key="search_index", profile_key="other")
 
         assert task.profile_key == "other"
+
+    def test_across_openings_an_unsaved_edit_stays_pending_and_a_save_reaches_the_other(
+            self) -> None:
+        # Each Console opening has its own AI; both read the same saved configuration.
+        control = _Control()
+        editing, other = _ai(), _ai()
+        editing.set_setting(control, "local", "generate_sql", "profile_id", "other")
+
+        assert other.hydrate_task(control, "local", task_key="generate_sql").profile_key \
+            == "anthropic"
+
+        editing.save_settings(control, "local")
+
+        assert other.hydrate_task(control, "local", task_key="generate_sql").profile_key \
+            == "other"
+
+    def test_a_routed_rehydration_takes_the_saved_engine_never_an_unsaved_edit(self) -> None:
+        # The select_task hand-off becomes the chosen task through rehydrate_task.
+        ai, control = _ai(), _Control()
+        held = ai.hydrate_task(control, "local")
+        ai.set_setting(control, "local", "generate_sql", "profile_id", "other")
+
+        routed = ai.rehydrate_task(control, held.id, {"task_key": "generate_sql",
+                                                      "profile_key": ""})
+
+        assert routed.id == held.id and routed.profile_key == "anthropic"
+        ai.save_settings(control, "local")
+        assert ai.rehydrate_task(control, held.id, {"task_key": "generate_sql",
+                                                    "profile_key": ""}).profile_key == "other"
 
 
 class TestWorkbenchSelectionBelongsToTheAI:
@@ -361,15 +406,19 @@ class TestWorkbenchSelectionBelongsToTheAI:
         first = ai.workbench_task(control, "local")
         from rey_lib.ai import AIInput
         edited = ai.rehydrate_task(control, first.id, {"input": AIInput.prompt("Keep this prompt.")})
+        ai.set_setting(control, "local", "default", "max_turns", "21")
         ai.set_setting(control, "local", "default", "profile_id", "other")
         changed = ai.workbench_task(control, "local")
         assert changed.id == first.id
         assert changed.input == edited.input
-        assert changed.profile_key == "other"
+        assert changed.max_turns == 21
+        # The unsaved engine edit is pending configuration (#1760).
+        assert changed.profile_key == "anthropic"
         assert unrelated.profile_key == "anthropic"
         assert control.writes == []
         ai.save_settings(control, "local")
-        assert ai.workbench_task(control, "local").id == first.id
+        saved = ai.workbench_task(control, "local")
+        assert saved.id == first.id and saved.profile_key == "other"
         assert ai.hydrate_task(control, "local", task_key="generate_sql").profile_key == "other"
         assert control.writes == [("default", "local")]
 
@@ -436,7 +485,8 @@ class TestTheWorkbenchExplicitEngine:
         assert task.profile_key == "anthropic"
         assert "profile_key" not in task.choices
 
-    def test_an_unsaved_engine_edit_reaches_the_held_workbench_task_at_its_level(self) -> None:
+    def test_an_unsaved_engine_edit_never_reaches_the_held_workbench_task_its_save_does(
+            self) -> None:
         ai, control = _ai(), _Control()
         ai.select_workbench_task(control, "local", "generate_sql")
         held = ai.workbench_task(control, "local")
@@ -445,6 +495,14 @@ class TestTheWorkbenchExplicitEngine:
         ai.set_setting(control, "local", "generate_sql", "profile_id", "other")
         edited = ai.workbench_task(control, "local")
 
-        assert edited.id == held.id and edited.profile_key == "other"
-        assert "profile_key" not in edited.choices
+        assert edited.id == held.id and edited.profile_key == "anthropic"
         assert control.writes == []
+
+        ai.save_settings(control, "local")
+        saved = ai.workbench_task(control, "local")
+
+        assert saved.id == held.id and saved.profile_key == "other"
+        assert "profile_key" not in saved.choices
+        # The explicit engine still outranks the saved one, and clearing it restores it.
+        assert ai.workbench_task(control, "local", profile_key="local").profile_key == "local"
+        assert ai.workbench_task(control, "local").profile_key == "other"

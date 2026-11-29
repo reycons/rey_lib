@@ -244,7 +244,6 @@ class AITask:
         application_id: int | None = None,
         origin_id: str = "",
         task_id: str = "",
-        unsaved_engines: Mapping[str, str] | None = None,
     ) -> "AITask":
         """One unit of work, hydrated from this installation's governed rows.
 
@@ -256,9 +255,6 @@ class AITask:
         The subject's experience is read with them (#1344 bounded recall) only where
         the caller named its application and subject and the task's governed limits
         both permit recall: a limit of 0 retrieves nothing.
-
-        ``unsaved_engines`` are the session's unsaved engine edits, as
-        :meth:`hydrate` takes them.
 
         Raises:
             AIConfigurationError: as :meth:`hydrate` does.
@@ -282,7 +278,7 @@ class AITask:
             connection=connection, input=input, output=output,
             artifact_types=artifact_types,
             subject=subject, subject_reference=subject_reference,
-            origin_id=origin_id, task_id=task_id, unsaved_engines=unsaved_engines,
+            origin_id=origin_id, task_id=task_id,
         )
 
     @classmethod
@@ -309,7 +305,6 @@ class AITask:
         subject_reference: Mapping[str, Any] | None = None,
         origin_id: str = "",
         task_id: str = "",
-        unsaved_engines: Mapping[str, str] | None = None,
     ) -> "AITask":
         """The unit of work the governed rows state, with the caller's choices.
 
@@ -341,13 +336,9 @@ class AITask:
         default; a task row's retired per-task temperature is never read. An
         override is an input here and never an edit afterwards: a different
         choice is a different hydration. A task key no row configures takes the
-        default scope, as it always has.
-
-        ``unsaved_engines`` are the session's unsaved engine edits by scope -- a
-        task_key, or ``""`` for the default scope, as an empty task key is here --
-        each at its own level: a task's stands in for its configured engine
-        (empty: it inherits), the default's for the installation's default. They
-        are never a choice and never recorded as one.
+        default scope, as it always has. The engine levels below the explicit
+        choice are the saved configuration only (#1760): an unsaved AI Settings
+        engine edit never takes part in resolution.
 
         An engine run through the Claude Agent SDK takes the reasoning effort its
         profile's ``options`` state (#1741): only ``effort``, one of the values
@@ -387,12 +378,10 @@ class AITask:
             ).strip()
 
         # THE ENGINE (#1741): the explicit choice, then the task's configured
-        # engine, then the installation's default -- each level as this session's
-        # unsaved edits state it, where they do.
-        unsaved = dict(unsaved_engines or {})
-        configured = (unsaved[key] if key and key in unsaved
-                      else (row or {}).get("task_profile_key"))
-        default_engine = unsaved.get("") or group.get("profile_key")
+        # engine, then the installation's default -- both as saved (#1760); an
+        # unsaved AI Settings edit is pending configuration and never resolves.
+        configured = (row or {}).get("task_profile_key")
+        default_engine = group.get("profile_key")
         engine = cls._engine(
             engines, str(profile_key or configured or default_engine or "").strip(), key,
         )

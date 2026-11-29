@@ -498,17 +498,18 @@ class AI:
 
         ``profile_key`` is the Workbench's explicit engine (#1741), or "" for none.
         The scope's engine is never made a choice: it resolves at its own level, so
-        with no explicit engine the task's configured engine, else the
-        installation's default, applies -- unsaved engine edits included.
+        with no explicit engine the task's saved engine, else the installation's
+        saved default, applies. An unsaved engine edit never does (#1760); a save
+        does, on the held task too.
         """
         scope = self._workbench_selection.get(installation, _DEFAULT_SCOPE)
         effective = _effective(self._settings_of(control, installation), scope)
         choices = {choice: effective[field] for field, choice in _CHOICE_OF_SETTING.items()
                    if field != "profile_id"}
         choices["profile_key"] = str(profile_key or "")
-        # What the held task was made from: its choices and the unsaved engine edits
-        # it resolved, so a change of either edits it.
-        made = {"choices": dict(choices), "engines": self._unsaved_engines(installation)}
+        # What the held task was made from: its choices and the saved engines it
+        # resolved, so a change of either -- a save -- edits it.
+        made = {"choices": dict(choices), "engines": self._saved_engines(installation)}
         key = (installation, scope)
         held = self._workbench_tasks.get(key)
         if held is None:
@@ -529,7 +530,9 @@ class AI:
 
         Nothing is written: Save persists the working settings. An empty value is
         no value -- for a task, inheritance of the default. A task created after
-        this hydrates with the edit; a task already held keeps its configuration.
+        this hydrates with the edit, and the held Workbench task takes it when
+        next opened -- except the engine: an unsaved engine edit never reaches
+        execution; only its save does (#1760).
 
         Raises:
             AIRequestError: when the field is not an editable setting, or the
@@ -639,8 +642,8 @@ class AI:
 
         Only a value whose effective working setting differs from the effective
         governed one: the governed rows already carry the rest. Never the engine
-        (#1741): an unsaved engine edit applies at its own level
-        (``_unsaved_engines``), never as an explicit choice.
+        (#1760): an unsaved engine edit is pending configuration and takes no part
+        in engine resolution, as a choice or at any level.
         """
         working = self._working_settings.get(installation)
         governed = self._governed_settings.get(installation)
@@ -655,21 +658,16 @@ class AI:
             and now[field] != before[field] and now[field] not in ("", None)
         }
 
-    def _unsaved_engines(self, installation: str) -> dict[str, str]:
-        """This session's unsaved engine edits, each at its own level (#1741).
+    def _saved_engines(self, installation: str) -> dict[str, str]:
+        """The engines this session last read as saved, by scope (#1760).
 
-        By scope as hydration takes them -- a task_key, or ``""`` for the default
-        scope -- and only where the working engine differs from the governed one;
-        a task's empty value is an edit back to inheriting.
+        What a held Workbench task resolved its engine from, so a save that
+        changes one re-resolves it; a task's empty value inherits the default.
+        Unsaved edits are not read.
         """
-        working = self._working_settings.get(installation) or {}
         governed = self._governed_settings.get(installation) or {}
-        return {
-            ("" if scope == _DEFAULT_SCOPE else scope): str(values.get("profile_id") or "")
-            for scope, values in working.items()
-            if str(values.get("profile_id") or "")
-            != str((governed.get(scope) or {}).get("profile_id") or "")
-        }
+        return {scope: str(values.get("profile_id") or "")
+                for scope, values in governed.items()}
 
     def execute_task(
         self,
@@ -1604,12 +1602,11 @@ class AI:
             AIConfigurationError: as ``AITask.from_governed`` does.
         """
         self._refuse_unknown(facts)
-        # The session's unsaved edits, beneath anything the caller chose (#1191); an
-        # unsaved engine edit at its own level, never as a choice (#1741).
+        # The session's unsaved edits, beneath anything the caller chose (#1191); never
+        # an unsaved engine edit: the engine resolves from saved configuration (#1760).
         facts = {**self._unsaved_choices(installation, str(facts.get("task_key") or "")),
                  **facts}
-        task = AITask.from_governed(control, installation, **facts,
-                                    unsaved_engines=self._unsaved_engines(installation))
+        task = AITask.from_governed(control, installation, **facts)
         self._tasks[task.id] = task
         return task
 
@@ -1682,9 +1679,9 @@ class AI:
                 if name in changes and changes[name] in ("", None):
                     choices[name] = value
         facts = {name: changes.get(name, getattr(current, name)) for name in self._TASK_FACTS}
+        # The engine resolves from saved configuration, never an unsaved edit (#1760).
         task = AITask.from_governed(
             control, current.installation, task_id=current.id, **facts, **choices,
-            unsaved_engines=self._unsaved_engines(current.installation),
         )
         self._tasks[task.id] = task
         return task

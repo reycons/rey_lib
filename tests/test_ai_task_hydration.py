@@ -124,21 +124,6 @@ class TestScopes:
 
         assert task.profile_key == "local_testing"
 
-    def test_unsaved_engines_stand_in_at_their_own_level(self) -> None:
-        rows = [dict(CONFIGURATION[0], task_profile_key="anthropic")]
-
-        def hydrated(unsaved: dict[str, str], **choices: object) -> str:
-            return AITask.hydrate(rows, ENGINES, INSTRUCTIONS, installation="local",
-                                  unsaved_engines=unsaved, **choices).profile_key
-
-        # The default's edit reaches the default scope, not a task with its own engine.
-        assert hydrated({"": "anthropic"}) == "anthropic"
-        assert hydrated({"": "local_testing"}, task_key="search_index") == "anthropic"
-        # The task's edit stands in for its engine; empty is an edit back to inheriting.
-        assert hydrated({"search_index": "local_testing"},
-                        task_key="search_index") == "local_testing"
-        assert hydrated({"search_index": ""}, task_key="search_index") == "local_testing"
-
     def test_a_task_no_row_configures_takes_the_default_scope(self) -> None:
         task = _hydrate(task_key="not_configured")
 
