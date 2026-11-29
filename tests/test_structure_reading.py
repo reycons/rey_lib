@@ -85,6 +85,9 @@ def test_the_estate_is_every_repository_and_their_dependencies_counted_by_kind()
     # The tab is the code map; Data Flow stays beside it.
     assert projected["readings"][:2] == ["structure", "data_flow"]
     assert projected["reading_labels"]["structure"] == "Code Map"
+    # Auto-arranged by dependency level; repositories drawn as repositories.
+    assert projected["arrangement"] == "levels"
+    assert _boxes(projected)["repository:a"]["object_type"] == "repository"
 
 
 def test_a_repository_opens_in_place_and_its_dependencies_move_to_its_children() -> None:

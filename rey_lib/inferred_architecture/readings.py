@@ -3230,6 +3230,9 @@ class StructureReading(ReadingCommon):
     KIND: ClassVar[str] = "structure"
     OPENING: ClassVar[dict[str, Any]] = {"level": "structure"}
     NOTHING_PUBLISHED: ClassVar[str] = "The code index publishes no repository."
+    #: How the map's Auto-arrange places it: by dependency level, dependents above what they
+    #: depend on -- the shared map's levels arrangement.
+    ARRANGEMENT: ClassVar[str] = "levels"
 
     def __init__(self, owner: ObjectMap, **context: Any) -> None:
         """A structure reading of ``owner``; test code shown only when included."""
@@ -3350,7 +3353,9 @@ class StructureReading(ReadingCommon):
                 "details": self._details(nodes),
                 "notice": "" if self.drawn else self.NOTHING_PUBLISHED,
                 "actions": [presentation.test_code_action(self.include_tests)],
-                "selected": self._highlighted(presentation, nodes, edges)}
+                "selected": self._highlighted(presentation, nodes, edges),
+                # Auto-arrange by dependency level (Structure101's levelized structure).
+                "arrangement": self.ARRANGEMENT}
 
     def _container(self, name: str) -> bool:
         """Whether a name the map holds is one of this reading's structural containers -- the

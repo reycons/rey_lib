@@ -881,7 +881,7 @@ class MapPresentation:
 
     #: Each structural kind's icon, from the icon vocabulary; any other symbol kind is code.
     _STRUCTURE_ICONS: ClassVar[dict[str, str]] = {
-        "repository": "folder", "package": "folder", "module": "module", "class": "class",
+        "repository": "repository", "package": "folder", "module": "module", "class": "class",
         "function": "function", "method": "method", "variable": "variable"}
 
     def structure(self, shown: list[tuple[Any, str | None]], opened: set[str],
