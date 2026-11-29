@@ -92,6 +92,9 @@ class AITask:
             whose vocabulary is the subject host's. Carried and preserved, never
             interpreted here; empty for a free-form task.
         origin_id: Where the caller began. Opaque: carried, never interpreted.
+        requested_by_task_run_id: The request run of the Workbench request that
+            handed this task's request to its application (#1767): carried,
+            never interpreted; empty for a request made here.
         tools: The governed tools this task offers (backlog 1023) -- facts
             only. What carries each out is bound by the runtime at execution,
             never by hydration.
@@ -175,6 +178,7 @@ class AITask:
     #: subject reference, what this task's experience is recalled for.
     application_id: int | None = None
     origin_id: str = ""
+    requested_by_task_run_id: str = ""
 
     tools: tuple[AITool, ...] = ()
 
@@ -243,6 +247,7 @@ class AITask:
         subject_reference: Mapping[str, Any] | None = None,
         application_id: int | None = None,
         origin_id: str = "",
+        requested_by_task_run_id: str = "",
         task_id: str = "",
     ) -> "AITask":
         """One unit of work, hydrated from this installation's governed rows.
@@ -278,7 +283,8 @@ class AITask:
             connection=connection, input=input, output=output,
             artifact_types=artifact_types,
             subject=subject, subject_reference=subject_reference,
-            origin_id=origin_id, task_id=task_id,
+            origin_id=origin_id, requested_by_task_run_id=requested_by_task_run_id,
+            task_id=task_id,
         )
 
     @classmethod
@@ -304,6 +310,7 @@ class AITask:
         subject: str = "",
         subject_reference: Mapping[str, Any] | None = None,
         origin_id: str = "",
+        requested_by_task_run_id: str = "",
         task_id: str = "",
     ) -> "AITask":
         """The unit of work the governed rows state, with the caller's choices.
@@ -484,6 +491,7 @@ class AITask:
             subject_reference=MappingProxyType(dict(subject_reference or {})),
             application_id=None if application_id is None else int(application_id),
             origin_id=origin_id,
+            requested_by_task_run_id=str(requested_by_task_run_id or ""),
             # The task's own row only: tools are offered per task, and the
             # group row and an unconfigured task offer none.
             tools=tuple(

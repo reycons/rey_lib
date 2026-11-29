@@ -1648,6 +1648,8 @@ class AI:
     #: and never the output requirement, which is a choice (backlog 1047, D4).
     _TASK_FACTS = (
         "task_key", "input", "subject", "subject_reference", "application_id", "origin_id",
+        # The Workbench request a handed-off request came from (#1767).
+        "requested_by_task_run_id",
     )
 
     def hydrate_task(self, control: Any, installation: str, **facts: Any) -> AITask:

@@ -206,6 +206,18 @@ class TestACallOnAiApp:
         }
         assert transports.transport.sent[1] == {"command": "run", "object": "t1"}
 
+    def test_a_handed_off_requests_run_travels_to_the_task_unchanged(self) -> None:
+        """#1767: the handing Workbench request's run goes in the task request as is."""
+        transports = _Transports()
+        ai = ApplicationAI(("log_interpretation",), transports)
+
+        ai.call(object(), "log_interpretation", "{}", lambda m: None,
+                requested_by_task_run_id="10940")
+        assert transports.transport.requested[-1]["requested_by_task_run_id"] == "10940"
+        # A request made here names none.
+        ai.call(object(), "log_interpretation", "{}", lambda m: None)
+        assert "requested_by_task_run_id" not in transports.transport.requested[-1]
+
     def test_the_callers_place_travels_as_the_tasks_origin(self) -> None:
         """#1305: the origin -- the caller's run, record, nesting, correlation -- goes
         in the task request as origin_id, text, so AI records under it."""
@@ -564,10 +576,13 @@ class _Lifecycle(ApplicationAI):
 
     def call(self, runtime: Any, task_key: str, text: str, relay: Any,
              context: Any = None, origin: Any = None, *, subject_reference: Any = None,
-             coordinates: Any = None, engine: Any = None) -> None:
+             coordinates: Any = None, engine: Any = None,
+             requested_by_task_run_id: Any = None) -> None:
         self.calls.append({"task_key": task_key, "text": text, "context": context,
                            "origin": origin, "subject_reference": subject_reference,
-                           "coordinates": coordinates, "engine": engine})
+                           "coordinates": coordinates, "engine": engine,
+                           **({"requested_by_task_run_id": requested_by_task_run_id}
+                              if requested_by_task_run_id is not None else {})})
         if self.refuses is not None:
             raise self.refuses
         if self.silent:
@@ -636,6 +651,18 @@ def _asked(ai: _Lifecycle, command: dict[str, Any], subject: _Subject | None = N
     ai.answer(object(), {"request_id": "r1", **command}, emitted.append,
               subject or _Subject(), publish, run_log, coordinates)
     return emitted, published[0]
+
+
+def test_an_ai_command_carries_its_handing_requests_run_to_the_call() -> None:
+    """#1767: the composed ai command's requested_by_task_run_id reaches call unchanged."""
+    ai = _Lifecycle()
+
+    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "add comments",
+                "requested_by_task_run_id": "10940"})
+    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "add comments"})
+
+    assert ai.calls[0]["requested_by_task_run_id"] == "10940"
+    assert "requested_by_task_run_id" not in ai.calls[1]
 
 
 def test_the_seat_carries_tasks_and_engines_and_no_disposition_before_any_run() -> None:

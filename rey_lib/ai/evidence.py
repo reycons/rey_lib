@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 
 from dataclasses import asdict, is_dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from rey_lib.ai.errors import AIRequestError
 from rey_lib.config.config_loader import parse_yaml
@@ -168,6 +168,11 @@ def _correlated(record: dict[str, Any], task: Any, task_run_id: str = "") -> dic
     named = str(task_run_id or getattr(task, "run_id", "") or "")
     if named:
         record["task_run_id"] = named
+    # THE REQUEST IT WAS HANDED FROM (#1767): the Workbench request run that handed
+    # this request to its application, carried unchanged; a request made here, no key.
+    requested = str(getattr(task, "requested_by_task_run_id", "") or "")
+    if requested:
+        record["requested_by_task_run_id"] = requested
     record["task_id"] = str(getattr(task, "id", "") or "")
     record["task_key"] = str(getattr(task, "task_key", "") or "")
     record["model_identifier"] = str(getattr(task, "model_identifier", "") or "")
@@ -215,6 +220,11 @@ def _delivery_of(output: Any) -> dict[str, Any]:
                                                             "reason": reason}}
 
 
+#: The token counts an execution's usage records, in order (#1754, #1748 S2).
+_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+                 "effective_input_tokens")
+
+
 def usage_of(usage: Any) -> dict[str, Any]:
     """An execution's token consumption as the record keeps it (#1754, #1748 S2).
 
@@ -222,9 +232,42 @@ def usage_of(usage: Any) -> dict[str, Any]:
     unmeasured count is never 0. None at all (nothing was measured) is every count
     null. Tokens only: no cost is recorded.
     """
-    return {name: getattr(usage, name, None) for name in (
-        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
-        "effective_input_tokens")}
+    return {name: getattr(usage, name, None) for name in _USAGE_FIELDS}
+
+
+def request_usage(executions: Iterable[Mapping[str, Any]], task_run_id: str) -> Any:
+    """One request's token consumption, from its executions' records (#1767).
+
+    ``executions`` are run_llm_vw ``llm_execution`` objects (or the records they
+    project). A request's executions are those under its ``task_run_id`` -- the
+    routing and the task it chose -- and those a handed-off request ran elsewhere,
+    which name it as ``requested_by_task_run_id``. Each execution is counted once
+    by its ``execution_id``; a record with no usage (a package) is none. The
+    counts are added field by field: a count any execution did not report is
+    unknown (None) for the request, never 0.
+    """
+    from rey_lib.ai.ai import _accumulated  # noqa: PLC0415 -- the one addition (#1754)
+    from rey_lib.ai.results import AIUsage  # noqa: PLC0415
+
+    asked = str(task_run_id or "")
+    if not asked:
+        # No request named: no execution is its, never every unnamed one.
+        return AIUsage()
+    seen: set[str] = set()
+    parts: list[Any] = []
+    for one in executions:
+        if "usage" not in one or asked not in (
+                str(one.get("task_run_id") or ""),
+                str(one.get("requested_by_task_run_id") or "")):
+            continue
+        execution = str(one.get("execution_id") or "")
+        if execution:
+            if execution in seen:
+                continue
+            seen.add(execution)
+        counted = one.get("usage") or {}
+        parts.append(AIUsage(**{name: counted.get(name) for name in _USAGE_FIELDS}))
+    return _accumulated(parts)
 
 
 def failure_of(task: Any, status: str, error: str,

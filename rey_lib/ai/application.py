@@ -327,7 +327,8 @@ class ApplicationAI:
              origin: Mapping[str, Any] | None = None, *,
              subject_reference: Mapping[str, Any] | None = None,
              coordinates: Mapping[str, Any] | None = None,
-             engine: str | None = None) -> None:
+             engine: str | None = None,
+             requested_by_task_run_id: str | None = None) -> None:
         """Run one available task on ai_app's live AI with ``text`` as its input.
 
         The AI's own sequence over its hosted commands: ``task`` opens the governed
@@ -348,6 +349,10 @@ class ApplicationAI:
         creation. ``coordinates`` are its transient transport context on this
         same execution fabric, sent only with run and never persisted as identity.
         Neither input opens a subject or selects its owner.
+
+        ``requested_by_task_run_id`` is the request run of the Workbench request that
+        handed this request here (#1767), carried to the task unchanged so its
+        execution evidence names the request it answers; never interpreted here.
 
         Blocks only for the opening; call it off the thread reading commands, as
         any work that outlives a command runs.
@@ -402,6 +407,8 @@ class ApplicationAI:
         if origin is not None:
             # The task's origin is a string fact (AITask.origin_id): the place, as text.
             request["origin_id"] = json.dumps(dict(origin), default=str)
+        if requested_by_task_run_id:
+            request["requested_by_task_run_id"] = str(requested_by_task_run_id)
         opened = transport.request(request)
         if "error" in opened:
             raise AIRequestError(str(opened["error"]))
@@ -489,6 +496,8 @@ class ApplicationAI:
             self.call(runtime, task_key, text, relay, context=subject.context(),
                       origin=self.origin(run_log),
                       engine=str(command.get("engine") or "") or None,
+                      requested_by_task_run_id=str(
+                          command.get("requested_by_task_run_id") or "") or None,
                       **({"subject_reference": dict(reference)} if reference else {}),
                       **({"coordinates": dict(coordinates)}
                          if reference and coordinates is not None else {}))
