@@ -153,6 +153,16 @@ def test_the_map_behaves_as_before_s2(name: str, monkeypatch: pytest.MonkeyPatch
             for row in (step["projection"].get("details") or {}).get("rows", []):
                 if row[0] in ("Why", "Kind", "Public seam", "Must not bypass") and row[1] is None:
                     row[1] = ""
+    if name in ("schema", "lineage", "context"):  # #1654 (user ruling 2026-11-28): a box is
+        # titled by its object's own name, its qualified name on hover -- a presentation
+        # change only; identity, relationships and behaviour are compared as recorded.
+        for step in expected:
+            for node in step["projection"].get("nodes", []):
+                qualified = node.get("title")
+                if isinstance(qualified, str) and "." in qualified:
+                    node["title"] = qualified.rsplit(".", 1)[1]
+                    hint = node.get("hint")
+                    node["hint"] = f"{qualified}\n{hint}" if hint else qualified
     # #1560/#1561 (published members and their own connections) and #1646 (each box states
     # its content and actions; the Console map box draws its parts) are in the recorded
     # results: #1646 replaced every step after its behavioural equivalence was shown step

@@ -29,7 +29,7 @@ from rey_lib.db.postgres_references import (
     CREATE_OPERATIONS, VALUE, carries_forward, derivation_place, expression_head,
 )
 from rey_lib.inferred_architecture.map_objects import (
-    MapApplication, MapCodeParameter, MapLocalVariable, MapReturnSite,
+    MapApplication, MapClass, MapCodeFunction, MapCodeParameter, MapLocalVariable, MapReturnSite,
 )
 from rey_lib.inferred_architecture.map_relationship import (
     Derivation, IndexReference, MapRelationship,
@@ -383,8 +383,9 @@ class MapPresentation:
                    identities: dict[str, tuple[str, str, str]],
                    code_objects: set[str], states: dict[str, set[str]],
                    controlled: set[str] | None = None) -> None:
-        """Every table, view and function one box (#1426, #1646): its title -- its type
-        and fully qualified name, its ``identities`` entry as the reading names it -- and
+        """Every table, view and function one box (#1426, #1646): its type and its title
+        -- its object's own name, its qualified name (its ``identities`` entry as the
+        reading names it) on hover (#1654) -- and
         the actions it supports: a table's or view's +/-, and the controls that hide or
         restore its column lines and its header lines, each on its own, each named by the
         id a press on it is resolved by. The Console's map box draws the box. Only the
@@ -398,18 +399,24 @@ class MapPresentation:
             if node["id"] not in boxes | code:
                 continue
             if node["id"] in code_objects:
-                # A Python class or function (#1461): its dotted identity and its kind.
-                title = str(node.get("label") or "")
+                # A Python class or function (#1461): its kind; titled by its own name, its
+                # dotted identity on hover (#1654).
+                qualified = str(node.get("label") or "")
+                held = (self.map.object_named(node["id"])
+                        if self.map.holds_object(node["id"]) else None)
+                title = (held.name if isinstance(held, (MapClass, MapCodeFunction)) and held.name
+                         else qualified)
                 object_type = str((node.get("identity") or {}).get("object_type") or "")
             else:
                 schema, name, object_type = identities[node["id"]]
-                title = f"{schema}.{name}"
+                qualified = f"{schema}.{name}"
+                title = name
                 # A table or view panel heads as its panel (#1476): a temporary table
                 # as a table; its identity keeps its own type.
                 object_type = node["kind"] if node.get("kind") in _OPENABLE else object_type
             node["expandable"] = True
             node["expanded"] = node["id"] in expanded
-            node["title"] = title
+            self._title(node, title, qualified)
             node["object_type"] = object_type
             if controlled is not None and node["id"] not in controlled:
                 node["actions"] = []
@@ -943,9 +950,12 @@ class MapPresentation:
         the column rows and the transforms; the Console's map box draws each box."""
         nodes: list[dict[str, Any]] = []
         for box in boxes:
-            # The box states its title and type; the Console's map box draws it (#1646).
-            nodes.append({**box, "expandable": True, "title": box["label"],
-                          "object_type": box["identity"]["object_type"], "actions": []})
+            # The box states its title and type; the Console's map box draws it (#1646):
+            # its own name, its qualified name on hover (#1654).
+            node = {**box, "expandable": True,
+                    "object_type": box["identity"]["object_type"], "actions": []}
+            self._title(node, str(box["identity"].get("name") or box["label"]), str(box["label"]))
+            nodes.append(node)
         columns: dict[str, dict[str, Any]] = {}
         transforms: dict[str, dict[str, Any]] = {}
         for one in read.get("nodes") or []:
@@ -1014,6 +1024,16 @@ class MapPresentation:
     def pill_lines(self) -> dict[str, str]:
         """Each half line of a drawn pill to the pill it is -- each pill's own answer."""
         return {half: pill.id for pill in self.pills.values() for half in pill.half_ids}
+
+    @staticmethod
+    def _title(node: dict[str, Any], title: str, qualified: str) -> None:
+        """A box titled by its object's own name, its qualified name on hover (#1654): the
+        rollover the box's title shows -- the qualified name first, then any hint the box
+        already has."""
+        node["title"] = title
+        if qualified and qualified != title:
+            hint = str(node.get("hint") or "")
+            node["hint"] = f"{qualified}\n{hint}" if hint else qualified
 
     def _routine(self, node_id: str) -> bool:
         """Whether a relationship's drawn end is a routine (#1489): its held mapped

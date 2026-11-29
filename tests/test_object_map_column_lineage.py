@@ -209,7 +209,9 @@ def test_collapsed_every_table_is_a_box_with_a_header_and_reads_no_lineage() -> 
             f"toggle:{box}", f"links:{box}", f"relations:{box}", f"neighbours:{box}"]
     assert _node(projected, "table:trades")["expandable"] is True
     assert _node(projected, "table:trades")["expanded"] is False
-    assert _node(projected, "table:trades")["title"] == "risk.trades"
+    # Titled by its own name, its qualified name on hover (#1654).
+    assert _node(projected, "table:trades")["title"] == "trades"
+    assert _node(projected, "table:trades")["hint"] == "risk.trades"
     # The +/- is its own action, on the box.
     assert {key: _action(projected, "toggle:table:trades")[key]
             for key in ("owner", "expanded")} == {"owner": "table:trades", "expanded": False}
@@ -232,18 +234,19 @@ def test_the_plus_minus_shows_and_hides_its_columns_and_keeps_the_selection() ->
     assert held._selected == "table:books"
 
 
-def test_tables_views_and_functions_are_one_panel_with_a_qualified_name() -> None:
+def test_tables_views_and_functions_are_one_panel_titled_by_name_qualified_on_hover() -> None:
     held, _ = _map()
     held.focus(table="books", opened=["books"])
 
     projected = held.projection()
 
-    headers = {n["id"]: (n["title"], n["object_type"])
+    headers = {n["id"]: (n["title"], n["hint"], n["object_type"])
                for n in projected["nodes"] if "title" in n}
-    assert headers == {"table:books": ("risk.books", "table"),
-                       "db:1": ("risk.trades", "table"),
-                       "db:3": ("risk.exposure", "view"),
-                       "db:4": ("risk.book_total", "function")}
+    # Each its own name; its qualified name on hover (#1654).
+    assert headers == {"table:books": ("books", "risk.books", "table"),
+                       "db:1": ("trades", "risk.trades", "table"),
+                       "db:3": ("exposure", "risk.exposure", "view"),
+                       "db:4": ("book_total", "risk.book_total", "function")}
     # A function opens to its parameters (#1426, #1451): it has a +/- as well.
     assert {n["id"] for n in projected["nodes"]
             if any(one["kind"] == "toggle" for one in n.get("actions") or [])} == {
@@ -725,8 +728,10 @@ def test_a_double_clicked_column_focuses_its_lineage_to_three_graph_edges() -> N
     assert {e["id"]: (e["source"], e["target"]) for e in projected["edges"]} == {
         "reference:41": ("db:22", "db:31"), "reference:42": ("db:31", "db:51")}
     # Each box names its title and its object's type: the icon that defines it.
-    assert [(n["id"], n["title"], n["object_type"]) for n in projected["nodes"]
-            if "title" in n] == [("db:2", "risk.books", "table"), ("db:3", "risk.exposure", "view")]
+    # Titled by its own name, its qualified name on hover (#1654).
+    assert [(n["id"], n["title"], n["hint"], n["object_type"]) for n in projected["nodes"]
+            if "title" in n] == [("db:2", "books", "risk.books", "table"),
+                                 ("db:3", "exposure", "risk.exposure", "view")]
     assert projected["direction"] == "RIGHT"
     assert [one["label"] for one in projected["legend"]] == [
         "Table / View", "Column", "Transform", "Column derivation (flow)"]

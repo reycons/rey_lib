@@ -440,7 +440,9 @@ def test_a_table_of_another_schema_is_held_and_drawn_as_any_table(
 
     assert asked == ["code"]
     assert external["expandable"] is True and external["expanded"] is False
-    assert external["title"] == "code.installation" and external["object_type"] == "table"
+    # Titled by its own name, its schema-qualified name on hover (#1654).
+    assert external["title"] == "installation" and external["object_type"] == "table"
+    assert external["hint"] == "code.installation"
     assert [a["kind"] for a in external["actions"]] == ["toggle", "links", "relations",
                                                         "neighbours"]
     # Its controls act on it as on any table: its relationship lines hidden, then restored.
