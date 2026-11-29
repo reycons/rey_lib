@@ -3342,10 +3342,16 @@ class StructureReading(ReadingCommon):
         links = self.control.object_map_structure_links(frontier, self.include_tests) if frontier else []
         # Each dependency the read states, held by the map (rule item 7): drawn from its object.
         dependencies = [self.map.hold_relationship(StructureDependency.read(row)) for row in links]
+        # Governance (Phase 5): each canonical claim at the most specific drawn object holding
+        # its owner -- open ones included, so an open container counts only its own -- by outcome.
+        evaluations: dict[str, dict[str, int]] = {}
+        for row in (self.control.object_map_structure_governance(list(self.drawn), self.include_tests)
+                    if self.drawn else []):
+            evaluations.setdefault(str(row["node_id"]), {})[str(row["outcome"])] = int(row["claim_count"])
         presentation = MapPresentation(self.map, self.map.current_focus)
         nodes, edges = presentation.structure(
             [(self.drawn[node_id], self.parent_of[node_id]) for node_id in self.drawn],
-            set(opened), dependencies)
+            set(opened), dependencies, evaluations)
         self.pairs = dict(presentation.structure_pills)
         self.lineage_ids = set(self.pairs)
         self._retain(presentation)
@@ -3363,11 +3369,25 @@ class StructureReading(ReadingCommon):
         return self.map.holds_object(name) and isinstance(self.map.object_named(name), MapContainer)
 
     def _details(self, nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """The selection's details: a container's facts, or a dependency's relationships."""
+        """The selection's details: a container's facts -- a repository's application, its
+        canonical claims -- or a dependency's relationships; with nothing selected, the
+        estate's governance deficiencies."""
         selected = self.map.selected or ""
+        if not selected:
+            return MapPresentation.estate_details(
+                self.control.object_map_structure_governance([], self.include_tests, ""),
+                self.control.object_map_application(None))
         held = self.drawn.get(selected)
         if held is not None:
-            return MapPresentation.structure_details(held)
+            claims = self.control.object_map_structure_governance(
+                list(self.drawn), self.include_tests, held.node_id)
+            application = (self.control.object_map_application(held.repository_key)
+                           if held.kind == "repository" else [])
+            registered = next((one["name"] for one in application
+                               if one["item_kind"] == "application"), None)
+            capabilities = (self.control.get_application_capabilities(registered)
+                            if registered else [])
+            return MapPresentation.structure_details(held, claims, application, capabilities)
         pair = self.pairs.get(selected)
         if pair is None:
             return None

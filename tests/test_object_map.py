@@ -1196,7 +1196,9 @@ def test_architecture_factory_holds_only_the_object_reading():
     assert len(reads) == 5
     # It opens on the code index's structure (#1773): one structure read draws it.
     assert held.projection()['readings'] == ['structure', 'data_flow']
-    assert reads[5:] == ['object_map_structure_children']
+    # With nothing selected, its details are the estate's governance deficiencies (#1773 Phase 5).
+    assert reads[5:] == ['object_map_structure_children', 'object_map_structure_governance',
+                         'object_map_application']
     assert not any(name.startswith('object_map_flow') for name in reads)
 
 

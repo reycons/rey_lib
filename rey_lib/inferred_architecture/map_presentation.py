@@ -885,7 +885,9 @@ class MapPresentation:
         "function": "function", "method": "method", "variable": "variable"}
 
     def structure(self, shown: list[tuple[Any, str | None]], opened: set[str],
-                  dependencies: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                  dependencies: list[Any],
+                  evaluations: dict[str, dict[str, int]] | None = None,
+                  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """The code index's structure as boxes and their dependencies (#1773).
 
         ``shown``: each structural object drawn -- its held container and the open
@@ -896,6 +898,9 @@ class MapPresentation:
         objects, one per kind; each pair of objects is one line through a pill stating its
         counts by kind -- the distinct kinds preserved, the relationships the index holds,
         never more.
+        ``evaluations`` (Phase 5): each drawn object's canonical claims, counted by outcome --
+        the claims it holds while collapsed, its own while open -- drawn as the box's
+        evaluation bar (#1633); governance only, never what is drawn or where.
         """
         nodes: list[dict[str, Any]] = []
         for held, parent in shown:
@@ -910,6 +915,8 @@ class MapPresentation:
                 "hint": held.dotted_identity or held.relative_path or held.label,
                 "expandable": True, "expanded": is_open,
                 **({"parent": inside} if inside else {}),
+                **({"evaluation": dict(evaluations[held.node_id])}
+                   if evaluations and evaluations.get(held.node_id) else {}),
                 "actions": ([self._action(held.node_id, "toggle", "toggle_area_objects", 0,
                                           is_open, expanded=is_open)] if held.opens else [])})
             self.drawn_ids.add(held.node_id)
@@ -943,10 +950,15 @@ class MapPresentation:
                 "command": {"command": "focus", "focus": {**self.focus, "include_tests": not shown}}}
 
     @staticmethod
-    def structure_details(held: Any) -> dict[str, Any]:
+    def structure_details(held: Any, claims: list[dict[str, Any]] | None = None,
+                          application: list[dict[str, Any]] | None = None,
+                          capabilities: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """A selected structural object (#1773), as rows of what the index states: what it is,
         where, what it holds, and its relationships -- resolved and not, an unresolved one
-        only ever counted (its absence from the map is not proof of no dependency)."""
+        only ever counted (its absence from the map is not proof of no dependency). Then
+        (Phase 5) the application built from it, as its registration describes it, and the
+        canonical claims it holds with their outcomes -- information about the object, never
+        what the map draws."""
         rows: list[list[Any]] = [["Kind", held.kind], ["Name", held.label]]
         if held.repository_key:
             rows.append(["Repository", held.repository_key])
@@ -957,7 +969,76 @@ class MapPresentation:
         rows += [["Children", held.child_count], ["Symbols beneath", held.symbol_count],
                  ["Relationships resolved", held.resolved_count],
                  ["Relationships unresolved", held.unresolved_count]]
+        rows += MapPresentation._application_rows(application or [], capabilities or [])
+        rows += MapPresentation._claim_rows(claims or [])
         return {"rows": rows}
+
+    #: An application's descriptive rows (Phase 5): each kind's heading, in the read's order.
+    _APPLICATION_KINDS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("operation", "Operations"), ("installation", "Installations"),
+        ("workflow", "Workflows"), ("ai_task", "AI tasks"))
+
+    @staticmethod
+    def _application_rows(items: list[dict[str, Any]],
+                          capabilities: list[dict[str, Any]]) -> list[list[Any]]:
+        """The application a repository is built from, as rows: its registration, then each
+        kind of what it offers -- how many, and each by name with its description and detail."""
+        registration = next((one for one in items if one["item_kind"] == "application"), None)
+        if registration is None:
+            return []
+        rows: list[list[Any]] = [["Application", registration["name"]]]
+        if registration.get("detail"):
+            rows.append(["Label", registration["detail"]])
+        if registration.get("description"):
+            rows.append(["Description", registration["description"]])
+        listed = [(heading, [one for one in items if one["item_kind"] == kind])
+                  for kind, heading in MapPresentation._APPLICATION_KINDS]
+        listed.insert(1, ("Capabilities", [
+            {"name": one["capability_key"], "description": one.get("description"),
+             "detail": one.get("access")} for one in capabilities]))
+        for heading, members in listed:
+            rows.append([heading, len(members)])
+            for one in members:
+                text = " — ".join(str(part) for part in (one.get("description"), one.get("detail"))
+                                  if part)
+                rows.append([f"  {one['name']}", text])
+        return rows
+
+    @staticmethod
+    def _claim_rows(claims: list[dict[str, Any]]) -> list[list[Any]]:
+        """The canonical claims an object holds (Phase 5), as rows: how many by outcome, then
+        each claim -- its outcome, what it claims, why, and where its owner is."""
+        if not claims:
+            return []
+        counts: dict[str, int] = {}
+        for claim in claims:
+            counts[claim["outcome"]] = counts.get(claim["outcome"], 0) + 1
+        rows: list[list[Any]] = [["Governance", " · ".join(
+            f"{count} {outcome}" for outcome, count in sorted(counts.items()))]]
+        for claim in claims:
+            rows.append([f"  {claim['outcome']}: {claim['object_key']}",
+                         "\n".join(str(part) for part in (claim.get("responsibility"),
+                                                         claim.get("outcome_reason"),
+                                                         claim.get("owner")) if part)])
+        return rows
+
+    @staticmethod
+    def estate_details(unindexed: list[dict[str, Any]],
+                       unresolved: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """The estate's governance deficiencies (Phase 5), shown while nothing is selected:
+        the canonical claims whose owner the index does not hold, and the applications whose
+        recorded repository it does not hold -- reported, never drawn as objects."""
+        rows: list[list[Any]] = []
+        if unindexed:
+            rows.append(["Claims whose owner is not indexed", len(unindexed)])
+            rows += [[f"  {one['outcome']}: {one['object_key']}",
+                      "\n".join(str(part) for part in (one.get("responsibility"), one.get("owner"))
+                                if part)] for one in unindexed]
+        if unresolved:
+            rows.append(["Applications whose repository is not indexed", len(unresolved)])
+            rows += [[f"  {one['name']}", one.get("detail") or "no repository recorded"]
+                     for one in unresolved]
+        return {"rows": rows} if rows else None
 
     @staticmethod
     def structure_evidence(source: str, target: str, names: dict[str, str],

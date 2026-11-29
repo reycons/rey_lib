@@ -38,8 +38,32 @@ LINKS = {
 }
 
 
+# The canonical claims (Phase 5): each owner's containment, innermost first; None, not indexed.
+CLAIMS = [
+    {"object_key": "core", "outcome": "supported", "responsibility": "the core",
+     "outcome_reason": "seam found", "owner": "a/pkg/core.py",
+     "chain": ["module:2", "package:a/pkg", "repository:a"]},
+    {"object_key": "entry", "outcome": "contradicted", "responsibility": "the entry",
+     "outcome_reason": "seam member missing", "owner": "a/main.py",
+     "chain": ["module:1", "repository:a"]},
+    {"object_key": "ghost", "outcome": "contradicted", "responsibility": "gone",
+     "outcome_reason": "owner not indexed", "owner": "x.y", "chain": None},
+]
+# The application built from repository a, as code.f_object_map_application states it.
+APPLICATION = [
+    {"item_kind": "application", "ordinal": 0, "name": "app_a", "description": "does a",
+     "detail": "A"},
+    {"item_kind": "operation", "ordinal": 1, "name": "load", "description": "loads", "detail": None},
+    {"item_kind": "installation", "ordinal": 1, "name": "local", "description": None, "detail": None},
+    {"item_kind": "workflow", "ordinal": None, "name": "nightly", "description": "runs",
+     "detail": "local"},
+    {"item_kind": "ai_task", "ordinal": 1, "name": "explain", "description": "explains",
+     "detail": "query.statement"},
+]
+
+
 class _Control:
-    """The two governed structure reads, answered from the fixture above."""
+    """The governed structure reads, answered from the fixtures above."""
 
     def __init__(self) -> None:
         self.reads: list[tuple[str, Any]] = []
@@ -60,6 +84,33 @@ class _Control:
                 for row in rows if (row["source_node_id"], row["target_node_id"])
                 == (evidence["source"], evidence["target"])
                 for at in range(row["relationship_count"])]
+
+    def object_map_structure_governance(self, nodes: list[str], include_tests: bool,
+                                        evidence: str | None = None) -> list[dict[str, Any]]:
+        self.reads.append(("governance", list(nodes)))
+        # Each claim at the most specific drawn object holding its owner; unindexed at ''.
+        placed = [(next((one for one in claim["chain"] if one in nodes), None)
+                   if claim["chain"] else "", claim) for claim in CLAIMS]
+        if evidence is not None:
+            return [{**claim, "node_id": at} for at, claim in placed if at == evidence]
+        counts: dict[tuple[str, str], int] = {}
+        for at, claim in placed:
+            if at:
+                counts[(at, claim["outcome"])] = counts.get((at, claim["outcome"]), 0) + 1
+        return [{"node_id": at, "outcome": outcome, "claim_count": count}
+                for (at, outcome), count in sorted(counts.items())]
+
+    def object_map_application(self, repository_key: str | None) -> list[dict[str, Any]]:
+        self.reads.append(("application", repository_key))
+        if repository_key is None:
+            return [{"item_kind": "unresolved", "ordinal": None, "name": "app_z",
+                     "description": None, "detail": "z"}]
+        return [dict(row) for row in APPLICATION] if repository_key == "a" else []
+
+    def get_application_capabilities(self, application: str,
+                                     required: bool = True) -> list[dict[str, Any]]:
+        self.reads.append(("capabilities", application))
+        return [{"capability_key": "read_a", "description": "reads a", "access": "read"}]
 
 
 def _estate() -> ObjectMap:
@@ -184,6 +235,55 @@ def test_an_open_container_inside_a_collapsed_one_draws_nothing() -> None:
     held = _estate()
     held.focus(reading="structure", opened=["package:a/pkg"])
     assert "module:2" not in _boxes(held.projection())
+
+
+def _bars(projected: dict[str, Any]) -> dict[str, dict[str, int]]:
+    return {one: box["evaluation"] for one, box in _boxes(projected).items() if "evaluation" in box}
+
+
+def test_governance_is_counted_once_at_the_owning_object_collapsed_and_open() -> None:
+    held = _estate()
+    # Collapsed: the repository holds both its indexed claims; the unindexed one is no box's.
+    assert _bars(held.projection()) == {"repository:a": {"contradicted": 1, "supported": 1}}
+    held.focus(reading="structure", opened=["repository:a"])
+    # Open: each claim at the child holding it, none left on the repository itself.
+    assert _bars(held.projection()) == {"package:a/pkg": {"supported": 1},
+                                        "module:1": {"contradicted": 1}}
+    held.focus(reading="structure", opened=["repository:a", "package:a/pkg"])
+    assert _bars(held.projection()) == {"module:2": {"supported": 1},
+                                        "module:1": {"contradicted": 1}}
+
+
+def test_a_repositorys_details_state_its_application_and_its_claims() -> None:
+    held = _estate()
+    held.projection()
+    held.click("repository:a")
+    rows = held.projection()["details"]["rows"]
+    named = dict((row[0], row[1]) for row in rows)
+    assert (named["Application"], named["Label"], named["Description"]) == ("app_a", "A", "does a")
+    assert (named["Operations"], named["Capabilities"], named["Installations"],
+            named["Workflows"], named["AI tasks"]) == (1, 1, 1, 1, 1)
+    assert named["  read_a"] == "reads a — read"
+    assert named["Governance"] == "1 contradicted · 1 supported"
+    assert "seam member missing" in named["  contradicted: entry"]
+
+
+def test_with_nothing_selected_the_estate_states_its_governance_deficiencies() -> None:
+    held = _estate()
+    rows = dict((row[0], row[1]) for row in held.projection()["details"]["rows"])
+    assert rows["Claims whose owner is not indexed"] == 1
+    assert "gone" in rows["  contradicted: ghost"]
+    assert rows["Applications whose repository is not indexed"] == 1
+    assert rows["  app_z"] == "z"
+
+
+def test_governance_changes_no_box_line_or_place() -> None:
+    held = _estate()
+    projected = held.projection()
+    # The same boxes and lines as the structure alone states, whatever the claims.
+    assert set(_boxes(projected)) == {"repository:a", "repository:b"}
+    assert _pills(projected) == {"pill:dep:repository:a>repository:b": "3 call · 1 import"}
+    assert projected["arrangement"] == "levels"
 
 
 def test_details_state_a_containers_facts_and_a_dependencys_relationships() -> None:

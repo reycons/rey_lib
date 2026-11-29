@@ -1495,6 +1495,26 @@ class Control:
             "evidence": dict(evidence) if evidence else None,
         }, required=True)]
 
+    def object_map_application(self, repository_key: Optional[str]) -> list[dict[str, Any]]:
+        """The application built from one indexed repository (#1773 Phase 5), as descriptive
+        rows -- its registration, operations, installations, workflows and AI tasks -- or,
+        with no key, the applications whose recorded repository the current index does not
+        hold: code.f_object_map_application."""
+        return [dict(row) for row in self._call_rows("get_object_map_application", {
+            "repository_key": None if repository_key is None else str(repository_key),
+        }, required=True)]
+
+    def object_map_structure_governance(self, nodes: list[str], include_tests: bool,
+                                        evidence: Optional[str] = None) -> list[dict[str, Any]]:
+        """The active canonical claims at the drawn structural objects (#1773 Phase 5), each at
+        the most specific drawn object holding its owner, counted by outcome; with ``evidence``
+        naming one object, its claims ('' the claims whose owner is not indexed):
+        code.f_object_map_structure_governance."""
+        return [dict(row) for row in self._call_rows("get_object_map_structure_governance", {
+            "nodes": [str(one) for one in nodes], "include_tests": bool(include_tests),
+            "evidence": evidence,
+        }, required=True)]
+
     def object_map_table_context(self, catalog: str, provider: str, schema: str,
                                  table: Optional[str], node: Optional[str],
                                  installation: str, object_type: str = "table",

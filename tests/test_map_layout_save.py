@@ -155,6 +155,18 @@ def test_a_panels_width_is_layout_saved_and_restored_with_the_positions() -> Non
     assert mapped(store).layout_projection()["geometry"] == widened
 
 
+def test_a_panels_height_is_layout_saved_and_restored_with_the_positions() -> None:
+    """A panel the reader gave a height by its top or bottom handle (#1773) is geometry too:
+    saved with the layout and read back, as a width is."""
+    store = Store()
+    held = mapped(store)
+    scope = held.layout_projection()["actions"][0]["command"]["scope"]
+    sized = {**GEOMETRY, "widths": {"table:run": 420.5}, "heights": {"table:run": 300.0}}
+    held.edit_layout(sized, scope)
+    held.save(scope)
+    assert mapped(store).layout_projection()["geometry"] == sized
+
+
 def test_workflow_layout_save_keeps_its_live_definition_and_is_recovered():
     store = Store()
     def workflow():
