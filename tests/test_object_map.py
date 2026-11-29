@@ -1591,8 +1591,20 @@ def test_an_areas_objects_are_their_classes_panels_from_one_set_read(
     # of its own: the view's pill holds them (the user, 2026-11-24; #1646).
     assert parts["claim:1"]["title"] == "Alpha"
     assert parts["claim:1"]["actions"] == []
-    # Drawn as its class's box, it is still a logical object; its rows are methods (#1650).
+    # Drawn as its class's box, it is still a logical object.
     assert parts["claim:1"]["object_type"] == "canonical_object"
+    # Collapsed, the two lines from Alpha to Beta are one line through a pill stating its
+    # two connections (#1719); no row is drawn for a line it took.
+    count = parts["pill:lines:claim:1>claim:2"]
+    assert (count["kind"], count["label"]) == ("transform", "2")
+    assert "member:771" not in parts
+    # Expanded, each line is drawn; its rows are methods (#1650).
+    opened = next(action for action in projected["actions"]
+                  if action["role"]["on"] == "opened")
+    held.focus(**opened["command"]["focus"])
+    projected = held.projection()
+    parts = {node["id"]: node for node in projected["nodes"]}
+    assert not [one for one in parts if one.startswith("pill:lines:")]
     assert parts["member:771"]["member_kind"] == "method"
     assert {one["kind"] for one in projected["nodes"] if one.get("parent") == "claim:1"} == {
         "column"}
@@ -1836,3 +1848,46 @@ def test_an_operation_whose_facts_are_unpublished_says_so(
     assert projected["edges"] == []
     assert projected["notice"].startswith("The index does not publish")
 
+
+def test_repeated_lines_are_one_line_through_a_count_pill_while_either_box_is_collapsed() -> None:
+    """#1719: the lines from one box to another -- their ends a box or its rows -- are one
+    line through a pill stating their count while either box is collapsed; each is drawn
+    once both are expanded; a single line is drawn as it is."""
+    from rey_lib.inferred_architecture.map_presentation import MapPresentation
+
+    def drawn(expanded: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        nodes = [{"id": box, "kind": "code", "expandable": True} for box in ("a", "b", "c")]
+        nodes += [{"id": "a.1", "kind": "column", "parent": "a"},
+                  {"id": "a.2", "kind": "column", "parent": "a"}]
+        edges = [{"id": "e1", "kind": "calls", "source": "a.1", "target": "b"},
+                 {"id": "e2", "kind": "calls", "source": "a.2", "target": "b"},
+                 {"id": "e3", "kind": "reads", "source": "a", "target": "b"},
+                 {"id": "e4", "kind": "calls", "source": "a", "target": "c"}]
+        MapPresentation(SimpleNamespace(), {}).consolidate_lines(nodes, edges, expanded)
+        return nodes, edges
+
+    for expanded in (set(), {"a"}, {"b"}):
+        nodes, edges = drawn(expanded)
+        pill = next(node for node in nodes if node["id"] == "pill:lines:a>b")
+        assert (pill["kind"], pill["label"]) == ("transform", "3")
+        assert sorted((edge["source"], edge["target"]) for edge in edges) == [
+            ("a", "c"), ("a", "pill:lines:a>b"), ("pill:lines:a>b", "b")]
+    nodes, edges = drawn({"a", "b", "c"})
+    assert sorted(edge["id"] for edge in edges) == ["e1", "e2", "e3", "e4"]
+    assert not [node for node in nodes if node["id"].startswith("pill:")]
+
+    # A relationship drawn through its own pill (#1477) is one line: folded, its pill goes.
+    from rey_lib.inferred_architecture.map_presentation import RelationshipPill
+
+    presentation = MapPresentation(SimpleNamespace(), {})
+    nodes = [{"id": box, "kind": "code", "expandable": True} for box in ("a", "b")]
+    call = RelationshipPill({"id": "r1", "kind": "calls", "source": "a", "target": "b"},
+                            ("ref", "r1"), "CALL", changes_data=False)
+    presentation.pills[call.id] = call
+    nodes.append(call.node())
+    edges = [*call.halves(), {"id": "e5", "kind": "reads", "source": "a", "target": "b"}]
+    presentation.consolidate_lines(nodes, edges, set())
+    assert [node["label"] for node in nodes if node.get("kind") == "transform"] == ["2"]
+    assert call.id not in presentation.pills
+    assert sorted(edge["id"] for edge in edges) == [
+        "lines:a>b:from-pill", "lines:a>b:to-pill"]

@@ -824,6 +824,57 @@ class MapPresentation:
                 if edge.get(member) in drawn:
                     edge[end] = edge[member]
 
+    def consolidate_lines(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
+                          expanded: set[str]) -> None:
+        """Repeated lines drawn as one (#1719): where a line's two boxes are drawn and either
+        is collapsed (not ``expanded``), the lines from one box to the other are one line
+        between the two boxes, through a pill stating how many connections it stands for;
+        with both boxes expanded, each is drawn. Only the drawing changes: the
+        relationships it stands for are the map's as held. A relationship's pill (#1477) and
+        its two halves are its one line."""
+        boxes = {node["id"] for node in nodes if not node.get("parent") and node.get("expandable")}
+        # A line may end at a box's row: its box is the row's.
+        owner = {node["id"]: node["parent"] for node in nodes if node.get("parent") in boxes}
+        halves = {half: pill for pill in self.pills.values() for half in pill.half_ids}
+        # Each drawn line once, as (its ends, its edges, its pill): a pill's halves one line.
+        lines: list[tuple[tuple[str, str], list[dict[str, Any]], str | None]] = []
+        seen: set[str] = set()
+        for edge in edges:
+            pill = halves.get(edge["id"])
+            if pill is not None:
+                if pill.id in seen:
+                    continue
+                seen.add(pill.id)
+                whole = [one for one in edges if one["id"] in pill.half_ids]
+                ends = (pill.line["source"], pill.line["target"])
+            else:
+                whole, ends = [edge], (edge["source"], edge["target"])
+            lines.append(((owner.get(ends[0], ends[0]), owner.get(ends[1], ends[1])), whole,
+                          pill.id if pill is not None else None))
+        groups: dict[tuple[str, str], list[tuple[list[dict[str, Any]], str | None]]] = {}
+        for ends, whole, pill_id in lines:
+            if ends[0] != ends[1] and set(ends) <= boxes and not set(ends) <= expanded:
+                groups.setdefault(ends, []).append((whole, pill_id))
+        folded = {(source, target): group for (source, target), group in groups.items()
+                  if len(group) > 1}
+        if not folded:
+            return
+        gone_edges = {id(edge) for group in folded.values() for whole, _ in group for edge in whole}
+        gone_pills = {pill_id for group in folded.values() for _, pill_id in group if pill_id}
+        kept = [edge for edge in edges if id(edge) not in gone_edges]
+        nodes[:] = [node for node in nodes if node["id"] not in gone_pills]
+        for pill_id in gone_pills:
+            del self.pills[pill_id]
+        for (source, target), group in folded.items():
+            line = {"id": f"lines:{source}>{target}", "kind": group[0][0][0]["kind"],
+                    "source": source, "target": target}
+            # The pill states the count only: it stands for no one held relationship.
+            pill = RelationshipPill(line, (), str(len(group)), changes_data=False)
+            nodes.append(pill.node())
+            kept.extend(pill.halves())
+            self.drawn_ids |= {line["id"], pill.id, *pill.half_ids}
+        edges[:] = kept
+
     @staticmethod
     def relationship_details(edge: dict[str, Any], facts: dict[str, Any] | None,
                              nodes: list[dict[str, Any]]) -> dict[str, Any]:

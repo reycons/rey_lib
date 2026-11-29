@@ -680,6 +680,10 @@ class ObjectReading(ReadingCommon):
         presentation.member_rows(nodes, edges, opened, classes,
                                  self.map.flagged("shown_neighbours"), set())
         presentation.drop_hidden_lines(nodes, edges, self.map.flagged("hidden_connections"), set())
+        # Repeated lines between two boxes, one of them collapsed, one line (#1719); a row
+        # drawn only for a line it took goes (#1560).
+        presentation.consolidate_lines(nodes, edges, opened)
+        presentation.drop_unconnected_members(nodes, edges)
         return classes
 
     def _area_context(self) -> dict[str, Any] | None:
@@ -2580,7 +2584,7 @@ class SchemaReading(ReadingCommon):
                 if lineage is not None:
                     presentation.relationship_pills(nodes, edges)
                     self._retain(presentation)
-                    shown = self._shown_objects(presentation, nodes, edges)
+                    shown = self._shown_objects(presentation, nodes, edges, expanded)
                     return {"nodes": nodes, "edges": edges, "path": self.path(),
                             **self._center(), **toggles, **presentation.view_actions(
                                 [one for one in openable if one["id"] in shown],
@@ -2597,7 +2601,7 @@ class SchemaReading(ReadingCommon):
             facts = (self.map.hold_relationship(ForeignKey(key)).details()
                      if key and edge["kind"] == "foreign_key" else None)
             details = presentation.relationship_details(edge, facts, nodes)
-        shown = self._shown_objects(presentation, nodes, edges)
+        shown = self._shown_objects(presentation, nodes, edges, expanded)
         actions = presentation.view_actions([one for one in openable if one["id"] in shown],
                                             [one for one in panels if one["id"] in shown],
                                             focused, self._listed(openable))
@@ -2830,7 +2834,7 @@ class SchemaReading(ReadingCommon):
         return self.table_context["root_id"] if focused else None
 
     def _shown_objects(self, presentation: MapPresentation, nodes: list[dict[str, Any]],
-                       edges: list[dict[str, Any]]) -> set[str]:
+                       edges: list[dict[str, Any]], expanded: set[str]) -> set[str]:
         """Which objects the Map Options hide (#1426): those of a hidden generation -- on
         a map focused on one object -- or of a hidden type, never the focused object
         itself, never an immediate neighbour shown. Presentation takes them out with
@@ -2864,6 +2868,10 @@ class SchemaReading(ReadingCommon):
         presentation.drop_unrevealed_lines(nodes, edges, revealed, neighbours)
         presentation.drop_hidden_lines(nodes, edges, self.map.flagged("hidden_connections"),
                                        self.map.flagged("hidden_relationships"))
+        # Repeated lines between two boxes, one of them collapsed, one line (#1719); what
+        # it drew kept for the gestures that follow.
+        presentation.consolidate_lines(nodes, edges, expanded)
+        self._retain(presentation)
         # A member shown for its lines goes once none of them is drawn (#1560).
         self.lineage_ids -= presentation.drop_unconnected_members(nodes, edges)
         return {node["id"] for node in objects if node["id"] not in hidden}

@@ -465,6 +465,27 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
     assert edges["call:1"]["target"] == "symbol:12"
 
 
+def test_repeated_lines_to_a_collapsed_class_are_one_count_pill(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1719: two lines from a function into a collapsed class are one line through a pill
+    stating their count; pressing the pill is a selection."""
+    context = _python_context()
+    # A second call from the function into the class: two lines between the two boxes.
+    context[0]["edges"].append({"id": "call:2", "kind": "call", "source": "symbol:20",
+                                "target": "symbol:10", "to_member": "symbol:11"})
+    held, _ = _index(monkeypatch, context)
+    held.double_click("table:run")
+    held.focus(table="run", hidden_generations=[])
+    projected = held.projection()
+    nodes = {n["id"]: n for n in projected["nodes"]}
+    pill = nodes["pill:lines:symbol:20>symbol:10"]
+    assert (pill["kind"], pill["label"]) == ("transform", "2")
+    assert not {"call:1", "call:2"} & {e["id"] for e in projected["edges"]}
+    # The count pill is the map's own drawing: pressing it is a selection, never refused.
+    held.click("pill:lines:symbol:20>symbol:10")
+    assert held.projection()["nodes"]
+
+
 def test_a_member_shown_for_its_line_goes_when_its_line_is_hidden(monkeypatch) -> None:  # #1560
     """A collapsed class's member row is there for its drawn lines: hide the only line
     to ai_settings and its row goes; ai_instructions, still on a line, stays."""
