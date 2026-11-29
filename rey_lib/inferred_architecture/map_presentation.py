@@ -488,7 +488,9 @@ class MapPresentation:
             if controlled is not None and node["id"] not in controlled:
                 node["actions"] = []
                 continue
-            toggle = ([self._action(node["id"], "toggle", "toggle_object_columns", 0,
+            # An Estate area's +/- reads Expand/Collapse (#1636): the same toggle and opened
+            # state, its own registered action.
+            toggle = ([self._action(node["id"], "toggle", "toggle_area_objects", 0,
                                     is_open, expanded=is_open)]
                       if node["id"] in openable else [])
             node["actions"] = [*toggle, self._action(

@@ -1385,6 +1385,23 @@ def test_an_estate_area_opens_in_place_through_its_toggle_and_closes_again() -> 
     assert not [n for n in closed["nodes"] if n.get("parent") == "area:10"]
 
 
+def test_an_estate_area_toggle_is_expand_collapse_and_several_stay_open() -> None:
+    """#1636 (user ruling 2026-11-29): an Estate area's +/- is its own registered action,
+    Expand/Collapse -- the same toggle and opened state -- and several areas stay open at
+    once."""
+    object_map = _architecture()
+    toggles = {n["id"]: a for n in object_map.projection()["nodes"] for a in n.get("actions") or []
+               if a["kind"] == "toggle"}
+    assert {area: one["action_id"] for area, one in toggles.items()} == {
+        "area:10": "toggle_area_objects", "area:20": "toggle_area_objects"}
+    for one in toggles.values():
+        object_map.click(one["id"])
+    opened = object_map.projection()
+    for area in toggles:
+        assert next(n for n in opened["nodes"] if n["id"] == area)["expanded"] is True
+        assert [n for n in opened["nodes"] if n.get("parent") == area]
+
+
 def test_an_opened_area_row_is_its_object() -> None:
     """#1654: a double-click on an opened area's row is a double-click on the object it is."""
     by_row, by_object = _architecture(), _architecture()

@@ -54,9 +54,12 @@ def test_a_temp_table_is_a_table_panel_headed_as_a_table() -> None:
 
     # The box states its title and type; the Console map box draws its header (#1646).
     box = next(n for n in projected["nodes"] if n["id"] == "db:8")
-    assert (box["title"], box["object_type"]) == ("pg_temp.staged", "table")
-    # A table's +/-: it opens to its columns.
-    assert any(one["kind"] == "toggle" for one in box["actions"])
+    # Its own name, its schema-qualified name on hover (#1654).
+    assert (box["title"], box["object_type"]) == ("staged", "table")
+    assert box["hint"].split("\n")[0] == "pg_temp.staged"
+    # A table's +/-: it opens to its columns -- Columns, never an Estate area's (#1636).
+    assert any(one["kind"] == "toggle" and one["action_id"] == "toggle_object_columns"
+               for one in box["actions"])
     assert _node(projected, "db:8")["expandable"] is True
     # Its connection is drawn as any table's: from the function that creates it,
     # through that relationship's pill (#1477).

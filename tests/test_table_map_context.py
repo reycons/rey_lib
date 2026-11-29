@@ -426,11 +426,12 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
     held.focus(table="run", hidden_generations=[])
     nodes = {n["id"]: n for n in held.projection()["nodes"]}
     edges = {e["id"]: e for e in held.projection()["edges"]}
-    # The class: a panel, collapsed -- its dotted identity, its kind.
+    # The class: a panel, collapsed -- its own name, its dotted identity on hover (#1654),
+    # its kind.
     control = nodes["symbol:10"]
     assert (control["expandable"], control["expanded"]) == (True, False)
-    assert (control["title"], control["object_type"]) == (
-        "rey_lib.control.control.Control", "class")
+    assert (control["title"], control["object_type"]) == ("Control", "class")
+    assert control["hint"].split("\n")[0] == "rey_lib.control.control.Control"
     assert "toggle:symbol:10" in _actions(nodes)
     # Collapsed, it shows only the members its drawn lines name (#1560): a relationship
     # map, not a class inventory -- run_log, on no line, is not shown.
@@ -446,7 +447,8 @@ def test_a_python_class_is_a_collapsed_panel_its_lines_ending_at_their_member_ro
     # The function that belongs to no class: its own panel, no members to open.
     assert nodes["symbol:20"]["expandable"] is True
     assert "toggle:symbol:20" not in _actions(nodes)
-    assert nodes["symbol:20"]["title"] == "rey_lib.ai.load.load_instructions"
+    assert nodes["symbol:20"]["title"] == "load_instructions"
+    assert nodes["symbol:20"]["hint"].split("\n")[0] == "rey_lib.ai.load.load_instructions"
     # No node is a source file.
     assert not any(n.get("role") == "file" for n in nodes.values())
 
