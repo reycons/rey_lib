@@ -601,9 +601,13 @@ def test_numeric_usage_and_timing_survive_canonical_jsonl_and_database_writers(m
     result_record = next(row for row in disk if row["record_type"] == "LLM_INTERPRETATION")
     stored = next(row["llm_interpretation"] for row in log.writer._database.rows
                   if row.get("llm_interpretation"))
-    expected = {"input_tokens": result.usage.input_tokens, "output_tokens": result.usage.output_tokens}
+    # Every usage count the engine reported, null where it reported none (#1748 S2):
+    # the count fields pass the writers' secret masking as integers or null.
+    expected = {name: getattr(result.usage, name) for name in (
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+        "effective_input_tokens")}
     assert result_record["usage"] == stored["usage"] == expected
-    assert all(type(value) is int for value in stored["usage"].values())
+    assert all(value is None or type(value) is int for value in stored["usage"].values())
     assert stored["timing"] == result_record["timing"]
     assert stored["timing"]["unattributed_ms"] == 0
     # This non-streaming engine is not forced to stream for instrumentation.

@@ -821,23 +821,32 @@ class AI:
                 if declined is not None:
                     self._attempt(task, failed=True, error=f"declined: {declined}",
                                   raw_output=output.raw)
-                    raise AIOutputError(f"AI task '{key}' declined: {declined}")
+                    refusal = AIOutputError(f"AI task '{key}' declined: {declined}")
+                    # The engine measured this answer; its consumption goes with it.
+                    refusal.usage = usage
+                    raise refusal
                 self._attempt(task, raw_output=output.raw)
-        except AICancelled:
+        except AICancelled as withdrawn:
             # A withdrawal, not a fault: the task records it as its own outcome
-            # and nothing is reported at ERROR.
+            # and nothing is reported at ERROR. It names this execution (#1748 S2).
+            withdrawn.execution_id = execution_id
             task.cancelled()
             tell(AIEvent.cancelled(execution_id))
             raise
         except AIError as error:
-            # The tries go with the failure, so its record keeps what was answered.
+            # The tries go with the failure, so its record keeps what was answered,
+            # and so does the execution it ended (#1748 S2).
             error.attempts = tuple(attempts)
+            error.execution_id = execution_id
             task.failed(str(error))
             tell(AIEvent.failed(execution_id, str(error)))
             raise
         except Exception as cause:
             error = AIExecutionError(f"AI task '{key}' execution failed.", cause=cause)
             error.attempts = tuple(attempts)
+            error.execution_id = execution_id
+            # What the engine measured before the unexpected failure (#1748 S2).
+            error.usage = getattr(cause, "usage", None)
             task.failed(str(error))
             tell(AIEvent.failed(execution_id, str(error)))
             raise error from cause
@@ -999,13 +1008,19 @@ class AI:
         except AICancelled as withdrawn:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "cancelled", str(withdrawn),
-                                          task_run_id=task_run_id), timing=timing())
+                                          task_run_id=task_run_id,
+                                          execution_id=getattr(withdrawn, "execution_id", ""),
+                                          usage=getattr(withdrawn, "usage", None)),
+                   timing=timing())
             raise
         except AIError as error:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "failed", str(error),
                                           getattr(error, "attempts", ()),
-                                          task_run_id=task_run_id), timing=timing())
+                                          task_run_id=task_run_id,
+                                          execution_id=getattr(error, "execution_id", ""),
+                                          usage=getattr(error, "usage", None)),
+                   timing=timing())
             raise
         record_type = (recording.INTERPRETATION_RECORD
                        if task.task_key == recording.INTERPRETATION_TASK
@@ -1082,6 +1097,13 @@ class AI:
                     tell(translated)
 
         exchanged: Any = ()
+
+        def consumed() -> AIUsage:
+            """What the responses kept so far measured (#1754, #1748 S2): their token
+            counts added field by field -- never the library's cost -- unknown with none."""
+            return _accumulated([_pydantic_usage(message.usage) for message in exchanged or ()
+                                 if isinstance(message, ModelResponse)])
+
         try:
             model = self._model(task.model_identifier, task.base_url, task.credential_ref)
             output_type: Any = str
@@ -1165,40 +1187,52 @@ class AI:
                         ))
             exchange = (tuple(calls), tuple(results))
         except RunCancelled as withdrawn:
-            raise AICancelled(f"AI task '{key}' was cancelled.", cause=withdrawn) from withdrawn
+            cancelled = AICancelled(f"AI task '{key}' was cancelled.", cause=withdrawn)
+            # What was consumed before the withdrawal goes with it (#1748 S2).
+            cancelled.usage = consumed()
+            raise cancelled from withdrawn
         except UserError as error:
             raise AIConfigurationError(
                 f"AI task '{key}' could not be run.", cause=error,
             ) from error
         except UsageLimitExceeded as error:
-            raise AIExecutionError(
+            limited = AIExecutionError(
                 f"AI task '{key}' reached a usage limit.", cause=error,
-            ) from error
+            )
+            limited.usage = consumed()
+            raise limited from error
         except UnexpectedModelBehavior as error:
             self._keep_responses(task, exchanged, str(error))
             retry = error.__cause__
             refused = getattr(retry, "__cause__", None)
             if isinstance(retry, ModelRetry) and isinstance(refused, AppError) and not isinstance(refused, AIOutputError):
-                raise AIExecutionError(
+                exhausted = AIExecutionError(
                     f"AI task '{key}' exhausted its tool-correction allowance: {refused}",
                     cause=error,
-                ) from error
+                )
+                exhausted.usage = consumed()
+                raise exhausted from error
             refusal = AIOutputError(
                 f"AI task '{key}' produced no output that satisfies its contract.",
                 cause=error,
             )
             # The run ended without its own total: the responses it kept carry what
-            # each request consumed; their token counts are added field by field
-            # (#1754) -- tokens only, never the library's cost accumulation.
-            refusal.usage = _accumulated([
-                _pydantic_usage(message.usage) for message in exchanged or ()
-                if isinstance(message, ModelResponse)])
+            # each request consumed (#1754).
+            refusal.usage = consumed()
             raise refusal from error
         except ModelAPIError as error:
-            raise AIProviderError(
+            unreached = AIProviderError(
                 f"The engine for AI task '{key}' refused or could not be reached.",
                 cause=error,
-            ) from error
+            )
+            unreached.usage = consumed()
+            raise unreached from error
+        except Exception as unexpected:
+            # Any other failure keeps what the responses so far measured (#1748 S2),
+            # unless it already carries its own; it is raised unchanged.
+            if getattr(unexpected, "usage", None) is None:
+                unexpected.usage = consumed()
+            raise
         return output, used, exchange
 
     def _run_claude_agent_sdk(
@@ -1305,7 +1339,9 @@ class AI:
             corrections = _MAX_OUTPUT_CORRECTIONS
             # Each query's own usage (#1754): the SDK reports it per query, so the
             # correction queries are added to the first, never re-read as a total.
-            queries: list[AIUsage] = []
+            # Held beside the run, so a failure the session raises keeps it (#1748 S2).
+            queries = measured
+            queries.clear()
             used = AIUsage()
             message = prompt
             calls.clear()
@@ -1325,24 +1361,38 @@ class AI:
                             results.append(event.tool_result)
                         if tell is not None:
                             tell(event)
+                # A failure takes what the queries before it measured (#1748 S2):
+                # the queries reported so far, unknown where none has.
                 if token.cancelled:
-                    raise AICancelled(f"AI task '{key}' was cancelled.")
+                    if outcome is not None:
+                        # The interrupted query still reported what it consumed.
+                        queries.append(_sdk_usage(outcome.usage))
+                        used = _accumulated(queries)
+                    cancelled = AICancelled(f"AI task '{key}' was cancelled.")
+                    cancelled.usage = used
+                    raise cancelled
                 if outcome is None:
-                    raise AIProviderError(
+                    unanswered = AIProviderError(
                         f"The engine for AI task '{key}' ended without a result."
                     )
+                    unanswered.usage = used
+                    raise unanswered
                 queries.append(_sdk_usage(outcome.usage))
                 used = _accumulated(queries)
                 if outcome.is_error:
                     if outcome.subtype == "error_max_turns":
-                        raise AIExecutionError(f"AI task '{key}' reached a usage limit.")
+                        limited = AIExecutionError(f"AI task '{key}' reached a usage limit.")
+                        limited.usage = used
+                        raise limited
                     # The engine's own reason is its result text; it is the diagnosis.
                     reason = f": {outcome.result}" if outcome.result else ""
-                    raise AIProviderError(
+                    refused = AIProviderError(
                         f"The engine for AI task '{key}' refused or could not be reached "
                         f"({outcome.subtype}){reason}",
                         cause=outcome.result,
                     )
+                    refused.usage = used
+                    raise refused
                 answer = (
                     outcome.structured_output
                     if structured and outcome.structured_output is not None
@@ -1364,6 +1414,7 @@ class AI:
 
         calls: list[AIToolCall] = []
         results: list[AIToolResult] = []
+        measured: list[AIUsage] = []
 
         async def run() -> tuple[AIOutput, AIUsage]:
             """One session, the token watched for as long as it is open."""
@@ -1388,10 +1439,19 @@ class AI:
                 "installed here.", cause=error,
             ) from error
         except (CLIConnectionError, ProcessError) as error:
-            raise AIProviderError(
+            unreached = AIProviderError(
                 f"The engine for AI task '{key}' refused or could not be reached.",
                 cause=error,
-            ) from error
+            )
+            # The queries completed before the session failed (#1748 S2).
+            unreached.usage = _accumulated(measured)
+            raise unreached from error
+        except Exception as unexpected:
+            # Any other failure keeps what the completed queries measured, unless it
+            # already carries its own (#1748 S2); it is raised unchanged.
+            if getattr(unexpected, "usage", None) is None:
+                unexpected.usage = _accumulated(measured)
+            raise
 
     @staticmethod
     def _sdk_translated(execution_id: str, item: Any) -> list[AIEvent]:

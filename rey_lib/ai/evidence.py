@@ -195,9 +195,7 @@ def result_of(task: Any, result: Any, *, task_run_id: str = "") -> dict[str, Any
         # What the model answered, exactly as received, and every try before it.
         "raw_output": str(getattr(output, "raw", "") or ""),
         "attempts": [_attempt(one) for one in getattr(execution, "attempts", ())],
-        # As the engine reported them; null where it reported none (#1754).
-        "usage": {"input_tokens": result.usage.input_tokens,
-                  "output_tokens": result.usage.output_tokens},
+        "usage": usage_of(result.usage),
         "tool_calls": [_plain(call) for call in result.tool_calls],
         "tool_results": [_plain(answer) for answer in result.tool_results],
         # An answer whose artifact could not be delivered says so (#1714).
@@ -217,18 +215,36 @@ def _delivery_of(output: Any) -> dict[str, Any]:
                                                             "reason": reason}}
 
 
+def usage_of(usage: Any) -> dict[str, Any]:
+    """An execution's token consumption as the record keeps it (#1754, #1748 S2).
+
+    Each count as the engine reported it, null where it reported none -- an
+    unmeasured count is never 0. None at all (nothing was measured) is every count
+    null. Tokens only: no cost is recorded.
+    """
+    return {name: getattr(usage, name, None) for name in (
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+        "effective_input_tokens")}
+
+
 def failure_of(task: Any, status: str, error: str,
-               attempts: Sequence[Any] = (), *, task_run_id: str = "") -> dict[str, Any]:
+               attempts: Sequence[Any] = (), *, task_run_id: str = "",
+               execution_id: str = "", usage: Any = None) -> dict[str, Any]:
     """Why the execution ended without an answer: failed, or cancelled.
 
     With the tries it made (``AIExecutionInfo.attempts``), the model's last answer
-    exactly as received is ``raw_output``, and every try is kept beside it.
+    exactly as received is ``raw_output``, and every try is kept beside it. The
+    execution it ended is named by ``execution_id`` and what it consumed before it
+    ended is ``usage`` (#1748 S2) -- both as the engine gave them; a failure before
+    any execution began names none, and an unmeasured consumption is null.
     """
     tries = list(attempts)
     return _correlated({
+        **({"execution_id": str(execution_id)} if execution_id else {}),
         "analysis_name": str(getattr(task, "instruction_key", "") or ""),
         "status": str(status),
         "error": str(error),
+        "usage": usage_of(usage),
         **({"raw_output": str(getattr(tries[-1], "raw_output", "") or ""),
             "attempts": [_attempt(one) for one in tries]} if tries else {}),
     }, task, task_run_id)

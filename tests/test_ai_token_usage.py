@@ -211,4 +211,7 @@ class TestTheRunLogRecord:
 
         recorded: dict[str, Any] = result_of(SimpleNamespace(), result)
 
-        assert recorded["usage"] == {"input_tokens": None, "output_tokens": 0}
+        # Every count as reported, null where unreported (#1748 S2): 0 stays 0.
+        assert recorded["usage"] == {"input_tokens": None, "output_tokens": 0,
+                                     "cache_read_tokens": None, "cache_write_tokens": None,
+                                     "effective_input_tokens": None}

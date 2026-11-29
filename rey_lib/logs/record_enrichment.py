@@ -112,6 +112,13 @@ _SECRET_WRITE_KEY_RE = re.compile(
 )
 
 
+#: The AI usage count fields a run log record carries (rey_lib.ai.evidence.usage_of).
+_USAGE_COUNT_FIELDS = frozenset({
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+    "effective_input_tokens",
+})
+
+
 def sanitize_log_value(value: Any) -> Any:
     """Return a write-safe copy of a log value with secret-like keys masked."""
     if isinstance(value, dict):
@@ -119,10 +126,11 @@ def sanitize_log_value(value: Any) -> Any:
         for key, item in value.items():
             key_text = str(key)
             # Canonical AI usage counts are integers, not authentication tokens.
-            # Only the exact count fields with non-negative integer values pass;
-            # strings, booleans and every other secret-like key stay masked.
-            count = (key_text in {"input_tokens", "output_tokens"}
-                     and type(item) is int and item >= 0)
+            # Only the exact count fields (#1754, #1748 S2) with a non-negative
+            # integer, or null for a count the engine did not report, pass; strings,
+            # booleans and every other secret-like key stay masked.
+            count = (key_text in _USAGE_COUNT_FIELDS
+                     and (item is None or (type(item) is int and item >= 0)))
             sanitized[key_text] = (
                 "[REDACTED]" if _SECRET_WRITE_KEY_RE.search(key_text) and not count
                 else sanitize_log_value(item)

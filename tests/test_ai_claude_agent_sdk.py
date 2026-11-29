@@ -505,6 +505,69 @@ class TestCancellation:
         assert AIEventKind.EXECUTION_FAILED not in [event.kind for event in events]
 
 
+class TestFailureUsage:
+    """A failure keeps what the queries before it measured (#1748 S2)."""
+
+    def test_a_usage_limit_keeps_the_querys_usage(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with pytest.raises(AIExecutionError) as raised:
+            _ai(_Sessions([_result(subtype="error_max_turns", is_error=True)]),
+                monkeypatch).execute_task(_task())
+
+        assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == (3, 2)
+        assert raised.value.execution_id
+
+    def test_a_session_without_a_result_measured_nothing(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        with pytest.raises(AIProviderError) as raised:
+            _ai(_Sessions([]), monkeypatch).execute_task(_task())
+
+        assert raised.value.usage.input_tokens is None
+        assert raised.value.usage.output_tokens is None
+
+    def test_a_cancellation_keeps_the_interrupted_querys_usage(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        under_way = threading.Event()
+
+        async def waiting(sessions: _Sessions) -> AsyncIterator[Any]:
+            import asyncio
+
+            under_way.set()
+            while not sessions.interrupted.is_set():
+                await asyncio.sleep(0.01)
+            yield _result(subtype="error_during_execution", is_error=True)
+
+        sessions = _Sessions(waiting)
+        ai, task = _ai(sessions, monkeypatch), _task()
+        canceller = threading.Thread(
+            target=lambda: (under_way.wait(5), ai.cancel_task(task.id)), daemon=True)
+        canceller.start()
+
+        with pytest.raises(AICancelled) as raised:
+            ai.execute_task(task)
+        canceller.join(5)
+
+        assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == (3, 2)
+        assert raised.value.execution_id
+
+    def test_an_unexpected_failure_keeps_the_completed_queries_usage(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async def broken(sessions: _Sessions) -> AsyncIterator[Any]:
+            raise RuntimeError("the session broke")
+            yield  # pragma: no cover -- an async generator
+
+        # The first answer needs a correction; the correction query breaks the session.
+        sessions = _Sessions([_result(structured={"wrong": 1})], broken)
+
+        with pytest.raises(AIExecutionError) as raised:
+            _ai(sessions, monkeypatch, corrections=1).execute_task(
+                _task(output=AIOutputSpec.schema_of(SCHEMA)))
+
+        assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == (3, 2)
+
+
 class TestFailures:
     @pytest.mark.parametrize(("turn", "error"), [
         ([_result(subtype="error_max_turns", is_error=True)], AIExecutionError),
