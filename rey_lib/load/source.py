@@ -211,9 +211,6 @@ class Source:
         self._acting = threading.RLock()
         self._query_result: Optional[dict[str, Any]] = None
         self._query_save_ctx: Any = None
-        self._saved_query_id: Optional[int] = None
-        self._saved_query_state: Optional[tuple[str, str]] = None
-        self._query_save_error: Optional[str] = None
         for name, value in (values or {}).items():
             self.update(name, value)
         if selected is not None:
@@ -476,33 +473,19 @@ class Source:
     def save(self, ctx: Any) -> Optional[int]:
         """Retain this Workbench's SQL in Saved Queries, not its transform template.
 
-        The Source keeps the saved identity: its execution queries are temporary.
+        The retained SQL owns the saved identity; execution queries are temporary.
         This operation is explicit; opening, selecting and editing a Source
         do not write to the query repository.
         """
         with self._acting:
             self._query_save_ctx = ctx
-            statement = str(self.value("statement") or "")
-            if self.selected_kind() != "database" or not statement.strip():
-                self._query_save_error = None
-                return self._saved_query_id
-            try:
-                dialect = (self._saved_query_state[1] if self._saved_query_state is not None
-                           else str(self.definition(ctx).get("provider") or "sql"))
-                state = (statement, dialect)
-                if state == self._saved_query_state:
-                    self._query_save_error = None
-                    return self._saved_query_id
-                saved = _control_of(ctx, "save query").save_query(
-                    self._saved_query_id, "Source query", *state)
-            except AppError as refusal:
-                self._query_save_error = str(refusal)
-                raise
-            self._saved_query_id = int(saved["saved_query_id"])
-            self.update("statement", saved["sql_statement"])
-            self._saved_query_state = (saved["sql_statement"], saved["sql_dialect"])
-            self._query_save_error = None
-            return self._saved_query_id
+            if self.selected_kind() != "database":
+                return self.sql.saved_query_id
+            if not self.sql.statement.strip():
+                return self.sql.save(None, name="Source query")
+            if self.sql.sql_dialect is None:
+                self.sql.update(sql_dialect=str(self.definition(ctx).get("provider") or "sql"))
+            return self.sql.save(_control_of(ctx, "save query"), name="Source query")
 
     # -- its snapshot --------------------------------------------------------
 
@@ -639,19 +622,18 @@ class Source:
     def query_projection(self) -> dict[str, Any]:
         """The existing Source statement's navigation/read state; nothing is resolved or run."""
         with self._acting:
+            reading = self.sql.projection()
+            saved_reading = self._query_save_ctx is not None or "saved_query_id" in reading
             modified = self.saves_query()
-            if self._query_save_ctx is not None:
-                statement = str(self.value("statement") or "")
-                modified = (bool(statement.strip()) if self._saved_query_state is None
-                            else statement != self._saved_query_state[0])
-                modified = modified or self._query_save_error is not None
+            if saved_reading:
+                modified = reading["navigation"]["modified"]
             return {"statement": self.resolved_statement(),
                     "connection": str(self.value("source-connection") or "") or None,
                     "navigation": {"label": "Source query", "modified": modified,
                                    "can_close": True, "shared": True},
-                    **({"saved_query_id": self._saved_query_id,
-                        "save_error": self._query_save_error}
-                       if self._query_save_ctx is not None else {}),
+                    **({key: reading.get(key) for key in (
+                        "saved_query_id", "save_error", "settings")}
+                       if saved_reading else {}),
                     **({"result": self._query_result} if self._query_result is not None else {})}
 
     def remember_query_result(self, result: Optional[dict[str, Any]]) -> None:
@@ -683,7 +665,8 @@ class Source:
         if not statement.strip() or not connection:
             raise ConfigError("Source (database): a statement and its connection are needed "
                               "to run it.")
-        return DatabaseQuery(statement, connection=shared_connection(ctx, connection))
+        return DatabaseQuery(statement, connection=shared_connection(ctx, connection),
+                             saved_query_id=self.sql.saved_query_id)
 
     def resolve(
         self,

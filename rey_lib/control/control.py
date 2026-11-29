@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping, Optional, Sequence
 
-from rey_lib.db.connection import shared_connection
+from rey_lib.db.connection import shared_connection, connection_owner
 from rey_lib.db.procedure_map import (
     ProcedureMap, get_procedure_map, resolve_routine_binding,
 )
@@ -1343,7 +1343,11 @@ class Control:
         return dict(rows[0]) if rows else None
 
     def save_query(self, saved_query_id: Optional[int], name: str,
-                   sql_statement: str, sql_dialect: str) -> dict[str, Any]:
+                   sql_statement: str, sql_dialect: str, *,
+                   saved_query_collection_id: Optional[int] = None,
+                   description: Optional[str] = None, plan: Optional[str] = None,
+                   backlog_ids: Optional[list[int]] = None,
+                   signed_in: bool = False) -> dict[str, Any]:
         """Save a query through the control procedure map and return its stored row.
 
         Installation/run/batch inputs come from this Control's existing map
@@ -1351,10 +1355,19 @@ class Control:
         callers supply neither a login nor an execution connection.
         """
         _logger.debug("control: save query id=%s", saved_query_id)
-        saved = self._call("save_query", {
+        values = {
             "saved_query_id": saved_query_id, "name": name,
             "sql_statement": sql_statement, "sql_dialect": sql_dialect,
-        }, required=True)
+            "saved_query_collection_id": saved_query_collection_id,
+            "description": description, "plan": plan, "backlog_ids": backlog_ids,
+        }
+        if signed_in:
+            connection = connection_owner().configuration_connection(self._ctx)
+            if connection is None:
+                raise ConfigError("Saved global SQL requires the signed-in owner's configuration connection.")
+            saved = self._signed_in_stored(connection, "save_query", values, "saved_query_id")
+        else:
+            saved = self._call("save_query", values, required=True)
         if isinstance(saved, str):
             saved = json.loads(saved)
         if (not isinstance(saved, Mapping) or not isinstance(saved.get("saved_query_id"), int)
@@ -1365,6 +1378,11 @@ class Control:
             _logger.debug("control: saved-query procedure returned an invalid stored row id=%s",
                           saved_query_id)
             raise ConfigError("The saved-query procedure did not return its stored row.")
+        for key, value in {"saved_query_collection_id": saved_query_collection_id,
+                           "description": description, "plan": plan,
+                           "backlog_ids": sorted(set(backlog_ids)) if backlog_ids is not None else None}.items():
+            if value is not None and saved.get(key) != value:
+                raise ConfigError(f"The saved-query procedure did not retain its stated {key}.")
         return dict(saved)
 
     def update_transform_columns(self, transform_id: int, columns: list[dict[str, Any]],

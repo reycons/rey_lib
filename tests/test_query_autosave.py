@@ -20,19 +20,21 @@ class SavedQueries:
         self.rows: dict[int, dict[str, Any]] = {}
         self.calls: list[tuple[Any, ...]] = []
         self.failure: DatabaseError | None = None
+        self.signed_in_calls: list[bool] = []
 
     def get_saved_query(self, saved_query_id: int) -> dict[str, Any] | None:
         row = self.rows.get(saved_query_id)
         return dict(row) if row is not None else None
 
     def save_query(self, saved_query_id: int | None, name: str,
-                   sql_statement: str, sql_dialect: str) -> dict[str, Any]:
+                   sql_statement: str, sql_dialect: str, **metadata: Any) -> dict[str, Any]:
         self.calls.append((saved_query_id, name, sql_statement, sql_dialect))
+        self.signed_in_calls.append(metadata.pop("signed_in", False))
         if self.failure is not None:
             raise self.failure
         identity = saved_query_id or len(self.rows) + 1
         row = {**self.rows.get(identity, {"saved_query_id": identity, "name": name}),
-               "sql_statement": sql_statement, "sql_dialect": sql_dialect}
+               "sql_statement": sql_statement, "sql_dialect": sql_dialect, **metadata}
         self.rows[identity] = row
         return dict(row)
 
@@ -222,7 +224,9 @@ def test_control_uses_its_existing_required_procedure_map_call_and_stored_result
     control._call = call
     assert control.save_query(None, "Query", "SELECT 1", "sql") == stored
     assert calls == [("save_query", {"saved_query_id": None, "name": "Query",
-                                   "sql_statement": "SELECT 1", "sql_dialect": "sql"}, True)]
+                                   "sql_statement": "SELECT 1", "sql_dialect": "sql",
+                                   "saved_query_collection_id": None, "description": None,
+                                   "plan": None, "backlog_ids": None}, True)]
 
 
 @pytest.mark.parametrize("row", [None, {},
@@ -256,6 +260,7 @@ def test_saved_definition_opens_clean_and_edits_keep_its_identity_and_classifica
         "name": "Customer query", "description": "Customers with orders",
         "sql_dialect": "postgres", "saved_query_collection_id": 18,
         "collection_name": "Reporting", "owner_login": "query_owner", "is_public": False,
+        "plan": None, "backlog_ids": [],
     }
     assert shown["navigation"] == {"modified": False, "can_close": True, "label": "Customer query"}
     query.update(connection=SimpleNamespace(name="another", provider="duckdb"))
@@ -293,3 +298,158 @@ def test_control_reads_by_id_through_its_existing_required_row_map() -> None:
     assert calls == [("get_saved_query", {"saved_query_id": 42}, True)]
     control._call_rows = lambda *a, **kw: []
     assert control.get_saved_query(42) is None
+
+
+def test_sql_tracking_collection_and_optional_links_save_without_changing_sql() -> None:
+    store = SavedQueries()
+    sql = "-- purpose\nSELECT 'unchanged';\n"
+    query = DatabaseQuery(sql)
+    query.update(description="Purpose only", plan="2026-11-28: reviewed, not applied",
+                 saved_query_collection_id=19, backlog_ids=[1757, 1742, 1757])
+    query.save(store)
+    assert store.rows[1]["sql_statement"] == sql
+    assert store.rows[1]["description"] == "Purpose only"
+    assert store.rows[1]["plan"] == "2026-11-28: reviewed, not applied"
+    assert store.rows[1]["backlog_ids"] == [1742, 1757]
+    query.update(plan=query.plan + "\nOwner verification outstanding")
+    assert query.projection()["navigation"]["modified"] is True
+    query.save(store)
+    assert len(store.rows) == 1 and len(store.calls) == 2
+    assert query.projection()["settings"]["plan"].endswith("verification outstanding")
+    query.save(store)
+    assert len(store.calls) == 2
+    assert query.selection == "" and query.statement == sql
+
+
+def test_global_saved_sql_opens_unbound_with_tracking_and_keeps_its_identity() -> None:
+    store = SavedQueries()
+    store.rows[7] = {"saved_query_id": 7, "name": "historical.applied",
+                     "sql_statement": "\\set ON_ERROR_STOP on\nSELECT 1;\n", "sql_dialect": "postgres",
+                     "saved_query_collection_id": 50, "installation_id": None,
+                     "description": "Documented purpose", "plan": "Application unknown",
+                     "backlog_ids": [1757], "owner_login": "llm_developer", "is_public": True}
+    query = DatabaseQuery.from_saved(store, 7)
+    assert query.connection is None
+    assert query.plan == "Application unknown" and query.backlog_ids == [1757]
+    query.save(store)
+    assert store.calls == []
+    query.update(statement=query.statement + "-- an explicit edit\n", selection="SELECT 1")
+    query.save(store)
+    assert query.saved_query_id == 7
+    assert store.rows[7]["sql_statement"] == query.statement
+    assert store.rows[7]["plan"] == "Application unknown"
+    assert query.selection == "SELECT 1"
+    assert store.signed_in_calls == [True]
+
+
+@pytest.mark.parametrize("changes", [{"backlog_ids": [True]}, {"backlog_ids": [0]},
+    {"saved_query_collection_id": False}, {"saved_query_collection_id": -1}, {"plan": {}},
+    {"description": []}])
+def test_invalid_repository_metadata_is_refused_before_working_state_changes(changes: dict) -> None:
+    query = DatabaseQuery("SELECT 1")
+    with pytest.raises(DatabaseError):
+        query.update(statement="changed", **changes)
+    assert query.statement == "SELECT 1"
+
+
+def test_source_saved_identity_belongs_to_its_retained_sql(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SavedQueries()
+    monkeypatch.setattr(source_module, "_control_of", lambda ctx, purpose: store)
+    monkeypatch.setattr(source_module, "shared_connection",
+                        lambda ctx, name: SimpleNamespace(name=name, provider="duckdb"))
+    source = Source({"statement": "SELECT '{file_path}'", "source-connection": "data",
+                     "file": "example.csv"}, selected="database")
+    held = source.sql
+    held.update(plan="A Source draft", saved_query_collection_id=20)
+    source.save(SimpleNamespace())
+    assert source.sql is held and held.saved_query_id == 1
+    assert "_saved_query_id" not in vars(source)
+    execution = source.query(SimpleNamespace())
+    assert execution.saved_query_id == held.saved_query_id
+    assert execution.statement == "SELECT 'example.csv'"
+    assert held.statement == "SELECT '{file_path}'"
+    assert store.rows[1]["plan"] == "A Source draft"
+
+
+def test_control_does_not_acknowledge_dropped_tracking_metadata() -> None:
+    control = Control.__new__(Control)
+    control._call = lambda *args, **kwargs: {
+        "saved_query_id": 1, "sql_statement": "SELECT 1", "sql_dialect": "sql", "plan": "old"}
+    with pytest.raises(ConfigError, match="plan"):
+        control.save_query(1, "Query", "SELECT 1", "sql", plan="new")
+
+
+def test_existing_name_argument_does_not_turn_unchanged_sql_into_an_extra_save() -> None:
+    store = SavedQueries()
+    query = DatabaseQuery("SELECT 1")
+    query.save(store)
+    query.save(store, name="Reading label")
+    assert len(store.calls) == 1
+    assert store.rows[1]["name"] == "Adhoc query"
+
+
+def test_repository_metadata_retains_its_existing_noncomparing_nonrepr_contract() -> None:
+    plain = DatabaseQuery("SELECT 1")
+    saved = DatabaseQuery("SELECT 1", saved_query_id=77, plan="private tracking",
+                          description="purpose", saved_query_collection_id=5, backlog_ids=[1757])
+    assert plain == saved
+    assert "private tracking" not in repr(saved)
+
+
+def test_global_persistence_uses_existing_user_connection_not_execution_or_service(monkeypatch) -> None:
+    from rey_lib.control import control as module
+    user_connection = object()
+    ctx = object()
+    looked_up = []
+    owner = SimpleNamespace(configuration_connection=lambda supplied: looked_up.append(supplied) or user_connection)
+    monkeypatch.setattr(module, "connection_owner", lambda: owner)
+    control = Control.__new__(Control)
+    control._ctx = ctx
+    control._call = lambda *a, **kw: pytest.fail("Global writes cannot use the service Control connection")
+    calls = []
+    stored = {"saved_query_id": 77, "sql_statement": "SELECT 1", "sql_dialect": "postgres"}
+    control._signed_in_stored = lambda connection, action, values, key: calls.append(
+        (connection, action, values, key)) or stored
+    assert control.save_query(77, "Query", "SELECT 1", "postgres", signed_in=True) == stored
+    assert looked_up == [ctx]
+    assert calls[0][0] is user_connection and calls[0][1] == "save_query"
+    assert calls[0][3] == "saved_query_id"
+    assert calls[0][2]["plan"] is None  # no context-derived tracking override
+
+
+def test_global_persistence_refuses_an_absent_user_connection_without_fallback(monkeypatch) -> None:
+    from rey_lib.control import control as module
+    monkeypatch.setattr(module, "connection_owner", lambda: SimpleNamespace(configuration_connection=lambda ctx: None))
+    control = Control.__new__(Control)
+    control._ctx = object()
+    control._call = lambda *a, **kw: pytest.fail("No saved-credential fallback")
+    with pytest.raises(ConfigError, match="signed-in owner's"):
+        control.save_query(77, "Query", "SELECT 1", "postgres", signed_in=True)
+
+
+def test_new_explicit_global_save_can_use_the_same_user_owned_path() -> None:
+    store = SavedQueries()
+    query = DatabaseQuery("SELECT 1", saved_query_collection_id=19)
+    query.save(store, signed_in=True)
+    assert store.signed_in_calls == [True]
+    assert "signed_in" not in store.rows[1]
+
+
+def test_explicit_user_owned_save_keeps_its_existing_persistence_context_on_later_runs() -> None:
+    store = SavedQueries()
+    query = DatabaseQuery("SELECT 1", saved_query_collection_id=19)
+    query.save(store, signed_in=True)
+    query.update(statement="SELECT 2")
+    query.save(store)
+    assert store.signed_in_calls == [True, True]
+
+
+def test_source_projects_its_canonical_sql_saved_state_when_sql_is_saved_directly() -> None:
+    store = SavedQueries()
+    source = Source({"statement": "SELECT 1"}, selected="database")
+    source.sql.update(plan="SQL-owned tracking")
+    source.sql.save(store)
+    reading = source.query_projection()
+    assert reading["saved_query_id"] == source.sql.saved_query_id == 1
+    assert reading["settings"]["plan"] == "SQL-owned tracking"
+    assert reading["navigation"]["modified"] is False

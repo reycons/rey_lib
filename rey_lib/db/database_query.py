@@ -1,8 +1,8 @@
 """Running a caller's SQL, and the shape of what comes back (backlogs 730, 731, 757).
 
-``DatabaseQuery`` owns the execution mechanics beneath a caller that owns its
-SQL, and nothing else. It holds no SQL of its own and knows nothing of what an
-answer means; the caller wrote the text and decides that. DBAdapter is the
+``DatabaseQuery`` owns its SQL text, reading state and governed saved-query
+identity, alongside the execution mechanics used by internal callers. The
+caller supplies the text and decides what an answer means. DBAdapter is the
 primitive beneath it.
 
 Four ways to run, one per need. ``rows`` binds the caller's parameters
@@ -51,6 +51,7 @@ RESULT_ROW_LIMIT = 1_000
 _LIVE_PROPERTIES = frozenset({
     "statement", "connection", "pageable", "rows_per_page", "current_page", "order_by",
     "filters", "current_result", "selection",
+    "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect",
 })
 
 #: The changes that make a script's retained results stale: they are released.
@@ -184,6 +185,13 @@ class DatabaseQuery:
     #: may also carry ``path``, a list of keys naming a value nested inside the
     #: column (#1143) -- logical only; the provider renders it.
     filters: list[dict[str, Any]] = field(default_factory=list)
+    # Repository metadata belongs to this SQL, not its editor or execution connection.
+    saved_query_id: Optional[int] = field(default=None, kw_only=True, compare=False, repr=False)
+    description: Optional[str] = field(default=None, kw_only=True, compare=False, repr=False)
+    plan: Optional[str] = field(default=None, kw_only=True, compare=False, repr=False)
+    saved_query_collection_id: Optional[int] = field(default=None, kw_only=True, compare=False, repr=False)
+    backlog_ids: Optional[list[int]] = field(default=None, kw_only=True, compare=False, repr=False)
+    sql_dialect: Optional[str] = field(default=None, kw_only=True, compare=False, repr=False)
     # One act at a time: an update, or an execution and the answer it gives.
     _acting: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False, compare=False,
@@ -196,9 +204,9 @@ class DatabaseQuery:
     _script: Optional[list[dict[str, Any]]] = field(default=None, init=False, repr=False,
                                                     compare=False)
     _save_control: Any = field(default=None, init=False, repr=False, compare=False)
+    _save_signed_in: bool = field(default=False, init=False, repr=False, compare=False)
     _save_name: str = field(default="Adhoc query", init=False, repr=False, compare=False)
-    _saved_query_id: Optional[int] = field(default=None, init=False, repr=False, compare=False)
-    _saved_state: Optional[tuple[str, str]] = field(default=None, init=False, repr=False, compare=False)
+    _saved_state: Optional[tuple[Any, ...]] = field(default=None, init=False, repr=False, compare=False)
     _save_error: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     _saved_definition: dict[str, Any] = field(default_factory=dict, init=False, repr=False,
                                              compare=False)
@@ -227,10 +235,18 @@ class DatabaseQuery:
             raise DatabaseError("The saved-query read did not return the requested definition.")
         query = cls(saved["sql_statement"])
         query._save_control = control
-        query._saved_query_id = saved_query_id
+        query.saved_query_id = saved_query_id
         query._save_name = saved["name"]
-        query._saved_state = (saved["sql_statement"], saved["sql_dialect"])
+        query.description = saved.get("description")
+        query.plan = saved.get("plan")
+        query.saved_query_collection_id = saved.get("saved_query_collection_id")
+        query.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
+        query.sql_dialect = saved["sql_dialect"]
+        query._saved_state = (query.statement, query.sql_dialect,
+                              query.description, query.plan, query.saved_query_collection_id,
+                              tuple(query.backlog_ids))
         query._saved_definition = dict(saved)
+        query._save_signed_in = "installation_id" in saved and saved["installation_id"] is None
         return query
 
     # -- the live query -------------------------------------------------------
@@ -279,6 +295,19 @@ class DatabaseQuery:
         unknown = sorted(set(changes) - _LIVE_PROPERTIES)
         if unknown:
             raise DatabaseError(f"DatabaseQuery has no live property {unknown}.")
+        for key in ("description", "plan", "sql_dialect"):
+            if key in changes and changes[key] is not None and not isinstance(changes[key], str):
+                raise DatabaseError(f"Saved SQL {key} must be text.")
+        if "saved_query_collection_id" in changes:
+            identity = changes["saved_query_collection_id"]
+            if identity is not None and (type(identity) is not int or identity <= 0):
+                raise DatabaseError("A saved SQL collection requires a positive identity.")
+        if "backlog_ids" in changes and changes["backlog_ids"] is not None:
+            identities = changes["backlog_ids"]
+            if (not isinstance(identities, list)
+                    or any(type(identity) is not int or identity <= 0 for identity in identities)):
+                raise DatabaseError("Saved SQL backlog relationships require positive identities.")
+            changes["backlog_ids"] = sorted(set(identities))
         with self._acting:
             for name, value in changes.items():
                 setattr(self, name, value)
@@ -290,39 +319,69 @@ class DatabaseQuery:
             if _REPLACING & set(changes):
                 self._script = None
 
-    def save(self, control: Any, name: Optional[str] = None) -> Optional[int]:
+    def save(self, control: Any, name: Optional[str] = None, *, signed_in: bool = False) -> Optional[int]:
         """Retain this Workbench query through Control's mapped save procedure.
 
         Calling Save is explicit. Later edits remain working state until
         Save is called again on the same row. Empty drafts cannot replace stored SQL.
+
+        Global SQL uses the canonical user's persistence connection through Control,
+        never this query's execution connection. A new explicitly designated global
+        save can request that same existing signed-in path with ``signed_in``.
         """
         with self._acting:
-            self._save_control = control
+            if control is not None:
+                self._save_control = control
+            if signed_in:
+                self._save_signed_in = True
             if name is not None:
                 self._save_name = name
             if not self.statement.strip():
                 self._save_error = None
-                return self._saved_query_id
+                return self.saved_query_id
             # Once stored, dialect is query metadata, independent of whichever
             # execution connection the reader selects next.
-            dialect = (self._saved_state[1] if self._saved_state is not None
+            dialect = (self.sql_dialect if self.sql_dialect is not None
+                       else self._saved_state[1] if self._saved_state is not None
                        else str(getattr(self.connection, "provider", None) or "sql"))
-            state = (self.statement, dialect)
+            state = (self.statement, dialect, self.description, self.plan,
+                     self.saved_query_collection_id, tuple(self.backlog_ids or []))
             if state == self._saved_state:
                 self._save_error = None
-                return self._saved_query_id
+                return self.saved_query_id
             try:
-                saved = control.save_query(self._saved_query_id, self._save_name, *state)
+                # A Run saving SQL must leave unrelated tracking/classification alone.
+                # Only explicitly changed metadata is stated to the governed operation.
+                metadata = {key: getattr(self, key) for key, index in (
+                    ("description", 2), ("plan", 3),
+                    ("saved_query_collection_id", 4), ("backlog_ids", 5)
+                ) if getattr(self, key) is not None and (
+                    self._saved_state is None or
+                    (tuple(self.backlog_ids or []) if key == "backlog_ids" else getattr(self, key))
+                    != self._saved_state[index])}
+                saved = control.save_query(self.saved_query_id, self._save_name,
+                                           self.statement, dialect, **metadata,
+                                           **({"signed_in": True} if self._save_signed_in or (
+                                               "installation_id" in self._saved_definition
+                                               and self._saved_definition["installation_id"] is None
+                                           ) else {}))
             except AppError as refusal:
                 self._save_error = str(refusal)
                 raise
-            self._saved_query_id = int(saved["saved_query_id"])
+            self.saved_query_id = int(saved["saved_query_id"])
             self._saved_definition.update(saved)
             self._save_name = saved["name"]
             self.statement = saved["sql_statement"]
-            self._saved_state = (saved["sql_statement"], saved["sql_dialect"])
+            self.sql_dialect = saved["sql_dialect"]
+            self.description = saved.get("description")
+            self.plan = saved.get("plan")
+            self.saved_query_collection_id = saved.get("saved_query_collection_id")
+            self.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
+            self._saved_state = (self.statement, self.sql_dialect,
+                                 self.description, self.plan, self.saved_query_collection_id,
+                                 tuple(self.backlog_ids))
             self._save_error = None
-            return self._saved_query_id
+            return self.saved_query_id
 
     def projection(self) -> dict[str, Any]:
         """What this query shows: its text and its reading state. Runs nothing."""
@@ -330,7 +389,9 @@ class DatabaseQuery:
             modified = self.text() != self._opened_statement
             if self._save_control is not None:
                 modified = (bool(self.statement.strip()) if self._saved_state is None
-                            else self.statement != self._saved_state[0])
+                            else (self.statement, self.sql_dialect,
+                                  self.description, self.plan, self.saved_query_collection_id,
+                                  tuple(self.backlog_ids or [])) != self._saved_state)
             modified = modified or self._save_error is not None
             return {
                 "statement": self.text(),
@@ -342,17 +403,19 @@ class DatabaseQuery:
                 "filters": list(self.filters),
                 "connection": self.connection.name if self.connection is not None else None,
                 "navigation": {"modified": modified, "can_close": not modified,
-                               **({"label": self._save_name} if self._saved_query_id is not None else {})},
-                **({"saved_query_id": self._saved_query_id, "save_error": self._save_error}
+                               **({"label": self._save_name} if self.saved_query_id is not None else {})},
+                **({"saved_query_id": self.saved_query_id, "save_error": self._save_error}
                    if self._save_control is not None else {}),
                 **({"settings": {
                     "name": self._save_name,
                     "sql_dialect": (self._saved_state[1] if self._saved_state is not None
                                     else str(getattr(self.connection, "provider", None) or "sql")),
                     **{key: self._saved_definition.get(key) for key in (
-                        "description", "saved_query_collection_id",
                         "collection_name", "owner_login", "is_public",
                     )},
+                    "description": self.description, "plan": self.plan,
+                    "backlog_ids": self.backlog_ids,
+                    "saved_query_collection_id": self.saved_query_collection_id,
                 }} if self._save_control is not None else {}),
                 **({"result": self._result} if self._result is not None else {}),
             }

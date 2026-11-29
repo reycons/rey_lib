@@ -82,13 +82,14 @@ def test_each_query_has_its_own_parameters_and_reading_state() -> None:
     assert first.filters is not second.filters
 
 
-def test_it_offers_the_four_ways_to_run_and_the_live_query_and_holds_no_sql() -> None:
+def test_it_offers_the_existing_execution_seams_and_owns_no_inline_runtime_sql() -> None:
     public = {name for name in vars(DatabaseQuery) if not name.startswith("_")}
     code = Path(module.__file__).read_text(encoding="utf-8").split('"""', 2)[2]
 
     assert public - {
         "statement", "params", "connection", "pageable", "rows_per_page", "current_page",
         "order_by", "filters", "current_result", "selection",
+        "saved_query_id", "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect",
     } == {"rows", "run", "page", "read", "act", "text", "update", "projection", "execute",
           # Its statement, linted by the artifact engine (#1252, #1403).
           "lint", "save", "from_saved"}

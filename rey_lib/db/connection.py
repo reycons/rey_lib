@@ -661,7 +661,7 @@ class ConnectionOwner:
 
         - A signed-in user, where the installation declares its signed-in
           configuration connection: read on that connection
-          (``_configuration_connection``), so the database knows the requesting user
+          (``configuration_connection``), so the database knows the requesting user
           from the session. The definitions are the installation's available ones, as
           the procedure answers them (its user-specific filtering is added there later).
         - Otherwise -- startup, before anyone signs in (#1605): read on the shared
@@ -704,7 +704,7 @@ class ConnectionOwner:
             return []
         _RESOLVING.active = True
         try:
-            configuration = self._configuration_connection(ctx) if identity else None
+            configuration = self.configuration_connection(ctx) if identity else None
             if configuration is not None:
                 return list(Connection.available(control, configuration))
             return [row for row in Connection.listed(control) if row.get("is_public") is True]
@@ -783,8 +783,8 @@ class ConnectionOwner:
         _replaced(held)
         return built
 
-    def _configuration_connection(self, ctx: Any) -> Optional[Connection]:
-        """The signed-in user's own connection a definition is looked up on.
+    def configuration_connection(self, ctx: Any) -> Optional[Connection]:
+        """The signed-in user's existing connection for user-owned persistence.
 
         The installation's declared signed-in-user connection, named by its
         declaration -- a connection's unambiguous identity -- and resolved for the
