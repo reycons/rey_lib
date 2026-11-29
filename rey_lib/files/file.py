@@ -23,6 +23,7 @@ from __future__ import annotations
 import importlib
 import pkgutil
 import re
+import threading
 
 from fnmatch import fnmatch
 from pathlib import Path
@@ -242,6 +243,11 @@ class File:
         self._allow_llm = False
         self._location: dict[str, int] | None = None
         self._focus_revision = 0
+        # ONE ACT AT A TIME (#1371), as Source and DatabaseQuery hold it: every read or
+        # change of the working text, consent and editing state is taken under this,
+        # whoever asks -- the reader or the AI -- and a host takes it (``act``) around
+        # an operation and the snapshot it publishes, so the snapshot is that state.
+        self._acting = threading.RLock()
 
     @property
     def location(self) -> dict[str, int] | None:
@@ -450,6 +456,10 @@ class File:
             "conversion": self.conversion,
         }
 
+    def act(self) -> Any:
+        """The lock one act is taken under: an operation, and the snapshot answering it."""
+        return self._acting
+
     def content(self, max_bytes: int) -> Content:
         """This file's Content, for LOOKING AT, bounded and display-safe (#1220).
 
@@ -466,73 +476,78 @@ class File:
             text is in, whether it was truncated, and its refusal when it may
             not be shown.
         """
-        if self._working_text is not None:
-            encoded = self._working_text.encode(self.encoding)
-            return Content(name=self.path.name,
-                           text=encoded[:max_bytes].decode(self.encoding, errors="ignore"),
-                           language=self.language(self._working_text),
-                           truncated=len(encoded) > max_bytes)
-        refused = self.display_refusal()
-        if not refused:
-            preview = bounded_text_preview(self.path, max_bytes, encoding=self.encoding)
-            refused = self.display_refusal(
-                preview["content"].encode(self.encoding, "ignore"),
-            )
+        with self._acting:
+            if self._working_text is not None:
+                encoded = self._working_text.encode(self.encoding)
+                return Content(name=self.path.name,
+                               text=encoded[:max_bytes].decode(self.encoding, errors="ignore"),
+                               language=self.language(self._working_text),
+                               truncated=len(encoded) > max_bytes)
+            refused = self.display_refusal()
             if not refused:
-                return Content(
-                    name=preview["name"],
-                    text=preview["content"],
-                    language=self.language(preview["content"]),
-                    truncated=preview["truncated"],
+                preview = bounded_text_preview(self.path, max_bytes, encoding=self.encoding)
+                refused = self.display_refusal(
+                    preview["content"].encode(self.encoding, "ignore"),
                 )
-        return Content(name=self.path.name, text="", language=self.language(),
-                       refusal=refused)
+                if not refused:
+                    return Content(
+                        name=preview["name"],
+                        text=preview["content"],
+                        language=self.language(preview["content"]),
+                        truncated=preview["truncated"],
+                    )
+            return Content(name=self.path.name, text="", language=self.language(),
+                           refusal=refused)
 
     def editing_projection(self, max_bytes: int) -> dict[str, Any]:
         """Declare text editing only for a complete, display-safe current file."""
-        shown = self.content(max_bytes)
-        actions = []
-        if not shown.refusal and not shown.truncated:
-            actions.append({"role": {"act": "toggle", "on": "file_edit"},
-                            "command": {"command": "set_file_editing", "enabled": not self._editing}})
-            if self._editing:
-                actions.append({"role": {"act": "edit", "on": "file_edit", "field": "text"},
-                                "command": {"command": "edit_file_text"},
-                                "inputs": {"text": ["text"]}})
-            if self._working_text is not None and self._original_bytes is not None:
-                if self._working_text != self._original_bytes.decode(self.encoding):
-                    actions.append({"role": {"act": "save", "on": "file_edit"},
-                                    "command": {"command": "save_file_text"}})
-        return {"enabled": self._editing, "actions": actions}
+        with self._acting:
+            shown = self.content(max_bytes)
+            actions = []
+            if not shown.refusal and not shown.truncated:
+                actions.append({"role": {"act": "toggle", "on": "file_edit"},
+                                "command": {"command": "set_file_editing", "enabled": not self._editing}})
+                if self._editing:
+                    actions.append({"role": {"act": "edit", "on": "file_edit", "field": "text"},
+                                    "command": {"command": "edit_file_text"},
+                                    "inputs": {"text": ["text"]}})
+                if self._working_text is not None and self._original_bytes is not None:
+                    if self._working_text != self._original_bytes.decode(self.encoding):
+                        actions.append({"role": {"act": "save", "on": "file_edit"},
+                                        "command": {"command": "save_file_text"}})
+            return {"enabled": self._editing, "actions": actions}
 
     def set_editing(self, enabled: bool, max_bytes: int) -> None:
         """Toggle editing without writing; keep unsaved text when locked again."""
-        if not isinstance(enabled, bool):
-            raise AppError("File editing requires a boolean.")
-        if enabled:
-            if not self.editing_projection(max_bytes)["actions"]:
-                raise AppError("This file is not available for complete text editing.")
-            if self._working_text is None:
-                original = self.path.read_bytes()
-                if len(original) > max_bytes or self.display_refusal(original):
+        with self._acting:
+            if not isinstance(enabled, bool):
+                raise AppError("File editing requires a boolean.")
+            if enabled:
+                if not self.editing_projection(max_bytes)["actions"]:
                     raise AppError("This file is not available for complete text editing.")
-                self._working_text = original.decode(self.encoding)
-                self._original_bytes = original
-            self._editing_limit = max_bytes
-        self._editing = enabled
+                if self._working_text is None:
+                    original = self.path.read_bytes()
+                    if len(original) > max_bytes or self.display_refusal(original):
+                        raise AppError("This file is not available for complete text editing.")
+                    self._working_text = original.decode(self.encoding)
+                    self._original_bytes = original
+                self._editing_limit = max_bytes
+            self._editing = enabled
 
     def allow_llm_projection(self) -> dict[str, Any]:
         """Declare the Allow LLM toggle and whether governed LLM access is enabled (#1647)."""
-        return {"enabled": self._allow_llm,
-                "actions": [{"role": {"act": "toggle", "on": "file_allow_llm"},
-                             "command": {"command": "set_file_allow_llm",
-                                         "enabled": not self._allow_llm}}]}
+        with self._acting:
+            return {"enabled": self._allow_llm,
+                    "actions": [{"role": {"act": "toggle", "on": "file_allow_llm"},
+                                 "command": {"command": "set_file_allow_llm",
+                                             "enabled": not self._allow_llm}}]}
 
     def set_allow_llm(self, enabled: bool) -> None:
         """Enable or revoke governed LLM access to this file alone (#1647)."""
-        if not isinstance(enabled, bool):
-            raise AppError("Allow LLM requires a boolean.")
-        self._allow_llm = enabled
+        with self._acting:
+            if not isinstance(enabled, bool):
+                raise AppError("Allow LLM requires a boolean.")
+            self._allow_llm = enabled
 
     def require_allow_llm(self) -> None:
         """Refuse governed LLM access unless Allow LLM is enabled for this file (#1647).
@@ -540,35 +555,38 @@ class File:
         Raises:
             AppError: When Allow LLM is off for this file.
         """
-        if not self._allow_llm:
-            raise AppError(f"Allow LLM is off for '{self.path.name}'; the LLM may not access it.")
+        with self._acting:
+            if not self._allow_llm:
+                raise AppError(f"Allow LLM is off for '{self.path.name}'; the LLM may not access it.")
 
     def edit_text(self, text: str) -> None:
         """Change this live object's working text. Only Save writes the file."""
-        if not self._editing or self._original_bytes is None:
-            raise AppError("Enable file editing before changing its text.")
-        if not isinstance(text, str):
-            raise AppError("File text must be a string.")
-        if len(text.encode(self.encoding)) > self._editing_limit or self.display_refusal(text.encode(self.encoding)):
-            raise AppError("The edited text exceeds the safe text editing bound.")
-        self._working_text = text
+        with self._acting:
+            if not self._editing or self._original_bytes is None:
+                raise AppError("Enable file editing before changing its text.")
+            if not isinstance(text, str):
+                raise AppError("File text must be a string.")
+            if len(text.encode(self.encoding)) > self._editing_limit or self.display_refusal(text.encode(self.encoding)):
+                raise AppError("The edited text exceeds the safe text editing bound.")
+            self._working_text = text
 
     def save_text(self) -> None:
         """Save working text through this same File, refusing an external change."""
-        if self._working_text is None or self._original_bytes is None:
-            raise AppError("This file has no text edit to save.")
-        if self.display_refusal(self._working_text.encode(self.encoding)):
-            raise AppError("This file is not available for text saving.")
-        if len(self._working_text.encode(self.encoding)) > self._editing_limit:
-            raise AppError("The edited text exceeds the safe text editing bound.")
-        if self.path.read_bytes() != self._original_bytes:
-            raise AppError("The file changed outside this editor; reopen it before saving.")
-        encoding = self.encoding
-        if encoding.lower().replace("_", "-") == "utf-8-sig" and not self._original_bytes.startswith(b"\xef\xbb\xbf"):
-            encoding = "utf-8"
-        primitive_file_io.write_bytes(self.path, self._working_text.encode(encoding))
-        self._original_bytes = self.path.read_bytes()
-        self._working_text = self._original_bytes.decode(self.encoding)
+        with self._acting:
+            if self._working_text is None or self._original_bytes is None:
+                raise AppError("This file has no text edit to save.")
+            if self.display_refusal(self._working_text.encode(self.encoding)):
+                raise AppError("This file is not available for text saving.")
+            if len(self._working_text.encode(self.encoding)) > self._editing_limit:
+                raise AppError("The edited text exceeds the safe text editing bound.")
+            if self.path.read_bytes() != self._original_bytes:
+                raise AppError("The file changed outside this editor; reopen it before saving.")
+            encoding = self.encoding
+            if encoding.lower().replace("_", "-") == "utf-8-sig" and not self._original_bytes.startswith(b"\xef\xbb\xbf"):
+                encoding = "utf-8"
+            primitive_file_io.write_bytes(self.path, self._working_text.encode(encoding))
+            self._original_bytes = self.path.read_bytes()
+            self._working_text = self._original_bytes.decode(self.encoding)
 
     def language(self, content: str | None = None) -> str:
         """The language this file is written in (#1129): what highlighting and

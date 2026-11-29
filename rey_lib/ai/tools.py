@@ -133,9 +133,20 @@ class AIToolSet:
     operation that binds it.
 
     It owns the set and coordinates every call: a tool's arguments are validated
-    by the tool, a non-replay-safe tool runs at most once per identical
-    arguments -- a repeat receives the first result -- and the set hands each
+    by the tool, a non-replay-safe call is not run twice in a row -- a duplicate
+    receives the result of the call it duplicates -- and the set hands each
     execution mechanism its tools: Pydantic AI, and the Claude Agent SDK.
+
+    REPLAY PROTECTION PREVENTS UNINTENDED DUPLICATE EXECUTION; IT IS NOT A CACHE.
+    A duplicate is a non-replay-safe call identical (tool and normalized
+    arguments) to the last non-replay-safe call this execution ran. Running any
+    other non-replay-safe call ends that window: A, A runs A once; A, B, A runs
+    all three; a read, a write, the same read runs the read again and answers
+    what is current. A replay-safe call is never suppressed and never ends the
+    window. ``replay_safe`` says only whether the same arguments may run twice;
+    this set does not infer from it whether a call changes state, and ends the
+    window on any different non-replay-safe call precisely because it cannot
+    know -- so protection never returns a result older than an intervening call.
 
     Raises:
         AIConfigurationError: on construction, when two tools share a name or a
@@ -165,6 +176,8 @@ class AIToolSet:
                 )
             self._tools[tool.name] = tool
             self._operations[tool.name] = operation
+        # The last non-replay-safe call this execution ran, and its result: the
+        # only call a duplicate can be of.
         self._carried: dict[str, Any] = {}
 
     def tools(self) -> tuple[AITool, ...]:
@@ -173,6 +186,11 @@ class AIToolSet:
 
     def invoke(self, name: str, arguments: Mapping[str, Any]) -> Any:
         """Carry out one call, honouring the tool's replay safety.
+
+        A non-replay-safe call identical to the last one this execution ran is
+        not run again: it receives that call's result. Any other non-replay-safe
+        call ends that window and runs; if it succeeds it becomes the last one, and
+        if it fails nothing is kept, so repeating it runs it again.
 
         Raises:
             AIToolError: when no such tool is offered, or its arguments break
@@ -183,9 +201,12 @@ class AIToolSet:
             raise AIToolError(f"No AI tool is offered as '{name}'.")
         validated = tool.validated(arguments)
         key = tool.replay_key(validated)
-        if not tool.replay_safe and key in self._carried:
-            logger.debug("AI tool %s not run again for the same arguments", name)
-            return self._carried[key]
+        if not tool.replay_safe:
+            if key in self._carried:
+                logger.debug("AI tool %s not run again: a duplicate of the last call", name)
+                return self._carried[key]
+            # A different call ends the window even if it fails: it may have acted.
+            self._carried.clear()
         value = tool.call(validated, self._operations[name])
         if not tool.replay_safe:
             self._carried[key] = value

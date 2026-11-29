@@ -273,6 +273,63 @@ class TestReplaySafety:
 
         assert len(owner.calls) == 2
 
+    def test_a_then_b_then_a_runs_all_three(self) -> None:
+        """Protection suppresses a duplicate, not a call repeated after another (#1371)."""
+        owner = _Owner()
+        toolset = self._set(owner)
+
+        for given in ("edit A", "edit B", "edit A"):
+            toolset.invoke("run_query", {"sql": given})
+
+        assert [call["sql"] for call in owner.calls] == ["edit A", "edit B", "edit A"]
+
+    def test_a_read_after_an_intervening_write_answers_what_is_current(self) -> None:
+        state = {"x": 1}
+
+        def owner(arguments: dict[str, Any], _tool: Any) -> Any:
+            if arguments["sql"] == "write x=2":
+                state["x"] = 2
+                return {"written": 1}
+            return {"x": state["x"]}
+
+        toolset = AIToolSet(_hydrated().tools,
+                            {"database.query": owner, "tree.children": _Owner()})
+
+        first = toolset.invoke("run_query", {"sql": "read x"})
+        toolset.invoke("run_query", {"sql": "write x=2"})
+        second = toolset.invoke("run_query", {"sql": "read x"})
+
+        assert (first, second) == ({"x": 1}, {"x": 2})
+
+    def test_a_replay_safe_call_between_does_not_end_the_protection(self) -> None:
+        owner = _Owner()
+        toolset = self._set(owner)
+
+        toolset.invoke("run_query", {"sql": "append 1"})
+        toolset.invoke("list_children", {"node": "a"})
+        toolset.invoke("run_query", {"sql": "append 1"})
+
+        assert [call for call in owner.calls if "sql" in call] == [{"sql": "append 1"}]
+
+    def test_a_different_call_that_fails_still_ends_the_protection(self) -> None:
+        calls: list[str] = []
+
+        def owner(arguments: dict[str, Any], _tool: Any) -> Any:
+            calls.append(arguments["sql"])
+            if arguments["sql"] == "B":
+                raise AppError("refused")
+            return {"ran": arguments["sql"]}
+
+        toolset = AIToolSet(_hydrated().tools,
+                            {"database.query": owner, "tree.children": _Owner()})
+
+        toolset.invoke("run_query", {"sql": "A"})
+        with pytest.raises(AppError):
+            toolset.invoke("run_query", {"sql": "B"})
+        toolset.invoke("run_query", {"sql": "A"})
+
+        assert calls == ["A", "B", "A"]
+
 
 class _ScriptedEngine:
     """A FunctionModel that issues the given tool calls, one per turn, then answers."""
