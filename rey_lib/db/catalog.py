@@ -1,6 +1,6 @@
 """Read capability adapters over the canonical DatabaseSchema owner.
 
-Shared by runtime composition and SQLGenerator; no database or task is resolved
+Used by runtime composition; no database or task is resolved
 here, and no query is executed on a caller-selected connection.
 """
 from typing import Any
