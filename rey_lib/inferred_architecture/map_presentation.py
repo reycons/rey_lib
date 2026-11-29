@@ -212,6 +212,8 @@ class MapPresentation:
         #: The relationship pills drawn (#1477, #1745), by id: each its own presentation
         #: object -- its identity, its relationship and its line, what it is drawn as.
         self.pills: dict[str, RelationshipPill] = {}
+        #: Each structural dependency's count pill (#1773), to the pair of objects it joins.
+        self.structure_pills: dict[str, tuple[str, str]] = {}
         #: The column rows drawn: a double-click focuses one.
         self.column_rows: set[str] = set()
         #: Each drawn lineage line to the relationship it is (#1551): a derivation step,
@@ -874,6 +876,113 @@ class MapPresentation:
             kept.extend(pill.halves())
             self.drawn_ids |= {line["id"], pill.id, *pill.half_ids}
         edges[:] = kept
+
+    # -- the code index's structure (#1773) --------------------------------------------
+
+    #: The frame an open container and its children are drawn in: its id, the container's.
+    FRAME: ClassVar[str] = "frame:"
+    #: Each structural kind's icon, from the icon vocabulary; any other symbol kind is code.
+    _STRUCTURE_ICONS: ClassVar[dict[str, str]] = {
+        "repository": "folder", "package": "folder", "module": "module", "class": "class",
+        "function": "function", "method": "method", "variable": "variable"}
+
+    def structure(self, shown: list[tuple[Any, str | None]], opened: set[str],
+                  dependencies: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The code index's structure as boxes and their dependencies (#1773).
+
+        ``shown``: each structural object drawn -- its held container and the open
+        container it is drawn inside, None at the estate. Every one is a box titled by its
+        own name, its path on hover; one that holds anything has the Expand/Collapse
+        control, which opens it to show its children inside it (``opened``).
+        ``dependencies``: the held StructureDependency relationships between the drawn
+        objects, one per kind; each pair of objects is one line through a pill stating its
+        counts by kind -- the distinct kinds preserved, the relationships the index holds,
+        never more.
+        """
+        nodes: list[dict[str, Any]] = []
+        for held, parent in shown:
+            is_open = held.node_id in opened
+            # Drawn inside the frame of the open container holding it; an open container
+            # is itself drawn inside its own frame, its children beside it (nested frames).
+            inside = f"{self.FRAME}{parent}" if parent else None
+            if is_open:
+                frame = f"{self.FRAME}{held.node_id}"
+                nodes.append({"id": frame, "kind": "frame", "label": "", "box": held.node_id,
+                              **({"parent": inside} if inside else {})})
+                self._stands(frame, held.node_id)
+                self.drawn_ids.add(frame)
+                inside = frame
+            nodes.append({
+                "id": held.node_id, "kind": "code", "role": held.kind, "label": held.label,
+                "title": held.label,
+                "object_type": self._STRUCTURE_ICONS.get(held.kind, "code"),
+                "hint": held.dotted_identity or held.relative_path or held.label,
+                "expandable": True, "expanded": is_open,
+                **({"parent": inside} if inside else {}),
+                "actions": ([self._action(held.node_id, "toggle", "toggle_area_objects", 0,
+                                          is_open, expanded=is_open)] if held.opens else [])})
+            self.drawn_ids.add(held.node_id)
+        counts: dict[tuple[str, str], dict[str, int]] = {}
+        for dependency in dependencies:
+            pair = (dependency.source_node_id, dependency.target_node_id)
+            counts.setdefault(pair, {})[dependency.edge_kind] = dependency.relationship_count
+        edges: list[dict[str, Any]] = []
+        for (source, target), kinds in sorted(counts.items()):
+            line = {"id": f"dep:{source}>{target}", "kind": "link", "source": source,
+                    "target": target}
+            label = " · ".join(f"{count} {kind}" for kind, count
+                               in sorted(kinds.items(), key=lambda one: (-one[1], one[0])))
+            # The pill states the counts only: it stands for the relationships of its pair.
+            pill = RelationshipPill(line, ("structure", source, target), label, changes_data=False)
+            nodes.append(pill.node())
+            edges.extend(pill.halves())
+            # The pill and its two half lines each stand for the pair: any of them selects it.
+            for drawn in (pill.id, *pill.half_ids):
+                self.structure_pills[drawn] = (source, target)
+            self.drawn_ids |= {line["id"], pill.id, *pill.half_ids}
+        return nodes, edges
+
+    #: How many of a dependency's relationships its details list; its count is always whole.
+    EVIDENCE_SHOWN: ClassVar[int] = 200
+
+    def test_code_action(self, shown: bool) -> dict[str, Any]:
+        """The whole view's test-code toggle (#1773): the index's own classification, drawn or
+        not -- pressed while drawn -- as the command that turns it the other way."""
+        return {"role": {"act": _HIDE if shown else _SHOW, "on": "test_code"},
+                "command": {"command": "focus", "focus": {**self.focus, "include_tests": not shown}}}
+
+    @staticmethod
+    def structure_details(held: Any) -> dict[str, Any]:
+        """A selected structural object (#1773), as rows of what the index states: what it is,
+        where, what it holds, and its relationships -- resolved and not, an unresolved one
+        only ever counted (its absence from the map is not proof of no dependency)."""
+        rows: list[list[Any]] = [["Kind", held.kind], ["Name", held.label]]
+        if held.repository_key:
+            rows.append(["Repository", held.repository_key])
+        if held.relative_path:
+            rows.append(["Path", held.relative_path])
+        if held.dotted_identity:
+            rows.append(["Identity", held.dotted_identity])
+        rows += [["Children", held.child_count], ["Symbols beneath", held.symbol_count],
+                 ["Relationships resolved", held.resolved_count],
+                 ["Relationships unresolved", held.unresolved_count]]
+        return {"rows": rows}
+
+    @staticmethod
+    def structure_evidence(source: str, target: str, names: dict[str, str],
+                           evidence: list[dict[str, Any]]) -> dict[str, Any]:
+        """A selected dependency (#1773): its two ends, and each relationship it counts --
+        its kind, its source and target as the index names them, and where it is written."""
+        rows: list[list[Any]] = [["Source", names.get(source, source)],
+                                 ["Target", names.get(target, target)],
+                                 ["Relationships", len(evidence)]]
+        if len(evidence) > MapPresentation.EVIDENCE_SHOWN:
+            rows.append(["Shown", f"the first {MapPresentation.EVIDENCE_SHOWN}"])
+        for at, one in enumerate(evidence[:MapPresentation.EVIDENCE_SHOWN], start=1):
+            rows.append([f"{at}. {one['edge_kind']}",
+                         f"{one['source_identity']} → {one['target_identity']}\n"
+                         f"{one['repository_key']}/{one['relative_path']}:{one['source_line']}"])
+        return {"rows": rows}
 
     @staticmethod
     def relationship_details(edge: dict[str, Any], facts: dict[str, Any] | None,

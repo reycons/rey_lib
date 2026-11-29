@@ -52,8 +52,8 @@ from rey_lib.inferred_architecture.architecture_objects import (
     ArchitectureArea, ArchitectureObject,
 )
 from rey_lib.repository_map.index_object import (
-    IndexAssignment, IndexClass, IndexFunction, IndexIdentity, IndexMethod, IndexObject,
-    IndexParameter, IndexProperty, IndexReturnSite,
+    IndexAssignment, IndexClass, IndexContainer, IndexFunction, IndexIdentity, IndexMethod,
+    IndexObject, IndexParameter, IndexProperty, IndexReturnSite,
 )
 from rey_lib.repository_map.indexed_database_object import (
     IndexedDatabaseMember, IndexedDatabaseObject,
@@ -61,7 +61,8 @@ from rey_lib.repository_map.indexed_database_object import (
 
 __all__ = [
     "BaseMapObject", "MapApplication", "MapArchitectureArea", "MapArchitectureObject",
-    "MapClass", "MapCodeFunction", "MapCodeParameter", "MapColumn", "MapDatabaseMember",
+    "MapClass", "MapCodeFunction", "MapCodeParameter", "MapColumn", "MapContainer",
+    "MapDatabaseMember",
     "MapFile", "MapFunction", "MapIndexObject", "MapLocalVariable", "MapReturnSite",
     "MapIndexedDatabaseObject", "MapMethod", "MapObjectState", "MapParameter", "MapProcedure",
     "MapProperty",
@@ -472,6 +473,16 @@ class MapCodeFunction(IndexFunction, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexFunction
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+
+
+@dataclass(frozen=True)
+class MapContainer(IndexContainer, BaseMapObject):
+    """A structural object of the code index on a map (#1773) -- a repository, a package, a
+    module or a symbol: its own map object, named by its node id, whose opened state shows
+    its immediate children inside it."""
+
+    SUBJECT: ClassVar[type] = IndexContainer
+    map_identity = property(lambda self: ("structure", self.node_id))
 
 
 @dataclass(frozen=True)

@@ -1476,6 +1476,25 @@ class Control:
             "sources": list(sources), "targets": list(targets),
         }, required=True)]
 
+    def object_map_structure_children(self, containers: list[str],
+                                      include_tests: bool) -> list[dict[str, Any]]:
+        """The immediate children of every listed structural container of the code index
+        (#1773): code.f_object_map_structure_children -- '' is the estate."""
+        return [dict(row) for row in self._call_rows("get_object_map_structure_children", {
+            "containers": [str(one) for one in containers], "include_tests": bool(include_tests),
+        }, required=True)]
+
+    def object_map_structure_links(self, nodes: list[str], include_tests: bool,
+                                   evidence: Optional[dict[str, str]] = None,
+                                   ) -> list[dict[str, Any]]:
+        """The resolved dependencies between the drawn structural objects (#1773), counted
+        per (source, target, edge kind); with ``evidence`` naming one count, its
+        relationships: code.f_object_map_structure_links."""
+        return [dict(row) for row in self._call_rows("get_object_map_structure_links", {
+            "nodes": [str(one) for one in nodes], "include_tests": bool(include_tests),
+            "evidence": dict(evidence) if evidence else None,
+        }, required=True)]
+
     def object_map_table_context(self, catalog: str, provider: str, schema: str,
                                  table: Optional[str], node: Optional[str],
                                  installation: str, object_type: str = "table",

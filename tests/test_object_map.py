@@ -100,7 +100,8 @@ def test_the_architecture_map_reads_its_five_reads_through_the_shared_control() 
     held = ObjectMap.for_architecture("admin", _Control())
 
     assert held.subject == {"kind": "inferred_architecture", "installation": "admin"}
-    assert held.projection_kind == OBJECT_PROJECTION
+    # It opens on the code index's structure (#1773); the five reads serve Data Flow's areas.
+    assert held.projection_kind == "structure"
     assert ran == ["claims", "relationships", "placements", "areas", "area_links"]
     assert held._read == {name: [dict(r) for r in rows] for name, rows in READ.items()}
 
@@ -1189,11 +1190,13 @@ def test_architecture_factory_holds_only_the_object_reading():
         def __getattr__(self, name):
             if not name.startswith('object_map_'):
                 raise AttributeError(name)
-            return lambda: reads.append(name) or []
+            return lambda *_: reads.append(name) or []
     held = ObjectMap.for_architecture('local', Control())
     # Its Data Flow reading (#1642) reads nothing at construction.
-    assert held.projection()['readings'] == ['object', 'data_flow']
     assert len(reads) == 5
+    # It opens on the code index's structure (#1773): one structure read draws it.
+    assert held.projection()['readings'] == ['structure', 'data_flow']
+    assert reads[5:] == ['object_map_structure_children']
     assert not any(name.startswith('object_map_flow') for name in reads)
 
 

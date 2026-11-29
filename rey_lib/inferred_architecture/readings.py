@@ -26,14 +26,14 @@ from rey_lib.db.database_objects import (
 )
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.inferred_architecture.map_objects import (
-    BaseMapObject, MapApplication, MapFile, MapLocalVariable,
+    BaseMapObject, MapApplication, MapContainer, MapFile, MapLocalVariable,
 )
 from rey_lib.inferred_architecture.map_presentation import (
     _FLOW_AWAIT, _HIDDEN_LINES, MapPresentation,
 )
 from rey_lib.inferred_architecture.map_relationship import (
     AreaLink, ArchitectureRelationship, ArgumentPass, Derivation, ForeignKey,
-    ForeignKeyColumn, IndexReference,
+    ForeignKeyColumn, IndexReference, StructureDependency,
 )
 from rey_lib.repository_map.indexed_database_object import IndexedDatabaseObject
 
@@ -3217,6 +3217,163 @@ class SchemaReading(ReadingCommon):
                 "direction": _COLUMN_FOCUS_DIRECTION, "legend": _COLUMN_FOCUS_LEGEND}
 
 
+class StructureReading(ReadingCommon):
+    """The code index's structure (#1773): the estate's repositories, each opening to its
+    packages (indexed directories), modules (indexed files) and symbols, inside it -- the
+    index is the architecture, never a register of claims. Between the objects drawn, the
+    resolved dependencies the index holds, attributed to the most specific object drawn at
+    each end and counted by kind: a collapsed container stands for everything beneath it,
+    an open one for nothing of its own (its children carry it), so no relationship is
+    counted twice. Expanding and selecting are separate: the Expand/Collapse control opens,
+    a click selects."""
+
+    KIND: ClassVar[str] = "structure"
+    OPENING: ClassVar[dict[str, Any]] = {"level": "structure"}
+    NOTHING_PUBLISHED: ClassVar[str] = "The code index publishes no repository."
+
+    def __init__(self, owner: ObjectMap, **context: Any) -> None:
+        """A structure reading of ``owner``; test code shown only when included."""
+        super().__init__(owner, **context)
+        #: Whether test code (the index's own classification) is drawn.
+        self.include_tests = False
+        #: The containers its last projection drew, by node id, and each one's parent.
+        self.drawn: dict[str, MapContainer] = {}
+        self.parent_of: dict[str, str | None] = {}
+        #: The dependency pills its last projection drew, to the pair each joins.
+        self.pairs: dict[str, tuple[str, str]] = {}
+        #: The open containers a focus names, before the map holds them, and whether a
+        #: focus named them since the last projection (then they govern; else the map's).
+        self.screen_opened: list[str] = []
+        self.focused_opened = False
+
+    def path(self) -> list[dict[str, Any]]:
+        """The estate: one screen, containers opening in place."""
+        return [{"value": "estate", "label": "Estate", "focus": dict(self.OPENING)}]
+
+    def focus(self, focus: dict[str, Any]) -> None:
+        """The estate, its open containers (``opened``) and whether test code is drawn."""
+        self.include_tests = bool(focus.get("include_tests", self.include_tests))
+        self.screen = {**self.OPENING, **({"include_tests": True} if self.include_tests else {})}
+        if "opened" in focus:
+            self.screen_opened = [str(one) for one in focus.get("opened") or []]
+            self.focused_opened = True
+        self.edge_inspection = None
+
+    def scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
+        """The containers drawn and their dependencies, as the last projection read them."""
+        return ([({"id": node_id, "kind": held.kind}, None) for node_id, held in self.drawn.items()],
+                [({"id": pill}, None) for pill in self.pairs])
+
+    def holds(self, node_id: str) -> bool:
+        """Whether its last projection drew the object or dependency named."""
+        return node_id in self.drawn or node_id in self.pairs or node_id in self.lineage_ids
+
+    def drill(self, node_id: str) -> None:
+        """A container drills nowhere: it opens in place through its control."""
+
+    def double_click(self, node_id: str) -> dict[str, Any] | None:
+        """A symbol opens its physical code map (#1638); anything else is selected."""
+        held = self.drawn.get(node_id)
+        if held is not None and held.code_symbol_id is not None:
+            return {"identity": {"kind": "database_schema", "code_symbol_id": held.code_symbol_id}}
+        self.map.click(node_id)
+        return None
+
+    def open(self, node_id: str) -> dict[str, Any] | None:
+        """A right-click opens a module's or symbol's indexed source file; anything else is
+        selected."""
+        held = self.drawn.get(node_id)
+        if held is not None and held.code_file_id is not None and held.relative_path:
+            return self.map.hold_file(MapFile(f"{held.repository_key}/{held.relative_path}")).opening(
+                held.start_line)
+        self.map.click(node_id)
+        return None
+
+    def _visible(self, rows: list[dict[str, Any]], opened: list[str]) -> list[dict[str, Any]]:
+        """The rows drawn: the estate's children, and the children of each open container
+        that is itself drawn -- an open container inside a collapsed one draws nothing."""
+        children: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            children.setdefault(str(row["parent_id"]), []).append(row)
+        shown: list[dict[str, Any]] = []
+        pending = [""]
+        while pending:
+            container = pending.pop(0)
+            for row in children.get(container, []):
+                shown.append(row)
+                if row["node_id"] in opened:
+                    pending.append(str(row["node_id"]))
+        return shown
+
+    def project(self) -> dict[str, Any]:
+        """The estate as its structure: one read of the children of every open container,
+        one of the dependencies between what is drawn."""
+        # A focus's open containers govern once; afterwards the map's opened list does, so a
+        # press that collapses the last one stays collapsed.
+        held_opened = self.map.listed("opened")
+        # A focus's names are read as they are (one the index does not hold reads nothing);
+        # otherwise the containers the map holds open.
+        wanted = list(dict.fromkeys(self.screen_opened if self.focused_opened
+                                    else [one for one in held_opened if self._container(one)]))
+        self.focused_opened = False
+        rows = self.control.object_map_structure_children(["", *wanted], self.include_tests)
+        visible = self._visible(rows, list(wanted))
+        self.drawn = {}
+        self.parent_of = {}
+        for row in visible:
+            # The map holds one object per container (its state); the facts drawn are this
+            # read's, so a container read again with test code included states its new counts.
+            read = MapContainer.read(row)
+            self.map.hold_object(read, read.node_id)
+            self.drawn[read.node_id] = read
+            self.parent_of[read.node_id] = str(row["parent_id"]) or None
+        # Open: what is drawn, and an open container inside a collapsed one, kept for when its
+        # holder opens again; every other object-state list as the map holds it (Data Flow's).
+        opened = [one for one in wanted if one in self.drawn or self._container(one)]
+        lists = {key: self.map.listed(key)
+                 for key in ("hidden_connections", "hidden_relationships", "shown_neighbours")}
+        lists["opened"] = [one for one in held_opened
+                           if not self._container(one) and one not in opened] + opened
+        self.map.hold_lists({key: value for key, value in lists.items() if value})
+        frontier = [node_id for node_id in self.drawn if node_id not in opened]
+        links = self.control.object_map_structure_links(frontier, self.include_tests) if frontier else []
+        # Each dependency the read states, held by the map (rule item 7): drawn from its object.
+        dependencies = [self.map.hold_relationship(StructureDependency.read(row)) for row in links]
+        presentation = MapPresentation(self.map, self.map.current_focus)
+        nodes, edges = presentation.structure(
+            [(self.drawn[node_id], self.parent_of[node_id]) for node_id in self.drawn],
+            set(opened), dependencies)
+        self.pairs = dict(presentation.structure_pills)
+        self.lineage_ids = set(self.pairs)
+        self._retain(presentation)
+        return {"nodes": nodes, "edges": edges, "path": self.path(),
+                "details": self._details(nodes),
+                "notice": "" if self.drawn else self.NOTHING_PUBLISHED,
+                "actions": [presentation.test_code_action(self.include_tests)],
+                "selected": self._highlighted(presentation, nodes, edges)}
+
+    def _container(self, name: str) -> bool:
+        """Whether a name the map holds is one of this reading's structural containers -- the
+        held object's own answer, never its name's form."""
+        return self.map.holds_object(name) and isinstance(self.map.object_named(name), MapContainer)
+
+    def _details(self, nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """The selection's details: a container's facts, or a dependency's relationships."""
+        selected = self.map.selected or ""
+        held = self.drawn.get(selected)
+        if held is not None:
+            return MapPresentation.structure_details(held)
+        pair = self.pairs.get(selected)
+        if pair is None:
+            return None
+        opened = set(self.map.listed("opened"))
+        evidence = self.control.object_map_structure_links(
+            [node_id for node_id in self.drawn if node_id not in opened],
+            self.include_tests, {"source": pair[0], "target": pair[1]})
+        names = {node["id"]: node.get("label", node["id"]) for node in nodes}
+        return MapPresentation.structure_evidence(pair[0], pair[1], names, evidence)
+
+
 #: The three projection kinds, as the reading abstraction declares them: the two an
 #: architecture subject holds as its readings, and the one a schema subject opens.
 OBJECT_PROJECTION: Final = ObjectReading.KIND
@@ -3224,3 +3381,5 @@ SCHEMA_PROJECTION: Final = SchemaReading.KIND
 FLOW_PROJECTION: Final = FlowReading.KIND
 #: The architecture's Data Flow reading (#1642), beside its Object reading.
 DATA_FLOW_PROJECTION: Final = DataFlowReading.KIND
+#: The code index's structure (#1773): the estate's opening reading.
+STRUCTURE_PROJECTION: Final = StructureReading.KIND

@@ -43,7 +43,8 @@ from typing import Any
 
 __all__ = [
     "CLASS_ATTRIBUTE", "CODE_SYMBOL", "IndexArgument", "IndexAssignment", "IndexCallable",
-    "IndexClass", "IndexClassAttribute", "IndexFunction", "IndexIdentity", "IndexLocation",
+    "IndexClass", "IndexClassAttribute", "IndexContainer", "IndexFunction", "IndexIdentity",
+    "IndexLocation",
     "IndexMember", "IndexMethod", "IndexObject", "IndexOwnedSymbol", "IndexParameter",
     "IndexProperty", "IndexRelationship", "IndexReturnSite", "Knowledge",
 ]
@@ -62,6 +63,55 @@ class Knowledge(str, Enum):
     ABSENT = "absent"
     #: The index does not publish it.
     UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class IndexContainer:
+    """One structural object of the published code index (#1773): a repository, a package
+    (an indexed directory), a module (an indexed file) or a symbol, as the governed read
+    ``code.f_object_map_structure_children`` states it -- never derived here.
+
+    Its identity is its node id: ``repository:<key>``, ``package:<key>/<directory>``,
+    ``module:<code_file_id>``, ``symbol:<code_symbol_id>``. Its counts are the read's: its
+    immediate children, the symbols beneath it, and the relationships written in it that
+    the index resolved and did not -- an unresolved one is only ever counted.
+    """
+
+    node_id: str
+    kind: str
+    label: str
+    repository_key: str
+    relative_path: str
+    code_file_id: int | None
+    code_symbol_id: int | None
+    dotted_identity: str | None
+    start_line: int | None
+    language: str | None
+    is_test: bool
+    child_count: int
+    symbol_count: int
+    resolved_count: int
+    unresolved_count: int
+
+    @classmethod
+    def read(cls, row: dict[str, Any]) -> IndexContainer:
+        """The container one row of the structure read states."""
+        return cls(
+            node_id=str(row["node_id"]), kind=str(row["node_kind"]), label=str(row["label"] or ""),
+            repository_key=str(row["repository_key"] or ""),
+            relative_path=str(row["relative_path"] or ""),
+            code_file_id=row.get("code_file_id"), code_symbol_id=row.get("code_symbol_id"),
+            dotted_identity=row.get("dotted_identity"), start_line=row.get("start_line"),
+            language=row.get("language"), is_test=bool(row.get("is_test")),
+            child_count=int(row.get("child_count") or 0),
+            symbol_count=int(row.get("symbol_count") or 0),
+            resolved_count=int(row.get("resolved_count") or 0),
+            unresolved_count=int(row.get("unresolved_count") or 0))
+
+    @property
+    def opens(self) -> bool:
+        """Whether it holds anything to show: its children, as the index counts them."""
+        return self.child_count > 0
 
 
 @dataclass(frozen=True)

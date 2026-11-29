@@ -49,7 +49,8 @@ from rey_lib.inferred_architecture.map_objects import (
 from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
 from rey_lib.inferred_architecture.readings import (
-    CLAIM_NODE_TYPE, DATA_FLOW_PROJECTION, FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION, FlowReading,
+    CLAIM_NODE_TYPE, DATA_FLOW_PROJECTION, FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION,
+    STRUCTURE_PROJECTION, FlowReading,
     ObjectReading,
     ReadingCommon, _AREA, _CLAIM, _TABLE,
 )
@@ -61,12 +62,14 @@ from rey_lib.repository_map.indexed_database_object import (
 )
 
 __all__ = ["CLAIM_NODE_TYPE", "DATA_FLOW_PROJECTION", "FLOW_PROJECTION", "OBJECT_PROJECTION",
+           "STRUCTURE_PROJECTION",
            "SCHEMA_PROJECTION", "ObjectMap"]
 
 
 
 #: What each reading reads as where a map offers several (#1304, #1438): its tab.
-_READING_LABELS: Final = {OBJECT_PROJECTION: "Object Map", DATA_FLOW_PROJECTION: "Data Flow",
+_READING_LABELS: Final = {STRUCTURE_PROJECTION: "Code Map", OBJECT_PROJECTION: "Object Map",
+                          DATA_FLOW_PROJECTION: "Data Flow",
                           FLOW_PROJECTION: "Flow Charts"}
 #: Each focus list naming objects by their per-object state (#1488), and the published
 #: operations of an object it names that read and set that state (#1482 D5). The focus
@@ -141,16 +144,18 @@ class ObjectMap:
         if self._schema is not None:
             self._hold_schema(self._schema)
         self._read: dict[str, Any] = read if isinstance(read, dict) else {}
-        if projection_kind == OBJECT_PROJECTION:
+        if projection_kind in (OBJECT_PROJECTION, STRUCTURE_PROJECTION):
             self._hold_architecture()
         #: The readings this one object holds (#1304): the active one is
         #: ``projection_kind``; ``focus(reading=...)`` moves between them. An
         #: architecture map read with its flows holds the flow reading too; every
         #: architecture map holds its Data Flow reading (#1642).
+        # An architecture map opened on the code index's structure (#1773) holds the Data
+        # Flow reading beside it, as an Object map does.
+        architecture = projection_kind in (OBJECT_PROJECTION, STRUCTURE_PROJECTION)
         self._readings: tuple[str, ...] = (projection_kind,) + (
-            (DATA_FLOW_PROJECTION,) if projection_kind == OBJECT_PROJECTION else ()) + (
-            (FLOW_PROJECTION,) if projection_kind == OBJECT_PROJECTION and "flows" in read
-            else ())
+            (DATA_FLOW_PROJECTION,) if architecture else ()) + (
+            (FLOW_PROJECTION,) if architecture and "flows" in read else ())
         #: The selected node (#1099), which a click sets and the projection
         #: highlights. None when nothing is selected.
         self._selected: str | None = None
@@ -593,8 +598,10 @@ class ObjectMap:
             "area_links": control.object_map_area_links,
         }
         read = {name: [dict(row) for row in readers[name]()] for name in ObjectReading.READS}
+        # The estate opens on the code index's structure (#1773): the index is the
+        # architecture; the claims are read for the Data Flow reading's areas.
         held = cls({"kind": "inferred_architecture", "installation": installation},
-                   OBJECT_PROJECTION, read, control=control, layout_control=control)
+                   STRUCTURE_PROJECTION, read, control=control, layout_control=control)
         return held
 
     @classmethod

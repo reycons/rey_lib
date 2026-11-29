@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from rey_lib.repository_map.index_object import IndexArgument
 
 __all__ = ["AreaLink", "ArchitectureRelationship", "ArgumentPass", "Derivation", "ForeignKey",
-           "ForeignKeyColumn", "IndexReference", "MapRelationship"]
+           "ForeignKeyColumn", "IndexReference", "MapRelationship", "StructureDependency"]
 
 
 @dataclass(frozen=True)
@@ -360,3 +360,42 @@ class AreaLink(MapRelationship):
         return {"from_area_label": self.from_area_label, "to_area_label": self.to_area_label,
                 "relationship_count": self.relationship_count,
                 "direct_relationship_count": self.direct_relationship_count}
+
+
+@dataclass(frozen=True)
+class StructureDependency(MapRelationship):
+    """(g) The resolved relationships of one kind between two drawn structural objects of the
+    code index (``code.f_object_map_structure_links``, #1773): each relationship's ends
+    attributed to the most specific object drawn there, so a collapsed container stands for
+    everything beneath it and nothing is counted at two levels."""
+
+    KIND: ClassVar[str] = "structure_dependency"
+
+    #: The drawn objects it joins, from one to the other, by their node ids.
+    source_node_id: str
+    target_node_id: str
+    #: The kind of the relationships it counts (call, import, inherits ...), and how many.
+    edge_kind: str
+    relationship_count: int = 0
+
+    @classmethod
+    def read(cls, row: dict[str, Any]) -> "StructureDependency":
+        """The dependency one structure-links row publishes."""
+        return cls(source_node_id=str(row["source_node_id"]),
+                   target_node_id=str(row["target_node_id"]), edge_kind=str(row["edge_kind"]),
+                   relationship_count=int(row["relationship_count"]))
+
+    @property
+    def identity(self) -> tuple[Any, ...]:
+        return self.KIND, self.source_node_id, self.target_node_id, self.edge_kind
+
+    @property
+    def source(self) -> tuple[str, str]:
+        return "structure", self.source_node_id
+
+    @property
+    def target(self) -> tuple[str, str]:
+        return "structure", self.target_node_id
+
+    def details(self) -> dict[str, Any]:
+        return {"edge_kind": self.edge_kind, "relationship_count": self.relationship_count}
