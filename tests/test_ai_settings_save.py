@@ -373,6 +373,22 @@ class TestEnginePrecedence:
         assert other.hydrate_task(control, "local", task_key="generate_sql").profile_key \
             == "other"
 
+    def test_a_held_task_takes_another_openings_save_when_next_rehydrated(self) -> None:
+        # #1762: ai_app rehydrates a held task at each execution start.
+        control = _Control()
+        saving, holding = _ai(), _ai()
+        holding.select_workbench_task(control, "local", "generate_sql")
+        held = holding.workbench_task(control, "local")
+        explicit = holding.hydrate_task(control, "local", task_key="generate_sql",
+                                        profile_key="local")
+        assert held.profile_key == "anthropic"
+
+        saving.set_setting(control, "local", "generate_sql", "profile_id", "other")
+        saving.save_settings(control, "local")
+
+        assert holding.rehydrate_task(control, held.id, {}).profile_key == "other"
+        assert holding.rehydrate_task(control, explicit.id, {}).profile_key == "local"
+
     def test_a_routed_rehydration_takes_the_saved_engine_never_an_unsaved_edit(self) -> None:
         # The select_task hand-off becomes the chosen task through rehydrate_task.
         ai, control = _ai(), _Control()
