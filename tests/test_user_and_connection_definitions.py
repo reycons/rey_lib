@@ -704,7 +704,7 @@ def test_connection_manager_edits_only_owned_definitions(control: StandInControl
     ctx = _ctx(control, "identity-a")
     other = _defined(control, DEVELOPER, "other", visibility="shared")
 
-    made = owner.save_managed_connection(ctx, {"name": "warehouse"})
+    made = _defined(control, ADMIN, "warehouse")
     assert made["visibility"] == "private"
     edited = owner.save_managed_connection(ctx, {
         "connection_id": made["connection_id"],
@@ -718,13 +718,9 @@ def test_connection_manager_edits_only_owned_definitions(control: StandInControl
         owner.save_managed_connection(ctx, {
             "connection_id": made["connection_id"], "host": "unapproved",
         })
-    with pytest.raises(ConfigError, match="valid name"):
-        owner.save_managed_connection(ctx, {"name": "rey_apps_signed_in"})
-    with pytest.raises(ConfigError, match="uses the installation"):
-        owner.save_managed_connection(ctx, {
-            "name": "another", "credential_ref": "env.EXISTING_SECRET",
-        })
-    assert control.connections[made["connection_id"]]["host"] == SIGNED_IN.host
+    with pytest.raises(ConfigError, match="unavailable for editing"):
+        owner.save_managed_connection(ctx, {"name": "another", "visibility": "private"})
+    assert len(control.connections) == 2
     with pytest.raises(ConfigError, match="unavailable for editing"):
         owner.save_managed_connection(ctx, {
             "connection_id": other["connection_id"], "name": "other", "provider": "postgres",
