@@ -955,6 +955,9 @@ class TestBootstrapResolution:
         assert control._action_handle("save_transform_target", required=True) == "data_engine"
         assert control._action_handle("get_application_installations", required=True) == "data_engine"
         assert control._action_handle("get_workflow", required=True) == "data_engine"
+        assert control._action_handle("get_object_map_claims", required=True) == "data_engine"
+        assert control._action_handle("get_map_layout", required=True) == "data_engine"
+        assert control._action_handle("save_map_layout", required=True) == "data_engine"
         assert control._action_handle("start_batch", required=True) == "control"
         assert control._action_handle("write_run_log_record", required=True) == "control"
 
