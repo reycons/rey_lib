@@ -963,6 +963,107 @@ class TestBootstrapResolution:
         with pytest.raises(ConfigError, match="not configured"):
             owner.resolve(ctx, "mine")
 
+    @pytest.mark.parametrize("visibility", ["shared", "restricted"])
+    @pytest.mark.parametrize("signed_in", [False, True])
+    def test_configured_workflow_uses_saved_login_without_user_discovery(
+            self, control: StandInControl, opened: list,
+            monkeypatch: pytest.MonkeyPatch, visibility: str, signed_in: bool) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "reporting", visibility=visibility,
+                 auth_mode="saved_credentials", username="reader",
+                 credential_ref="env.REPORTING_PASSWORD")
+        owner = ConnectionOwner()
+        if signed_in:
+            _present(owner, "identity-a", "sub-admin")
+        ctx = _ctx(control, "identity-a" if signed_in else "")
+        step = SimpleNamespace(initial_connection_names=frozenset({"reporting"}),
+                               settings={"target": {"connection": "reporting"}})
+
+        def refuse_user_discovery(*args: Any) -> None:
+            raise AssertionError("A configured workflow must not discover user connections")
+
+        monkeypatch.setattr(owner, "_visible_definitions", refuse_user_discovery)
+        control.asked.clear()
+        with connection_module.workflow_connections(ctx, step):
+            connection = owner.resolve(ctx, "reporting")
+            assert owner.resolve(ctx, "reporting") is connection
+            assert owner.configured_consumer(ctx, "reporting") is connection
+            connection.handle()
+        (record, credential, role), = _opened_as(opened, "reporting")
+        assert (record.username, record.password, credential, role) == (
+            "reader", "env.REPORTING_PASSWORD", None, None)
+        assert f"{READ}:control" in control.asked
+        assert f"{READ}:session" not in control.asked
+        assert _opened_as(opened, "rey_apps_signed_in") == []
+
+    @pytest.mark.parametrize("visibility", ["private", "missing"])
+    def test_unavailable_configured_workflow_connection_has_no_user_fallback(
+            self, control: StandInControl, monkeypatch: pytest.MonkeyPatch,
+            visibility: str) -> None:
+        _user(control, "sub-admin")
+        if visibility == "private":
+            _defined(control, ADMIN, "reporting", visibility=visibility)
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        ctx = _ctx(control, "identity-a")
+        step = SimpleNamespace(initial_connection_names=frozenset({"reporting"}),
+                               settings={"target": {"connection": "reporting"}})
+
+        def refuse_user_discovery(*args: Any) -> None:
+            raise AssertionError("A configured connection must not fall back to user discovery")
+
+        monkeypatch.setattr(owner, "_visible_definitions", refuse_user_discovery)
+        with connection_module.workflow_connections(ctx, step):
+            with pytest.raises(ConfigError, match="not configured"):
+                owner.resolve(ctx, "reporting")
+
+    @pytest.mark.parametrize("visibility", ["shared", "restricted"])
+    @pytest.mark.parametrize("interactive_first", [False, True])
+    def test_workflow_execution_keeps_configured_login_and_initiator(
+            self, control: StandInControl, opened: list, tmp_path: Any,
+            monkeypatch: pytest.MonkeyPatch, visibility: str,
+            interactive_first: bool) -> None:
+        from rey_lib.run import Run
+        from tests.conftest import make_db_run_log, start_test_run
+        from tests.support.workflow_runs import RecordingControl
+
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "reporting", visibility=visibility,
+                 auth_mode="saved_credentials", username="reader",
+                 credential_ref="env.REPORTING_PASSWORD")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        monkeypatch.setattr(connection_module, "_OWNER", owner)
+        observed = []
+
+        def execute(ctx: Any, log: Any, settings: Any, run: Any, step: Any) -> None:
+            connection = connection_module.shared_connection(ctx, settings["target"]["connection"])
+            connection.handle()
+            observed.append((connection, getattr(ctx, DATABASE_IDENTITY_ATTR, "")))
+
+        step = SimpleNamespace(id="publish", label="Publish", process_name="publication",
+                               initial_connection_names=frozenset({"reporting"}),
+                               settings={"target": {"connection": "reporting"}},
+                               implementation=execute)
+        identities = ("identity-a", "") if interactive_first else ("", "identity-a")
+        for ordinal, identity in enumerate(identities):
+            ctx = _ctx(control, identity)
+            start_test_run(ctx)
+            log = make_db_run_log(tmp_path / str(ordinal), run_id=ctx.run_id,
+                                  run_timestamp=str(ctx.run_timestamp))
+            run = Run(run_id=ctx.run_id, control=RecordingControl(),
+                      subject_type="step", subject_id=step.id)
+            run.log = log
+            run.execute(step, ctx, sequence=1, workflow_name="same_configured_workflow")
+            assert run.status == "SUCCEEDED"
+            assert getattr(ctx, DATABASE_IDENTITY_ATTR, "") == identity
+
+        assert [identity for _, identity in observed] == list(identities)
+        assert observed[0][0] is observed[1][0]
+        (record, credential, role), = _opened_as(opened, "reporting")
+        assert (record.username, credential, role) == ("reader", None, None)
+        assert _opened_as(opened, "rey_apps_signed_in") == []
+
     def test_restricted_is_available_only_during_the_configured_workflow_step(
             self, control: StandInControl) -> None:
         _user(control, "sub-admin")

@@ -711,6 +711,10 @@ class ConnectionOwner:
         One read (config.p_connection_get, #1617) on one of two connections, never
         mixed; a lookup already in progress on this thread answers nothing.
 
+        - A connection named by the current governed workflow scope: read its
+          shared or restricted definition through Control, independently of the
+          signed-in user's configuration connection. Its own authentication is
+          retained when the canonical Connection is opened.
         - A signed-in user, where the installation declares its signed-in
           configuration connection: read on that connection
           (``configuration_connection``), so the database knows the requesting user
@@ -726,11 +730,12 @@ class ConnectionOwner:
             ConfigError: When more than one definition has that name -- refused,
                 never one owner's chosen; its id is unambiguous.
         """
-        named = [row for row in self._visible_definitions(ctx, identity)
-                 if row.get("name") == name]
         scope = _WORKFLOW_CONNECTIONS.get()
         if scope is not None and scope[0] is ctx and name in scope[1]:
-            named.extend(self._configured_definitions(ctx, name, visibility=_RESTRICTED))
+            named = self._configured_definitions(ctx, name)
+        else:
+            named = [row for row in self._visible_definitions(ctx, identity)
+                     if row.get("name") == name]
         if not named:
             return None
         if len(named) > 1:
