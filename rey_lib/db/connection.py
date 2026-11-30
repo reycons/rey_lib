@@ -930,46 +930,6 @@ class ConnectionOwner:
         key = (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}")
         return self._held(ctx, key, row["name"], identity, Connection.record_of(row))
 
-    def _management(self, ctx: Any):
-        control = getattr(ctx, "shared_control", None)
-        identity = _database_identity(ctx)
-        if not identity or control is None or not control.binds("save_config_connection"):
-            raise ConfigError("Connection management is unavailable for this installation.")
-        connection = self.configuration_connection(ctx)
-        owner_id = self._owner_id(control, identity)
-        if connection is None or owner_id is None:
-            raise ConfigError("Connection management requires a signed-in Rey user.")
-        rows = [row for row in control.config_connection_rows(connection)
-                if row.get("owner_user_id") == owner_id
-                and row.get("name") not in ("bootstrap", "control", "rey_apps_signed_in", "data_engine")]
-        return control, connection, rows
-
-    def managed_connections(self, ctx: Any) -> list[dict[str, Any]]:
-        """The signed-in owner's editable connection definitions."""
-        _, _, rows = self._management(ctx)
-        return [Connection.projection_of(row) for row in rows]
-
-    def save_managed_connection(self, ctx: Any, values: Mapping[str, Any]) -> dict[str, Any]:
-        """Save through the existing owner-checked procedure and signed-in login."""
-        control, connection, rows = self._management(ctx)
-        connection_id = values.get("connection_id")
-        if type(connection_id) is not int or not any(
-            row["connection_id"] == connection_id for row in rows
-        ):
-            raise ConfigError("The connection is unavailable for editing.")
-        if set(values) != {"connection_id", "visibility"}:
-            raise ConfigError("This editor only changes the visibility of existing connections.")
-        visibility = values["visibility"]
-        if visibility not in (_PRIVATE, _SHARED, _RESTRICTED):
-            raise ConfigError("Select a valid connection visibility.")
-        row = control.save_config_connection(connection, {
-            "connection_id": connection_id, "visibility": visibility,
-            **dict.fromkeys(("name", "provider", "host", "port", "database_name",
-                             "auth_mode", "username", "credential_ref", "llm",
-                             "display_name", "show_in_tree", "notes", "provider_configuration")),
-        })
-        return Connection.projection_of(row)
-
     def _user_connection(self, ctx: Any, key: tuple[str, ...], name: str, identity: str,
                          record: Any, *, role: Optional[str] = None) -> Connection:
         """The connection ``identity`` holds for the user-authenticated ``record``.

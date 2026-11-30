@@ -696,37 +696,6 @@ def _opened_as(opened: list, name: str) -> list[tuple[Any, Any, Any]]:
     return [call for call in opened if call[0].name == name]
 
 
-def test_connection_manager_edits_only_owned_definitions(control: StandInControl, opened: list) -> None:
-    _user(control, "sub-admin")
-    _user(control, "sub-dev", "rey_developer")
-    owner = ConnectionOwner()
-    _present(owner, "identity-a", "sub-admin")
-    ctx = _ctx(control, "identity-a")
-    other = _defined(control, DEVELOPER, "other", visibility="shared")
-
-    made = _defined(control, ADMIN, "warehouse")
-    assert made["visibility"] == "private"
-    edited = owner.save_managed_connection(ctx, {
-        "connection_id": made["connection_id"],
-        "visibility": "restricted",
-    })
-    assert edited["visibility"] == "restricted"
-    assert "credential_ref" not in edited
-    assert "provider_configuration" not in edited
-    assert [row["name"] for row in owner.managed_connections(ctx)] == ["warehouse"]
-    with pytest.raises(ConfigError, match="only changes the visibility"):
-        owner.save_managed_connection(ctx, {
-            "connection_id": made["connection_id"], "host": "unapproved",
-        })
-    with pytest.raises(ConfigError, match="unavailable for editing"):
-        owner.save_managed_connection(ctx, {"name": "another", "visibility": "private"})
-    assert len(control.connections) == 2
-    with pytest.raises(ConfigError, match="unavailable for editing"):
-        owner.save_managed_connection(ctx, {
-            "connection_id": other["connection_id"], "name": "other", "provider": "postgres",
-        })
-
-
 class TestResolution:
     def test_a_declared_system_connection_answers_first_and_unchanged(
             self, control: StandInControl, opened: list) -> None:
