@@ -46,6 +46,7 @@ NOT_SQL_EXECUTION = frozenset({
     ("data_engine/data_engine/file_serve.py", "_execute", "query.execute"),
     ("data_engine/data_engine/serve.py", "_execute", "query.execute"),
     ("rey_db_admin/rey_db_admin/serve.py", "_execute", "query.execute"),
+    ("rey_db_admin/rey_db_admin/serve.py", "_call", "query.execute"),
     ("rey_db_admin/rey_db_admin/serve.py", "_established", "query.execute"),
     ("rey_lib/rey_lib/data/column_transform.py", "_apply_transform_v2",
      "TRANSFORM_CHOICES[transform_type].execute"),

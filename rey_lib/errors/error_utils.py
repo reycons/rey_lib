@@ -307,6 +307,10 @@ class ConfigError(AppError):
 class DatabaseError(AppError):
     """Raised when a database operation fails — connection, DDL, or DML."""
 
+    def __init__(self, *args: object, cancelled: bool = False) -> None:
+        super().__init__(*args)
+        self.cancelled = cancelled
+
 
 class UnsupportedDatabaseCapabilityError(DatabaseError):
     """Raised when a database provider lacks a requested DBAdapter capability."""

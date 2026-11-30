@@ -196,6 +196,7 @@ class Source:
         # The SQL field has one retained SQL owner, not a second string in
         # _values. Lint, ordinary edits and projections use the same instance.
         self._sql: Optional[DatabaseQuery] = None
+        self._query_execution: Optional[DatabaseQuery] = None
         self._selected: Optional[str] = None
         # CONTEXT, NOT CONFIGURATION: the governed file this source was hydrated
         # with, once, and keeps for its lifetime. Never in `declaration()`, never
@@ -628,6 +629,8 @@ class Source:
             if saved_reading:
                 modified = reading["navigation"]["modified"]
             return {"statement": self.resolved_statement(),
+                    **({"execution": self._query_execution.projection().get("execution")}
+                       if self._query_execution is not None else {}),
                     "connection": str(self.value("source-connection") or "") or None,
                     "navigation": {"label": "Source query", "modified": modified,
                                    "can_close": True, "shared": True},
@@ -646,8 +649,8 @@ class Source:
 
         What a reader runs while writing the Source's statement: the statement and
         the connection are this Source's own fields, so what is run is what the load
-        reads. Built from them on each call and handed back, never kept -- as
-        ``resolve`` -- so the Source stays the one holder of both.
+        reads. Each call builds an execution query; the Source retains the latest
+        one so cancellation reaches the operation rather than the editor SQL.
 
         Args:
             ctx: The runtime context, for the configured connections.
@@ -665,8 +668,21 @@ class Source:
         if not statement.strip() or not connection:
             raise ConfigError("Source (database): a statement and its connection are needed "
                               "to run it.")
-        return DatabaseQuery(statement, connection=shared_connection(ctx, connection),
-                             saved_query_id=self.sql.saved_query_id)
+        with self._acting:
+            previous = self._query_execution
+            if previous is not None and previous.projection().get("execution", {}).get("state", "idle") in (
+                    "idle", "running", "cancellation_requested"):
+                raise ConfigError("The Source query already has an outstanding execution.")
+            self._query_execution = DatabaseQuery(
+                statement, connection=shared_connection(ctx, connection),
+                saved_query_id=self.sql.saved_query_id)
+            return self._query_execution
+
+    def cancel(self, execution_id: str) -> dict[str, Any]:
+        """Delegate to the Source's actual execution query, never its editor SQL."""
+        with self._acting:
+            query = self._query_execution
+        return query.cancel(execution_id) if query is not None else {"requested": False}
 
     def resolve(
         self,

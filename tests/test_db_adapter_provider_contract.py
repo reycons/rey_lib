@@ -69,6 +69,7 @@ def _with_backend(monkeypatch: pytest.MonkeyPatch, backend: Any) -> None:
 # unexercised. Most are reached by the adapter method of the same name; the two
 # primitives are reached through the adapter operations built from them.
 _CALLS: dict[str, tuple[str, tuple]] = {
+    "cancel_execution": ("cancel_execution", (object(),)),
     "get_table_columns": ("get_table_columns", ("schema", "table")),
     "bulk_insert": ("bulk_insert", ("schema", "table", [], ["a"])),
     # One-row and targeted table DML (backlog database.table_dml_surface).

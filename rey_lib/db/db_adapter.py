@@ -137,6 +137,7 @@ _PROVIDER_METADATA_CAPABILITIES: dict[str, frozenset[str]] = {
 # missing implementation is already absorbed by that loop.
 _PROVIDER_CONTRACT_CAPABILITIES = frozenset(
     {
+        "cancel_execution",
         "get_table_columns",
         "bulk_insert",
         # Optional by design, and the only two here that are. A provider
@@ -408,6 +409,10 @@ class DBAdapter:
     # Connection
     # ------------------------------------------------------------------
 
+    def cancel_execution(self, conn: Any, driver: Any) -> None:
+        """Interrupt the native resource retained by the canonical SQL operation."""
+        self._require_provider_capability(conn, "cancel_execution")(conn, driver)
+
     def get_connection(self, db_cfg: Any, *, ctx: Any = None,
                        credential: Optional[Callable[[], Any]] = None,
                        role: Optional[str] = None) -> Any:
@@ -549,32 +554,36 @@ class DBAdapter:
                 statement is executed.
             DatabaseError: If execution fails.
         """
-        provider = self._provider_for_conn(conn)
-        backend = _backend(provider)
-        if offset is not None:
-            paging = getattr(backend, "execute_page", None)
-            if not callable(paging):
+        from contextlib import nullcontext
+        from rey_lib.db._sqlalchemy import ReyConnection
+
+        with conn.execution() if isinstance(conn, ReyConnection) else nullcontext():
+            provider = self._provider_for_conn(conn)
+            backend = _backend(provider)
+            if offset is not None:
+                paging = getattr(backend, "execute_page", None)
+                if not callable(paging):
+                    raise UnsupportedDatabaseCapabilityError(
+                        f"DBAdapter: provider '{provider}' cannot page a query result."
+                    )
+                return [paging(conn, sql_text, offset=offset, limit=limit, order_by=order_by,
+                               filters=filters, read_only=read_only)]
+            own = getattr(backend, "execute_statements", None)
+            if callable(own):
+                # A provider whose batch semantics, result advancement or
+                # command-only results differ answers for itself. Which drivers
+                # those are is measured, never assumed from a method existing.
+                return list(own(conn, sql_text, params=_parameters(params), limit=limit,
+                                result_mode=result_mode, commit=commit,
+                                inserted_key=inserted_key, batch_size=batch_size))
+            if batch_size is not None:
                 raise UnsupportedDatabaseCapabilityError(
-                    f"DBAdapter: provider '{provider}' cannot page a query result."
+                    f"DBAdapter: provider '{provider}' has no batched execution."
                 )
-            return [paging(conn, sql_text, offset=offset, limit=limit, order_by=order_by,
-                           filters=filters, read_only=read_only)]
-        own = getattr(backend, "execute_statements", None)
-        if callable(own):
-            # A provider whose batch semantics, result advancement or
-            # command-only results differ answers for itself. Which drivers
-            # those are is measured, never assumed from a method existing.
-            return list(own(conn, sql_text, params=_parameters(params), limit=limit,
-                            result_mode=result_mode, commit=commit,
-                            inserted_key=inserted_key, batch_size=batch_size))
-        if batch_size is not None:
-            raise UnsupportedDatabaseCapabilityError(
-                f"DBAdapter: provider '{provider}' has no batched execution."
+            return _execute_statements_over_dbapi(
+                conn, sql_text, params=_parameters(params), limit=limit,
+                result_mode=result_mode, commit=commit, provider=provider,
             )
-        return _execute_statements_over_dbapi(
-            conn, sql_text, params=_parameters(params), limit=limit,
-            result_mode=result_mode, commit=commit, provider=provider,
-        )
 
     def split_statements(self, conn: Any, sql_text: str) -> Optional[list[str]]:
         """The text's statements, in order, where the provider can divide it (#1418).

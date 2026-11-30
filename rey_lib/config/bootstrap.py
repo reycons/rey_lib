@@ -505,6 +505,7 @@ def ai_query_operations(
     callable -- never the connection.
     """
     from rey_lib.db.database_query import DatabaseQuery  # noqa: PLC0415
+    from rey_lib.logs import bound_run_log
     from rey_lib.files.json import json_value  # noqa: PLC0415
     from rey_lib.db.catalog import schema_operations  # noqa: PLC0415
     from rey_lib.db.connection import available_connections  # noqa: PLC0415
@@ -522,6 +523,9 @@ def ai_query_operations(
                 )
             results = DatabaseQuery(str(arguments["sql"])).run(
                 connection.handle(), limit=limit,
+                **({"run_log": bound_run_log(), "log_fields": {
+                    "operation": "query", "connection_name": connection.name,
+                }} if bound_run_log() is not None else {}),
             )
             return {
                 "results": [
@@ -546,7 +550,10 @@ def ai_query_operations(
                 raise ConfigError('A read query tool needs a governed row limit.')
             page = DatabaseQuery(str(arguments['sql'])).page(
                 connection.handle(), offset=int(arguments.get('offset', 0)),
-                limit=tool.result_row_limit, read_only=True)
+                limit=tool.result_row_limit, read_only=True,
+                **({"run_log": bound_run_log(), "log_fields": {
+                    "operation": "read_query", "connection_name": connection.name,
+                }} if bound_run_log() is not None else {}))
             return {'columns': page.columns, 'rows': [json_value(row) for row in page.rows],
                     'total_row_count': page.total_row_count, 'next_offset': page.next_offset,
                     'read_only': True}

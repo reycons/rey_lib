@@ -174,8 +174,9 @@ def test_source_retains_its_own_saved_identity_and_raw_template(monkeypatch: pyt
     assert len(store.calls) == 1
     assert source.query_projection()["navigation"]["modified"] is True
     source.save(ctx)
-    first, second = source.query(ctx), source.query(ctx)
-    assert first is not second
+    first = source.query(ctx)
+    with pytest.raises(source_module.ConfigError, match="outstanding execution"):
+        source.query(ctx)
     assert "saved_query_id" not in first.projection()
     assert source.query_projection()["saved_query_id"] == 1
     assert source.query_projection()["navigation"]["modified"] is False

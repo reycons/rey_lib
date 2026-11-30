@@ -315,6 +315,11 @@ def _column_kinds(description: Any) -> dict[str, str]:
     return kinds
 
 
+def cancel_execution(conn: Any, driver: Any) -> None:
+    """Send native cancellation to this operation's retained psycopg session."""
+    driver.cancel_safe()
+
+
 def execute_statements(
     conn: Any,
     sql_text: str,
@@ -447,7 +452,11 @@ def execute_statements(
                 driver.rollback()
             except Exception:  # noqa: BLE001 -- keep the original execution failure
                 pass
-        raise DatabaseError(f"postgres_utils: execution failed: {_reason(exc)}") from None
+        raise DatabaseError(
+            f"postgres_utils: execution failed: {_reason(exc)}",
+            cancelled=(getattr(exc, "cancelled", False)
+                       or getattr(getattr(exc, "orig", exc), "sqlstate", None) == "57014"),
+        ) from None
     finally:
         if cursor is not None and hasattr(cursor, "close"):
             cursor.close()
@@ -567,7 +576,7 @@ def _execute_built(
     from sqlalchemy.exc import SQLAlchemyError
 
     from rey_lib.db._sqlalchemy import core_connection
-    from rey_lib.db.database_query import StatementResult
+    from rey_lib.db.database_query import DatabaseQuery, StatementResult
 
     if batch_size is not None and not commit:
         # The bulk path's native batching (#1688): SQLAlchemy executemany, one
@@ -575,9 +584,15 @@ def _execute_built(
         try:
             session = core_connection(conn)
             for start in range(0, len(params), batch_size):
+                operation = DatabaseQuery._current()
+                if operation is not None:
+                    operation._check_cancelled()
                 session.execute(statement, params[start:start + batch_size])
         except SQLAlchemyError as exc:
-            raise DatabaseError(f"postgres_utils: execution failed: {_reason(exc)}") from None
+            raise DatabaseError(
+                f"postgres_utils: execution failed: {_reason(exc)}",
+                cancelled=getattr(getattr(exc, "orig", exc), "sqlstate", None) == "57014",
+            ) from None
         return []
     if (params and not isinstance(params, dict)) or result_mode == "scalar_result" or commit:
         raise UnsupportedDatabaseCapabilityError(
@@ -596,7 +611,10 @@ def _execute_built(
         finally:
             result.close()
     except SQLAlchemyError as exc:
-        raise DatabaseError(f"postgres_utils: execution failed: {_reason(exc)}") from None
+        raise DatabaseError(
+            f"postgres_utils: execution failed: {_reason(exc)}",
+            cancelled=getattr(getattr(exc, "orig", exc), "sqlstate", None) == "57014",
+        ) from None
     if result_mode == "no_return":
         return []
     return [StatementResult(columns=columns, rows=[dict(zip(columns, row)) for row in values],
@@ -3694,7 +3712,7 @@ def execute_page(
         DatabaseError: If the bounds are invalid, or execution failed.
     """
     from rey_lib.db._sqlalchemy import own_connection
-    from rey_lib.db.database_query import PageResult
+    from rey_lib.db.database_query import DatabaseQuery, PageResult
 
     offset, limit = _validated_page(offset, limit)
     wrapped = _wrapped(sql_text)
@@ -3717,6 +3735,9 @@ def execute_page(
                 # DESCRIBED BEFORE IT IS PAGED. A zero-row read gives the column
                 # types, so a page holding a document is bounded before any of
                 # its rows are fetched rather than trimmed after.
+                operation = DatabaseQuery._current()
+                if operation is not None:
+                    operation._check_cancelled()
                 described = core.exec_driver_sql(f"SELECT * FROM {wrapped} LIMIT 0")
                 kinds = _column_kinds(described.cursor.description)
                 described.close()
@@ -3726,6 +3747,8 @@ def execute_page(
                 # Counted with parameters only when a filter supplied one.
                 # Which form of the subquery is used follows from that, and
                 # from nothing else.
+                if operation is not None:
+                    operation._check_cancelled()
                 if bound:
                     counted = core.exec_driver_sql(
                         f"SELECT count(*) FROM {bindable}{where}",
@@ -3743,6 +3766,8 @@ def execute_page(
                 # parameters at all, which keeps the reader's own percent signs
                 # out of the driver's placeholder scan.
                 bounds = f"\nOFFSET {offset:d} LIMIT {limit:d}"
+                if operation is not None:
+                    operation._check_cancelled()
                 if bound:
                     paged = core.exec_driver_sql(
                         f"SELECT * FROM {bindable}{where}{order}{bounds}",
@@ -3756,7 +3781,9 @@ def execute_page(
                 rows = [dict(zip(columns, row)) for row in paged.fetchall()]
             except Exception as exc:
                 raise DatabaseError(
-                    f"The page could not be read: {_reason(exc)}"
+                    f"The page could not be read: {_reason(exc)}",
+                    cancelled=(getattr(exc, "cancelled", False) or
+                               getattr(getattr(exc, "orig", exc), "sqlstate", None) == "57014"),
                 ) from None
 
     consumed = offset + len(rows)

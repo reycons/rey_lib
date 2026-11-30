@@ -498,7 +498,7 @@ class ProcedureMap:
             log_sql_execution(run_log,
                 sql_label=self.action,
                 operation="routine",
-                status="failed",
+                status="cancelled" if getattr(exc, "cancelled", False) else "failed",
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 # A driver's own message can quote a value; only rey_lib's is kept (#1357).
             error_message=str(exc) if isinstance(exc, AppError) else type(exc).__name__,
@@ -582,7 +582,7 @@ def _execute_sql(
         log_sql_execution(run_log,
             sql_label=name,
             operation=execution_target,
-            status="failed",
+            status="cancelled" if getattr(exc, "cancelled", False) else "failed",
             duration_ms=int((time.monotonic() - t0) * 1000),
             # A driver's own message can quote a value; only rey_lib's is kept (#1357).
             error_message=str(exc) if isinstance(exc, AppError) else type(exc).__name__,

@@ -3055,7 +3055,8 @@ def _called(routine: Any, conn: Any, arguments: dict[str, Any], shape: Any, adap
         )
     except DatabaseError as exc:
         raise DatabaseError(
-            f"database_objects: {shape.value} call failed for '{qualified}': {exc}"
+            f"database_objects: {shape.value} call failed for '{qualified}': {exc}",
+            cancelled=exc.cancelled,
         ) from exc
     return _routine_answer(shape, results)
 

@@ -250,6 +250,15 @@ def quote_identifier(value: str) -> str:
 	return "`" + value.replace("`", "``") + "`"
 
 
+def cancel_execution(conn: Any, driver: Any) -> None:
+	"""Cancel only the pinned native query, through the canonical SQL path."""
+	from rey_lib.db.database_query import DatabaseQuery
+
+	identity = int(driver.connection_id)
+	with conn.cancellation_connection() as control:
+		DatabaseQuery(f"KILL QUERY {identity}").run(control)
+
+
 def execute_statements(
 	conn: Any,
 	sql_text: str,
@@ -286,7 +295,7 @@ def execute_statements(
 		DatabaseError: If the statement fails.
 	"""
 	from rey_lib.db._sqlalchemy import core_connection
-	from rey_lib.db.database_query import StatementResult
+	from rey_lib.db.database_query import DatabaseQuery, StatementResult
 	from sqlalchemy.exc import SQLAlchemyError
 
 	if batch_size is not None and not isinstance(sql_text, str) and not commit:
@@ -297,10 +306,14 @@ def execute_statements(
 			rows = list(params or [])
 			size = max(1, int(batch_size))
 			for start in range(0, len(rows), size):
+				operation = DatabaseQuery._current()
+				if operation is not None:
+					operation._check_cancelled()
 				session.execute(sql_text, rows[start:start + size])
 		except SQLAlchemyError as exc:
 			driver_failure = getattr(exc, "orig", None) or exc
-			raise DatabaseError(f"mysql_utils: execution failed: {_reason(driver_failure)}") from None
+			raise DatabaseError(f"mysql_utils: execution failed: {_reason(driver_failure)}",
+				cancelled=getattr(driver_failure, "errno", None) == 1317) from None
 		return []
 	if params or result_mode != "dataset_result" or commit or batch_size is not None:
 		raise UnsupportedDatabaseCapabilityError(
@@ -324,7 +337,8 @@ def execute_statements(
 		# The driver's own failure beneath SQLAlchemy's wrapper, as the read path
 		# has always reported it: its class, error number and SQLSTATE.
 		driver_failure = getattr(exc, "orig", None) or exc
-		raise DatabaseError(f"mysql_utils: execution failed: {_reason(driver_failure)}") from None
+		raise DatabaseError(f"mysql_utils: execution failed: {_reason(driver_failure)}",
+			cancelled=getattr(driver_failure, "errno", None) == 1317) from None
 	return [StatementResult(
 		columns=columns,
 		rows=[dict(zip(columns, row)) for row in values],

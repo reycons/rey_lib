@@ -74,10 +74,67 @@ class ReyConnection:
         self._open_cursors = 0
         self._closed = False
         self._guard = threading.RLock()
+        self._cancel_guard = threading.Lock()
+        self._execution_condition = threading.Condition(self._guard)
+        self._execution_thread: int | None = None
+
+    def _wake_execution(self) -> None:
+        with self._execution_condition:
+            self._execution_condition.notify_all()
+
+    @contextmanager
+    def execution(self):
+        """Keep one canonical operation on this shared handle until cleanup ends."""
+        from rey_lib.db.database_query import DatabaseQuery
+
+        operation = DatabaseQuery._current()
+        thread = threading.get_ident()
+        if operation is not None:
+            operation._bind_wait(self._wake_execution)
+        acquired = False
+        with self._execution_condition:
+            while self._execution_thread not in (None, thread):
+                if operation is not None and operation._cancel_event.is_set():
+                    break
+                self._execution_condition.wait()
+            if self._execution_thread is None:
+                self._execution_thread = thread
+                acquired = True
+        try:
+            if operation is not None:
+                operation._check_cancelled()
+            yield
+        finally:
+            if operation is not None:
+                operation._release_native()
+            if acquired:
+                with self._execution_condition:
+                    self._execution_thread = None
+                    self._execution_condition.notify_all()
+
+    @contextmanager
+    def cancellation_connection(self):
+        """MySQL's authorized, bounded, same-identity query-cancellation session."""
+        if self.provider != "mysql":
+            raise UnsupportedDatabaseCapabilityError("An auxiliary cancellation session is MySQL-only.")
+        with self._cancel_guard:
+            _, create_engine = _sqlalchemy()
+            # Reuse the established Engine's actual connector (including its
+            # governed identity/connect hooks); normal pool bounds stay intact.
+            engine = create_engine(self._engine.url, creator=self._engine.pool._creator,
+                                   pool_size=1, max_overflow=0,
+                                   pool_timeout=POOL_CHECKOUT_SECONDS)
+            control = ReyConnection(self.provider, engine)
+            try:
+                yield control
+            finally:
+                control.close()
 
     def _session(self) -> Any:
         """The session in use, checked out of the Engine's pool on first need."""
-        with self._guard:
+        with self._execution_condition:
+            while self._execution_thread not in (None, threading.get_ident()):
+                self._execution_condition.wait()
             if self._closed:
                 raise DatabaseError("the connection handle is closed")
             if self._active is None:
@@ -96,7 +153,8 @@ class ReyConnection:
         """
         with self._guard:
             session = self._active
-            if session is None or self._open_cursors > 0 or _has_transaction(session):
+            if (self._execution_thread not in (None, threading.get_ident())
+                    or session is None or self._open_cursors > 0 or _has_transaction(session)):
                 return None
             self._active = None
             session.close()
@@ -129,7 +187,9 @@ class ReyConnection:
         if self._closed:
             return
         try:
-            with self._guard:
+            with self._execution_condition:
+                while self._execution_thread not in (None, threading.get_ident()):
+                    self._execution_condition.wait()
                 session, self._active = self._active, None
             if session is not None:
                 session.close()
@@ -264,7 +324,14 @@ def core_connection(conn: Any) -> Any:
     """Return the private SQLAlchemy Connection for a Rey handle."""
     if not isinstance(conn, ReyConnection):
         raise UnsupportedDatabaseCapabilityError("connection is not SQLAlchemy-backed")
-    return conn._session()
+    session = conn._session()
+    from rey_lib.db.database_query import DatabaseQuery
+
+    operation = DatabaseQuery._current()
+    if operation is not None:
+        pooled = session.connection
+        operation._bind_native(conn, getattr(pooled, "driver_connection", pooled))
+    return session
 
 
 @contextmanager
@@ -304,6 +371,11 @@ def own_connection(conn: Any, *, isolation_level: str = "") -> Iterator[Any]:
     try:
         borrowed = conn._engine.connect()
     except PoolTimeout as exc:
+        from rey_lib.db.database_query import DatabaseQuery
+
+        operation = DatabaseQuery._current()
+        if operation is not None:
+            operation._check_cancelled()
         raise DatabaseError(
             "no session for the operation: the connection's one session is held "
             f"by an open cursor or transaction (waited {POOL_CHECKOUT_SECONDS:g} s)"
@@ -313,10 +385,21 @@ def own_connection(conn: Any, *, isolation_level: str = "") -> Iterator[Any]:
             borrowed = borrowed.execution_options(
                 isolation_level=isolation_level,
             )
+        from rey_lib.db.database_query import DatabaseQuery
+
+        operation = DatabaseQuery._current()
+        if operation is not None:
+            pooled = borrowed.connection
+            operation._bind_native(conn, getattr(pooled, "driver_connection", pooled))
         yield borrowed
     finally:
         # Returned to the pool whatever happened. A borrowed connection left
         # checked out is the leak this whole change is about.
+        from rey_lib.db.database_query import DatabaseQuery
+
+        operation = DatabaseQuery._current()
+        if operation is not None:
+            operation._release_native()
         borrowed.close()
 
 

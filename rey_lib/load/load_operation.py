@@ -831,7 +831,7 @@ def _execute_post_load_sql(ctx: Any, run_log, conn: Any, data_source: Any, sql_d
             DatabaseQuery(sql_text).run(conn, limit=1)
         except AppError as exc:
             log_sql_execution(
-                run_log, **evidence, status="failed",
+                run_log, **evidence, status="cancelled" if getattr(exc, "cancelled", False) else "failed",
                 duration_ms=int((time.monotonic() - started) * 1000),
                 error_message=str(exc),
             )

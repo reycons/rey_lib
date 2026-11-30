@@ -28,11 +28,15 @@ from __future__ import annotations
 import re
 import threading
 import time
+import uuid
+import sys
 
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
 from rey_lib.errors.error_utils import AppError, DatabaseError
 from rey_lib.content import Content
@@ -163,6 +167,7 @@ class DatabaseQuery:
     #: The SQL text -- or, for a statement a provider's builder produced (#1687),
     #: that statement as it was built, executed without being rewritten.
     statement: Any
+    _current_execution: ClassVar[ContextVar[Any]] = ContextVar("sql_execution", default=None)
     #: Values bound by name (``:name``); or, for text a builder wrote with
     #: positional markers, its positional values in order (#1687).
     params: Mapping[str, Any] | Sequence[Any] = field(default_factory=dict)
@@ -196,6 +201,149 @@ class DatabaseQuery:
     _acting: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False, compare=False,
     )
+    _execution_lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+    _execution_id: str = field(default="", init=False, repr=False, compare=False)
+    _execution_state: str = field(default="idle", init=False, repr=False, compare=False)
+    _execution_child: Any = field(default=None, init=False, repr=False, compare=False)
+    _cancel_requested: bool = field(default=False, init=False, repr=False, compare=False)
+    _cancelled: bool = field(default=False, init=False, repr=False, compare=False)
+    _native_cancel: Any = field(default=None, init=False, repr=False, compare=False)
+    _projection_snapshot: Any = field(default=None, init=False, repr=False, compare=False)
+    _execution_parent: Any = field(default=None, init=False, repr=False, compare=False)
+    _execution_observer: Any = field(default=None, init=False, repr=False, compare=False)
+    _cancellation_supported: bool = field(default=False, init=False, repr=False, compare=False)
+    _cancel_event: Any = field(default_factory=threading.Event, init=False, repr=False, compare=False)
+
+    def _bind_wait(self, wake: Any) -> None:
+        """A queued acquisition is interruptible without cancelling another SQL operation."""
+        with self._execution_lock:
+            self._check_cancelled()
+            self._native_cancel = wake
+
+    def _execution_changed(self) -> None:
+        if self._execution_parent is not None:
+            self._execution_parent._execution_changed()
+        elif self._execution_observer is not None:
+            try:
+                self._execution_observer()
+            except (AppError, OSError, TypeError, ValueError) as exc:
+                failure = AppError("SQL execution observer failed.")
+                failure.__cause__ = exc
+                failure.report("SQL execution notification", source=__name__)
+
+    @classmethod
+    def _current(cls) -> Any:
+        """The SQL operation executing in this call chain, never a global registry."""
+        return cls._current_execution.get()
+
+    def _execution_projection(self) -> dict[str, Any]:
+        """Execution facts remain readable while SQL holds the mutation lock."""
+        with self._execution_lock:
+            child = self._execution_child
+            return {"id": self._execution_id, "state": self._execution_state,
+                    "cancellable": self._execution_state == "running"
+                    and (self._cancellation_supported
+                         or (child is not None and child._execution_projection()["cancellable"])),
+                    **({"child": child._execution_projection()} if child is not None else {})}
+
+    def cancel(self, execution_id: str) -> dict[str, Any]:
+        """Request cancellation of this execution alone; never target its successor."""
+        child = None
+        child_id = ""
+        with self._execution_lock:
+            if execution_id != self._execution_id or self._execution_state not in (
+                    "running", "cancellation_requested"):
+                return {"requested": False, "execution": self._execution_projection()}
+            if not self._cancel_requested:
+                self._cancel_requested = True
+                self._cancel_event.set()
+                self._execution_state = "cancellation_requested"
+                child = self._execution_child
+                if child is not None:
+                    child_id = child._execution_id
+                elif self._native_cancel is not None:
+                    # Cleanup cannot unbind/release this resource until the native
+                    # request returns. A late packet cannot follow pool reuse.
+                    self._native_cancel()
+        if child is not None:
+            child.cancel(child_id)
+        self._execution_changed()
+        return {"requested": True, "execution": self._execution_projection()}
+
+    def _check_cancelled(self) -> None:
+        """Stop before native dispatch or the next statement of a composite."""
+        with self._execution_lock:
+            if self._cancel_requested:
+                self._cancelled = True
+                raise DatabaseError("SQL execution cancelled.", cancelled=True)
+
+    def _bind_native(self, conn: Any, driver: Any) -> None:
+        """Bind the resource actually acquired by the provider, including a borrow."""
+        with self._execution_lock:
+            self._check_cancelled()
+            adapter = _adapter(None)
+            if adapter.supports_provider_capability(conn, "cancel_execution"):
+                self._native_cancel = lambda: adapter.cancel_execution(conn, driver)
+            else:
+                self._native_cancel = None
+
+    def _release_native(self) -> None:
+        """Unbind before returning the executing resource to its owner/pool."""
+        with self._execution_lock:
+            self._native_cancel = None
+
+    @contextmanager
+    def _execution(self):
+        """Retain the parent/active-child relationship on existing SQL objects."""
+        parent = self._current()
+        if parent is self:
+            yield self
+            return
+        if parent is not None:
+            with parent._execution_lock:
+                parent._check_cancelled()
+        with self._execution_lock:
+            if self._execution_state in ("running", "cancellation_requested"):
+                raise DatabaseError("This SQL object is already executing.")
+            self._execution_id = uuid.uuid4().hex
+            self._execution_state = "running"
+            self._cancel_requested = self._cancelled = False
+            self._cancel_event.clear()
+            self._cancellation_supported = False
+        if parent is not None:
+            with parent._execution_lock:
+                parent._check_cancelled()
+                parent._execution_child = self
+        self._execution_parent = parent
+        mark = self._current_execution.set(self)
+        succeeded = False
+        try:
+            self._execution_changed()
+            self._check_cancelled()
+            yield self
+            succeeded = True
+        except DatabaseError as exc:
+            with self._execution_lock:
+                self._cancelled = self._cancelled or exc.cancelled
+                self._execution_state = "cancelled" if self._cancelled else "failed"
+            if parent is not None and self._cancelled:
+                with parent._execution_lock:
+                    parent._cancelled = True
+            raise
+        finally:
+            self._release_native()
+            self._current_execution.reset(mark)
+            with self._execution_lock:
+                if self._execution_state in ("running", "cancellation_requested"):
+                    self._execution_state = ("cancelled" if self._cancelled else
+                                             "completed" if succeeded else "failed")
+            if parent is not None:
+                with parent._execution_lock:
+                    parent._execution_child = None
+            self._execution_changed()
+            self._execution_parent = None
+            if parent is None:
+                self._execution_observer = None
     _opened_statement: str = field(default="", init=False, repr=False, compare=False)
     _result: Optional[dict[str, Any]] = field(default=None, init=False, repr=False, compare=False)
     # A script's results, executed once and retained (at most RESULT_ROW_LIMIT rows each)
@@ -385,6 +533,8 @@ class DatabaseQuery:
 
     def projection(self) -> dict[str, Any]:
         """What this query shows: its text and its reading state. Runs nothing."""
+        if self._execution_state in ("running", "cancellation_requested") and self._projection_snapshot:
+            return {**self._projection_snapshot, "execution": self._execution_projection()}
         with self._acting:
             modified = self.text() != self._opened_statement
             if self._save_control is not None:
@@ -394,6 +544,7 @@ class DatabaseQuery:
                                   tuple(self.backlog_ids or [])) != self._saved_state)
             modified = modified or self._save_error is not None
             return {
+                **({"execution": self._execution_projection()} if self._execution_id else {}),
                 "statement": self.text(),
                 "pageable": self.pageable,
                 "rows_per_page": self.rows_per_page,
@@ -481,7 +632,8 @@ class DatabaseQuery:
             ],
         }
 
-    def execute(self) -> dict[str, Any]:
+    def execute(self, *, routine: Any = None, arguments: Any = None,
+                changed: Any = None) -> dict[str, Any]:
         """Execute this query as its own state says, on its connection.
 
         The mode is decided before any SQL runs (#1418). Where the provider
@@ -503,11 +655,23 @@ class DatabaseQuery:
             UnsupportedDatabaseCapabilityError: If paging was asked for and the
                 provider cannot page this text.
         """
-        with self._acting:
+        self._projection_snapshot = self.projection()
+        self._execution_observer = changed
+        with self._execution(), self._acting:
             started = time.monotonic()
             self._result = None
             try:
-                self._result = self._execute_result()
+                if routine is None:
+                    self._result = self._execute_result()
+                else:
+                    if self.connection is None:
+                        raise DatabaseError("DatabaseQuery is bound to no connection.")
+                    answered = routine.call(self.connection.handle(), dict(arguments or {}))
+                    rows = [dict(row) for row in answered] if isinstance(answered, (list, tuple)) else []
+                    self._result = {"pageable": False, "results": [{
+                        "columns": [{"name": name} for name in (rows[0] if rows else {})],
+                        "rows": rows, "row_count": len(rows), "at_row_limit": False,
+                    }], "row_limit": len(rows)}
             except AppError as failure:
                 self._result = {
                     "pageable": False, "results": [],
@@ -716,6 +880,8 @@ class DatabaseQuery:
         inserted_key: bool = False,
         batch_size: int | None = None,
         adapter: Any = None,
+        run_log: Any = None,
+        log_fields: Optional[Mapping[str, Any]] = None,
     ) -> tuple[Any, ...]:
         """Run the text as written: the canonical SQL execution entry point (#656).
 
@@ -794,12 +960,36 @@ class DatabaseQuery:
             if result_mode != "dataset_result" or limit is None or commit:
                 raise DatabaseError("DatabaseQuery.run pages a dataset_result up to a "
                                     "limit and commits nothing.")
-        return tuple(_adapter(adapter).execute_statements(
-            conn, self.statement, params=_parameters(self.params), limit=limit,
-            result_mode=result_mode, commit=commit, offset=offset, order_by=order_by,
-            filters=filters, read_only=read_only, inserted_key=inserted_key,
-            batch_size=batch_size,
-        ))
+        with self._execution():
+            self._check_cancelled()
+            executor = _adapter(adapter)
+            probe = getattr(executor, "supports_provider_capability", None)
+            if callable(probe):
+                self._cancellation_supported = probe(conn, "cancel_execution")
+                self._execution_changed()
+            started = time.monotonic() if run_log is not None else 0.0
+            succeeded = False
+            try:
+                results = tuple(executor.execute_statements(
+                    conn, self.statement, params=_parameters(self.params), limit=limit,
+                    result_mode=result_mode, commit=commit, offset=offset, order_by=order_by,
+                    filters=filters, read_only=read_only, inserted_key=inserted_key,
+                    batch_size=batch_size,
+                ))
+                succeeded = True
+                return results
+            finally:
+                if run_log is not None:
+                    from rey_lib.logs import log_sql_execution
+
+                    failure = None if succeeded else sys.exception()
+                    log_sql_execution(run_log, **dict(log_fields or {}),
+                        execution_id=self._execution_id,
+                        status=("cancelled" if getattr(failure, "cancelled", False) else
+                                "failed" if failure is not None else "success"),
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        error_message=(str(failure) if isinstance(failure, AppError) else
+                                       type(failure).__name__ if failure is not None else ""))
 
     def page(
         self,
@@ -811,6 +1001,8 @@ class DatabaseQuery:
         filters: list[dict[str, Any]] | None = None,
         adapter: Any = None,
         read_only: bool = False,
+        run_log: Any = None,
+        log_fields: Optional[Mapping[str, Any]] = None,
     ) -> PageResult:
         """One page of the text's result, and the size of the whole.
 
@@ -826,7 +1018,8 @@ class DatabaseQuery:
         """
         self._unbound("page")
         return self.run(conn, limit=limit, offset=offset, order_by=order_by,
-                        filters=filters, read_only=read_only, adapter=adapter)[0]
+                        filters=filters, read_only=read_only, adapter=adapter,
+                        **({"run_log": run_log, "log_fields": log_fields} if run_log is not None else {}))[0]
 
     def read(
         self, conn: Any, *, limit: int | None = None, adapter: Any = None,
