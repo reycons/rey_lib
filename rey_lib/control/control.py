@@ -2141,14 +2141,14 @@ class Control:
         """config.f_user_list: every Rey user, by username."""
         return self._signed_in_rows(connection, "list_users", {})
 
-    def user_row_for_identity(self, connection: Any, identity_provider: str,
-                              external_user_id: str) -> Optional[dict[str, Any]]:
-        """config.f_user_find: the user an external identity belongs to, or None."""
-        rows = self._signed_in_rows(connection, "find_user", {
     def connection_owner_for_identity(self, issuer: str, subject: str) -> Optional[dict[str, Any]]:
         """Find the Rey user for the canonical resolver's validated identity."""
         return self.user_row_for_identity(self.connection, issuer, subject)
 
+    def user_row_for_identity(self, connection: Any, identity_provider: str,
+                              external_user_id: str) -> Optional[dict[str, Any]]:
+        """config.f_user_find: the user an external identity belongs to, or None."""
+        rows = self._signed_in_rows(connection, "find_user", {
             "identity_provider": str(identity_provider),
             "external_user_id": str(external_user_id),
         })
