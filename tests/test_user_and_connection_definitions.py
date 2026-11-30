@@ -203,6 +203,9 @@ class StandInControl:
         connection_id = values.pop("connection_id")
         if connection_id is not None:
             row = self._owned(connection, connection_id)
+            if values.get("name") is None:
+                row["visibility"] = values["visibility"]
+                return dict(row)
             # llm, display_name, show_in_tree, notes and provider_configuration NULL keep the
             # stored value (#1615, #1624, #1627, #1629, #1628); no authentication mode leaves
             # the stored authentication unchanged (#1628).
@@ -693,6 +696,41 @@ def _opened_as(opened: list, name: str) -> list[tuple[Any, Any, Any]]:
     return [call for call in opened if call[0].name == name]
 
 
+def test_connection_manager_edits_only_owned_definitions(control: StandInControl, opened: list) -> None:
+    _user(control, "sub-admin")
+    _user(control, "sub-dev", "rey_developer")
+    owner = ConnectionOwner()
+    _present(owner, "identity-a", "sub-admin")
+    ctx = _ctx(control, "identity-a")
+    other = _defined(control, DEVELOPER, "other", visibility="shared")
+
+    made = owner.save_managed_connection(ctx, {"name": "warehouse"})
+    assert made["visibility"] == "private"
+    edited = owner.save_managed_connection(ctx, {
+        "connection_id": made["connection_id"],
+        "visibility": "restricted",
+    })
+    assert edited["visibility"] == "restricted"
+    assert "credential_ref" not in edited
+    assert "provider_configuration" not in edited
+    assert [row["name"] for row in owner.managed_connections(ctx)] == ["warehouse"]
+    with pytest.raises(ConfigError, match="only changes the visibility"):
+        owner.save_managed_connection(ctx, {
+            "connection_id": made["connection_id"], "host": "unapproved",
+        })
+    with pytest.raises(ConfigError, match="valid name"):
+        owner.save_managed_connection(ctx, {"name": "rey_apps_signed_in"})
+    with pytest.raises(ConfigError, match="uses the installation"):
+        owner.save_managed_connection(ctx, {
+            "name": "another", "credential_ref": "env.EXISTING_SECRET",
+        })
+    assert control.connections[made["connection_id"]]["host"] == SIGNED_IN.host
+    with pytest.raises(ConfigError, match="unavailable for editing"):
+        owner.save_managed_connection(ctx, {
+            "connection_id": other["connection_id"], "name": "other", "provider": "postgres",
+        })
+
+
 class TestResolution:
     def test_a_declared_system_connection_answers_first_and_unchanged(
             self, control: StandInControl, opened: list) -> None:
@@ -793,7 +831,7 @@ class TestResolution:
             owner.resolve(_ctx(unbound), "warehouse")
         assert unbound.asked == []
 
-    def test_a_user_without_a_configuration_connection_gets_the_startup_read(
+    def test_a_user_without_a_configuration_connection_cannot_resolve_definitions(
             self, control: StandInControl, opened: list) -> None:
         owner = ConnectionOwner()
         _present(owner, "identity-a", "sub-admin")
@@ -907,7 +945,7 @@ class TestBootstrapResolution:
 
         control = Control.__new__(Control)
         control._ctx = SimpleNamespace()
-        control._loader_routing = True
+        control._database_control = True
         control.connection = SimpleNamespace(handle=lambda: "control")
         monkeypatch.setattr(
             ConnectionOwner, "configured_consumer",
@@ -915,6 +953,8 @@ class TestBootstrapResolution:
         )
 
         assert control._action_handle("save_transform_target", required=True) == "data_engine"
+        assert control._action_handle("get_application_installations", required=True) == "data_engine"
+        assert control._action_handle("get_workflow", required=True) == "data_engine"
         assert control._action_handle("start_batch", required=True) == "control"
         assert control._action_handle("write_run_log_record", required=True) == "control"
 
@@ -938,7 +978,7 @@ class TestBootstrapResolution:
         assert owner.resolve(_ctx(control), "reporting") is connection
 
     def test_console_resolves_its_shared_signed_in_connection(
-            self, control: StandInControl) -> None:
+            self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin")
         _defined(control, ADMIN, "rey_apps_signed_in", visibility="shared")
         _user(control, "sub-dev", "rey_developer")
@@ -948,7 +988,10 @@ class TestBootstrapResolution:
         _present(owner, "identity-a", "sub-admin")
         ctx = _ctx(control, "identity-a", connections=(DECLARED,))
 
-        assert owner.resolve(ctx, "rey_apps_signed_in").requires_signed_in_user
+        resolved = owner.resolve(ctx, "rey_apps_signed_in")
+        assert resolved.requires_signed_in_user
+        assert owner.configuration_connection(ctx) is resolved
+        assert f"{READ}:session" in control.asked
         with pytest.raises(ConfigError, match="not configured"):
             owner.resolve(ctx, "mine")
 

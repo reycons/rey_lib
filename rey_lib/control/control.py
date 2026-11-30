@@ -112,9 +112,15 @@ def _name_of(record: Any) -> str:
     return str(value or "")
 
 
-# These loader operations already use the data_engine role's governed routines.
-_LOADER_ACTIONS = frozenset({
+# Runtime operations whose existing routine grants allow the data_engine login.
+_DATA_ENGINE_ACTIONS = frozenset({
     "enrich_data_profile",
+    "get_analysis_contract",
+    "get_application_capabilities",
+    "get_application_installations",
+    "get_http_operation",
+    "get_reference",
+    "get_workflow",
     "get_data_profile",
     "get_data_profile_field_status",
     "get_datafile_registry",
@@ -197,7 +203,7 @@ class Control:
         # Each action this object calls, resolved from the owned map on first
         # use and held for its lifetime (backlog 822).
         self._procedures: dict[str, ProcedureMap] = {}
-        self._loader_routing = False
+        self._database_control = False
         self.connection = self._initialize_connection()
 
         # Only the named map is taken; other maps stay for their own owners.
@@ -414,7 +420,7 @@ class Control:
                     f"for installation '{installation.name}'."
                 )
             connection = owner.runtime_control(self._ctx, name, matches[0])
-            self._loader_routing = True
+            self._database_control = True
             return connection
         finally:
             bootstrap.close()
@@ -592,7 +598,7 @@ class Control:
     # -- dispatcher ---------------------------------------------------------
 
     def _action_handle(self, action_name: str, required: bool) -> Any:
-        if getattr(self, "_loader_routing", False) and action_name in _LOADER_ACTIONS:
+        if getattr(self, "_database_control", False) and action_name in _DATA_ENGINE_ACTIONS:
             try:
                 return connection_owner().configured_consumer(self._ctx, "data_engine").handle()
             except (ConfigError, DatabaseError):
