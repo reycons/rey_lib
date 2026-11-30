@@ -471,16 +471,14 @@ def ai_connections(ctx: Any) -> tuple[str, ...]:
     the database-backed definitions, through ConnectionOwner's one enumeration
     (``available_connections``) -- the same ``llm`` question either way.
     """
-    from rey_lib.db.connection import available_connections  # noqa: PLC0415
+    from rey_lib.db.connection import connection_owner  # noqa: PLC0415
 
     try:
-        built = available_connections(ctx)
+        built = connection_owner().ai_available(ctx)
     except Exception:  # noqa: BLE001 - no usable connections is "none offered"
         _logger.debug("No connections could be built for AI use")
         return ()
-    permitted = tuple(sorted(
-        name for name, connection in built.items() if connection.llm
-    ))
+    permitted = tuple(sorted(built))
     # Said at startup, because the alternative is discovering it from a model
     # that answers without querying and never says why. Both halves: what was
     # configured, and what of it a model may use.
@@ -508,10 +506,10 @@ def ai_query_operations(
     from rey_lib.logs import bound_run_log
     from rey_lib.files.json import json_value  # noqa: PLC0415
     from rey_lib.db.catalog import schema_operations  # noqa: PLC0415
-    from rey_lib.db.connection import available_connections  # noqa: PLC0415
+    from rey_lib.db.connection import connection_owner  # noqa: PLC0415
 
     # The same enumeration ai_connections offered from (#1615).
-    built = available_connections(ctx)
+    built = connection_owner().ai_available(ctx)
 
     def query_on(connection: Any) -> Any:
         def query(arguments: dict[str, Any], tool: Any) -> dict[str, Any]:

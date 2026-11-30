@@ -150,6 +150,10 @@ class WorkflowStep:
         # the run reads (#1325); the resolved ones when none were given apart.
         self.configured_settings: dict[str, Any] = deepcopy(dict(
             settings if configured_settings is None else configured_settings))
+        from rey_lib.db.connection import workflow_connection_names
+
+        self.initial_connection_names = (workflow_connection_names(self.configured_settings)
+                                         if governed_id is not None else frozenset())
         self.apply_only = apply_only
         self.always_run = always_run
         self.process: Optional["WorkflowProcess"] = None

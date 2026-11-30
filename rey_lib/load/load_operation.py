@@ -58,7 +58,7 @@ from typing import Any, Mapping, Optional
 from rey_lib.data.column_transform import ColumnTransform, TransformPersistence
 from rey_lib.data.data_transform import IdentityTransform
 from rey_lib.data.errors import DataStructureError
-from rey_lib.db.connection import shared_connection
+from rey_lib.db.connection import configured_connection_names, shared_connection
 from rey_lib.db.data_loader import DataLoader as _DataLoader
 from rey_lib.db.database_objects import (
     DatabaseObjectIdentity,
@@ -769,14 +769,13 @@ def run_load(
                         "Add 'connection: <name>' under the load: section in YAML."
                     )
 
-                if conn_name not in open_conns:
-                    open_conns[conn_name] = shared_connection(ctx, conn_name).handle()
-                    _logger.debug("Using shared connection '%s'", conn_name)
+                with configured_connection_names(ctx, frozenset({conn_name})):
+                    if conn_name not in open_conns:
+                        open_conns[conn_name] = shared_connection(ctx, conn_name).handle()
+                        _logger.debug("Using shared connection '%s'", conn_name)
 
-                conn = open_conns[conn_name]
-                last_conn = conn
-                rows = load_files(ctx, run_log, data_source, load_cfg)
-                total += rows
+                    last_conn = open_conns[conn_name]
+                    total += load_files(ctx, run_log, data_source, load_cfg)
 
             # post_load_sql runs on the last connection used for this source
             # (backward-compat with existing post_load_sql YAML key).

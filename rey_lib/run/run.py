@@ -370,7 +370,10 @@ class AppExecute:
                     # The canonical step itself goes too: what its operation needs
                     # of its application's configuration is its parent process's
                     # (step.process.config), already hydrated (backlog 947).
-                    result = step.implementation(ctx, run_log, step.settings, self, step)
+                    from rey_lib.db.connection import workflow_connections
+
+                    with workflow_connections(ctx, step):
+                        result = step.implementation(ctx, run_log, step.settings, self, step)
                 except Exception as exc:  # noqa: BLE001 — canonical execution boundary
                     error_payload = build_safe_error_payload(
                         exc,

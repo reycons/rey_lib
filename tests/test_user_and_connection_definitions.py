@@ -101,6 +101,9 @@ class StandInControl:
         return [self._user_vw(user_id) for user_id in sorted(
             self.users, key=lambda one: (self.users[one]["username"], one))]
 
+    def connection_owner_for_identity(self, issuer: str, subject: str) -> Optional[dict[str, Any]]:
+        return self.user_row_for_identity(Session(subject), issuer, subject)
+
     def user_row_for_identity(self, connection: Any, identity_provider: str,
                               external_user_id: str) -> Optional[dict[str, Any]]:
         connection.handle()
@@ -421,10 +424,9 @@ class TestConnectionDefinitions:
 
     def test_the_read_answers_every_definition_until_the_procedure_filters(
             self, control: StandInControl) -> None:
-        """#1617: p_connection_get carries no user filter yet; it is added there, later."""
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
         private = _defined(control, ADMIN, "mine")
-        _defined(control, ADMIN, "shared", is_public=True)
+        _defined(control, ADMIN, "shared", visibility="shared")
 
         assert [row["name"] for row in Connection.available(control, ADMIN)] == ["mine", "shared"]
         assert [row["name"] for row in Connection.available(control, DEVELOPER)] == [
@@ -440,9 +442,9 @@ class TestConnectionDefinitions:
                                   name="warehouse", provider="postgres", host="127.0.0.1",
                                   database_name="rey_apps", auth_mode="saved_credentials",
                                   username="reader", credential_ref="env.WAREHOUSE_PASSWORD",
-                                  is_public=True)
-        assert (changed["connection_id"], changed["auth_mode"], changed["is_public"]) == (
-            row["connection_id"], "saved_credentials", True)
+                                  visibility="shared")
+        assert (changed["connection_id"], changed["auth_mode"], changed["visibility"]) == (
+            row["connection_id"], "saved_credentials", "shared")
         with pytest.raises(DatabaseError, match="owner"):
             Connection.save(control, DEVELOPER, connection_id=row["connection_id"],
                             name="x", provider="postgres", host="h", database_name="d",
@@ -450,7 +452,7 @@ class TestConnectionDefinitions:
 
     def test_only_the_owner_deletes(self, control: StandInControl) -> None:
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
-        row = _defined(control, ADMIN, "warehouse", is_public=True)
+        row = _defined(control, ADMIN, "warehouse", visibility="shared")
 
         with pytest.raises(DatabaseError, match="owner"):
             Connection.delete(control, DEVELOPER, row["connection_id"])
@@ -488,7 +490,7 @@ class TestConnectionDefinitions:
 
         unrelated = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
                      "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER,
-                     "is_public": True}
+                     "visibility": "shared"}
         kept = Connection.save(control, ADMIN, connection_id=offered["connection_id"],
                                **unrelated)
         assert kept["llm"] is True
@@ -511,7 +513,7 @@ class TestConnectionDefinitions:
         """#1624: display_name travels through the save as llm does."""
         _user(control, "sub-admin")
         values = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
-                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "is_public": True}
+                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "visibility": "shared"}
         made = Connection.save(control, ADMIN, **values, display_name="Reader")
         assert made["display_name"] == "Reader"
 
@@ -599,7 +601,7 @@ class TestConnectionDefinitions:
         """#1627: show_in_tree travels through the save as llm does."""
         _user(control, "sub-admin")
         values = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
-                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "is_public": True}
+                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "visibility": "shared"}
         internal = Connection.save(control, ADMIN, **values)
         assert internal["show_in_tree"] is False
 
@@ -614,7 +616,7 @@ class TestConnectionDefinitions:
         """#1629: notes travel through the save as display_name does."""
         _user(control, "sub-admin")
         values = {"name": "reader", "provider": "postgres", "host": "127.0.0.1",
-                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "is_public": True}
+                  "database_name": "rey_apps", "auth_mode": SIGNED_IN_USER, "visibility": "shared"}
         made = Connection.save(control, ADMIN, **values, notes="Browsing; signs in as the user.")
         assert made["notes"] == "Browsing; signs in as the user."
 
@@ -640,8 +642,12 @@ class TestConnectionDefinitions:
         assert Connection({"name": "control", "provider": "postgres"}).show_in_tree is False
 
     def test_a_projection_carries_no_credential_reference(self) -> None:
-        projected = Connection.projection_of({"name": "w", "credential_ref": "env.SECRET_REF"})
-        assert "credential_ref" not in projected and projected["name"] == "w"
+        projected = Connection.projection_of({
+            "name": "w",
+            "credential_ref": "env.SECRET_REF",
+            "provider_configuration": {"auth": {"value": "fixture"}},
+        })
+        assert projected == {"name": "w"}
 
 
 # -- resolution through ConnectionOwner ------------------------------------------------
@@ -727,10 +733,10 @@ class TestResolution:
         # Held: the same user naming it again gets the same connection.
         assert owner.resolve(_ctx(control, "identity-a"), "warehouse") is connection
 
-    def test_a_public_signed_in_definition_serves_each_user_independently(
+    def test_a_shared_signed_in_definition_serves_each_user_independently(
             self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
-        _defined(control, ADMIN, "shared", is_public=True)
+        _defined(control, ADMIN, "shared", visibility="shared")
         owner = ConnectionOwner()
         _present(owner, "identity-a", "sub-admin")
         _present(owner, "identity-b", "sub-dev")
@@ -756,19 +762,19 @@ class TestResolution:
 
     def test_a_signed_in_user_resolves_what_the_read_answers(self, control: StandInControl,
                                                              opened: list) -> None:
-        """#1617: no filtering in the caller -- p_connection_get decides, and filters later."""
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
         _defined(control, ADMIN, "mine")
         owner = ConnectionOwner()
         _present(owner, "identity-b", "sub-dev")
 
-        assert owner.resolve(_ctx(control, "identity-b"), "mine").config.name == "mine"
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(_ctx(control, "identity-b"), "mine")
 
     def test_an_ambiguous_name_is_refused_never_chosen(self, control: StandInControl,
                                                       opened: list) -> None:
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
-        _defined(control, ADMIN, "shared", is_public=True)
-        _defined(control, DEVELOPER, "shared", is_public=True)
+        _defined(control, ADMIN, "shared", visibility="shared")
+        _defined(control, DEVELOPER, "shared", visibility="shared")
         owner = ConnectionOwner()
         _present(owner, "identity-a", "sub-admin")
 
@@ -845,13 +851,77 @@ class TestResolution:
 class TestBootstrapResolution:
     """#1605: before anyone signs in, definitions are read on Control's own connection.
 
-    Only public definitions resolve there; a signed-in user keeps the user read.
+    Only shared definitions resolve there; a signed-in user keeps the user read.
     """
 
-    def test_a_public_definition_resolves_without_a_signed_in_user(
+    def test_bootstrap_closes_before_control_starts_the_batch(self, monkeypatch) -> None:
+        from rey_lib.control import Control
+
+        owner = ConnectionOwner()
+        monkeypatch.setattr(connection_module, "_OWNER", owner)
+        installation = SimpleNamespace(name="test", installation_id=None)
+        installation.attach_installation_id = lambda value: setattr(installation, "installation_id", value)
+        ctx = SimpleNamespace(
+            installation=installation,
+            control=SimpleNamespace(connection="control", procedure_map="control"),
+            connections=[SimpleNamespace(name="bootstrap", provider="postgres")],
+            procedure_maps=[SimpleNamespace(name="control")],
+        )
+        seen = []
+
+        def invoke(_self, action, handle):
+            def call(_handle, _values, _run_log, *, run_ctx):
+                seen.append((action, handle))
+                if action == "resolve_installation":
+                    return {"outputs": {"installation_id": INSTALLATION_ID}}
+                if action == "get_config_connections":
+                    assert run_ctx.installation_id == INSTALLATION_ID
+                    return {"outputs": {"config_connections": [{
+                        "connection_id": 1, "name": "control", "provider": "postgres",
+                        "visibility": "private", "auth_mode": "saved_credentials",
+                        "username": "rey_control_logger", "credential_ref": "env.CONTROL_PASSWORD",
+                    }]}}
+                return {"rows": [{"o_batch_id": 10, "o_batch_step_id": 20}]}
+            return SimpleNamespace(call=call)
+
+        monkeypatch.setattr(Connection, "handle", lambda conn: conn.name)
+        monkeypatch.setattr(Connection, "close", lambda conn: seen.append(("close", conn.name)))
+        monkeypatch.setattr(Control, "_procedure", invoke)
+
+        control = Control(ctx)
+
+        assert control.connection.name == "control"
+        assert seen == [
+            ("resolve_installation", "bootstrap"),
+            ("get_config_connections", "bootstrap"),
+            ("close", "bootstrap"),
+            ("start_batch", "control"),
+        ]
+        for name in ("bootstrap", "control"):
+            with pytest.raises(ConfigError, match="reserved"):
+                owner.resolve(ctx, name)
+        assert owner.available(ctx) == {}
+
+    def test_loader_actions_use_data_engine_and_batch_actions_keep_control(self, monkeypatch) -> None:
+        from rey_lib.control import Control
+
+        control = Control.__new__(Control)
+        control._ctx = SimpleNamespace()
+        control._loader_routing = True
+        control.connection = SimpleNamespace(handle=lambda: "control")
+        monkeypatch.setattr(
+            ConnectionOwner, "configured_consumer",
+            lambda _owner, _ctx, name: SimpleNamespace(handle=lambda: name),
+        )
+
+        assert control._action_handle("save_transform_target", required=True) == "data_engine"
+        assert control._action_handle("start_batch", required=True) == "control"
+        assert control._action_handle("write_run_log_record", required=True) == "control"
+
+    def test_a_shared_definition_resolves_without_a_signed_in_user(
             self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin")
-        _defined(control, ADMIN, "reporting", is_public=True, auth_mode="saved_credentials",
+        _defined(control, ADMIN, "reporting", visibility="shared", auth_mode="saved_credentials",
                  username="reader", credential_ref="env.REPORTING_PASSWORD")
         owner = ConnectionOwner()
 
@@ -867,6 +937,42 @@ class TestBootstrapResolution:
         # Held, as any resolved connection is.
         assert owner.resolve(_ctx(control), "reporting") is connection
 
+    def test_console_resolves_its_shared_signed_in_connection(
+            self, control: StandInControl) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "rey_apps_signed_in", visibility="shared")
+        _user(control, "sub-dev", "rey_developer")
+        _defined(control, DEVELOPER, "mine")
+
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        ctx = _ctx(control, "identity-a", connections=(DECLARED,))
+
+        assert owner.resolve(ctx, "rey_apps_signed_in").requires_signed_in_user
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(ctx, "mine")
+
+    def test_restricted_is_available_only_during_the_configured_workflow_step(
+            self, control: StandInControl) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "reporting", visibility="restricted",
+                 auth_mode="saved_credentials", username="reader",
+                 credential_ref="env.REPORTING_PASSWORD")
+        owner = ConnectionOwner()
+        ctx = _ctx(control)
+        step = SimpleNamespace(initial_connection_names=frozenset({"reporting"}),
+                               settings={"target": {"connection": "reporting"}})
+
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(ctx, "reporting")
+        with connection_module.workflow_connections(ctx, step):
+            assert owner.resolve(ctx, "reporting").name == "reporting"
+            assert "reporting" not in owner.available(ctx)
+            with pytest.raises(ConfigError, match="not configured"):
+                owner.resolve(_ctx(control), "reporting")
+        with pytest.raises(ConfigError, match="not configured"):
+            owner.resolve(ctx, "reporting")
+
     def test_a_private_definition_is_not_served_without_its_user(
             self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin")
@@ -878,22 +984,22 @@ class TestBootstrapResolution:
             owner.resolve(_ctx(control), "mine")
         assert _opened_as(opened, "mine") == []
 
-    def test_a_public_signed_in_definition_still_needs_a_signed_in_user(
+    def test_a_shared_signed_in_definition_still_needs_a_signed_in_user(
             self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin")
-        _defined(control, ADMIN, "shared", is_public=True)
+        _defined(control, ADMIN, "shared", visibility="shared")
         owner = ConnectionOwner()
 
         with pytest.raises(ConfigError, match="names no signed-in user"):
             owner.resolve(_ctx(control), "shared")
         assert _opened_as(opened, "shared") == []
 
-    def test_an_ambiguous_public_name_is_refused_never_chosen(
+    def test_an_ambiguous_shared_name_is_refused_never_chosen(
             self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
-        _defined(control, ADMIN, "shared", is_public=True, auth_mode="saved_credentials",
+        _defined(control, ADMIN, "shared", visibility="shared", auth_mode="saved_credentials",
                  username="a", credential_ref="env.A_PASSWORD")
-        _defined(control, DEVELOPER, "shared", is_public=True, auth_mode="saved_credentials",
+        _defined(control, DEVELOPER, "shared", visibility="shared", auth_mode="saved_credentials",
                  username="b", credential_ref="env.B_PASSWORD")
         owner = ConnectionOwner()
 
@@ -933,6 +1039,15 @@ class TestBootstrapResolution:
 
 
 class TestAvailable:
+    def test_bootstrap_is_resolvable_by_control_but_hidden_from_connection_lists(self) -> None:
+        bootstrap = SimpleNamespace(name="control", provider="postgres")
+        ctx = _ctx(None, connections=(DECLARED, bootstrap))
+        ctx.control = SimpleNamespace(connection="control")
+        owner = ConnectionOwner()
+
+        assert owner.resolve(ctx, "control").name == "control"
+        assert list(owner.available(ctx)) == [DECLARED.name]
+
     """#1605: ConnectionOwner lists every connection a context may use -- declared, then
     user-managed by the same visibility resolve applies -- opening none of them."""
 
@@ -948,12 +1063,12 @@ class TestAvailable:
         assert list(listed) == ["rey_apps"]
         assert opened == []
 
-    def test_unsigned_lists_the_public_definitions_only(self, control: StandInControl,
+    def test_unsigned_lists_the_shared_definitions_only(self, control: StandInControl,
                                                        opened: list) -> None:
         _user(control, "sub-admin")
-        self._saved(control, ADMIN, "reporting", is_public=True)
+        self._saved(control, ADMIN, "reporting", visibility="shared")
         self._saved(control, ADMIN, "mine")
-        _defined(control, ADMIN, "shared", is_public=True)  # signed-in: needs a user
+        _defined(control, ADMIN, "shared", visibility="shared")  # signed-in: needs a user
         owner = ConnectionOwner()
 
         listed = owner.available(_ctx(control))
@@ -970,8 +1085,8 @@ class TestAvailable:
         from rey_lib.config.bootstrap import ai_connections
 
         _user(control, "sub-admin")
-        self._saved(control, ADMIN, "reader", is_public=True, llm=True)
-        self._saved(control, ADMIN, "reporting", is_public=True)
+        self._saved(control, ADMIN, "reader", visibility="shared", llm=True)
+        self._saved(control, ADMIN, "reporting", visibility="shared")
         self._saved(control, ADMIN, "private_reader", llm=True)
         monkeypatch.setattr(connection_module, "_OWNER", ConnectionOwner())
 
@@ -981,17 +1096,16 @@ class TestAvailable:
 
     def test_signed_in_lists_what_the_read_answers(self, control: StandInControl,
                                                    opened: list) -> None:
-        """#1617: every definition p_connection_get answers; its user filter comes later."""
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
         self._saved(control, ADMIN, "admins_private")
         self._saved(control, DEVELOPER, "developers_private")
-        self._saved(control, DEVELOPER, "public_one", is_public=True)
+        self._saved(control, DEVELOPER, "public_one", visibility="shared")
         owner = ConnectionOwner()
         _present(owner, "identity-a", "sub-admin")
 
         listed = owner.available(_ctx(control, "identity-a"))
 
-        assert sorted(listed) == ["admins_private", "developers_private", "public_one",
+        assert sorted(listed) == ["admins_private", "public_one",
                                   "rey_apps", "rey_apps_signed_in"]
         assert f"{READ}:session" in control.asked
         assert f"{READ}:control" not in control.asked
@@ -1001,9 +1115,9 @@ class TestAvailable:
     def test_a_declared_name_wins_and_an_ambiguous_one_is_listed_as_none(
             self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin"), _user(control, "sub-dev", "rey_developer")
-        self._saved(control, ADMIN, "rey_apps", is_public=True, host="elsewhere")
-        self._saved(control, ADMIN, "twice", is_public=True)
-        self._saved(control, DEVELOPER, "twice", is_public=True)
+        self._saved(control, ADMIN, "rey_apps", visibility="shared", host="elsewhere")
+        self._saved(control, ADMIN, "twice", visibility="shared")
+        self._saved(control, DEVELOPER, "twice", visibility="shared")
         owner = ConnectionOwner()
 
         listed = owner.available(_ctx(control))
@@ -1014,7 +1128,7 @@ class TestAvailable:
     def test_build_connections_never_reads_the_configuration_database(
             self, control: StandInControl, opened: list) -> None:
         _user(control, "sub-admin")
-        self._saved(control, ADMIN, "reporting", is_public=True)
+        self._saved(control, ADMIN, "reporting", visibility="shared")
         asked = list(control.asked)
         monkeypatched = connection_module._OWNER
         try:
@@ -1047,7 +1161,7 @@ class TestTheSubjectIsCarried:
 def _changed(control: StandInControl, row: dict[str, Any], **values: Any) -> dict[str, Any]:
     """The owner's update of ``row`` through Connection.save: every value sent."""
     fields = {key: row[key] for key in ("name", "provider", "host", "database_name", "auth_mode",
-                                        "port", "is_public", "username", "credential_ref")}
+                                        "port", "visibility", "username", "credential_ref")}
     return Connection.save(control, ADMIN, connection_id=row["connection_id"],
                            **{**fields, **values})
 

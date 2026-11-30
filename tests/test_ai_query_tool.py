@@ -90,7 +90,7 @@ def ran(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
 def operations(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
     """Bootstrap's composition over two configured connections, one offered."""
     # ConnectionOwner's enumeration the composition reads (#1615).
-    monkeypatch.setattr(connection_module, "available_connections", lambda ctx: {
+    monkeypatch.setattr(connection_module.ConnectionOwner, "ai_available", lambda _owner, ctx: {
         "llm_reader": _Connection("llm_reader"), "warehouse": _Connection("warehouse"),
     })
     return bootstrap.ai_query_operations(object(), ("llm_reader",))

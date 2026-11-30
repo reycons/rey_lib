@@ -813,6 +813,19 @@ class Workflow:
         self.refuse_edit_while_directing()
         if self.control is None:
             raise ConfigError(f"workflow '{self.name}' has no control database to save to.")
+        from rey_lib.db.connection import connection_owner, workflow_connection_names
+
+        control = getattr(self.runtime, "shared_control", None)
+        if control is not None and control.binds("get_config_connections"):
+            owner = connection_owner()
+            for process in self.processes:
+                for step in process.steps:
+                    added = workflow_connection_names(step.settings) - step.initial_connection_names
+                    for name in added:
+                        try:
+                            owner.resolve(self.runtime, name)
+                        except ConfigError:
+                            raise ConfigError("A workflow edit names an unavailable connection.") from None
         definition = self.configured_definition()
         config = definition["config"]
         execution = config["execution"]

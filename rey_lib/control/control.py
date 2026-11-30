@@ -112,6 +112,22 @@ def _name_of(record: Any) -> str:
     return str(value or "")
 
 
+# These loader operations already use the data_engine role's governed routines.
+_LOADER_ACTIONS = frozenset({
+    "enrich_data_profile",
+    "get_data_profile",
+    "get_data_profile_field_status",
+    "get_datafile_registry",
+    "insert_data_profile",
+    "insert_data_profile_field",
+    "list_transform_targets",
+    "maintain_transform",
+    "save_transform_target",
+    "update_transform_columns",
+    "update_transform_query_sql",
+})
+
+
 class Control:
     """Runtime access to the control database through its procedure map."""
 
@@ -168,9 +184,6 @@ class Control:
         #: is the only thing it cannot work out for itself. None means nobody
         #: said, which is what a process that vanished looks like.
         self.run_outcome: Optional[str] = None
-        # A reference to the shared object, not a config or a raw handle.
-        self.connection = self._resolve_connection()
-
         control_cfg = getattr(ctx, "control", None)
         map_name = getattr(control_cfg, "procedure_map", None)
         if not map_name:
@@ -184,6 +197,8 @@ class Control:
         # Each action this object calls, resolved from the owned map on first
         # use and held for its lifetime (backlog 822).
         self._procedures: dict[str, ProcedureMap] = {}
+        self._loader_routing = False
+        self.connection = self._initialize_connection()
 
         # Only the named map is taken; other maps stay for their own owners.
         maps = list(getattr(ctx, "procedure_maps", None) or [])
@@ -379,6 +394,31 @@ class Control:
             name = control_cfg.get("connection")
         return str(name) if name else None
 
+    def _initialize_connection(self) -> Optional[Any]:
+        """Read the installation definition on bootstrap, then release that handle."""
+        owner = connection_owner()
+        bootstrap = owner.bootstrap(self._ctx)
+        if bootstrap is None:
+            return self._resolve_connection()
+        self.connection = bootstrap
+        try:
+            installation = getattr(self._ctx, "installation", None)
+            if installation is None:
+                raise ConfigError("control: bootstrap requires an installation.")
+            self.set_installation(installation.name)
+            name = self._connection_name()
+            matches = [row for row in self.config_connection_list() if row.get("name") == name]
+            if len(matches) != 1:
+                raise ConfigError(
+                    f"control: expected one database-backed '{name}' connection "
+                    f"for installation '{installation.name}'."
+                )
+            connection = owner.runtime_control(self._ctx, name, matches[0])
+            self._loader_routing = True
+            return connection
+        finally:
+            bootstrap.close()
+
     def _resolve_connection(self) -> Optional[Any]:
         """Take the shared Connection this control database is reached through.
 
@@ -551,6 +591,17 @@ class Control:
 
     # -- dispatcher ---------------------------------------------------------
 
+    def _action_handle(self, action_name: str, required: bool) -> Any:
+        if getattr(self, "_loader_routing", False) and action_name in _LOADER_ACTIONS:
+            try:
+                return connection_owner().configured_consumer(self._ctx, "data_engine").handle()
+            except (ConfigError, DatabaseError):
+                if required:
+                    raise
+                _logger.warning("control: data_engine unavailable for '%s'", action_name)
+                return None
+        return self._handle(required=required)
+
     def _call(self, action_name: str, variables: dict[str, Any],
               required: bool = False) -> Optional[Any]:
         """Execute one control routine through the owned map.
@@ -570,7 +621,7 @@ class Control:
         if not required and not self._is_available():
             return None
 
-        conn = self._handle(required=required)
+        conn = self._action_handle(action_name, required)
         if conn is None:
             return None
 
@@ -626,7 +677,7 @@ class Control:
         if not required and not self._is_available():
             return []
 
-        conn = self._handle(required=required)
+        conn = self._action_handle(action_name, required)
         if conn is None:
             return []
 
@@ -2094,6 +2145,10 @@ class Control:
                               external_user_id: str) -> Optional[dict[str, Any]]:
         """config.f_user_find: the user an external identity belongs to, or None."""
         rows = self._signed_in_rows(connection, "find_user", {
+    def connection_owner_for_identity(self, issuer: str, subject: str) -> Optional[dict[str, Any]]:
+        """Find the Rey user for the canonical resolver's validated identity."""
+        return self.user_row_for_identity(self.connection, issuer, subject)
+
             "identity_provider": str(identity_provider),
             "external_user_id": str(external_user_id),
         })

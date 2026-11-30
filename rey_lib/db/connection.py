@@ -52,6 +52,8 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Mapping, Optional
 
 from rey_lib.db.db_adapter import DBAdapter
@@ -101,12 +103,46 @@ _USER_NAMESPACE = "user"
 #: the signed-in user's own credential, or a saved login whose secret stays outside.
 _SAVED_CREDENTIALS = "saved_credentials"
 _DEFINITION_AUTH_MODES = (SIGNED_IN_USER, _SAVED_CREDENTIALS)
+_PRIVATE = "private"
+_SHARED = "shared"
+_RESTRICTED = "restricted"
+_WORKFLOW_CONNECTIONS: ContextVar = ContextVar("workflow_connections", default=None)
 #: What a user-managed definition is held under: its id, the unambiguous identity.
 _DEFINED_NAMESPACE = "config.connection"
 #: The Control binding user-managed definitions are read through (config.p_connection_get,
 #: #1617): on the signed-in user's connection, or on Control's own before anyone signs in
 #: (#1605: the bootstrap read). An installation without it has none to resolve.
 _DEFINITIONS_BINDING = "get_config_connections"
+
+def workflow_connection_names(settings: Mapping[str, Any]) -> frozenset[str]:
+    """Read the connection fields supported by existing workflow operations."""
+    return frozenset(
+        value
+        for fields in (settings, settings.get("target"), settings.get("source"), settings.get("load"))
+        if isinstance(fields, Mapping)
+        for key in ("connection", "connection_name")
+        if isinstance(value := fields.get(key), str) and value
+    )
+
+
+@contextmanager
+def workflow_connections(ctx: Any, step: Any):
+    """Use only connections already configured when the governed step was opened."""
+    names = (getattr(step, "initial_connection_names", frozenset())
+             & workflow_connection_names(getattr(step, "settings", None) or {}))
+    with configured_connection_names(ctx, names):
+        yield
+
+
+@contextmanager
+def configured_connection_names(ctx: Any, names: frozenset[str]):
+    """Limit lookup to names read by an existing configured runner."""
+    token = _WORKFLOW_CONNECTIONS.set((ctx, names))
+    try:
+        yield
+    finally:
+        _WORKFLOW_CONNECTIONS.reset(token)
+
 
 _db = DBAdapter()
 
@@ -291,8 +327,8 @@ class Connection:
     #
     # A user-managed connection is a definition in config.connection with its
     # authentication in config.connection_auth, belonging to an installation and
-    # owned by a Rey user; private (its owner only) or public (every user of the
-    # installation). Read and written through the shared Control's named methods,
+    # owned by a Rey user, with private or shared visibility. Signed-in access
+    # follows the database read procedure. Definitions use Control's named methods,
     # never directly. A definition is a row of config.connection_vw; record_of turns
     # it into the connection record ConnectionOwner opens, exactly as a declared one.
     # credential_ref is a reference the shared SecretResolver resolves -- never a
@@ -306,7 +342,7 @@ class Connection:
         ``connection`` is the signed-in user's own: the database knows the user from it.
         The row with that id is selected from config.p_connection_get's answer (#1617).
         """
-        return next((row for row in control.config_connection_rows(connection)
+        return next((row for row in Connection.available(control, connection)
                      if row.get("connection_id") == int(connection_id)), None)
 
     @staticmethod
@@ -316,7 +352,8 @@ class Connection:
         Read on the signed-in user's own ``connection`` (#1617). User-specific filtering
         is the procedure's, added there later.
         """
-        return control.config_connection_rows(connection)
+        return [row for row in control.config_connection_rows(connection)
+                if row.get("visibility") != _RESTRICTED]
 
     @staticmethod
     def listed(control: Any) -> list[dict[str, Any]]:
@@ -332,7 +369,7 @@ class Connection:
     def save(control: Any, connection: Any, *, name: str, provider: str,
              host: Optional[str] = None, database_name: Optional[str] = None,
              auth_mode: Optional[str] = None, connection_id: Optional[int] = None,
-             port: Optional[int] = None, is_public: bool = False,
+             port: Optional[int] = None, visibility: str = _PRIVATE,
              username: Optional[str] = None, credential_ref: Optional[str] = None,
              llm: Optional[bool] = None,
              display_name: Optional[str] = None,
@@ -355,13 +392,15 @@ class Connection:
         leaves an existing definition's authentication unchanged.
 
         Raises:
-            ConfigError: When the authentication mode is not one a definition may declare.
+            ConfigError: When visibility or the authentication mode is invalid.
         """
+        if visibility not in (_PRIVATE, _SHARED, _RESTRICTED):
+            raise ConfigError(f"Connection visibility must be private, shared, or restricted, got {visibility!r}.")
         if auth_mode is not None:
             _check_auth_mode(auth_mode)
         return control.save_config_connection(connection, {
             "connection_id": None if connection_id is None else int(connection_id),
-            "name": name, "is_public": bool(is_public), "provider": provider, "host": host,
+            "name": name, "visibility": visibility, "provider": provider, "host": host,
             "port": port, "database_name": database_name, "auth_mode": auth_mode,
             "username": username, "credential_ref": credential_ref,
             "llm": None if llm is None else bool(llm),
@@ -430,8 +469,9 @@ class Connection:
 
     @staticmethod
     def projection_of(definition: Any) -> dict[str, Any]:
-        """A definition as a surface draws it: everything but its credential reference."""
-        return {key: value for key, value in dict(definition).items() if key != "credential_ref"}
+        """A definition as a surface draws it, without server-side credential material."""
+        return {key: value for key, value in dict(definition).items()
+                if key not in ("credential_ref", "provider_configuration")}
 
 
 class ConnectionOwner:
@@ -493,6 +533,16 @@ class ConnectionOwner:
         """A label for runtime collection reporting."""
         return "connections"
 
+    def bootstrap(self, ctx: Any) -> Optional[Connection]:
+        """Open a fresh canonical Connection for installation initialization."""
+        record = _connection_definitions(ctx).get("bootstrap")
+        return Connection(record, ctx=ctx) if record is not None else None
+
+    def runtime_control(self, ctx: Any, name: str, definition: dict[str, Any]) -> Connection:
+        """Hold the installation's database-backed Control connection by definition ID."""
+        key = (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{definition['connection_id']}")
+        return self._held(ctx, key, name, "", Connection.record_of(definition))
+
     def resolve(
         self, ctx: Any, name: str, definition: Optional[dict[str, Any]] = None,
         *, role: Optional[str] = None,
@@ -548,6 +598,9 @@ class ConnectionOwner:
         # Connection over one definition, and two handles where the estate
         # guarantees one.
         name = _effective_connection_name(ctx, name)
+        definitions = _connection_definitions(ctx)
+        if "bootstrap" in definitions and name in ("bootstrap", "control"):
+            raise ConfigError(f"connection: '{name}' is reserved for installation internals.")
 
         key = (_config_identity(ctx), str(name))
         held = self._owned.get(key)
@@ -555,7 +608,6 @@ class ConnectionOwner:
             return held
         identity = _database_identity(ctx)
 
-        definitions = _connection_definitions(ctx)
         record = definitions.get(str(name))
         if record is None:
             # Declared first: the installation's connections (system connections)
@@ -665,7 +717,7 @@ class ConnectionOwner:
           from the session. The definitions are the installation's available ones, as
           the procedure answers them (its user-specific filtering is added there later).
         - Otherwise -- startup, before anyone signs in (#1605): read on the shared
-          Control's own connection. Only public definitions resolve here; a private one
+          Control's own connection. Only shared definitions resolve here; a private one
           belongs to its owner and is never served without that user.
 
         None where the read is not bound or no definition of that name answers.
@@ -676,6 +728,9 @@ class ConnectionOwner:
         """
         named = [row for row in self._visible_definitions(ctx, identity)
                  if row.get("name") == name]
+        scope = _WORKFLOW_CONNECTIONS.get()
+        if scope is not None and scope[0] is ctx and name in scope[1]:
+            named.extend(self._configured_definitions(ctx, name, visibility=_RESTRICTED))
         if not named:
             return None
         if len(named) > 1:
@@ -688,12 +743,64 @@ class ConnectionOwner:
         return (Connection.record_of(row),
                 (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}"))
 
+    def _configured_definitions(self, ctx: Any, name: str, *, visibility: str | None = None):
+        control = getattr(ctx, "shared_control", None)
+        if control is None or not control.binds(_DEFINITIONS_BINDING) or name in ("bootstrap", "control"):
+            return []
+        return [row for row in Connection.listed(control)
+                if row.get("name") == name
+                and row.get("visibility") in (_SHARED, _RESTRICTED)
+                and (visibility is None or row.get("visibility") == visibility)]
+
+    def configured_consumer(self, ctx: Any, name: str) -> Connection:
+        """Resolve a connection named by an application's own configuration."""
+        rows = self._configured_definitions(ctx, name)
+        if len(rows) != 1:
+            raise ConfigError(f"connection: expected one configured application connection '{name}'.")
+        row = rows[0]
+        key = (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}")
+        return self._held(ctx, key, name, _database_identity(ctx), Connection.record_of(row))
+
+    def ai_available(self, ctx: Any) -> dict[str, Any]:
+        """Resolve the connections already enabled for the AI application's SQL tools."""
+        general = self.available(ctx)
+        available = {name: conn for name, conn in general.items() if conn.llm}
+        declared = _connection_definitions(ctx)
+        control = getattr(ctx, "shared_control", None)
+        if control is None or not control.binds(_DEFINITIONS_BINDING):
+            return available
+        rows = Connection.listed(control)
+        for row in rows:
+            if row.get("visibility") != _RESTRICTED or row.get("llm") is not True:
+                continue
+            name = row["name"]
+            if name in general or name in declared or name in ("bootstrap", "control"):
+                continue
+            if sum(candidate.get("name") == name for candidate in rows) != 1:
+                continue
+            record = Connection.record_of(row)
+            identity = _database_identity(ctx)
+            if not identity and _requires_signed_in_user(record):
+                continue
+            key = (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}")
+            available[name] = self._held(ctx, key, name, identity, record)
+        return available
+
+    def _owner_id(self, control: Any, identity: str) -> Optional[int]:
+        if not identity or not control.binds("find_user"):
+            return None
+        credential = self._credential(identity)
+        if not credential.subject:
+            return None
+        row = control.connection_owner_for_identity(credential.issuer, credential.subject)
+        return row.get("user_id") if row else None
+
     def _visible_definitions(self, ctx: Any, identity: str) -> list[dict[str, Any]]:
         """The user-managed definitions this context may use, as rows of config.connection_vw.
 
         The one place the read ``_defined`` describes is made: for a signed-in user,
         config.p_connection_get's answer on the user's configuration connection, as it
-        is; otherwise the public ones, read on the shared Control's own connection (the
+        is; otherwise the shared ones, read on the shared Control's own connection (the
         startup rule). Empty where the read is not bound, or while a read is already in
         progress on this thread.
         """
@@ -705,21 +812,26 @@ class ConnectionOwner:
         _RESOLVING.active = True
         try:
             configuration = self.configuration_connection(ctx) if identity else None
-            if configuration is not None:
-                return list(Connection.available(control, configuration))
-            return [row for row in Connection.listed(control) if row.get("is_public") is True]
+            rows = (Connection.available(control, configuration) if configuration is not None
+                    else Connection.listed(control))
+            private = [row for row in rows if row.get("visibility") == _PRIVATE]
+            owner_id = self._owner_id(control, identity) if private else None
+            return [row for row in rows if row.get("visibility") == _SHARED
+                    or (row.get("visibility") == _PRIVATE and owner_id is not None
+                        and row.get("owner_user_id") == owner_id)]
         finally:
             _RESOLVING.active = False
 
     def available(self, ctx: Any) -> dict[str, Any]:
         """Every connection this context may use, by name, none of them opened (#1605).
 
-        The installation's declared connections first -- the YAML is authoritative for
+        The YAML bootstrap connection used by Control is omitted from this listing.
+        The installation's other declared connections come first. YAML is authoritative for
         what it declares, bootstrap and system connections among them -- exactly as
         ``build_connections`` holds them: a signed-in-user record only where the
         context names a user. Then the user-managed definitions this context may use
         (``_visible_definitions``: config.p_connection_get's answer for a signed-in
-        user, or the public with no one signed in), each under its name where that name is not
+        user, or shared definitions with no one signed in), each under its name where that name is not
         declared and no other usable definition shares it -- an ambiguous name
         resolves to none, so it is listed as none. Each is the same object
         ``resolve`` answers for it, held by this owner; nothing opens until used.
@@ -728,10 +840,16 @@ class ConnectionOwner:
             ConfigError: As ``resolve`` does for a declared connection.
         """
         identity = _database_identity(ctx)
+        declarations = _connection_definitions(ctx)
+        control = getattr(ctx, "control", None)
+        control_name = control.get("connection") if isinstance(control, dict) else getattr(control, "connection", None)
+        internal = {control_name}
+        if "bootstrap" in declarations:
+            internal.update(("bootstrap", "control"))
         found: dict[str, Any] = {
             name: self.resolve(ctx, name)
-            for name, record in _connection_definitions(ctx).items()
-            if identity or not _requires_signed_in_user(record)
+            for name, record in declarations.items()
+            if name not in internal and (identity or not _requires_signed_in_user(record))
         }
         rows = self._visible_definitions(ctx, identity)
         counts: dict[str, int] = {}
@@ -739,7 +857,7 @@ class ConnectionOwner:
             counts[str(row.get("name") or "")] = counts.get(str(row.get("name") or ""), 0) + 1
         for row in rows:
             name = str(row.get("name") or "")
-            if not name or name in found or counts[name] != 1:
+            if not name or name in internal or name in found or counts[name] != 1:
                 continue
             record = Connection.record_of(row)
             if not identity and _requires_signed_in_user(record):
@@ -1172,7 +1290,7 @@ def build_connections(ctx: Any) -> dict[str, Connection]:
     return {
         name: _OWNER.resolve(ctx, name)
         for name, record in _connection_definitions(ctx).items()
-        if identity or not _requires_signed_in_user(record)
+        if name != "bootstrap" and (identity or not _requires_signed_in_user(record))
     }
 
 
