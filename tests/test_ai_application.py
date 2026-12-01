@@ -480,6 +480,43 @@ class TestDestinations:
         assert "artifact_types" not in ai._transports.transport.requested[0]  # noqa: SLF001
 
 
+# -- which tasks apply to a subject: its supported destinations (#1789) ----------------
+
+class TestApplicability:
+    """One rule for the seat, for selection and for a named task: a task applies when its
+    governed destination is none or one the subject supports."""
+
+    def test_a_subject_applying_no_answer_is_offered_only_presentation_tasks(self) -> None:
+        ai, file_like = _destined(), _Subject(supports=())
+        assert ai.applicable_tasks(file_like) == ("review_load",)
+        assert ai.seat(file_like)["ai_tasks"] == ["review_load"]
+
+    def test_a_subject_applying_its_statement_is_offered_the_statement_tasks(self) -> None:
+        ai, loader_like = _destined(), _Subject(supports=("source.statement",))
+        assert ai.applicable_tasks(loader_like) == ("comment_code", "generate_sql", "review_load")
+
+    def test_without_a_subject_every_available_task_applies(self) -> None:
+        ai = _destined()
+        assert ai.applicable_tasks() == ai.task_keys()
+        assert ai.seat()["ai_tasks"] == list(ai.task_keys())
+
+    def test_selection_is_offered_only_the_applicable_tasks(self) -> None:
+        ai = _destined()
+        ai.call(object(), "", "what is this", lambda message: None,
+                subject=_Subject(supports=()))
+        requested = ai._transports.transport.requested[0]  # noqa: SLF001
+        assert requested["candidates"] == ["review_load"]
+        assert "artifact_types" not in requested
+
+    def test_a_named_task_that_cannot_deliver_to_the_subject_is_refused_before_ai_app(
+            self) -> None:
+        ai = _destined()
+        with pytest.raises(AIRequestError, match="source.statement, which this subject"):
+            ai.call(object(), "comment_code", "comment it", lambda message: None,
+                    subject=_Subject(supports=()))
+        assert ai._transports.launched == []  # noqa: SLF001
+
+
 class TestAcceptance:
     """Delivery, never execution: the answer stays the completed task's either way."""
 
@@ -577,7 +614,10 @@ class _Lifecycle(ApplicationAI):
     def call(self, runtime: Any, task_key: str, text: str, relay: Any,
              context: Any = None, origin: Any = None, *, subject_reference: Any = None,
              coordinates: Any = None, engine: Any = None,
-             requested_by_task_run_id: Any = None) -> None:
+             requested_by_task_run_id: Any = None, subject: Any = None) -> None:
+        # ``subject`` is what answer hands the real call for applicability (#1789); the
+        # real rule is exercised in TestApplicability, not by this stand-in.
+        del subject
         self.calls.append({"task_key": task_key, "text": text, "context": context,
                            "origin": origin, "subject_reference": subject_reference,
                            "coordinates": coordinates, "engine": engine,
@@ -599,14 +639,23 @@ class _Lifecycle(ApplicationAI):
 
 
 class _Subject:
-    """An application's AI subject: what it supplies, and what it was asked to accept."""
+    """An application's AI subject: what it supplies, what it supports, and what it was
+    asked to accept.
+
+    ``supports`` is the subject's own statement of where it applies an answer (#1789):
+    by default the query's statement, the one destination these tests' subject applies.
+    """
 
     def __init__(self, reference: Any = None, refuses_input: bool = False,
-                 applies: bool = True) -> None:
+                 applies: bool = True, supports: tuple[str, ...] = ("query.statement",)) -> None:
         self.reference = reference if reference is not None else {"kind": "views", "name": "v"}
         self.refuses_input = refuses_input
         self.applies = applies
+        self.supports = supports
         self.accepted: list[tuple[str, str]] = []
+
+    def supported_destinations(self) -> tuple[str, ...]:
+        return self.supports
 
     def subject_reference(self) -> Any:
         return self.reference
