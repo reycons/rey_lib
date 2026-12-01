@@ -8,7 +8,6 @@ Defined here and hosted live by tree_app (#1218); one implementation of each:
                      names, and the unsigned identity it binds a record to
     TreeProjection   one reader's live Tree: admitted records and source state;
                      public_node states a node outside the Tree (PUBLIC_NODE_FIELDS)
-    inspection       what may be disclosed of a node, and how far it may expand
     TreeTraversal    library traversal: route a node to its source, read, cap, admit
     sources          the declared non-persisted source names, and their adapters
 
@@ -34,13 +33,6 @@ from rey_lib.tree.declarations import (
 )
 from rey_lib.tree.folder import FileDataObject, folder_children
 from rey_lib.tree.jsonl import JsonlDataObject
-from rey_lib.tree.inspection import (
-    EXPANSION_LIMIT,
-    INSPECTED_FIELDS,
-    expand,
-    inspected,
-    subject,
-)
 from rey_lib.tree.persisted import (
     TREE_CONNECTION,
     TREE_SCHEMA,
@@ -91,10 +83,8 @@ __all__ = [
     "DATABASE_SOURCE",
     "DECLARED_SOURCES",
     "DatabaseDataObject",
-    "EXPANSION_LIMIT",
     "FOLDER_SOURCE",
     "FileDataObject",
-    "INSPECTED_FIELDS",
     "JSONL_SOURCE",
     "JsonlDataObject",
     "NODE_TYPE_ACTION_VIEW_NAME",
@@ -110,16 +100,13 @@ __all__ = [
     "TreeProjection",
     "TreeTraversal",
     "declared_fact",
-    "expand",
     "folder_children",
-    "inspected",
     "interacted_declaration",
     "offered",
     "offered_actions",
     "persisted_tree",
     "public_node",
     "rey_lib_sources",
-    "subject",
     "tree_children",
     "tree_groups",
     "tree_group_selection",
