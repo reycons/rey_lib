@@ -60,6 +60,10 @@ TEXT_CLICK_PLACEMENT = "text_click"
 RIGHT_CLICK_PLACEMENT = "right_click"
 CLICK_PLACEMENTS = (TEXT_CLICK_PLACEMENT, RIGHT_CLICK_PLACEMENT)
 BUTTON_PLACEMENT = "button"
+
+#: The system explain interaction (#1834). Not a placement and never declared by a
+#: node type: every displayed object can be explained, so it names no action.
+EXPLAIN_INTERACTION = "explain"
 PANEL_PLACEMENT = "panel"
 
 #: The one form of a field reference inside a declared target (#1143): an object

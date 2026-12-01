@@ -24,6 +24,7 @@ from rey_lib.tree.collection import CollectionDataObject
 from rey_lib.tree.composition import RUNTIME_BINDINGS, tree_children, tree_group_selection, tree_groups, tree_roots
 from rey_lib.tree.database import DatabaseDataObject
 from rey_lib.tree.declarations import (
+    EXPLAIN_INTERACTION,
     NODE_TYPE_ACTION_VIEW_NAME,
     NodeTypeActionDataObject,
     declared_fact,
@@ -83,6 +84,7 @@ __all__ = [
     "DATABASE_SOURCE",
     "DECLARED_SOURCES",
     "DatabaseDataObject",
+    "EXPLAIN_INTERACTION",
     "FOLDER_SOURCE",
     "FileDataObject",
     "JSONL_SOURCE",
