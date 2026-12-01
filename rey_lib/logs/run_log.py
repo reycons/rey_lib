@@ -612,6 +612,115 @@ class RunLog:
         if nest_level not in self._level_anchors:
             self._level_anchors[nest_level] = run_log_id
 
+    def records(self) -> list[dict[str, Any]]:
+        """This log's records, read from its JSONL file; empty without one.
+
+        Available at any point in the log's life, independently of ``close``.
+
+        Returns
+        -------
+        list[dict[str, Any]]
+            The records in file order; ``[]`` when the log has no JSONL file.
+        """
+        from rey_lib.files.data_file.base import DataFile
+
+        path = self.path()
+        if path is None or not Path(path).exists():
+            return []
+        # Keep the read out of this log's own evidence.
+        content = Path(path).read_text(encoding="utf-8")
+        source = DataFile.for_path(path, file_type="JSONL", encoding="utf-8")
+        _, values = source.read_jsonl_records(content, max_records=None)
+        return [record for record in values if isinstance(record, dict)]
+
+    def summary(self) -> Optional[dict[str, Any]]:
+        """Build this log's results summary from its records, without persisting it.
+
+        Returns
+        -------
+        dict[str, Any] | None
+            The summary; None when the log has no JSONL file to summarize.
+        """
+        from datetime import datetime, timezone
+
+        path = self.path()
+        if path is None or not Path(path).exists():
+            return None
+        records = self.records()
+        sections = self._run_log_sections(records)
+        identity = self._run_log_identity(Path(path), records, sections)
+        return results_summary.build_results_summary(
+            sections, identity, records, {"kind": "app"},
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            normalized_artifacts=self.normalize_artifacts(records),
+        )
+
+    def generate_summary(self) -> Optional[int]:
+        """Build this log's results summary and persist it as a RESULTS_SUMMARY record.
+
+        Returns
+        -------
+        int | None
+            What ``append`` returns for the persisted record; None when there is
+            no summary to persist.
+        """
+        summary = self.summary()
+        if summary is None:
+            return None
+        fields = dict(summary)
+        fields.pop("record_type", None)
+        return self.append("RESULTS_SUMMARY", **fields)
+
+    def interpret_records(self, application_ai: Any, runtime: Any) -> Any:
+        """Interpret this log's records through the governed interpretation task.
+
+        Parameters
+        ----------
+        application_ai : Any
+            The caller's ``ApplicationAI``, which runs the task.
+        runtime : Any
+            The caller's runtime, passed to ``run_to_end`` and not held here.
+
+        Returns
+        -------
+        Any
+            What ``application_ai.run_to_end`` returns.
+        """
+        from rey_lib.ai.evidence import INTERPRETATION_TASK
+
+        records = self.records()
+        return application_ai.run_to_end(
+            runtime, INTERPRETATION_TASK, json.dumps(records, default=str, indent=2),
+            origin=self.parent_context(),
+        )
+
+    def interpret_summary(self, application_ai: Any, runtime: Any) -> Any:
+        """Interpret this log's results summary through the governed interpretation task.
+
+        Parameters
+        ----------
+        application_ai : Any
+            The caller's ``ApplicationAI``, which runs the task.
+        runtime : Any
+            The caller's runtime, passed to ``run_to_end`` and not held here.
+
+        Returns
+        -------
+        Any
+            What ``application_ai.run_to_end`` returns; None when the log has no
+            summary to interpret.
+        """
+        from rey_lib.ai.evidence import INTERPRETATION_TASK
+
+        summary = self.summary()
+        if summary is None:
+            return None
+        return application_ai.run_to_end(
+            runtime, INTERPRETATION_TASK, json.dumps(summary, default=str, indent=2),
+            context={"record_type": summary["record_type"], "record": summary},
+            origin=self.parent_context(),
+        )
+
     def close(self) -> None:
         """Complete this log's automatic summary and timeline, once.
 
@@ -622,32 +731,14 @@ class RunLog:
         """
         if self._closed:
             return
-        from datetime import datetime, timezone
         from rey_lib.errors.error_utils import AppError
-        from rey_lib.files.data_file.base import DataFile
 
         try:
             if self.phases.active_phase() is not None:
                 self.enter_phase("summarize")
-            path = self.path()
-            if path is not None and Path(path).exists():
-                # Keep the completion read out of this log's own evidence.
-                content = Path(path).read_text(encoding="utf-8")
-                source = DataFile.for_path(path, file_type="JSONL", encoding="utf-8")
-                _, values = source.read_jsonl_records(content, max_records=None)
-                records = [record for record in values if isinstance(record, dict)]
-                types = [RunLogRecord(record).record_type for record in records]
-                if "RUN_COMPLETE" in types and "RESULTS_SUMMARY" not in types:
-                    sections = self._run_log_sections(records)
-                    identity = self._run_log_identity(Path(path), records, sections)
-                    summary = results_summary.build_results_summary(
-                        sections, identity, records, {"kind": "app"},
-                        timestamp=datetime.now(timezone.utc).isoformat(),
-                        normalized_artifacts=self.normalize_artifacts(records),
-                    )
-                    fields = dict(summary)
-                    fields.pop("record_type", None)
-                    self.append("RESULTS_SUMMARY", **fields)
+            types = [RunLogRecord(record).record_type for record in self.records()]
+            if "RUN_COMPLETE" in types and "RESULTS_SUMMARY" not in types:
+                self.generate_summary()
         except Exception as exc:  # noqa: BLE001 -- this is the log's completion boundary
             error = exc if isinstance(exc, AppError) else AppError(
                 f"unexpected {type(exc).__name__}")

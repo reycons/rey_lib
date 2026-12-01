@@ -277,3 +277,136 @@ def test_completion_honors_the_declared_jsonl_output_even_with_a_nonstandard_suf
     log.close()
     types = [record["record_type"] for record in _records(path)]
     assert types[-2:] == ["RESULTS_SUMMARY", "RUN_PHASES"]
+
+
+def test_records_returns_the_jsonl_records_before_close(tmp_path: Path) -> None:
+    """records() reads the log's file at any point, without closing it."""
+    run_log, log = _completed_run(tmp_path)
+    assert run_log.records() == _records(log)
+    assert [r["record_type"] for r in run_log.records()][-1] == "RUN_COMPLETE"
+    assert not run_log.is_closed
+
+
+def test_records_is_empty_without_jsonl(tmp_path: Path) -> None:
+    """A log with no JSONL file has no records to read."""
+    from tests.conftest import make_run_log
+
+    log = make_run_log(tmp_path, destination="db")
+    log_run_start(log)
+    assert log.records() == []
+
+
+def test_summary_builds_without_persisting(tmp_path: Path) -> None:
+    """summary() returns the results summary and writes nothing."""
+    run_log, log = _completed_run(tmp_path)
+    before = _records(log)
+    summary = run_log.summary()
+    assert summary is not None
+    assert summary["status"] == "success"
+    assert summary["run_id"] == "r1"
+    assert _records(log) == before
+    assert not run_log.is_closed
+
+
+def test_summary_is_none_without_jsonl(tmp_path: Path) -> None:
+    """A log with no JSONL file has nothing to summarize."""
+    from tests.conftest import make_run_log
+
+    log = make_run_log(tmp_path, destination="db")
+    log_run_start(log)
+    log_run_complete(log, "success")
+    assert log.summary() is None
+
+
+def test_generate_summary_persists_one_results_summary(tmp_path: Path) -> None:
+    """generate_summary() appends RESULTS_SUMMARY; close() then adds no second one."""
+    run_log, log = _completed_run(tmp_path)
+    before = _records(log)
+    run_log.generate_summary()
+    after = _records(log)
+    assert [r["record_type"] for r in after[len(before):]] == ["RESULTS_SUMMARY"]
+    assert after[-1]["status"] == "success"
+    run_log.close()
+    types = [r["record_type"] for r in _records(log)]
+    assert types.count("RESULTS_SUMMARY") == 1
+    assert types[-1] == "RUN_PHASES"
+
+
+def test_generate_summary_without_jsonl_persists_nothing(tmp_path: Path) -> None:
+    """Without a JSONL file generate_summary() returns None and appends nothing."""
+    from tests.conftest import make_run_log
+
+    log = make_run_log(tmp_path, destination="db")
+    log_run_start(log)
+    log_run_complete(log, "success")
+    assert log.generate_summary() is None
+    assert [row["record_type"] for row in log.writer._database.rows] == [
+        "RUN_START", "RUN_COMPLETE",
+    ]
+
+
+def _application_ai(answer: dict) -> tuple[SimpleNamespace, list]:
+    """A stand-in ApplicationAI whose run_to_end records each call and answers ``answer``."""
+    calls: list = []
+
+    def run_to_end(runtime, task_key, text, **keywords):
+        calls.append((runtime, task_key, text, keywords))
+        return answer
+
+    return SimpleNamespace(run_to_end=run_to_end), calls
+
+
+def test_interpret_records_runs_the_governed_task_on_the_records(tmp_path: Path) -> None:
+    """interpret_records() sends the records as text with this log's origin."""
+    from rey_lib.ai.evidence import INTERPRETATION_TASK
+
+    run_log, log = _completed_run(tmp_path)
+    answer = {"status": "COMPLETED"}
+    application_ai, calls = _application_ai(answer)
+    runtime = SimpleNamespace()
+
+    assert run_log.interpret_records(application_ai, runtime) is answer
+    [(sent_runtime, task_key, text, keywords)] = calls
+    assert sent_runtime is runtime
+    assert task_key == INTERPRETATION_TASK
+    assert json.loads(text) == _records(log)
+    assert keywords == {"origin": run_log.parent_context()}
+
+
+def test_interpret_summary_runs_the_governed_task_on_the_summary(tmp_path: Path) -> None:
+    """interpret_summary() sends the summary as text and context with this log's origin."""
+    from rey_lib.ai.evidence import INTERPRETATION_TASK
+
+    run_log, log = _completed_run(tmp_path)
+    before = _records(log)
+    answer = {"status": "COMPLETED"}
+    application_ai, calls = _application_ai(answer)
+    runtime = SimpleNamespace()
+
+    assert run_log.interpret_summary(application_ai, runtime) is answer
+    [(sent_runtime, task_key, text, keywords)] = calls
+    sent = json.loads(text)
+    assert sent_runtime is runtime
+    assert task_key == INTERPRETATION_TASK
+    assert sent["record_type"] == "RESULTS_SUMMARY"
+    assert sent["status"] == "success"
+    assert keywords["context"]["record_type"] == "RESULTS_SUMMARY"
+    assert json.loads(json.dumps(keywords["context"]["record"], default=str)) == sent
+    assert keywords["origin"] == run_log.parent_context()
+    assert _records(log) == before
+
+
+def test_interpretation_without_jsonl(tmp_path: Path) -> None:
+    """Without a JSONL file: records are interpreted as empty; no summary is interpreted."""
+    from tests.conftest import make_run_log
+
+    log = make_run_log(tmp_path, destination="db")
+    log_run_start(log)
+    log_run_complete(log, "success")
+    application_ai, calls = _application_ai({"status": "COMPLETED"})
+
+    assert log.interpret_summary(application_ai, SimpleNamespace()) is None
+    assert calls == []
+    log.interpret_records(application_ai, SimpleNamespace())
+    [(_, _, text, _)] = calls
+    assert json.loads(text) == []
