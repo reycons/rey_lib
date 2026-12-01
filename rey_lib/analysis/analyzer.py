@@ -1,9 +1,5 @@
 """
-First-class analysis domain types and the Analyzer entry point.
-
-The Analyzer is the primary public interface for contract-driven data
-analysis.  Pipeline, Stage, RunRequest, and runner are internal machinery
-that Analyzer composes — callers never need to import them directly.
+First-class analysis domain types: the analysis contract and its loader.
 
 Domain model
 ------------
@@ -14,12 +10,6 @@ AnalysisContractSpec
 AnalysisContract
     A fully loaded contract — both base fields (name, version, hash, body)
     and domain spec in one object.
-AnalysisResult
-    The result of one analysis run: structured data, preparation metadata,
-    status, and a full audit record.
-Analyzer
-    Orchestrates the full lifecycle: load → extract → prepare → run LLM →
-    validate → return AnalysisResult.
 
 Analysis contract frontmatter
 ------------------------------
@@ -53,8 +43,6 @@ Public API
 ----------
 AnalysisContractSpec
 AnalysisContract
-AnalysisResult
-Analyzer
 parse_analysis_contract(text, fmt)
 analysis_contract(control, name)
 """
@@ -65,20 +53,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from rey_lib.ai.errors import AIConfigurationError, AIUnavailableError
-from rey_lib.analysis.api import RunRequest
+from rey_lib.ai.errors import AIConfigurationError
 from rey_lib.analysis.contract import Contract, parse_contract
-from rey_lib.analysis.datasource import DataSource
-from rey_lib.analysis.preparation import PreparedInput, prepare
-from rey_lib.analysis.records import ExecutionRecord
-from rey_lib.artifacts import ArtifactStore
 from rey_lib.logs.app_logger import AppLogger
 
 __all__ = [
     "AnalysisContractSpec",
     "AnalysisContract",
-    "AnalysisResult",
-    "Analyzer",
     "analysis_contract",
     "parse_analysis_contract",
 ]
@@ -171,36 +152,6 @@ class AnalysisContract:
     def hash(self) -> str:
         """SHA-256 of the full contract text."""
         return self.base.hash
-
-
-@dataclass(frozen=True)
-class AnalysisResult:
-    """Result of one Analyzer.analyze() call.
-
-    Attributes
-    ----------
-    run_id : str
-        UUID of the underlying ExecutionRecord.
-    status : str
-        One of the STATUS_* constants from records.py.
-    data : Optional[dict[str, Any]]
-        Validated structured output from the LLM.  None when status is not
-        ``success`` or ``pending_approval``.
-    prepared : PreparedInput
-        Full preparation metadata — what columns, rows, and text the LLM saw.
-    errors : list[str]
-        Validation or provider error messages.  Empty on success.
-    record : Optional[ExecutionRecord]
-        Full execution record for callers that need audit detail.
-    """
-
-    run_id:    str
-    status:    str
-    data:      Optional[dict[str, Any]]
-    raw_text:  Optional[str]
-    prepared:  PreparedInput
-    errors:    list[str]
-    record:    Optional[ExecutionRecord]
 
 
 # ---------------------------------------------------------------------------
@@ -335,117 +286,3 @@ def parse_analysis_contract(text: str, fmt: str) -> AnalysisContract:
     )
 
     return AnalysisContract(base=base, spec=spec)
-
-
-# ---------------------------------------------------------------------------
-# Analyzer
-# ---------------------------------------------------------------------------
-
-class Analyzer:
-    """Orchestrate contract-driven data analysis.
-
-    The Analyzer is the main entry point for application code.  It owns the
-    full lifecycle: hold the contract, then call analyze() with any
-    DataSource.
-
-    Parameters
-    ----------
-    contract : AnalysisContract
-        The analysis contract, as :func:`analysis_contract` read it.
-    provider : str
-        Provider name (e.g. 'anthropic', 'openai', 'ollama').
-    model : str
-        Model identifier (e.g. 'claude-sonnet-4-6').
-    api_key : str
-        API key for the provider.  Not required for 'ollama'.
-    log : Optional[Path]
-        JSONL file where execution records are appended.
-    artifact_store : Optional[ArtifactStore]
-        When provided, the parsed response is written after each successful run.
-    redaction_filter : Optional[RedactionFilter]
-        Applied to the rendered prompt text before it reaches the provider.
-        Complements per-column redaction rules in the contract spec.
-    max_extract : int
-        Hard upper bound on rows extracted from the DataSource.  The
-        preparation pipeline samples down to ``contract.spec.max_rows``.
-    requires_approval : bool
-        When True, every successful run is stored as ``pending_approval``
-        and the caller must approve before the result is considered final.
-    """
-
-    def __init__(
-        self,
-        contract:         AnalysisContract,
-        ai:               Any                          = None,
-        profile_id:       str                          = "",
-        log:              Optional[Path]               = None,
-        artifact_store:   Optional[ArtifactStore]     = None,
-        redactor:         Optional[Any]                = None,
-        max_extract:      int                          = 10_000,
-        requires_approval: bool                        = False,
-        artifact_processing: Optional[dict[str, Any]]  = None,
-        run_log:               Any                     = None,
-        payload_id:            Optional[str]           = None,
-    ) -> None:
-        """Hold the contract and the runtime this analysis executes on.
-
-        ``ai`` is the bootstrap-owned shared runtime, handed in rather than
-        discovered. Which provider and model answer, and how a failed call is
-        retried, are its decisions -- this object names a profile and nothing
-        more about how the model is reached.
-        """
-        self._contract         = contract
-        self._ai               = ai
-        self._profile_id       = profile_id
-        self._log              = Path(log) if log else None
-        self._artifact_store   = artifact_store
-        self._redactor         = redactor
-        self._max_extract      = max_extract
-        self._requires_approval = requires_approval
-        self._artifact_processing = artifact_processing or {}
-        # Resolved llm_evaluation.payload_log_path / run_log_path, supplied by the
-        # ctx-holding caller exactly as the run-log ``log`` path already is
-        # (SGC_Rey_LLM_Evaluation_Append_Only_Log). Evaluation logging is additive.
-        self._run_log               = run_log
-        self._payload_id            = payload_id
-
-        _logger.info(
-            "analyzer: holding contract '%s' v%s",
-            self._contract.name,
-            self._contract.version,
-        )
-
-    @property
-    def contract(self) -> AnalysisContract:
-        """The loaded analysis contract."""
-        return self._contract
-
-    def analyze(
-        self,
-        source:      DataSource,
-        analysis_id: str,
-    ) -> AnalysisResult:
-        """Run the full analysis lifecycle for one data source.
-
-        Refused: analysis contracts ran on the legacy AI executor, which #1025
-        removed. Running them on the live AI is #1283.
-
-        Parameters
-        ----------
-        source : DataSource
-            The data origin to analyse.
-        analysis_id : str
-            Identifier for this analysis run — stored in every audit record.
-            Use a meaningful value such as a batch ID or timestamp slug.
-
-        Raises
-        ------
-        AIUnavailableError
-            Always, naming backlog #1283.
-        """
-        # Analysis contracts ran on the legacy AI executor, removed by #1025 with
-        # no replacement; refused here, before anything is extracted or sent.
-        raise AIUnavailableError(
-            f"Analysis contract '{self._contract.name}' cannot run: analysis "
-            "contracts do not run on the live AI yet (backlog #1283)."
-        )

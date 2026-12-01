@@ -1,12 +1,12 @@
 """The live AI owns its installation's AI settings: edit in session, Save persists (#1191).
 
-An edit changes the live AI's working settings and writes nothing. Save writes
-each changed scope's STATED values through Control and re-reads them. NULL is
-inheritance: a task value left unset stays NULL, clearing an override writes
-NULL, and a default never replaces a task's override. A new task hydrates
-with the working settings, unsaved edits included -- except the engine; the
-held Workbench task takes them when next opened, any other held task keeps its
-configuration, and the AI is never replaced.
+An edit is recorded on the live AI and writes nothing. Save re-reads the saved
+settings, writes each edited scope's STATED values through Control and re-reads
+them. NULL is inheritance: a task value left unset stays NULL, clearing an
+override writes NULL, and a default never replaces a task's override. A task
+hydrates from saved settings only (#1763); the held Workbench task takes a save
+when next opened, any other held task keeps its configuration, and the AI is
+never replaced.
 
 Temperature is the installation's alone (#1341): only the default scope edits
 and saves it; a task inherits it, cannot edit it, saves it as NULL, and a retired
@@ -76,14 +76,24 @@ class _Control:
                 {"instruction_key": "explain_v1", "kind": "contract", "body": "Explain it.",
                  "contract_key": "explain", "contract_version": "v1"}]
 
-    def update_ai_installation_defaults(self, installation: str, **values: Any) -> None:
+    @staticmethod
+    def _applied(stored: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
+        """The change set as the routine applies it (#1763): a key absent is unchanged;
+        None or exactly "" is NULL; any other value is stored exactly as given."""
+        unknown = set(changes) - set(_FIELDS)
+        assert not unknown, f"no AI setting is named {sorted(unknown)}"
+        return {**stored, **{field: None if value in (None, "") else value
+                             for field, value in changes.items()}}
+
+    def update_ai_installation_defaults(self, installation: str,
+                                        changes: dict[str, Any]) -> None:
         self.writes.append(("default", installation))
-        self.defaults = dict(values)
+        self.defaults = self._applied(self.defaults, changes)
 
     def update_ai_installation_task(self, installation: str, task_key: str,
-                                    **values: Any) -> None:
+                                    changes: dict[str, Any]) -> None:
         self.writes.append((task_key, installation))
-        self.tasks[task_key] = dict(values)
+        self.tasks[task_key] = self._applied(self.tasks[task_key], changes)
 
 
 def _ai() -> AI:
@@ -206,9 +216,11 @@ class TestSaveKeepsInheritance:
 
         saved = control.tasks["search_index"]
         assert saved["connection_name"] == "rey_apps"
-        # Its own engine is written back as its own; the legacy temperature is not.
+        # Only the edited field is saved (#1763): its own engine is untouched, and no
+        # temperature is written -- the retired per-task value stays as stored and is
+        # never read (#1341).
         assert saved["profile_key"] == "local"
-        assert saved["temperature"] is None
+        assert saved["temperature"] == 0.9
 
     def test_clearing_an_override_writes_null_and_restores_inheritance(self) -> None:
         ai, control = _ai(), _Control()
@@ -415,7 +427,8 @@ class TestWorkbenchSelectionBelongsToTheAI:
         assert ai.workbench_task(control, "local") is first
         assert control.writes == []
 
-    def test_selected_task_uses_unsaved_settings_without_changing_another_object(self) -> None:
+    def test_selected_task_takes_settings_only_when_saved_and_changes_no_other_object(
+            self) -> None:
         ai, control = _ai(), _Control()
         unrelated = ai.hydrate_task(control, "local", task_key="generate_sql")
         ai.select_workbench_task(control, "local", "generate_sql")
@@ -427,14 +440,15 @@ class TestWorkbenchSelectionBelongsToTheAI:
         changed = ai.workbench_task(control, "local")
         assert changed.id == first.id
         assert changed.input == edited.input
-        assert changed.max_turns == 21
-        # The unsaved engine edit is pending configuration (#1760).
+        # Unsaved edits are pending configuration (#1760, #1763).
+        assert changed.max_turns == first.max_turns
         assert changed.profile_key == "anthropic"
         assert unrelated.profile_key == "anthropic"
         assert control.writes == []
         ai.save_settings(control, "local")
         saved = ai.workbench_task(control, "local")
         assert saved.id == first.id and saved.profile_key == "other"
+        assert saved.max_turns == 21
         assert ai.hydrate_task(control, "local", task_key="generate_sql").profile_key == "other"
         assert control.writes == [("default", "local")]
 
@@ -454,13 +468,13 @@ def test_turn_limit_save_inheritance_and_execution_hydration() -> None:
     ai, control = _ai(), _Control()
     ai.set_setting(control, "local", "default", "max_turns", "21")
     ai.set_setting(control, "local", "search_index", "max_turns", "13")
+    ai.save_settings(control, "local")
+    assert control.defaults["max_turns"] == 21
+    assert control.tasks["search_index"]["max_turns"] == 13
     ai.select_workbench_task(control, "local", "search_index")
     assert ai.workbench_task(control, "local").max_turns == 13
     ai.select_workbench_task(control, "local", "generate_sql")
     assert ai.workbench_task(control, "local").max_turns == 21
-    ai.save_settings(control, "local")
-    assert control.defaults["max_turns"] == 21
-    assert control.tasks["search_index"]["max_turns"] == 13
     ai.set_setting(control, "local", "search_index", "max_turns", "")
     ai.save_settings(control, "local")
     assert control.tasks["search_index"]["max_turns"] is None

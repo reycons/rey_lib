@@ -155,9 +155,9 @@ class TestRehydration:
         assert chosen.max_turns == 100
         assert "max_turns" not in dict(chosen.choices)
 
-    def test_an_explicit_session_turn_edit_for_the_chosen_task_is_kept(self) -> None:
-        """#1390 ruling 3: a max_turns the reader set in Settings for the chosen task, unsaved,
-        survives select_task's rebuild into that task."""
+    def test_an_unsaved_turn_edit_for_the_chosen_task_never_reaches_it(self) -> None:
+        """#1763 (A) supersedes #1390 ruling 3: a max_turns the reader set in Settings for the
+        chosen task, unsaved, never reaches select_task's rebuild into that task."""
         ai, control = _ai(), _Control()
         for row in control.configuration:
             row["default_max_turns"] = 8
@@ -170,12 +170,11 @@ class TestRehydration:
         chosen = ai.rehydrate_task(control, held.id, {"task_key": "search_index",
                                                       "max_turns": None})
 
-        assert chosen.max_turns == 40
+        assert chosen.max_turns == 100
 
-    def test_a_default_scope_turn_edit_does_not_override_the_chosen_tasks_own_value(
-            self) -> None:
-        """A Default-scope edit is what every task inherits -- not a value for a task that
-        states its own, exactly as Settings shows that task's effective value."""
+    def test_an_unsaved_default_scope_turn_edit_reaches_no_task(self) -> None:
+        """#1763 (A): an unsaved Default-scope edit reaches no task -- neither one that states
+        its own value nor one that inherits the saved default."""
         ai, control = _ai(), _Control()
         for row in control.configuration:
             row["default_max_turns"] = 8
@@ -191,7 +190,7 @@ class TestRehydration:
                                                           "max_turns": None})
 
         assert chosen.max_turns == 100
-        assert inheriting.max_turns == 50
+        assert inheriting.max_turns == 8
 
     def test_an_unchosen_value_follows_a_governed_change(self) -> None:
         ai, control = _ai(), _Control()

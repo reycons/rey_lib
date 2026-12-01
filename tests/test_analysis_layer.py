@@ -7,7 +7,6 @@ Covers:
 - Preparation pipeline: column filtering, row filtering, sampling, redaction
 - TextDataSource passthrough
 - CSVDataSource extraction
-- Analyzer.analyze() end-to-end with mock provider
 """
 
 from __future__ import annotations
@@ -22,7 +21,6 @@ import pytest
 from rey_lib.analysis.analyzer import (
     AnalysisContract,
     AnalysisContractSpec,
-    Analyzer,
     parse_analysis_contract,
 )
 from rey_lib.analysis.datasource import CSVDataSource, SourceData, TextDataSource
@@ -474,35 +472,6 @@ class TestTextDataSource:
         source = TextDataSource("x" * 100_000)
         data   = source.extract(max_extract=5)
         assert not data.truncated
-
-
-# ---------------------------------------------------------------------------
-# Analyzer end-to-end
-# ---------------------------------------------------------------------------
-
-class _CountingSource(TextDataSource):
-    """A text source that records whether anything was extracted from it."""
-
-    extracted = 0
-
-    def extract(self, max_extract: int = 0):  # noqa: ANN201 - the base contract
-        type(self).extracted += 1
-        return super().extract(max_extract=max_extract)
-
-
-class TestAnalyzerIsRefused:
-    """Analysis contracts ran on the legacy AI executor, removed by #1025 (#1283)."""
-
-    def test_analyze_refuses_naming_the_backlog_before_extracting(self) -> None:
-        from rey_lib.ai.errors import AIUnavailableError
-
-        _CountingSource.extracted = 0
-        analyzer = Analyzer(contract=_contract(), ai=object())
-
-        with pytest.raises(AIUnavailableError, match="backlog #1283"):
-            analyzer.analyze(_CountingSource("text"), analysis_id="run-001")
-
-        assert _CountingSource.extracted == 0
 
 
 class TestThePreparedInputProfileIsNotTheDataSProfile:

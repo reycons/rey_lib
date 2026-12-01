@@ -26,8 +26,6 @@ from __future__ import annotations
 
 from rey_lib.analysis.analyzer import (
     AnalysisContractSpec,
-    AnalysisResult,
-    Analyzer,
     analysis_contract,
     parse_analysis_contract,
 )
@@ -64,8 +62,6 @@ __all__ = [
     "STATUS_PENDING_APPROVAL",
     "STATUS_SUCCESS",
     "AnalysisContractSpec",
-    "AnalysisResult",
-    "Analyzer",
     "ApprovalRecord",
     "CSVDataSource",
     "Contract",

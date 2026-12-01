@@ -1827,52 +1827,51 @@ class Control:
             (self._call_rows("get_ai_instruction", {}, required=required) or [])
         ]
 
-    def update_ai_installation_defaults(self, installation: str, *,
-                                        profile_key: Optional[str],
-                                        instruction_key: Optional[str],
-                                        temperature: Optional[float],
-                                    max_turns: Optional[int],
-                                        representation: Optional[str],
-                                        connection_name: Optional[str],
-                                        required: bool = True) -> None:
-        """Replace one installation's default AI settings; maximum turns must be positive (#1191, #1296).
+    def update_ai_installation_defaults(self, installation: str,
+                                        changes: Mapping[str, Any]) -> None:
+        """Save the edited default AI settings of one installation (#1191, #1296, #1763).
 
-        The values are handed over exactly as given; the routine owns how they
-        become the installation's row.
+        ``changes`` is the change set, handed over exactly as given; the routine
+        owns what each key means and how it becomes the installation's row.
+        Administration runs as the signed-in user, on the installation's signed-in
+        configuration connection, as ``save_query(signed_in=True)`` does.
         """
-        self._call("update_ai_installation_defaults", {
-            "installation": str(installation),
-            "profile_key": profile_key,
-            "instruction_key": instruction_key,
-            "temperature": temperature,
-            "max_turns": max_turns,
-            "representation": representation,
-            "connection_name": connection_name,
-        }, required=required)
+        self._signed_in_call(self._signed_in_configuration_connection(),
+                             "update_ai_installation_defaults", {
+                                 "installation": str(installation),
+                                 "changes": dict(changes),
+                             })
 
-    def update_ai_installation_task(self, installation: str, task_key: str, *,
-                                    profile_key: Optional[str],
-                                    instruction_key: Optional[str],
-                                    temperature: Optional[float],
-                                    max_turns: Optional[int],
-                                    representation: Optional[str],
-                                    connection_name: Optional[str],
-                                    required: bool = True) -> None:
-        """Replace one installation task's settings; a None is inheritance (#1191, #1296).
+    def update_ai_installation_task(self, installation: str, task_key: str,
+                                    changes: Mapping[str, Any]) -> None:
+        """Save the edited AI settings of one installation task (#1191, #1296, #1763).
 
-        The values are handed over exactly as given; the routine owns how they
-        become the installation task's row.
+        ``changes`` is the change set, handed over exactly as given; the routine
+        owns what each key means and how it becomes the installation task's row.
+        Administration runs as the signed-in user, on the installation's signed-in
+        configuration connection, as ``save_query(signed_in=True)`` does.
         """
-        self._call("update_ai_installation_task", {
-            "installation": str(installation),
-            "task_key": str(task_key),
-            "profile_key": profile_key,
-            "instruction_key": instruction_key,
-            "temperature": temperature,
-            "max_turns": max_turns,
-            "representation": representation,
-            "connection_name": connection_name,
-        }, required=required)
+        self._signed_in_call(self._signed_in_configuration_connection(),
+                             "update_ai_installation_task", {
+                                 "installation": str(installation),
+                                 "task_key": str(task_key),
+                                 "changes": dict(changes),
+                             })
+
+    def _signed_in_configuration_connection(self) -> Any:
+        """The installation's signed-in configuration connection, or a refusal.
+
+        Resolved by ConnectionOwner, exactly as ``save_query(signed_in=True)``
+        resolves it; there is no fallback to this Control's own connection.
+
+        Raises:
+            ConfigError: When this runtime has no signed-in configuration connection.
+        """
+        connection = connection_owner().configuration_connection(self._ctx)
+        if connection is None:
+            raise ConfigError("AI settings administration requires the signed-in "
+                              "user's configuration connection.")
+        return connection
 
     # -- AI conversations (backlog 1338) --------------------------------------
 

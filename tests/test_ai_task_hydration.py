@@ -29,11 +29,11 @@ CONFIGURATION = [
      "is_enabled": True, "sort_order": 1, "task_key": "search_index",
      "task_label": "Search the index", "profile_key": "local_testing",
      "instruction_key": "explain_v1", "temperature": 0, "representation": "redacted",
-     "opens_workbench": True, "connection_name": "llm_reader", "composed_first": True},
+     "connection_name": "llm_reader", "composed_first": True},
     {**DEFAULTS,
      "is_enabled": False, "sort_order": 2, "task_key": "retired",
      "task_label": "Retired", "profile_key": "local_testing", "instruction_key": None,
-     "temperature": None, "representation": None, "opens_workbench": False,
+     "temperature": None, "representation": None,
      "connection_name": None, "composed_first": False},
 ]
 
@@ -90,8 +90,8 @@ class TestScopes:
         assert task.connection == "llm_reader"
         assert task.composed_first is True
 
-    def test_composed_first_is_read_and_the_legacy_column_is_not(self) -> None:
-        rows = [dict(CONFIGURATION[1], opens_workbench=True, composed_first=False)]
+    def test_composed_first_is_read(self) -> None:
+        rows = [dict(CONFIGURATION[1], composed_first=False)]
 
         task = AITask.hydrate(rows, ENGINES, INSTRUCTIONS, installation="local",
                               task_key="search_index")

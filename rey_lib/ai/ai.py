@@ -200,6 +200,10 @@ _EDITABLE_SETTINGS = ("profile_id", "instruction_id", "temperature", "representa
 _CHOICE_OF_SETTING = {"profile_id": "profile_key", "instruction_id": "instruction_key",
                       "temperature": "temperature", "representation": "representation",
                       "connection": "connection", "max_turns": "max_turns"}
+#: Each editable setting, under the name its save hands it to Control by (#1763).
+_SETTING_SAVED_AS = {"profile_id": "profile_key", "instruction_id": "instruction_key",
+                     "temperature": "temperature", "representation": "representation",
+                     "connection": "connection_name", "max_turns": "max_turns"}
 #: The settings only the installation's default scope states (#1341): every task
 #: inherits them. The engine is not one of them (#1741): a task may configure its own.
 _DEFAULT_ONLY_SETTINGS = ("temperature",)
@@ -260,15 +264,16 @@ class AI:
         # Each running execution's tries, by task id, under the same lock: what the
         # model answered each time and what became of it.
         self._attempts: dict[str, list[AIAttempt]] = {}
-        # The installation's AI settings as this session holds them (#1191): per
-        # installation, each scope's STATED values -- "default" and each task_key --
-        # as last read from governed configuration, and the working copy edits
-        # change. Save writes the working copy and re-reads; a new task hydrates
-        # from the working copy, so an unsaved edit applies to it.
+        # The installation's AI settings (#1191, #1763): per installation, each
+        # scope's STATED values -- "default" and each task_key -- as freshly read
+        # from governed configuration, and only the explicit field edits made here,
+        # by scope. The settings are presented as the saved values with those edits;
+        # Save re-reads first and writes only the edited scopes. No task hydrates
+        # from an unsaved edit.
         self._workbench_selection: dict[str, str] = {}
         self._workbench_tasks: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         self._governed_settings: dict[str, dict[str, dict[str, Any]]] = {}
-        self._working_settings: dict[str, dict[str, dict[str, Any]]] = {}
+        self._setting_edits: dict[str, dict[str, dict[str, Any]]] = {}
         # THE AI'S CONVERSATIONS, one per subject it is asked about (#1338): each
         # keyed as it is persisted -- installation, owning application, subject
         # identity -- restored when the subject is first named, then held here.
@@ -290,7 +295,8 @@ class AI:
         configuration = control.ai_configuration(installation)
         engines = control.ai_engine_profiles(installation)
         instructions = control.ai_instructions()
-        stated = self._settings_of(control, installation, configuration)
+        saved = self._settings_of(control, installation, configuration)
+        stated = self._edited_settings(installation, saved)
         tasks = [
             {
                 "task_key": str(row.get("task_key") or ""),
@@ -309,8 +315,7 @@ class AI:
                          "command": {"command": "open_workbench"}},
             },
             "settings": self._settings_projection(
-                configuration, engines, instructions, stated,
-                stated != self._governed_settings[installation],
+                configuration, engines, instructions, stated, stated != saved,
             ),
             "tasks": tasks,
             "engines": [
@@ -490,7 +495,7 @@ class AI:
 
     def workbench_task(self, control: Any, installation: str,
                        profile_key: str = "") -> AITask:
-        """The selected live task, with the working settings, never implicitly saved.
+        """The selected live task, with the saved settings; an unsaved edit never reaches it.
 
         The AI owns selection, default fallback, resolution and task lifetime.
         Reopening retains the task's identity and prompt. Changed settings edit
@@ -526,13 +531,11 @@ class AI:
 
     def set_setting(self, control: Any, installation: str, scope: str, field: str,
                     value: Any) -> None:
-        """Change one setting of one scope in this session's working settings.
+        """Record one explicit edit of one setting of one scope.
 
-        Nothing is written: Save persists the working settings. An empty value is
-        no value -- for a task, inheritance of the default. A task created after
-        this hydrates with the edit, and the held Workbench task takes it when
-        next opened -- except the engine: an unsaved engine edit never reaches
-        execution; only its save does (#1760).
+        Nothing is written: Save persists the edits. An empty value is no value --
+        for a task, inheritance of the default. An unsaved edit never reaches a
+        task or execution (#1763); only its save does.
 
         Raises:
             AIRequestError: when the field is not an editable setting, or the
@@ -550,64 +553,66 @@ class AI:
                                  "every task inherits it.")
         if field == "max_turns" and scope == _DEFAULT_SCOPE and AITask.turn_limit(value) is None:
             raise AIRequestError("The default maximum AI turns must be a positive integer.")
-        scopes[scope][field] = self._offered_setting(control, installation, field, value)
+        offered = self._offered_setting(control, installation, field, value)
+        self._setting_edits.setdefault(installation, {}).setdefault(scope, {})[field] = offered
 
     def save_settings(self, control: Any, installation: str) -> None:
-        """Persist this session's working settings, then re-read them as governed.
+        """Persist the explicit edits over freshly read settings, then re-read them.
 
-        Only a scope whose working values differ from what was last read is
-        written, and each with exactly its stated values: an inherited task
-        value is written as NULL, never as the default it resolves to. Every
-        changed value is validated again before anything is written.
+        The saved settings are read again first, so a scope's values are what is
+        saved now with only the fields edited here changed. Only a scope with an
+        edit that differs from them is written, and each with exactly its stated
+        values: an inherited task value is written as NULL, never as the default
+        it resolves to. Every edited value is validated again before anything is
+        written.
 
         Raises:
             AIRequestError, AISelectionError: as :meth:`set_setting` does, before
                 any write.
         """
-        scopes = self._settings_of(control, installation)
-        governed = self._governed_settings[installation]
-        changed = [scope for scope, values in scopes.items() if values != governed.get(scope)]
+        governed = self._settings_of(control, installation)
+        edits = self._setting_edits.get(installation) or {}
+        for scope, fields in edits.items():
+            if scope not in governed:
+                raise AISelectionError(
+                    f"This installation's AI settings hold no scope {scope!r}.")
+            for field, value in fields.items():
+                self._offered_setting(control, installation, field, value)
+        scopes = self._edited_settings(installation, governed)
+        changed = [scope for scope in edits if scopes[scope] != governed[scope]]
         for scope in changed:
-            for field in _EDITABLE_SETTINGS:
-                self._offered_setting(control, installation, field, scopes[scope][field])
-        for scope in changed:
-            # A task states no temperature (#1341): its save keeps it NULL. Its engine is
-            # its own (#1741): stated, or NULL where it inherits.
-            default = scope == _DEFAULT_SCOPE
-            values = {
-                "profile_key": scopes[scope]["profile_id"] or None,
-                "instruction_key": scopes[scope]["instruction_id"] or None,
-                "temperature": scopes[scope]["temperature"] if default else None,
-                "max_turns": scopes[scope]["max_turns"],
-                "representation": scopes[scope]["representation"] or None,
-                "connection_name": scopes[scope]["connection"] or None,
-            }
+            # Only the fields edited here, as this AI holds them (#1763); what a value
+            # means as stored, inheritance included, is the database's.
+            changes = {_SETTING_SAVED_AS[field]: value for field, value in edits[scope].items()}
             logger.debug("saving AI settings %s for installation %s", scope, installation)
             if scope == _DEFAULT_SCOPE:
-                control.update_ai_installation_defaults(installation, **values)
+                control.update_ai_installation_defaults(installation, changes)
             else:
-                control.update_ai_installation_task(installation, scope, **values)
-        self._read_settings(control, installation)
+                control.update_ai_installation_task(installation, scope, changes)
+        self._setting_edits.pop(installation, None)
+        self._settings_of(control, installation)
 
     def _settings_of(self, control: Any, installation: str,
                      configuration: Iterable[Mapping[str, Any]] | None = None,
                      ) -> dict[str, dict[str, Any]]:
-        """This session's working settings for one installation, read once.
+        """The installation's saved settings, by scope, freshly read (#1763).
 
         ``configuration`` is the installation's rows where the caller has them
         already (``projection``), so the one read is not repeated.
         """
-        if installation not in self._working_settings:
-            self._read_settings(control, installation, configuration)
-        return self._working_settings[installation]
-
-    def _read_settings(self, control: Any, installation: str,
-                       configuration: Iterable[Mapping[str, Any]] | None = None) -> None:
-        """Read the installation's stated settings; the working copy becomes them."""
         rows = control.ai_configuration(installation) if configuration is None else configuration
         governed = _stated_scopes(rows)
         self._governed_settings[installation] = governed
-        self._working_settings[installation] = deepcopy(governed)
+        return governed
+
+    def _edited_settings(self, installation: str,
+                         saved: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+        """The saved settings with only the explicit edits made here applied."""
+        stated = deepcopy(dict(saved))
+        for scope, fields in (self._setting_edits.get(installation) or {}).items():
+            if scope in stated:
+                stated[scope].update(fields)
+        return stated
 
     def _offered_setting(self, control: Any, installation: str, field: str,
                          value: Any) -> Any:
@@ -636,27 +641,6 @@ class AI:
         if field == "connection" and chosen not in self._connections:
             raise AISelectionError(f"No connection is offered to AI as {chosen!r}.")
         return chosen
-
-    def _unsaved_choices(self, installation: str, task_key: str) -> dict[str, Any]:
-        """What a new task takes from this session's unsaved edits, as its choices.
-
-        Only a value whose effective working setting differs from the effective
-        governed one: the governed rows already carry the rest. Never the engine
-        (#1760): an unsaved engine edit is pending configuration and takes no part
-        in engine resolution, as a choice or at any level.
-        """
-        working = self._working_settings.get(installation)
-        governed = self._governed_settings.get(installation)
-        if working is None or working == governed:
-            return {}
-        scope = task_key if task_key in working else _DEFAULT_SCOPE
-        now, before = _effective(working, scope), _effective(governed or {}, scope)
-        return {
-            choice: now[field]
-            for field, choice in _CHOICE_OF_SETTING.items()
-            if field != "profile_id"
-            and now[field] != before[field] and now[field] not in ("", None)
-        }
 
     def _saved_engines(self, installation: str) -> dict[str, str]:
         """The engines this session last read as saved, by scope (#1760).
@@ -1677,10 +1661,7 @@ class AI:
             AIConfigurationError: as ``AITask.from_governed`` does.
         """
         self._refuse_unknown(facts)
-        # The session's unsaved edits, beneath anything the caller chose (#1191); never
-        # an unsaved engine edit: the engine resolves from saved configuration (#1760).
-        facts = {**self._unsaved_choices(installation, str(facts.get("task_key") or "")),
-                 **facts}
+        # Saved configuration only: an unsaved AI Settings edit never reaches a task (#1763).
         task = AITask.from_governed(control, installation, **facts)
         self._tasks[task.id] = task
         return task
@@ -1743,18 +1724,8 @@ class AI:
             **current.choices,
             **{name: value for name, value in changes.items() if name in AITask.CHOICES},
         }
-        task_key = changes.get("task_key")
-        if task_key is not None and task_key != current.task_key:
-            # BECOMING ANOTHER TASK (#1390): a choice the caller cleared takes this
-            # session's unsaved edit for that task, as a new task does (#1191,
-            # hydrate_task); with no edit it stays cleared and the task's governed
-            # value applies.
-            for name, value in self._unsaved_choices(current.installation,
-                                                     str(task_key)).items():
-                if name in changes and changes[name] in ("", None):
-                    choices[name] = value
         facts = {name: changes.get(name, getattr(current, name)) for name in self._TASK_FACTS}
-        # The engine resolves from saved configuration, never an unsaved edit (#1760).
+        # Saved configuration only: an unsaved AI Settings edit never reaches a task (#1763).
         task = AITask.from_governed(
             control, current.installation, task_id=current.id, **facts, **choices,
         )
