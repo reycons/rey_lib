@@ -55,7 +55,7 @@ RESULT_ROW_LIMIT = 1_000
 _LIVE_PROPERTIES = frozenset({
     "statement", "connection", "pageable", "rows_per_page", "current_page", "order_by",
     "filters", "current_result", "selection",
-    "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect",
+    "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect", "applied",
 })
 
 #: The changes that make a script's retained results stale: they are released.
@@ -197,6 +197,8 @@ class DatabaseQuery:
     saved_query_collection_id: Optional[int] = field(default=None, kw_only=True, compare=False, repr=False)
     backlog_ids: Optional[list[int]] = field(default=None, kw_only=True, compare=False, repr=False)
     sql_dialect: Optional[str] = field(default=None, kw_only=True, compare=False, repr=False)
+    applied: Optional[bool] = field(default=None, kw_only=True, compare=False, repr=False)
+    _applied_edited: bool = field(default=False, init=False, compare=False, repr=False)
     # One act at a time: an update, or an execution and the answer it gives.
     _acting: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False, compare=False,
@@ -381,6 +383,8 @@ class DatabaseQuery:
                 or not isinstance(saved.get("sql_dialect"), str)
                 or not saved["sql_dialect"].strip()):
             raise DatabaseError("The saved-query read did not return the requested definition.")
+        if saved.get("applied") is not None and type(saved["applied"]) is not bool:
+            raise DatabaseError("The saved-query read returned invalid applied metadata.")
         query = cls(saved["sql_statement"])
         query._save_control = control
         query.saved_query_id = saved_query_id
@@ -390,9 +394,10 @@ class DatabaseQuery:
         query.saved_query_collection_id = saved.get("saved_query_collection_id")
         query.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
         query.sql_dialect = saved["sql_dialect"]
+        query.applied = saved.get("applied")
         query._saved_state = (query.statement, query.sql_dialect,
                               query.description, query.plan, query.saved_query_collection_id,
-                              tuple(query.backlog_ids))
+                              tuple(query.backlog_ids), query.applied)
         query._saved_definition = dict(saved)
         query._save_signed_in = "installation_id" in saved and saved["installation_id"] is None
         return query
@@ -456,7 +461,19 @@ class DatabaseQuery:
                     or any(type(identity) is not int or identity <= 0 for identity in identities)):
                 raise DatabaseError("Saved SQL backlog relationships require positive identities.")
             changes["backlog_ids"] = sorted(set(identities))
+        if "applied" in changes and changes["applied"] is not None and type(changes["applied"]) is not bool:
+            raise DatabaseError("Saved SQL applied must be boolean or unknown.")
         with self._acting:
+            revised = any(key in changes and changes[key] != getattr(self, key)
+                          for key in ("statement", "sql_dialect"))
+            if revised and "applied" not in changes:
+                changes["applied"] = (self._saved_state[6] if self._saved_state is not None
+                    and changes.get("statement", self.statement) == self._saved_state[0]
+                    and changes.get("sql_dialect", self.sql_dialect) == self._saved_state[1]
+                    else False)
+                self._applied_edited = False
+            elif "applied" in changes:
+                self._applied_edited = changes["applied"] is not None
             for name, value in changes.items():
                 setattr(self, name, value)
             if "statement" in changes:
@@ -493,8 +510,9 @@ class DatabaseQuery:
                        else self._saved_state[1] if self._saved_state is not None
                        else str(getattr(self.connection, "provider", None) or "sql"))
             state = (self.statement, dialect, self.description, self.plan,
-                     self.saved_query_collection_id, tuple(self.backlog_ids or []))
+                     self.saved_query_collection_id, tuple(self.backlog_ids or []), self.applied)
             if state == self._saved_state:
+                self._applied_edited = False
                 self._save_error = None
                 return self.saved_query_id
             try:
@@ -502,11 +520,13 @@ class DatabaseQuery:
                 # Only explicitly changed metadata is stated to the governed operation.
                 metadata = {key: getattr(self, key) for key, index in (
                     ("description", 2), ("plan", 3),
-                    ("saved_query_collection_id", 4), ("backlog_ids", 5)
+                    ("saved_query_collection_id", 4), ("backlog_ids", 5), ("applied", 6)
                 ) if getattr(self, key) is not None and (
                     self._saved_state is None or
                     (tuple(self.backlog_ids or []) if key == "backlog_ids" else getattr(self, key))
                     != self._saved_state[index])}
+                if self._applied_edited and self.applied is not None:
+                    metadata["applied"] = self.applied
                 saved = control.save_query(self.saved_query_id, self._save_name,
                                            self.statement, dialect, **metadata,
                                            **({"signed_in": True} if self._save_signed_in or (
@@ -521,13 +541,15 @@ class DatabaseQuery:
             self._save_name = saved["name"]
             self.statement = saved["sql_statement"]
             self.sql_dialect = saved["sql_dialect"]
+            self.applied = saved.get("applied")
+            self._applied_edited = False
             self.description = saved.get("description")
             self.plan = saved.get("plan")
             self.saved_query_collection_id = saved.get("saved_query_collection_id")
             self.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
             self._saved_state = (self.statement, self.sql_dialect,
                                  self.description, self.plan, self.saved_query_collection_id,
-                                 tuple(self.backlog_ids))
+                                 tuple(self.backlog_ids), self.applied)
             self._save_error = None
             return self.saved_query_id
 
@@ -541,7 +563,7 @@ class DatabaseQuery:
                 modified = (bool(self.statement.strip()) if self._saved_state is None
                             else (self.statement, self.sql_dialect,
                                   self.description, self.plan, self.saved_query_collection_id,
-                                  tuple(self.backlog_ids or [])) != self._saved_state)
+                                  tuple(self.backlog_ids or []), self.applied) != self._saved_state)
             modified = modified or self._save_error is not None
             return {
                 **({"execution": self._execution_projection()} if self._execution_id else {}),
@@ -564,7 +586,7 @@ class DatabaseQuery:
                     **{key: self._saved_definition.get(key) for key in (
                         "collection_name", "owner_login", "is_public",
                     )},
-                    "description": self.description, "plan": self.plan,
+                    "description": self.description, "plan": self.plan, "applied": self.applied,
                     "backlog_ids": self.backlog_ids,
                     "saved_query_collection_id": self.saved_query_collection_id,
                 }} if self._save_control is not None else {}),

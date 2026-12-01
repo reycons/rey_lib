@@ -89,7 +89,7 @@ def test_it_offers_the_existing_execution_seams_and_owns_no_inline_runtime_sql()
     assert public - {
         "statement", "params", "connection", "pageable", "rows_per_page", "current_page",
         "order_by", "filters", "current_result", "selection",
-        "saved_query_id", "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect",
+        "saved_query_id", "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect", "applied",
     } == {"rows", "run", "page", "read", "act", "text", "update", "projection", "execute",
           # Its statement, linted by the artifact engine (#1252, #1403).
           "lint", "save", "from_saved", "cancel"}

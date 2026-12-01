@@ -1429,19 +1429,21 @@ class Control:
                    saved_query_collection_id: Optional[int] = None,
                    description: Optional[str] = None, plan: Optional[str] = None,
                    backlog_ids: Optional[list[int]] = None,
-                   signed_in: bool = False) -> dict[str, Any]:
+                   signed_in: bool = False, applied: Optional[bool] = None) -> dict[str, Any]:
         """Save a query through the control procedure map and return its stored row.
 
         Installation/run/batch inputs come from this Control's existing map
         context. The procedure derives ownership from the authenticated login;
         callers supply neither a login nor an execution connection.
         """
+        if applied is not None and type(applied) is not bool:
+            raise ConfigError("Saved SQL applied must be boolean or unknown.")
         _logger.debug("control: save query id=%s", saved_query_id)
         values = {
             "saved_query_id": saved_query_id, "name": name,
             "sql_statement": sql_statement, "sql_dialect": sql_dialect,
             "saved_query_collection_id": saved_query_collection_id,
-            "description": description, "plan": plan, "backlog_ids": backlog_ids,
+            "description": description, "plan": plan, "backlog_ids": backlog_ids, "applied": applied,
         }
         if signed_in:
             connection = connection_owner().configuration_connection(self._ctx)
@@ -1460,8 +1462,10 @@ class Control:
             _logger.debug("control: saved-query procedure returned an invalid stored row id=%s",
                           saved_query_id)
             raise ConfigError("The saved-query procedure did not return its stored row.")
+        if saved.get("applied") is not None and type(saved["applied"]) is not bool:
+            raise ConfigError("The saved-query procedure returned invalid applied metadata.")
         for key, value in {"saved_query_collection_id": saved_query_collection_id,
-                           "description": description, "plan": plan,
+                           "description": description, "plan": plan, "applied": applied,
                            "backlog_ids": sorted(set(backlog_ids)) if backlog_ids is not None else None}.items():
             if value is not None and saved.get(key) != value:
                 raise ConfigError(f"The saved-query procedure did not retain its stated {key}.")

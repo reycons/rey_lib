@@ -227,7 +227,7 @@ def test_control_uses_its_existing_required_procedure_map_call_and_stored_result
     assert calls == [("save_query", {"saved_query_id": None, "name": "Query",
                                    "sql_statement": "SELECT 1", "sql_dialect": "sql",
                                    "saved_query_collection_id": None, "description": None,
-                                   "plan": None, "backlog_ids": None}, True)]
+                                   "plan": None, "backlog_ids": None, "applied": None}, True)]
 
 
 @pytest.mark.parametrize("row", [None, {},
@@ -261,7 +261,7 @@ def test_saved_definition_opens_clean_and_edits_keep_its_identity_and_classifica
         "name": "Customer query", "description": "Customers with orders",
         "sql_dialect": "postgres", "saved_query_collection_id": 18,
         "collection_name": "Reporting", "owner_login": "query_owner", "is_public": False,
-        "plan": None, "backlog_ids": [],
+        "plan": None, "backlog_ids": [], "applied": None,
     }
     assert shown["navigation"] == {"modified": False, "can_close": True, "label": "Customer query"}
     query.update(connection=SimpleNamespace(name="another", provider="duckdb"))
