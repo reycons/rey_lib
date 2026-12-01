@@ -67,10 +67,6 @@ __all__ = ["CLAIM_NODE_TYPE", "DATA_FLOW_PROJECTION", "FLOW_PROJECTION", "OBJECT
 
 
 
-#: What each reading reads as where a map offers several (#1304, #1438): its tab.
-_READING_LABELS: Final = {STRUCTURE_PROJECTION: "Code Map", OBJECT_PROJECTION: "Object Map",
-                          DATA_FLOW_PROJECTION: "Data Flow",
-                          FLOW_PROJECTION: "Flow Charts"}
 #: Each focus list naming objects by their per-object state (#1488), and the published
 #: operations of an object it names that read and set that state (#1482 D5). The focus
 #: keeps the list's order and its names exactly as given; the object holds the state.
@@ -770,15 +766,44 @@ class ObjectMap:
         return {
             "subject": dict(self.subject),
             "projection": self.projection_kind,
+            # Its subject's name and its map type (#1720): stated here, presented by MapPanel.
+            "title": self.title(),
             **({"layout": self.layout_projection()} if self._layout is not None else {}),
             # Every reading this one object holds (#1304); the active one is ``projection``.
             "readings": list(self._readings),
-            "reading_labels": {one: _READING_LABELS.get(one, one) for one in self._readings},
+            # What each reading reads as on its tab (#1304, #1438): the reading's own label.
+            "reading_labels": {one: ReadingCommon.of(one).LABEL for one in self._readings},
             "focus": dict(self._focus),
             "selected": selected,
             "notice": self._reading.notice(screen),
             **screen,
         }
+
+    def title(self) -> dict[str, str]:
+        """This map's title (#1720): the name of its actual subject and the type of map it is.
+
+        A code object's map (#1638) names the published object and its published kind -- a
+        class's Class Map, a function's Function Map; a schema's map its schema; an
+        application's flow charts the application; the estate's architecture its
+        installation, with the reading open. The map states both; the shared MapPanel
+        presents them the same way for every map.
+
+        Raises:
+            AppError: When the index publishes no symbol for a code object's map.
+        """
+        symbol = self.subject.get("code_symbol_id")
+        if symbol is not None:
+            held: Any = self._objects.get(IndexIdentity(CODE_SYMBOL, int(symbol)))
+            if held is None:
+                held = IndexObject.read(self._control, int(symbol))
+            if held is None:
+                raise AppError(f"The index publishes no symbol {symbol}.")
+            return {"name": str(held.name),
+                    "map_type": f"{str(held.symbol_kind).replace('_', ' ').capitalize()} Map"}
+        name = (self.subject.get("schema") or self.subject.get("application")
+                or self.subject.get("installation") or "")
+        return {"name": str(name),
+                "map_type": ReadingCommon.of(self.projection_kind).LABEL}
 
     def inspect(self) -> dict[str, Any]:
         """What this map is, where it is focused, and the map structure there (#1199 S4).

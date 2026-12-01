@@ -229,6 +229,9 @@ class Workflow:
         # Outcomes stay on the Steps; no previous direction is inferred from them.
         self._direction_steps: tuple[WorkflowStep, ...] = ()
         self._observed_steps: set[WorkflowStep] = set()
+        # The run path selected for review (#1735), as its selectors: what Run directs;
+        # empty -- the whole Workflow -- until a path is selected.
+        self._selected: dict[str, str] = {}
         # Told when this Workflow or one of its steps changes.
         self._observers: list[Any] = []
         for one in self.steps.values():
@@ -909,16 +912,25 @@ class Workflow:
                 if self.unsaved() else [])
 
         def commands(name: Optional[str] = None) -> list[dict[str, Any]]:
-            offered = [{"id": "workflow_run", "command": {"command": "direct"}}]
+            # Run directs the selected path, or the whole Workflow where none is (#1735).
+            offered = [{"id": "workflow_run",
+                        "command": {"command": "direct", **self._selected}}]
             if name is not None:
-                offered.extend(
-                    {"id": action, "command": {"command": "direct", selector: name}}
-                    for action, selector in (
-                        ("workflow_run_to", "to_step"),
-                        ("workflow_run_from", "from_step"),
-                        ("workflow_run_only", "step"),
-                    )
-                )
+                # Each part's path selections (#1735): they select and light a path for
+                # review, and execute nothing. The selected one is pressed; pressing it
+                # again clears the path, so Run directs the whole Workflow.
+                for action, selector in (
+                    ("workflow_run_to", "to_step"),
+                    ("workflow_run_from", "from_step"),
+                    ("workflow_run_only", "step"),
+                ):
+                    pressed = self._selected == {selector: name}
+                    offered.append(
+                        {"id": action, "role": {"act": "select", "on": "path"},
+                         "pressed": pressed,
+                         "command": {"command": "operate", "object": "workflow",
+                                     "operation": "select",
+                                     "arguments": {} if pressed else {selector: name}}})
             return offered + save
 
         return {
@@ -992,6 +1004,9 @@ class Workflow:
             # Projection.for_subject in the host.
             return {
                 "name": self.name,
+                # Its map's title (#1720): its own name and the type of map it is, presented
+                # by the shared MapPanel as every map's title is.
+                "title": {"name": self.name, "map_type": "Workflow Map"},
                 "enabled": self.enabled,
                 **({"layout": self.map_layout_projection()} if self._map_layout_enabled else {}),
                 # Its live settings, as configured ({} intact) and as resolved (#1325),
@@ -1004,6 +1019,8 @@ class Workflow:
                 "actions": self.actions(),
                 "relationships": self.relationships(),
                 "state": self.state,
+                # On the selected path (#1735): it holds a step Run will release.
+                "on_path": bool(self._direction_steps),
                 # The step this Workflow released, and the Run that step created.
                 "released": None if self.released is None else {
                     "step": self.released.id,
@@ -1021,6 +1038,9 @@ class Workflow:
                         "name": process.name,
                         "application": process.application.name,
                         "application_icon": process.application.icon,
+                        # On the selected path (#1735): it holds a step Run will release.
+                        "on_path": any(step in self._direction_steps
+                                       for step in process.steps),
                         "config": _configured_and_resolved(process.configured_config,
                                                            process.config),
                         "facts": process.facts(),
@@ -1042,6 +1062,8 @@ class Workflow:
                                 "apply_only": step.apply_only,
                                 "always_run": step.always_run,
                                 "state": step.state,
+                                # On the selected path (#1735): a step Run will release.
+                                "on_path": step in self._direction_steps,
                                 "run_id": (step.current_run.run_id
                                            if step.current_run is not None else None),
                             }
@@ -1267,6 +1289,42 @@ class Workflow:
             clear_run()
 
     # -- selection ------------------------------------------------------------
+
+    def select(
+        self,
+        step: Optional[str] = None,
+        from_step: Optional[str] = None,
+        to_step: Optional[str] = None,
+    ) -> None:
+        """Select a run path for review (#1735), executing nothing; no selector clears it.
+
+        The selection resolves exactly as :meth:`direct` resolves it (``_select``, fail
+        closed) and is held: its steps are the route the relationships light and the
+        steps the projection states ``on_path``, each PENDING until a direction observes
+        it, and its selectors are what Run directs. Cleared, nothing is lit and Run
+        directs the whole Workflow.
+
+        Raises
+        ------
+        AppError
+            While a direction is running, or on an invalid or unresolvable selection.
+        """
+        if self.directing:
+            raise AppError(f"workflow '{self.name}' is running: no path is selected meanwhile.")
+        steps = list(self.steps.values())
+        if step is None and from_step is None and to_step is None:
+            self._selected = {}
+            self._direction_steps = ()
+            self._observed_steps.clear()
+            self._changed()
+            return
+        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
+        self._selected = {key: value for key, value in
+                          (("step", step), ("from_step", from_step), ("to_step", to_step))
+                          if value is not None}
+        self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
+        self._observed_steps.clear()
+        self._changed()
 
     def _select(
         self,

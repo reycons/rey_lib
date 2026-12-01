@@ -132,15 +132,18 @@ def test_a_lines_routing_is_layout_saved_and_restored_with_the_positions():
     assert workflow.map_layout_projection()["geometry"] == routed
 
 
-def test_the_pills_the_reader_placed_are_layout_saved_and_restored() -> None:
-    """Which pills the reader placed (#1575) is geometry: saved with the layout, read back."""
+def test_no_geometry_distinguishes_the_pills_a_reader_placed() -> None:
+    """A pill is a display object (#1745): its position is saved in ``positions`` as any
+    object's, and the retired ``placed`` list of hand-placed pills (#1575) is refused."""
     store = Store()
     held = mapped(store)
     scope = held.layout_projection()["actions"][0]["command"]["scope"]
-    placed = {**GEOMETRY, "placed": ["pill:reference:7"]}
-    held.edit_layout(placed, scope)
+    with pytest.raises(ConfigError, match="geometry only"):
+        held.edit_layout({**GEOMETRY, "placed": ["pill:reference:7"]}, scope)
+    pilled = {**GEOMETRY, "positions": {**GEOMETRY["positions"], "pill:reference:7": {"x": 4, "y": 5}}}
+    held.edit_layout(pilled, scope)
     held.save(scope)
-    assert mapped(store).layout_projection()["geometry"] == placed
+    assert mapped(store).layout_projection()["geometry"] == pilled
 
 
 def test_a_panels_width_is_layout_saved_and_restored_with_the_positions() -> None:

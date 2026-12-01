@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from rey_lib.config.applications import Application, ApplicationOperation
-from rey_lib.errors.error_utils import ConfigError
+from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.workflow import workflow as workflow_module
 from rey_lib.workflow.workflow import Workflow
 from rey_lib.workflow.workflow_process import WorkflowProcess
@@ -124,11 +124,15 @@ def test_the_projection_is_the_hydrated_hierarchy_and_reads_nothing() -> None:
     # No presentation (#1215): the Workflow's governed subject's, never its own.
     assert projection == {
         "name": "code_index",
+        # Its map's title (#1720).
+        "title": {"name": "code_index", "map_type": "Workflow Map"},
         "enabled": True,
         # Its live configuration, as configured and as resolved (#1325).
         "config": {"configured": {}, "resolved": {}},
         "facts": [{"label": "Workflow", "value": "code_index"}],
         "state": "IDLE",
+        # No path selected (#1735): nothing on it.
+        "on_path": False,
         "released": None,
         "focus": None,
         "processes": [
@@ -137,6 +141,7 @@ def test_the_projection_is_the_hydrated_hierarchy_and_reads_nothing() -> None:
                 "name": "p",
                 "application": "app",
                 "application_icon": "app.app",
+                "on_path": False,
                 "config": {"configured": {}, "resolved": {}},
                 "facts": [{"label": "Process", "value": "p"}, {"label": "Application", "value": "app"}],
                 "steps": [
@@ -146,14 +151,14 @@ def test_the_projection_is_the_hydrated_hierarchy_and_reads_nothing() -> None:
                                {"label": "Operation", "value": "load"},
                                {"label": "Process", "value": "p"}],
                      "apply_only": True, "always_run": False,
-                     "state": "PENDING", "run_id": None},
+                     "state": "PENDING", "on_path": False, "run_id": None},
                     {"ordinal": 2, "id": "s2", "operation": "check",
                      "settings": {"configured": {}, "resolved": {}},
                      "facts": [{"label": "Step", "value": "2  s2"},
                                {"label": "Operation", "value": "check"},
                                {"label": "Process", "value": "p"}],
                      "apply_only": False, "always_run": False,
-                     "state": "PENDING", "run_id": None},
+                     "state": "PENDING", "on_path": False, "run_id": None},
                 ],
             },
         ],
@@ -180,13 +185,94 @@ def test_one_act_at_a_time() -> None:
 def test_workflow_supplies_existing_commands_for_every_display_subject() -> None:
     actions = _workflow().projection(object())["actions"]
     assert actions["workflow"] == [{"id": "workflow_run", "command": {"command": "direct"}}]
+    path = {"act": "select", "on": "path"}
+
+    def select(selector: str, name: str) -> dict[str, Any]:
+        return {"command": "operate", "object": "workflow", "operation": "select",
+                "arguments": {selector: name}}
+
     for subject, name in [("process:1", "p"), ("step:1", "s1"), ("step:2", "s2")]:
+        # Each part's path selections (#1735) select a path; only Run directs.
         assert actions[subject] == [
             {"id": "workflow_run", "command": {"command": "direct"}},
-            {"id": "workflow_run_to", "command": {"command": "direct", "to_step": name}},
-            {"id": "workflow_run_from", "command": {"command": "direct", "from_step": name}},
-            {"id": "workflow_run_only", "command": {"command": "direct", "step": name}},
+            {"id": "workflow_run_to", "role": path, "pressed": False,
+             "command": select("to_step", name)},
+            {"id": "workflow_run_from", "role": path, "pressed": False,
+             "command": select("from_step", name)},
+            {"id": "workflow_run_only", "role": path, "pressed": False,
+             "command": select("step", name)},
         ]
+
+
+def test_a_selected_path_is_lit_for_review_and_run_directs_it() -> None:
+    workflow = _workflow()
+    projection = workflow.projection(object())
+
+    workflow.select(to_step="s1")
+
+    # Nothing ran: no step was released, every step keeps its state.
+    assert workflow.released is None
+    assert [step.state for step in workflow.steps.values()] == [
+        step["state"] for process in projection["processes"] for step in process["steps"]]
+    # The path is lit through the existing relationships: its entry, PENDING.
+    lit = [one for one in workflow.relationships() if "state" in one]
+    assert lit == [
+        {"source": "workflow", "target": "process:1", "kind": "contains", "state": "PENDING"},
+        {"source": "process:1", "target": "step:1", "kind": "contains", "state": "PENDING"},
+    ]
+    # Run directs exactly the selected path, from every subject.
+    assert all(listed[0] == {"id": "workflow_run",
+                             "command": {"command": "direct", "to_step": "s1"}}
+               for listed in workflow.actions().values())
+    # The steps Run will release are stated on the path; the others are not. The Workflow
+    # and the process holding them are on it too.
+    projected = workflow.projection(object())
+    steps = [step for process in projected["processes"] for step in process["steps"]]
+    assert [step["on_path"] for step in steps] == [True, False]
+    assert projected["on_path"] is True
+    assert [process["on_path"] for process in projected["processes"]] == [True]
+    # The selected path selection is on, and pressing it again clears the path; the
+    # others are off and select their own path.
+    to_s1 = workflow.actions()["step:1"][1]
+    assert (to_s1["pressed"], to_s1["command"]["arguments"]) == (True, {})
+    from_s1 = workflow.actions()["step:1"][2]
+    assert (from_s1["pressed"], from_s1["command"]["arguments"]) == (False, {"from_step": "s1"})
+
+
+def test_clearing_the_selected_path_lights_nothing_and_run_directs_the_whole_workflow() -> None:
+    workflow = _workflow()
+    workflow.select(to_step="s1")
+
+    workflow.select()
+
+    assert not any("state" in one for one in workflow.relationships())
+    projected = workflow.projection(object())
+    steps = [step for process in projected["processes"] for step in process["steps"]]
+    assert [step["on_path"] for step in steps] == [False, False]
+    assert projected["on_path"] is False
+    assert [process["on_path"] for process in projected["processes"]] == [False]
+    assert all(listed[0] == {"id": "workflow_run", "command": {"command": "direct"}}
+               for listed in workflow.actions().values())
+    assert not any(one.get("pressed") for listed in workflow.actions().values() for one in listed)
+
+
+def test_selecting_a_path_fails_closed_and_waits_for_a_running_direction() -> None:
+    workflow = _workflow()
+
+    with pytest.raises(AppError):
+        workflow.select(step="s1", to_step="s2")
+    with pytest.raises(AppError):
+        workflow.select(step="missing")
+    # A refused selection leaves Run directing the whole Workflow.
+    assert workflow.actions()["workflow"] == [
+        {"id": "workflow_run", "command": {"command": "direct"}}]
+
+    workflow._running.acquire()
+    try:
+        with pytest.raises(AppError):
+            workflow.select(step="s1")
+    finally:
+        workflow._running.release()
 
 
 def test_relationships_project_hierarchy_and_execution_order() -> None:

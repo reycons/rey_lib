@@ -79,9 +79,9 @@ class MapLayout:
     #: ``routes``: the reader's routing of the lines they moved (#1426), by line id --
     #: held by layouts saved before #1456, read and ignored. ``widths``: the width the
     #: reader dragged a panel to (#1459), by panel id; ``heights``, the height (#1773).
-    #: ``placed``: the pills the reader placed by hand (#1575), kept at their saved positions.
-    ALLOWED: ClassVar[frozenset[str]] = REQUIRED | {"viewport", "routes", "widths", "heights",
-                                                    "placed"}
+    #: A pill is a display object whose position is in ``positions`` like any other: no
+    #: geometry distinguishes the pills a reader placed by hand (#1745 retired ``placed``).
+    ALLOWED: ClassVar[frozenset[str]] = REQUIRED | {"viewport", "routes", "widths", "heights"}
 
     def __init__(self, control: Any, subject: dict[str, Any]) -> None:
         """The layout of the Map of ``subject``, persisted through ``control``."""

@@ -866,7 +866,9 @@ class TestTheWorkflowDefinitionIsEditedLive:
         actions = workflow.actions()
         assert [key for key in actions if key.startswith("step:")] == [
             "step:1", "step:2", "step:3", "step:4", "step:5"]
-        assert actions["step:4"][1]["command"] == {"command": "direct", "to_step": "extract"}
+        assert actions["step:4"][1]["command"] == {
+            "command": "operate", "object": "workflow", "operation": "select",
+            "arguments": {"to_step": "extract"}}
 
 
 class _SavingControl(RecordingControl):

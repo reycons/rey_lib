@@ -115,6 +115,8 @@ class ReadingCommon(ABC):
 
     #: The projection kind this reading is -- the reading abstraction declares each kind.
     KIND: ClassVar[str]
+    #: The type of map this reading is, as its tab and its map's title name it (#1720).
+    LABEL: ClassVar[str]
     #: The focus it opens on.
     OPENING: ClassVar[dict[str, Any]]
     #: The names of the map's reads this reading interprets (#1482 V4): it is handed
@@ -391,6 +393,7 @@ class ObjectReading(ReadingCommon):
     """The estate's inferred architecture: the estate, its areas and their claims."""
 
     KIND: ClassVar[str] = "object"
+    LABEL: ClassVar[str] = "Object Map"
     READS: ClassVar[tuple[str, ...]] = ("claims", "relationships", "placements", "areas",
                                         "area_links")
     NOTHING_PUBLISHED: ClassVar[str] = "No inferred-architecture areas are published."
@@ -925,6 +928,7 @@ class DataFlowReading(ObjectReading):
     (#1490)."""
 
     KIND: ClassVar[str] = "data_flow"
+    LABEL: ClassVar[str] = "Data Flow"
     #: The operation screen's notice where the index states no data facts for it.
     NO_DATA_FACTS: ClassVar[str] = ("The index does not publish this operation's parameters, "
                                     "arguments, returns or assignments.")
@@ -1125,6 +1129,7 @@ class FlowReading(ReadingCommon):
     """An application's input flows, and a flow's indexed control flow (#1304)."""
 
     KIND: ClassVar[str] = "flow"
+    LABEL: ClassVar[str] = "Flow Charts"
     READS: ClassVar[tuple[str, ...]] = ("flows", "flow_commands", "flow_operations",
                                         "flow_requests")
     OPENING: ClassVar[dict[str, Any]] = {"flow": None}
@@ -1958,6 +1963,7 @@ class SchemaReading(ReadingCommon):
     lineage -- screens of this one reading, never further readings."""
 
     KIND: ClassVar[str] = "schema"
+    LABEL: ClassVar[str] = "Schema Map"
     NOTHING_PUBLISHED: ClassVar[str] = "No objects are available for this map."
     #: How far a double-clicked column's lineage reaches (#1426): all of it -- no
     #: depth (the user's ruling, 2026-11-18, replacing 3 graph edges).
@@ -3228,6 +3234,7 @@ class StructureReading(ReadingCommon):
     a click selects."""
 
     KIND: ClassVar[str] = "structure"
+    LABEL: ClassVar[str] = "Code Map"
     OPENING: ClassVar[dict[str, Any]] = {"level": "structure"}
     NOTHING_PUBLISHED: ClassVar[str] = "The code index publishes no repository."
     #: How the map's Auto-arrange places it: by dependency level, dependents above what they
