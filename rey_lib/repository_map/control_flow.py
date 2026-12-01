@@ -77,10 +77,19 @@ class PythonFlow(FlowGraph):
     def pos(self, node: ast.AST) -> tuple[int, int, int, int]:
         return (node.lineno, node.col_offset, node.end_lineno, node.end_col_offset)
 
-    def make(self, node: ast.AST, kind: str, context: str = "", text: str | None = None) -> str:
-        return self.node(kind, self.pos(node),
-                         (ast.get_source_segment(self.source, node) or ast.unparse(node))
-                         if text is None else text, context)
+    def make(self, node: ast.AST, kind: str, context: str = "", text: str | None = None,
+             callee: str | None = None, call_edge_kind: str | None = None) -> str:
+        pos = self.pos(node)
+        if text is None:
+            line, column, end_line, end_column = pos
+            if line == end_line:
+                text = self.source_lines[line - 1][column:end_column].decode()
+            else:
+                text = (self.source_lines[line - 1][column:]
+                        + b"".join(self.source_lines[line:end_line - 1])
+                        + self.source_lines[end_line - 1][:end_column]).decode()
+            text = text or ast.unparse(node)
+        return self.node(kind, pos, text, context, callee, call_edge_kind)
 
     def eager_comprehension_calls(self, node: ast.AST) -> list[ast.Call]:
         """Only the CPython-proved linear call prefix before iterator creation.
@@ -121,8 +130,7 @@ class PythonFlow(FlowGraph):
                 from rey_lib.repository_map.python_extractor import _classify_call
                 for call in reversed(self.eager_comprehension_calls(node)):
                     callee, edge_kind = _classify_call(call)
-                    current = self.node("call", self.pos(call), ast.get_source_segment(self.source, call)
-                                        or ast.unparse(call), ctx, callee, edge_kind)
+                    current = self.make(call, "call", ctx, callee=callee, call_edge_kind=edge_kind)
                     self.edge(current, result)
                     self.edge(current, targets["raise"], "exception")
                     result = current
@@ -146,7 +154,7 @@ class PythonFlow(FlowGraph):
         if isinstance(node, ast.Call):
             from rey_lib.repository_map.python_extractor import _classify_call
             callee, edge_kind = _classify_call(node)
-            call = self.node("call", self.pos(node), ast.get_source_segment(self.source, node) or ast.unparse(node), ctx, callee, edge_kind)
+            call = self.make(node, "call", ctx, callee=callee, call_edge_kind=edge_kind)
             self.edge(call, after)
             self.edge(call, targets["raise"], "exception")
             # Python evaluates receiver/callee before arguments, arguments before invocation.
@@ -307,6 +315,9 @@ def python_control_flow(path: Any, language: str, source_path: str | None = None
     from rey_lib.files import read_text_file
     facts = []
     source = read_text_file(path)
+    # AST columns are UTF-8 byte offsets; only CR/LF delimit Python source lines.
+    # Keep the terminal empty line used by ast.get_source_segment as well.
+    source_lines = source.encode().splitlines(keepends=True) + [b""]
     tree = _parse(path)
     compiled = []
     def declarations(code):
@@ -325,7 +336,7 @@ def python_control_flow(path: Any, language: str, source_path: str | None = None
         if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         graph = PythonFlow(source_path or path.as_posix(), name, owner.lineno, owner.col_offset)
-        graph.source = source
+        graph.source_lines = source_lines
         if compiler_refused:
             graph.reasons.add("CPython compilation refused")
         candidates = [code for code in compiled if code.co_qualname.replace(".<locals>.", ".") == name and code.co_firstlineno <= owner.lineno]
