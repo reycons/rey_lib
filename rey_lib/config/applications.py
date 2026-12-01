@@ -545,7 +545,9 @@ class Application:
         elif action == "click":
             mapped.click(given.get("node"))
         elif action == "double_click":
-            mapped.double_click(str(given.get("node") or ""))
+            # A drill that leaves the map -- a symbol into its code-object map (#1638) --
+            # answers the subject it opens, as a right-click does.
+            return mapped.double_click(str(given.get("node") or ""))
         elif action == "context_click":
             return mapped.context_click(str(given.get("node") or ""))
         elif action == "edit_layout":
