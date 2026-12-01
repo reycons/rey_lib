@@ -632,6 +632,18 @@ class TestTheScript:
         assert answer["results"][1]["error"] == "Statement 2 of 3 failed: refused"
         assert answer["output"]["text"].splitlines()[-1] == "Statement 2 of 3 failed: refused"
 
+    def test_full_driver_diagnostic_reaches_script_result_and_viewer_content(self, monkeypatch):
+        diagnostic = "STOP: synthetic guard\nDETAIL: synthetic detail\nHINT: owner action\nCONTEXT: line 7 at RAISE"
+        failure = DatabaseError("RaiseException; SQLSTATE P0001", display_message=diagnostic)
+        executor = _Script({"s1": [], "s2": failure, "s3": []}, ["s1", "s2", "s3"])
+        answer = self._query(monkeypatch, executor).execute()
+        expected = "Statement 2 of 3 failed: " + diagnostic
+        assert answer["results"][0]["error"] == expected
+        assert answer["output"]["text"] == expected
+        assert answer["statistics"][0]["text"] == expected
+        assert [asked[2] for asked in executor.asked] == ["s1", "s2"]
+        assert str(failure) == "RaiseException; SQLSTATE P0001"
+
     def test_text_that_does_not_parse_runs_nothing(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

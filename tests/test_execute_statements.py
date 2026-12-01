@@ -437,6 +437,36 @@ class TestPostgresTraversal:
         assert cursor.closed
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_postgres_full_diagnostic_is_for_results_not_persisted_evidence(monkeypatch, wrapped):
+    """Keep PostgreSQL message, DETAIL, HINT and context without changing safe logs."""
+    from rey_lib.errors.error_utils import build_safe_error_payload
+
+    diagnostic = ("STOP: synthetic migration guard\nDETAIL: synthetic value TEST_ONLY_1780\n"
+                  "HINT: use the existing owner connection\nCONTEXT: inline_code_block line 7 at RAISE")
+    native = type("RaiseException", (Exception,), {})(diagnostic)
+    native.sqlstate = "P0001"
+
+    raised_by_driver = native
+    if wrapped:
+        raised_by_driver = RuntimeError("wrapper message must not replace PostgreSQL detail")
+        raised_by_driver.orig = native
+
+    class Broken(_Advancing):
+        def execute(self, sql):
+            raise raised_by_driver
+
+    cursor = Broken([])
+    with pytest.raises(DatabaseError) as raised:
+        _postgres(cursor, monkeypatch)
+    failure = raised.value
+    assert failure.display_message == diagnostic
+    assert str(failure) == "postgres_utils: execution failed: RaiseException; SQLSTATE P0001"
+    assert "TEST_ONLY_1780" not in repr(build_safe_error_payload(failure))
+    assert failure.__cause__ is None
+    assert cursor.closed
+
+
 class _Session:
     """A driver session with a transaction status, as Psycopg 3 reports it."""
 

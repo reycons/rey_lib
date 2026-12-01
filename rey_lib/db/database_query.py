@@ -675,7 +675,8 @@ class DatabaseQuery:
             except AppError as failure:
                 self._result = {
                     "pageable": False, "results": [],
-                    "output": Content("Output", str(failure), "text").projection()["content"],
+                    "output": Content("Output", (failure.display_message if isinstance(failure, DatabaseError)
+                                           else str(failure)), "text").projection()["content"],
                     "statistics": [Content("Execution", (
                         f"Execution failed.\nElapsed time: {(time.monotonic() - started) * 1000:.3f} ms"
                     ), "text").projection()["content"]],
@@ -757,7 +758,7 @@ class DatabaseQuery:
                 results = DatabaseQuery(statement).run(handle, limit=RESULT_ROW_LIMIT)
             except DatabaseError as failure:
                 retained.append({"error": (f"Statement {at} of {len(statements)} failed: "
-                                           f"{failure}")})
+                                           f"{failure.display_message}")})
                 break
             retained.extend({
                 "columns": _columns(result.columns, result.column_kinds),

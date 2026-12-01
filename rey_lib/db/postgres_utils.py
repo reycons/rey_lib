@@ -456,6 +456,8 @@ def execute_statements(
             f"postgres_utils: execution failed: {_reason(exc)}",
             cancelled=(getattr(exc, "cancelled", False)
                        or getattr(getattr(exc, "orig", exc), "sqlstate", None) == "57014"),
+            display_message=(exc.display_message if isinstance(exc, DatabaseError)
+                             else str(getattr(exc, "orig", exc))),
         ) from None
     finally:
         if cursor is not None and hasattr(cursor, "close"):
@@ -592,6 +594,7 @@ def _execute_built(
             raise DatabaseError(
                 f"postgres_utils: execution failed: {_reason(exc)}",
                 cancelled=getattr(getattr(exc, "orig", exc), "sqlstate", None) == "57014",
+                display_message=str(getattr(exc, "orig", exc)),
             ) from None
         return []
     if (params and not isinstance(params, dict)) or result_mode == "scalar_result" or commit:
@@ -614,6 +617,8 @@ def _execute_built(
         raise DatabaseError(
             f"postgres_utils: execution failed: {_reason(exc)}",
             cancelled=getattr(getattr(exc, "orig", exc), "sqlstate", None) == "57014",
+            display_message=(exc.display_message if isinstance(exc, DatabaseError)
+                             else str(getattr(exc, "orig", exc))),
         ) from None
     if result_mode == "no_return":
         return []

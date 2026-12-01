@@ -305,10 +305,16 @@ class ConfigError(AppError):
 
 
 class DatabaseError(AppError):
-    """Raised when a database operation fails — connection, DDL, or DML."""
+    """Database failure with safe log text and optional operator-only diagnostics.
 
-    def __init__(self, *args: object, cancelled: bool = False) -> None:
+    ``display_message`` is for the owning query's interactive result, never the
+    exception text or persisted error evidence (#1780).
+    """
+
+    def __init__(self, *args: object, display_message: str | None = None,
+                 cancelled: bool = False) -> None:
         super().__init__(*args)
+        self.display_message = str(self) if display_message is None else display_message
         self.cancelled = cancelled
 
 
