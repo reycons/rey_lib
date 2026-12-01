@@ -293,7 +293,7 @@ class CodeIndexDatabaseWriter:
         # The scan only. Nothing authored is staged or resolved here: a
         # declaration cannot refuse the publication of current facts.
         self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id})
-        logger.info("Promoted the staged scan to the live index")
+        logger.info("Completed staged scan publication")
 
     def clear(self, parent_batch_step_id: Any) -> None:
         """Empty the index and its staging.
