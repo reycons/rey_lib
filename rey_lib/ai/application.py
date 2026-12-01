@@ -111,15 +111,6 @@ class ApplicationAISubject(Protocol):
                 refused before anything launches.
         """
 
-    def supported_destinations(self) -> Sequence[str]:
-        """The destinations this subject applies an accepted answer to (#1789).
-
-        The subject's own answer, given without applying anything: exactly the
-        destinations ``accept`` applies. Empty where the subject applies no answer.
-        A task whose governed destination is not among them cannot deliver its
-        output here, so ``ApplicationAI`` does not offer it for this subject.
-        """
-
     def accept(self, destination: str, text: str) -> AIAcceptance:
         """Apply an accepted artifact to ``destination``, or say why not.
 
@@ -232,22 +223,6 @@ class ApplicationAI:
         """The governed tasks this application may run, in declared order."""
         return self._task_keys
 
-    def applicable_tasks(self, subject: "ApplicationAISubject | None" = None) -> tuple[str, ...]:
-        """The available tasks that can deliver their answer to ``subject`` (#1789).
-
-        The one applicability rule, used alike for the seat's projection, for task
-        selection and for a task named explicitly: a task applies when its governed
-        destination is none (presentation only) or one the subject supports
-        (``supported_destinations``). With no subject, every available task, in
-        declared order. Tool availability stays AIToolSet's.
-        """
-        if subject is None:
-            return self._task_keys
-        supported = {str(one) for one in subject.supported_destinations()}
-        return tuple(key for key in self._task_keys
-                     if (destination := self.destination_of(key)) is None
-                     or destination in supported)
-
     def destination_of(self, task_key: str) -> str | None:
         """Where this application applies ``task_key``'s answer; None is presentation only.
 
@@ -352,8 +327,7 @@ class ApplicationAI:
              subject_reference: Mapping[str, Any] | None = None,
              coordinates: Mapping[str, Any] | None = None,
              engine: str | None = None,
-             requested_by_task_run_id: str | None = None,
-             subject: "ApplicationAISubject | None" = None) -> None:
+             requested_by_task_run_id: str | None = None) -> None:
         """Run one available task on ai_app's live AI with ``text`` as its input.
 
         The AI's own sequence over its hosted commands: ``task`` opens the governed
@@ -379,10 +353,6 @@ class ApplicationAI:
         handed this request here (#1767), carried to the task unchanged so its
         execution evidence names the request it answers; never interpreted here.
 
-        ``subject``, where the application gives its live subject, limits the call
-        to ``applicable_tasks(subject)``: a task named is refused when it cannot
-        deliver its answer there, and select_task is offered only those that can.
-
         Blocks only for the opening; call it off the thread reading commands, as
         any work that outlives a command runs.
 
@@ -397,13 +367,7 @@ class ApplicationAI:
                 f"AI task {key!r} is not available to this application; available: "
                 f"{', '.join(self._task_keys) or 'none'}."
             )
-        applicable = self.applicable_tasks(subject)
-        if key and key not in applicable:
-            raise AIRequestError(
-                f"AI task {key!r} answers to {self.destination_of(key)}, which this "
-                "subject does not apply an answer to."
-            )
-        if not key and not applicable:
+        if not key and not self._task_keys:
             raise AIRequestError("This application has no AI tasks available.")
         chosen = str(engine or "")
         if chosen and chosen not in self._engines:
@@ -416,15 +380,15 @@ class ApplicationAI:
         # WHAT EACH TASK'S ANSWER MAY BE, resolved before any model runs: the task
         # named, or every candidate select_task may choose. A refusal here stops
         # the call before ai_app is asked anything.
-        permitted = {one: list(kinds) for one in ((key,) if key else applicable)
+        permitted = {one: list(kinds) for one in ((key,) if key else self._task_keys)
                      if (kinds := self.permitted_types(one))}
         transport = self._ai_app(runtime)
         # A task named runs as named; with none, ai_app chooses among this
-        # application's tasks applicable to the subject (#1341, #1789). The engine
-        # chosen for the session, where one is, runs both the choice and the task.
+        # application's available tasks (#1341). The engine chosen for the session,
+        # where one is, runs both the choice and the task.
         request: dict[str, Any] = (
             {"command": "task", "task_key": key, "object": self._ai_object} if key
-            else {"command": "task", "candidates": list(applicable),
+            else {"command": "task", "candidates": list(self._task_keys),
                   "object": self._ai_object})
         if chosen:
             request["profile_key"] = chosen
@@ -460,17 +424,15 @@ class ApplicationAI:
         transport.send({"command": "run", "object": object_id,
                         **({"coordinates": dict(coordinates)} if coordinates is not None else {})})
 
-    def seat(self, subject: ApplicationAISubject | None = None) -> dict[str, Any]:
+    def seat(self) -> dict[str, Any]:
         """This application's AI facts, for its projection (#1369).
 
-        ``ai_tasks`` and ``ai_engines`` where it has tasks applicable to ``subject``
-        (``applicable_tasks``, #1789), and ``ai_disposition`` where it decided about a
-        completed task's output. Nothing where neither.
+        ``ai_tasks`` and ``ai_engines`` where it has tasks, and ``ai_disposition``
+        where it decided about a completed task's output. Nothing where neither.
         """
         seat: dict[str, Any] = {}
-        applicable = self.applicable_tasks(subject)
-        if applicable:
-            seat["ai_tasks"] = list(applicable)
+        if self._task_keys:
+            seat["ai_tasks"] = list(self._task_keys)
             # The engines the reader may choose to run this session's AI on, the
             # installation's default first (#1341).
             seat["ai_engines"] = list(self._engines)
@@ -529,14 +491,12 @@ class ApplicationAI:
                 self._disposed(message, task_key, subject, publish)
 
             # The engine the reader chose for the session, where one is; with no task
-            # named, the application's AI chooses among the tasks applicable to the
-            # subject (#1341, #1789).
+            # named, the application's AI chooses the task (#1341).
             self.call(runtime, task_key, text, relay, context=subject.context(),
                       origin=self.origin(run_log),
                       engine=str(command.get("engine") or "") or None,
                       requested_by_task_run_id=str(
                           command.get("requested_by_task_run_id") or "") or None,
-                      subject=subject,
                       **({"subject_reference": dict(reference)} if reference else {}),
                       **({"coordinates": dict(coordinates)}
                          if reference and coordinates is not None else {}))
