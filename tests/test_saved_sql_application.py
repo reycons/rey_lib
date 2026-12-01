@@ -54,14 +54,16 @@ def test_applied_is_not_coerced_from_non_boolean_values(value):
     assert not store.calls
 
 
-def test_control_refuses_an_unacknowledged_application_update():
-    c=Control.__new__(Control);c._call=lambda *a,**k:{'saved_query_id':1,'sql_statement':'SELECT 1','sql_dialect':'postgres','applied':False}
+def test_control_refuses_an_unacknowledged_application_update(monkeypatch):
+    monkeypatch.setattr('rey_lib.db.connection.ConnectionOwner.configuration_connection',lambda self,ctx:object())
+    c=Control.__new__(Control);c._ctx=object();c._signed_in_stored=lambda *a,**k:{'saved_query_id':1,'sql_statement':'SELECT 1','sql_dialect':'postgres','applied':False}
     with pytest.raises(ConfigError,match='applied'):
         c.save_query(1,'SQL','SELECT 1','postgres',applied=True)
 
 
 @pytest.mark.parametrize('value',[0,1,'true'])
-def test_malformed_applied_acknowledgement_is_not_treated_as_boolean(value):
-    c=Control.__new__(Control);c._call=lambda *a,**k:{'saved_query_id':1,'sql_statement':'SELECT 1','sql_dialect':'postgres','applied':value}
+def test_malformed_applied_acknowledgement_is_not_treated_as_boolean(value,monkeypatch):
+    monkeypatch.setattr('rey_lib.db.connection.ConnectionOwner.configuration_connection',lambda self,ctx:object())
+    c=Control.__new__(Control);c._ctx=object();c._signed_in_stored=lambda *a,**k:{'saved_query_id':1,'sql_statement':'SELECT 1','sql_dialect':'postgres','applied':value}
     with pytest.raises(ConfigError,match='applied'):
         c.save_query(1,'SQL','SELECT 1','postgres')

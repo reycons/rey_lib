@@ -945,10 +945,11 @@ class TestBootstrapResolution:
         # Held, as any resolved connection is.
         assert owner.resolve(_ctx(control), "reporting") is connection
 
+    @pytest.mark.parametrize("name", ["rey_apps_signed_in", "configuration_database"])
     def test_console_resolves_its_shared_signed_in_connection(
-            self, control: StandInControl, opened: list) -> None:
+            self, control: StandInControl, opened: list, name: str) -> None:
         _user(control, "sub-admin")
-        _defined(control, ADMIN, "rey_apps_signed_in", visibility="shared")
+        _defined(control, ADMIN, name, visibility="shared")
         _user(control, "sub-dev", "rey_developer")
         _defined(control, DEVELOPER, "mine")
 
@@ -956,12 +957,65 @@ class TestBootstrapResolution:
         _present(owner, "identity-a", "sub-admin")
         ctx = _ctx(control, "identity-a", connections=(DECLARED,))
 
-        resolved = owner.resolve(ctx, "rey_apps_signed_in")
+        resolved = owner.resolve(ctx, name)
         assert resolved.requires_signed_in_user
         assert owner.configuration_connection(ctx) is resolved
         assert f"{READ}:session" in control.asked
         with pytest.raises(ConfigError, match="not configured"):
             owner.resolve(ctx, "mine")
+
+    def test_governed_configuration_ambiguity_is_refused_before_opening(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "first_configuration", visibility="shared")
+        _defined(control, ADMIN, "second_configuration", visibility="shared")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        with pytest.raises(ConfigError, match="more than one shared signed-in-user"):
+            owner.configuration_connection(_ctx(control, "identity-a", connections=(DECLARED,)))
+        assert opened == []
+
+    @pytest.mark.parametrize("visibility,auth_mode", [
+        ("private", "signed_in_user"), ("restricted", "signed_in_user"),
+        ("shared", "saved_credentials"),
+    ])
+    def test_configuration_never_substitutes_ineligible_governed_definitions(
+            self, control: StandInControl, opened: list, visibility: str, auth_mode: str) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "configuration_database", visibility=visibility,
+                 auth_mode=auth_mode)
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        assert owner.configuration_connection(
+            _ctx(control, "identity-a", connections=(DECLARED,))) is None
+        assert opened == []
+
+    def test_declared_name_shadows_governed_configuration_candidate(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, DECLARED.name, visibility="shared")
+        owner = ConnectionOwner()
+        _present(owner, "identity-a", "sub-admin")
+        assert owner.configuration_connection(
+            _ctx(control, "identity-a", connections=(DECLARED,))) is None
+        assert opened == []
+
+    def test_governed_configuration_requires_the_users_own_credential(
+            self, control: StandInControl, opened: list) -> None:
+        _user(control, "sub-admin")
+        _defined(control, ADMIN, "configuration_database", visibility="shared")
+        owner = ConnectionOwner()
+        ctx = _ctx(control, "identity-a", connections=(DECLARED,))
+        connection = owner.configuration_connection(ctx)
+        assert connection.requires_signed_in_user
+        with pytest.raises(ConfigError, match="no database credential"):
+            connection.handle()
+        assert opened == []
+        credential = _present(owner, "identity-a", "sub-admin")
+        assert owner.configuration_connection(ctx) is connection
+        connection.handle()
+        (_record, source, _role), = opened
+        assert source() is credential
 
     @pytest.mark.parametrize("visibility", ["shared", "restricted"])
     @pytest.mark.parametrize("signed_in", [False, True])

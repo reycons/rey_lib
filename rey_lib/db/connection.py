@@ -912,7 +912,8 @@ class ConnectionOwner:
 
     def configuration_connection(self, ctx: Any) -> Optional[Connection]:
         """Resolve the installation's configuration connection as its signed-in user."""
-        names = sorted(declared for declared, record in _connection_definitions(ctx).items()
+        definitions = _connection_definitions(ctx)
+        names = sorted(declared for declared, record in definitions.items()
                        if _requires_signed_in_user(record))
         if len(names) > 1:
             raise ConfigError(
@@ -925,12 +926,18 @@ class ConnectionOwner:
         identity = _database_identity(ctx)
         if not identity:
             return None
-        rows = [row for row in self._configured_definitions(ctx, "rey_apps_signed_in", visibility=_SHARED)
-                if row.get("auth_mode") == SIGNED_IN_USER]
+        control = getattr(ctx, "shared_control", None)
+        if control is None or not control.binds(_DEFINITIONS_BINDING):
+            return None
+        rows = [row for row in Connection.listed(control)
+                if row.get("visibility") == _SHARED
+                and row.get("auth_mode") == SIGNED_IN_USER
+                and row.get("name") not in definitions
+                and row.get("name") not in ("bootstrap", "control")]
         if not rows:
             return None
         if len(rows) != 1:
-            raise ConfigError("connection: more than one shared rey_apps_signed_in definition.")
+            raise ConfigError("connection: more than one shared signed-in-user configuration definition.")
         row = rows[0]
         key = (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}")
         return self._held(ctx, key, row["name"], identity, Connection.record_of(row))

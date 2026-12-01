@@ -1416,12 +1416,15 @@ class Control:
     def get_saved_query(self, saved_query_id: int) -> Optional[dict[str, Any]]:
         """Read one visible saved definition in this Control's installation.
 
-        Like the DataFile defaults read, this uses the owned procedure map;
-        the database returns inherited collection access, never a caller login.
+        The owned procedure map runs on the signed-in configuration connection;
+        the database decides inherited collection access from that session.
         """
-        rows = self._call_rows("get_saved_query", {
+        connection = connection_owner().configuration_connection(self._ctx)
+        if connection is None:
+            raise ConfigError("Saved SQL requires the signed-in owner's configuration connection.")
+        rows = self._signed_in_rows(connection, "get_saved_query", {
             "saved_query_id": saved_query_id,
-        }, required=True)
+        })
         return dict(rows[0]) if rows else None
 
     def save_query(self, saved_query_id: Optional[int], name: str,
@@ -1435,6 +1438,8 @@ class Control:
         Installation/run/batch inputs come from this Control's existing map
         context. The procedure derives ownership from the authenticated login;
         callers supply neither a login nor an execution connection.
+        ``signed_in`` is retained for caller compatibility; no value permits
+        substituting the service connection for the signed-in user's connection.
         """
         if applied is not None and type(applied) is not bool:
             raise ConfigError("Saved SQL applied must be boolean or unknown.")
@@ -1445,13 +1450,10 @@ class Control:
             "saved_query_collection_id": saved_query_collection_id,
             "description": description, "plan": plan, "backlog_ids": backlog_ids, "applied": applied,
         }
-        if signed_in:
-            connection = connection_owner().configuration_connection(self._ctx)
-            if connection is None:
-                raise ConfigError("Saved global SQL requires the signed-in owner's configuration connection.")
-            saved = self._signed_in_stored(connection, "save_query", values, "saved_query_id")
-        else:
-            saved = self._call("save_query", values, required=True)
+        connection = connection_owner().configuration_connection(self._ctx)
+        if connection is None:
+            raise ConfigError("Saved SQL requires the signed-in owner's configuration connection.")
+        saved = self._signed_in_stored(connection, "save_query", values, "saved_query_id")
         if isinstance(saved, str):
             saved = json.loads(saved)
         if (not isinstance(saved, Mapping) or not isinstance(saved.get("saved_query_id"), int)

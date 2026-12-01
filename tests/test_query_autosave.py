@@ -213,30 +213,37 @@ def test_source_failed_save_keeps_its_edited_template_and_projects_failure(monke
     assert store.rows[1]["sql_statement"] == "SELECT 1"
 
 
-def test_control_uses_its_existing_required_procedure_map_call_and_stored_result() -> None:
+def test_control_uses_its_existing_signed_in_map_call_and_stored_result(monkeypatch) -> None:
     control = Control.__new__(Control)
+    control._ctx = object()
+    user_connection = object()
+    monkeypatch.setattr("rey_lib.control.control.connection_owner", lambda: SimpleNamespace(
+        configuration_connection=lambda ctx: user_connection))
     calls = []
     stored = {"saved_query_id": 42, "sql_statement": "SELECT 1", "sql_dialect": "sql"}
 
-    def call(action: str, values: dict, required: bool = False) -> dict:
-        calls.append((action, values, required))
+    def call(connection: Any, action: str, values: dict, key: str) -> dict:
+        calls.append((connection, action, values, key))
         return dict(stored)
 
-    control._call = call
+    control._signed_in_stored = call
     assert control.save_query(None, "Query", "SELECT 1", "sql") == stored
-    assert calls == [("save_query", {"saved_query_id": None, "name": "Query",
+    assert calls == [(user_connection, "save_query", {"saved_query_id": None, "name": "Query",
                                    "sql_statement": "SELECT 1", "sql_dialect": "sql",
                                    "saved_query_collection_id": None, "description": None,
-                                   "plan": None, "backlog_ids": None, "applied": None}, True)]
+                                   "plan": None, "backlog_ids": None, "applied": None}, "saved_query_id")]
 
 
 @pytest.mark.parametrize("row", [None, {},
     {"saved_query_id": 1, "sql_statement": "wrong", "sql_dialect": "sql"},
     {"saved_query_id": 2, "sql_statement": "SELECT 1", "sql_dialect": "sql"},
 ])
-def test_control_refuses_a_missing_or_mismatched_stored_row(row: Any) -> None:
+def test_control_refuses_a_missing_or_mismatched_stored_row(row: Any, monkeypatch) -> None:
     control = Control.__new__(Control)
-    control._call = lambda *args, **kwargs: row
+    control._ctx = object()
+    monkeypatch.setattr("rey_lib.control.control.connection_owner", lambda: SimpleNamespace(
+        configuration_connection=lambda ctx: object()))
+    control._signed_in_stored = lambda *args, **kwargs: row
     with pytest.raises(ConfigError, match="stored row"):
         control.save_query(1, "Query", "SELECT 1", "sql")
 
@@ -289,15 +296,20 @@ def test_inaccessible_saved_definition_is_not_replaced_with_a_blank_or_adhoc_que
     assert store.rows == {} and store.calls == []
 
 
-def test_control_reads_by_id_through_its_existing_required_row_map() -> None:
+def test_control_reads_by_id_through_its_existing_signed_in_row_map(monkeypatch) -> None:
     control = Control.__new__(Control)
+    control._ctx = object()
+    user_connection = object()
+    monkeypatch.setattr("rey_lib.control.control.connection_owner", lambda: SimpleNamespace(
+        configuration_connection=lambda ctx: user_connection))
     calls = []
     row = {"saved_query_id": 42}
-    control._call_rows = lambda action, values, required: (
-        calls.append((action, values, required)) or [row])
+    control._call_rows = lambda *a, **kw: pytest.fail("No service read")
+    control._signed_in_rows = lambda connection, action, values: (
+        calls.append((connection, action, values)) or [row])
     assert control.get_saved_query(42) == row
-    assert calls == [("get_saved_query", {"saved_query_id": 42}, True)]
-    control._call_rows = lambda *a, **kw: []
+    assert calls == [(user_connection, "get_saved_query", {"saved_query_id": 42})]
+    control._signed_in_rows = lambda *a, **kw: []
     assert control.get_saved_query(42) is None
 
 
@@ -372,9 +384,12 @@ def test_source_saved_identity_belongs_to_its_retained_sql(monkeypatch: pytest.M
     assert store.rows[1]["plan"] == "A Source draft"
 
 
-def test_control_does_not_acknowledge_dropped_tracking_metadata() -> None:
+def test_control_does_not_acknowledge_dropped_tracking_metadata(monkeypatch) -> None:
     control = Control.__new__(Control)
-    control._call = lambda *args, **kwargs: {
+    control._ctx = object()
+    monkeypatch.setattr("rey_lib.control.control.connection_owner", lambda: SimpleNamespace(
+        configuration_connection=lambda ctx: object()))
+    control._signed_in_stored = lambda *args, **kwargs: {
         "saved_query_id": 1, "sql_statement": "SELECT 1", "sql_dialect": "sql", "plan": "old"}
     with pytest.raises(ConfigError, match="plan"):
         control.save_query(1, "Query", "SELECT 1", "sql", plan="new")
@@ -397,7 +412,10 @@ def test_repository_metadata_retains_its_existing_noncomparing_nonrepr_contract(
     assert "private tracking" not in repr(saved)
 
 
-def test_global_persistence_uses_existing_user_connection_not_execution_or_service(monkeypatch) -> None:
+@pytest.mark.parametrize("saved_query_id", [None, 77])
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_persistence_uses_existing_user_connection_not_execution_or_service(
+        monkeypatch, saved_query_id, signed_in) -> None:
     from rey_lib.control import control as module
     user_connection = object()
     ctx = object()
@@ -411,21 +429,56 @@ def test_global_persistence_uses_existing_user_connection_not_execution_or_servi
     stored = {"saved_query_id": 77, "sql_statement": "SELECT 1", "sql_dialect": "postgres"}
     control._signed_in_stored = lambda connection, action, values, key: calls.append(
         (connection, action, values, key)) or stored
-    assert control.save_query(77, "Query", "SELECT 1", "postgres", signed_in=True) == stored
+    assert control.save_query(saved_query_id, "Query", "SELECT 1", "postgres", signed_in=signed_in) == stored
     assert looked_up == [ctx]
     assert calls[0][0] is user_connection and calls[0][1] == "save_query"
     assert calls[0][3] == "saved_query_id"
     assert calls[0][2]["plan"] is None  # no context-derived tracking override
 
 
-def test_global_persistence_refuses_an_absent_user_connection_without_fallback(monkeypatch) -> None:
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_persistence_refuses_an_absent_user_connection_without_fallback(monkeypatch, signed_in) -> None:
     from rey_lib.control import control as module
     monkeypatch.setattr(module, "connection_owner", lambda: SimpleNamespace(configuration_connection=lambda ctx: None))
     control = Control.__new__(Control)
     control._ctx = object()
     control._call = lambda *a, **kw: pytest.fail("No saved-credential fallback")
     with pytest.raises(ConfigError, match="signed-in owner's"):
-        control.save_query(77, "Query", "SELECT 1", "postgres", signed_in=True)
+        control.save_query(77, "Query", "SELECT 1", "postgres", signed_in=signed_in)
+
+
+def test_saved_query_read_refuses_an_absent_user_connection_without_fallback(monkeypatch) -> None:
+    monkeypatch.setattr("rey_lib.control.control.connection_owner", lambda: SimpleNamespace(
+        configuration_connection=lambda ctx: None))
+    control = Control.__new__(Control)
+    control._ctx = object()
+    control._call_rows = lambda *a, **kw: pytest.fail("No service read")
+    with pytest.raises(ConfigError, match="signed-in owner's"):
+        control.get_saved_query(77)
+
+
+def test_first_save_and_update_keep_execution_separate_from_user_persistence(monkeypatch) -> None:
+    user_connection, execution_connection = object(), SimpleNamespace(provider="postgres")
+    monkeypatch.setattr("rey_lib.control.control.connection_owner", lambda: SimpleNamespace(
+        configuration_connection=lambda ctx: user_connection))
+    control = Control.__new__(Control)
+    control._ctx = object()
+    control._call = lambda *a, **kw: pytest.fail("No service save")
+    calls = []
+
+    def stored(connection, action, values, key):
+        calls.append((connection, action, dict(values)))
+        return {**values, "saved_query_id": 77, "installation_id": 7}
+
+    control._signed_in_stored = stored
+    query = DatabaseQuery("select 'test' as test", connection=execution_connection)
+    assert query.save(control) == 77
+    query.update(statement="select 'changed' as test")
+    assert query.save(control) == 77
+    assert query.connection is execution_connection
+    assert [call[0] for call in calls] == [user_connection, user_connection]
+    assert [call[2]["saved_query_id"] for call in calls] == [None, 77]
+    assert calls[1][2]["sql_statement"] == "select 'changed' as test"
 
 
 def test_new_explicit_global_save_can_use_the_same_user_owned_path() -> None:
