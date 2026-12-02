@@ -77,7 +77,9 @@ _OBJECT_STATE: Final = {
     "hidden_relationships": (lambda held: held.are_relationship_connections_hidden,
                              BaseMapObject.set_relationship_connections_hidden),
     "shown_neighbours": (lambda held: held.are_neighbours_shown,
-                         BaseMapObject.set_neighbours_shown)}
+                         BaseMapObject.set_neighbours_shown),
+    # Selective expansion (#1903): what an open container shows on its own.
+    "revealed": (lambda held: held.is_revealed, BaseMapObject.set_revealed)}
 #: The live database extensions: an object of one of their index types is read
 #: from its schema's live listing (#1488 C); every other indexed type is held as
 #: its indexed reference.

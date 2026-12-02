@@ -85,6 +85,9 @@ class MapObjectState:
     relationships_hidden: bool = False
     #: Its immediate neighbours are shown whatever the map's generations.
     neighbours_shown: bool = False
+    #: It is shown inside its open container on its own (#1903): a container with any of these
+    #: shows only them -- selective expansion -- and one with none shows everything it holds.
+    revealed: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +205,15 @@ class BaseMapObject:
     def set_neighbours_shown(self, shown: bool) -> None:
         """Show its immediate neighbours whatever the map's generations, or not (#1482 D5)."""
         self.map_state.neighbours_shown = shown
+
+    @property
+    def is_revealed(self) -> bool:
+        """Whether it is shown inside its open container on its own (#1903)."""
+        return self.map_state.revealed
+
+    def set_revealed(self, shown: bool) -> None:
+        """Show it inside its open container on its own, or not (#1903)."""
+        self.map_state.revealed = shown
 
 
 def _extensions(base: type) -> list[type]:
