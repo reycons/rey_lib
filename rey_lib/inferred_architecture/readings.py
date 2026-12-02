@@ -3441,11 +3441,14 @@ class StructureReading(ReadingCommon):
         presentation.drop_hidden_lines(nodes, edges, self.map.flagged("hidden_connections"),
                                        self.map.flagged("hidden_relationships"), held)
         # A double click zooms the view to a box (#1899) -- the Console's own presentation, the
-        # map unchanged -- but on an entry point or a symbol, which drill (double_click).
+        # map unchanged: a repository, directory or file, and any structural container -- a
+        # class -- even a symbol. An entry point opens its operation flow and any other symbol
+        # its code map (double_click): they drill, by their purpose.
         entries = self._entries()
         for node in nodes:
             drawn = self.drawn.get(node["id"])
-            if drawn is not None and node["id"] not in entries and drawn.code_symbol_id is None:
+            if drawn is not None and node["id"] not in entries and (
+                    drawn.code_symbol_id is None or drawn.opens):
                 node["double"] = "zoom"
         self.pairs = dict(presentation.structure_pills)
         self.lineage_ids = set(self.pairs)
