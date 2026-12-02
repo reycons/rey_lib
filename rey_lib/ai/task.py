@@ -52,6 +52,28 @@ logger = AppLogger(__name__)
 __all__ = ["AITask"]
 
 
+def _declared_artifact_types(kind: AIInstructionKind, body: str) -> tuple[str, ...]:
+    """The artifact type a task's contract declares it produces (#1931); () where none.
+
+    The contract body's ``contract.artifact_type`` -- one of the canonical artifact
+    types (``rey_lib.artifacts.envelope.ARTIFACT_MEDIA_TYPES``), as analysis contracts
+    state theirs. Independent of any subject that may receive the result. A body that
+    is not a structured contract, or names no known type, declares nothing.
+    """
+    from rey_lib.artifacts.envelope import ARTIFACT_MEDIA_TYPES  # noqa: PLC0415
+
+    if kind is not AIInstructionKind.CONTRACT or not body.strip():
+        return ()
+    try:
+        parsed = yaml.safe_load(body)
+    except yaml.YAMLError:
+        return ()
+    declared = ((parsed or {}).get("contract") or {}) if isinstance(parsed, dict) else {}
+    artifact_type = str(declared.get("artifact_type") or "").strip().lower() \
+        if isinstance(declared, dict) else ""
+    return (artifact_type,) if artifact_type in ARTIFACT_MEDIA_TYPES else ()
+
+
 @dataclass(frozen=True, eq=False, kw_only=True)
 class AITask:
     """One unit of work, as hydration settled it.
@@ -506,7 +528,10 @@ class AITask:
             connection=chosen(connection, "connection_name"),
             input=input if input is not None else AIInput(),
             output=required,
-            artifact_types=tuple(str(one) for one in (artifact_types or ())),
+            # What the task produces is its contract's to declare (#1931): the
+            # caller's choice where it states one, else the contract's artifact_type.
+            artifact_types=(tuple(str(one) for one in (artifact_types or ()))
+                            or _declared_artifact_types(kind, str(instruction.get("body") or ""))),
             subject=subject,
             # Copied as given and held read-only; its meaning is the host's.
             subject_reference=MappingProxyType(dict(subject_reference or {})),
