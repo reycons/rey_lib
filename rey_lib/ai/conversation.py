@@ -177,13 +177,15 @@ class AIConversation:
         return {"conversation_id": self.conversation_id, "messages": messages}
 
     def record_exchange(self, *, prompt: str, run_id: Optional[int],
-                        answer: Optional[str]) -> bool:
+                        answer: Optional[str], profile_key: Optional[str] = None,
+                        task_key: Optional[str] = None) -> bool:
         """Record one exchange that reached a run; whether anything was recorded.
 
         The prompt is always recorded with its run; the answer only when there
         is one -- a failed run's exchange has none, and none is made up. A run
         already recorded is not recorded again. The first exchange begins the
-        conversation in the database.
+        conversation in the database. The answer names the engine profile and the
+        task whose execution gave it (#1725); the prompt names neither.
 
         Raises:
             AIRequestError: When there is no run to record the exchange against.
@@ -203,7 +205,8 @@ class AIConversation:
                 self.conversation_id, run_id=run, role=_USER, content=str(prompt or ""))
             if answer is not None:
                 self._control.append_ai_conversation_message(
-                    self.conversation_id, run_id=run, role=_ASSISTANT, content=str(answer))
+                    self.conversation_id, run_id=run, role=_ASSISTANT, content=str(answer),
+                    profile_key=profile_key or None, task_key=task_key or None)
             self._recorded.add(run)
             # Read back, so each message carries its run's status as recorded.
             self._messages = [

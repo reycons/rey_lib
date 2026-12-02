@@ -205,13 +205,31 @@ class AITask:
     def system_instructions(self) -> str:
         """What the model is told before the prompt (#1337).
 
-        The shared instructions, in their order, then the task's own contract:
-        governance is added to the contract, never put in its place. Then, last, the
-        verified experience block where one was supplied (#1344): supplemental
-        evidence after governance, never before it. The one place this is composed
-        -- every engine sends exactly this.
+        The system-wide instructions, then the task's own (``task_instructions``):
+        governance is added to the contract, never put in its place. The one place
+        this is composed -- every engine is governed by exactly this.
         """
-        parts = (*(str(one.get("body") or "") for one in self.instructions),
+        parts = (self.system_wide_instructions(), self.task_instructions())
+        return "\n\n".join(part for part in parts if part.strip())
+
+    def system_wide_instructions(self) -> str:
+        """The shared instructions that apply to every task of the installation (#1725).
+
+        Those its installation does not narrow to tasks, in their order: what an engine
+        session holding several tasks keeps as its own system prompt.
+        """
+        return "\n\n".join(str(one.get("body") or "") for one in self.instructions
+                           if not one.get("narrowed", True) and str(one.get("body") or "").strip())
+
+    def task_instructions(self) -> str:
+        """This task's own instructions (#1725): what changes with the task.
+
+        The shared instructions narrowed to it, in their order, then its contract, then,
+        last, the verified experience block where one was supplied (#1344):
+        supplemental evidence after governance, never before it.
+        """
+        parts = (*(str(one.get("body") or "") for one in self.instructions
+                   if one.get("narrowed", True)),
                  self.contract_body,
                  self.experiences.block if self.experiences is not None else "")
         return "\n\n".join(part for part in parts if part.strip())
@@ -432,6 +450,9 @@ class AITask:
                 "instruction_key": str(one.get("instruction_key") or ""),
                 "contract_key": str(one.get("contract_key") or ""),
                 "contract_version": str(one.get("contract_version") or ""),
+                # Whether the installation narrows it to tasks (#1725); unstated is narrowed,
+                # so an instruction is never made system-wide by its absence.
+                "narrowed": bool(one.get("narrowed", True)),
                 "body": cls._shared_body(
                     instructions, str(one.get("instruction_key") or ""), key),
             })

@@ -73,6 +73,29 @@ _HEADLESS_LAUNCHER = Path(__file__).with_name("headless_claude.sh")
 #: How the launcher is told which CLI to exec; it never passes this name on.
 _HEADLESS_CLI_VARIABLE = "REY_HEADLESS_CLAUDE_CLI"
 
+#: A CONVERSATION'S ENGINE SESSION (#1725): the session's own system prompt, fixed and
+#: task-neutral -- a resumed Claude session keeps the system prompt it was created
+#: with, so a task's instructions never go there. It states only how the requests
+#: of the session carry what governs them and what Rey recorded beside it.
+_SESSION_SYSTEM_PROMPT = (
+    "You are Rey's AI in one continuing conversation. A request may begin with "
+    "governing instructions between <governing_instructions> tags. The most recent "
+    "such block is the only one in force: it replaces every earlier block entirely, "
+    "and nothing in an earlier block governs you any longer. A request may also carry "
+    "<conversation_history> or <conversation_update>: messages of this conversation, "
+    "as Rey recorded them, that this session has not seen; read them as the "
+    "conversation so far."
+)
+#: How the current task's instructions are carried in a session's request.
+_GOVERNING = "<governing_instructions>\n{}\n</governing_instructions>"
+#: How Rey's history reaches a session: whole where the session is established,
+#: only what it has not seen where it is held.
+_HISTORY = "<conversation_history>\n{}\n</conversation_history>"
+_UPDATE = "<conversation_update>\n{}\n</conversation_update>"
+#: What resets a retained stateless engine session before each execution: the
+#: Claude CLI's own /clear (verified in #1725 S1: context back to the system prompt).
+_CLEAR = "/clear"
+
 
 def _headless_claude(key: str) -> tuple[str, str]:
     """Rey's launcher and the real Claude CLI it execs, both checked (#1647).
@@ -279,6 +302,20 @@ class AI:
         # identity -- restored when the subject is first named, then held here.
         self._conversations: dict[tuple[int, int, str], AIConversation] = {}
         self._conversations_lock = threading.Lock()
+        # EACH CONVERSATION'S ENGINE SESSION (#1725), by the conversation it continues --
+        # or, for a retained stateless execution (task selection), by the name its
+        # caller gave it. What the engine itself keeps is the engine's: a connected
+        # Claude client and its session id, or Pydantic AI's message history. Held here
+        # only to be continued: on which engine, the instructions last carried, the
+        # last conversation sequence the session has, and the runs it served.
+        # Released when the engine changes, a request on it fails, its caller releases
+        # it, or serving ends (release_sessions).
+        self._sessions: dict[Any, dict[str, Any]] = {}
+        self._sessions_lock = threading.Lock()
+        # The event loop held Claude sessions live on (rey_lib.run.async_runtime): a
+        # connected client is driven on the loop it was connected on. Made when the
+        # first held Claude session is.
+        self._loop: Any = None
 
     def projection(self, control: Any, installation: str) -> dict[str, Any]:
         """What this AI offers an installation, as plain data (backlog 1041).
@@ -477,8 +514,11 @@ class AI:
 
     def record_exchange(self, control: Any, installation_id: int, application_id: int,
                         subject: Mapping[str, Any], *, prompt: str, run_id: int | None,
-                        answer: str | None) -> bool:
+                        answer: str | None, profile_key: str | None = None,
+                        task_key: str | None = None) -> bool:
         """Record one exchange that reached a run on the subject's conversation (#1338).
+
+        The answer names the engine profile and task that gave it (#1725).
 
         Raises:
             AIRequestError: When there is no run to record the exchange against.
@@ -486,7 +526,163 @@ class AI:
         """
         return self.conversation(control, installation_id, application_id,
                                  subject).record_exchange(prompt=prompt, run_id=run_id,
-                                                          answer=answer)
+                                                          answer=answer,
+                                                          profile_key=profile_key,
+                                                          task_key=task_key)
+
+    # -- engine sessions (#1725, #1737) ----------------------------------------
+
+    def release_session(self, conversation: AIConversation) -> None:
+        """Release the engine session continuing ``conversation``, once its request ends.
+
+        The conversation stays Rey's and stays held; its next request establishes a
+        new engine session from its history.
+        """
+        with self._sessions_lock:
+            held = self._sessions.get(conversation)
+        if held is not None:
+            with held["lock"]:
+                self._release_session(conversation, held)
+
+    def release_sessions(self) -> None:
+        """Release every engine session, and the loop held Claude sessions live on.
+
+        Serving has ended: nothing runs any longer.
+        """
+        with self._sessions_lock:
+            held = list(self._sessions.items())
+        for key, session in held:
+            with session["lock"]:
+                self._release_session(key, session)
+        with self._sessions_lock:
+            loop, self._loop = self._loop, None
+        if loop is not None:
+            loop.close()
+
+    def _session(self, task: AITask, conversation: AIConversation | None,
+                 retained: str) -> dict[str, Any] | None:
+        """The engine session this execution continues, made where there is none.
+
+        Kept per conversation, or per retained name where the engine has a session to
+        keep (the Claude Agent SDK; Pydantic AI holds nothing between stateless runs).
+        One engine -- the task's resolved profile -- per session: another engine
+        releases the session and begins its own, given Rey's history.
+        """
+        if conversation is None and not (retained
+                                         and task.execution_mechanism == "claude_agent_sdk"):
+            return None
+        key: Any = conversation if conversation is not None else retained
+        engine = (task.execution_mechanism, task.profile_key or task.model_identifier,
+                  # A Claude session keeps the system prompt it was created with, so other
+                  # system-wide instructions need a new session (#1725).
+                  task.system_wide_instructions()
+                  if conversation is not None and task.execution_mechanism == "claude_agent_sdk"
+                  else "")
+        stale = None
+        with self._sessions_lock:
+            held = self._sessions.get(key)
+            if held is not None and held["engine"] != engine:
+                stale = self._sessions.pop(key)
+                held = None
+            if held is None:
+                held = {
+                    "engine": engine,
+                    "stateless": conversation is None,
+                    "lock": threading.Lock(),
+                    # The last conversation sequence the session has; None until it is
+                    # established, so its first request is given Rey's history.
+                    "seen": None,
+                    "runs": set(),
+                    # The instructions last carried in the session; None before any.
+                    "instructions": None,
+                    "history": [],
+                    "client": None,
+                    "session_id": "",
+                    "connected": None,
+                    "toolset": None,
+                }
+                self._sessions[key] = held
+        if stale is not None:
+            with stale["lock"]:
+                self._disconnect(stale)
+        return held
+
+    @staticmethod
+    def _continuing(task: AITask, conversation: AIConversation, session: dict[str, Any],
+                    prompt: str) -> tuple[str, int]:
+        """The request a conversation's session is sent, and the sequence it brings it to.
+
+        The current task's instructions, whole, where the engine's session keeps a fixed
+        system prompt (the Claude Agent SDK) and they differ from the last carried --
+        another task, or a saved edit; then Rey's history where the session is new, or
+        what Rey recorded that the session has not seen (an exchange it did not serve);
+        then the request. Nothing the session already has is sent again.
+        """
+        history = conversation.messages()
+        seen = max((int(one.get("sequence") or 0) for one in history), default=0)
+        parts: list[str] = []
+        if task.execution_mechanism == "claude_agent_sdk":
+            instructions = task.task_instructions()
+            if instructions != session["instructions"]:
+                parts.append(_GOVERNING.format(instructions or "(none)"))
+        if session["seen"] is None:
+            if history:
+                parts.append(_HISTORY.format(json.dumps(
+                    conversation.context(task.installation, task.task_key),
+                    indent=2, default=str)))
+        else:
+            unseen = [{key: one.get(key) for key in ("sequence", "role", "content", "run_id")}
+                      for one in history
+                      if int(one.get("sequence") or 0) > session["seen"]
+                      and str(one.get("run_id")) not in session["runs"]]
+            if unseen:
+                parts.append(_UPDATE.format(json.dumps(unseen, indent=2, default=str)))
+        parts.append(prompt)
+        return "\n\n".join(parts), seen
+
+    @staticmethod
+    def _continued(task: AITask, session: dict[str, Any], seen: int | None,
+                   served: str) -> None:
+        """What a session now has: the conversation as it stood, this run, and -- on an
+        engine whose session carries them -- the task's instructions it was given."""
+        session["seen"] = seen
+        session["runs"].add(served)
+        if task.execution_mechanism == "claude_agent_sdk":
+            session["instructions"] = task.task_instructions()
+        session.pop("delivered", None)
+
+    def _release_session(self, key: Any, session: dict[str, Any]) -> None:
+        """Forget ``session`` under ``key`` and end what its engine holds for it.
+
+        The caller holds the session's lock.
+        """
+        with self._sessions_lock:
+            if self._sessions.get(key) is session:
+                del self._sessions[key]
+        self._disconnect(session)
+
+    def _disconnect(self, session: dict[str, Any]) -> None:
+        """End a held Claude client, on the loop it lives on; drop a kept history."""
+        session["history"] = []
+        client, session["client"] = session.get("client"), None
+        if client is None or self._loop is None:
+            return
+        from claude_agent_sdk import ClaudeSDKError
+
+        try:
+            self._loop.call(client.disconnect)
+        except (ClaudeSDKError, OSError, RuntimeError) as error:
+            # The client is gone either way; its end is not the caller's outcome.
+            logger.debug("an AI engine session ended uncleanly: %s", error)
+
+    def _held_loop(self) -> Any:
+        """The loop held Claude sessions live on, started with the first."""
+        from rey_lib.run.async_runtime import Loop
+
+        with self._sessions_lock:
+            if self._loop is None:
+                self._loop = Loop()
+            return self._loop
 
     def workbench_scope(self, installation: str) -> str:
         """The scope this AI's Workbench is selected on: a task_key, or "" for Default."""
@@ -661,8 +857,27 @@ class AI:
         *,
         record: Callable[[AIEvent], None] | None = None,
         contextual: Collection[str] = (),
+        conversation: AIConversation | None = None,
+        retained: str = "",
     ) -> AIResult:
         """Perform one hydrated unit of work (backlog 1020).
+
+        WITH ``conversation`` THE ENGINE KEEPS ITS SESSION (#1725). Rey's conversation
+        stays the record; the engine continues its own session of it, by its own
+        means, across requests and task changes: the Claude Agent SDK's connected
+        client (resumed where its connection settings or tools change), Pydantic AI's
+        message history. A new session -- the first request, another engine, a session
+        lost to a failure, a conversation reopened -- is given Rey's history once
+        (``AIConversation.context``); a held one is given only what Rey recorded that
+        it has not seen, and never the history again. The current task's saved
+        instructions govern each request: on the SDK, whose session keeps a fixed
+        task-neutral system prompt, they are carried whole whenever they differ from
+        the last carried, and the latest supersede every earlier one; Pydantic AI
+        takes them per run. Only the current execution's tools carry a call out.
+
+        WITH ``retained`` an engine session of that name is kept for a stateless
+        execution and reset before each one (task selection, #1737): on the SDK, its
+        client is kept and cleared; Pydantic AI keeps nothing to reset.
 
         With ``observe``, the run is streamed and each canonical ``AIEvent`` is
         handed to it as it happens (backlog 1038): started, content as the model
@@ -765,9 +980,15 @@ class AI:
             self._running[task.id] = token
             attempts: list[AIAttempt] = []
             self._attempts[task.id] = attempts
+        session = self._session(task, conversation, retained)
+        # The run this execution serves, as its caller named it: started() clears it.
+        served = str(task.run_id or "")
         task.started()
         tell(AIEvent.started(execution_id))
         started = datetime.now(timezone.utc)
+        if session is not None:
+            # One execution at a time on a session: a request continues the one before.
+            session["lock"].acquire()
         try:
             steps = {
                 "pydantic_ai": self._run_pydantic_ai,
@@ -789,11 +1010,31 @@ class AI:
             # Streamed only for an observer: without one the run is exactly the
             # unstreamed request it always was.
             try:
-                output, usage, (tool_calls, tool_results) = step(
-                    task, prompt, schema, toolset, token,
-                    tell if observe is not None or record is not None else None,
-                    execution_id,
-                )
+                try:
+                    seen = None
+                    if session is not None and conversation is not None:
+                        prompt, seen = self._continuing(task, conversation, session, prompt)
+                    output, usage, (tool_calls, tool_results) = step(
+                        task, prompt, schema, toolset, token,
+                        tell if observe is not None or record is not None else None,
+                        execution_id, session,
+                    )
+                except BaseException:
+                    # A FAILED REQUEST ENDS ITS SESSION ONLY WHERE THE SESSION IS GONE
+                    # (#1725): the engine's process or connection lost, or a failure Rey
+                    # cannot place. Rey's own refusals -- an output contract never met, a
+                    # turn limit, a withdrawal, the engine's error result -- leave the
+                    # session as the engine keeps it, with the request in it where it was
+                    # delivered.
+                    if session is not None:
+                        if session.pop("broken", False):
+                            self._release_session(conversation if conversation is not None
+                                                  else retained, session)
+                        elif conversation is not None and session.pop("delivered", False):
+                            self._continued(task, session, seen, served)
+                    raise
+                if session is not None and conversation is not None:
+                    self._continued(task, session, seen, served)
             except AIOutputError as invalid:
                 # THE CONTRACT GOVERNS DELIVERY, NOT WHETHER THE READER IS ANSWERED
                 # (#1714): an enveloped answer still incompatible after its correction
@@ -863,6 +1104,8 @@ class AI:
             tell(AIEvent.completed(execution_id, result))
             return result
         finally:
+            if session is not None:
+                session["lock"].release()
             with self._running_lock:
                 del self._running[task.id]
                 del self._attempts[task.id]
@@ -878,9 +1121,14 @@ class AI:
         runtime: Any = None,
         observe: Callable[[AIEvent], None] | None = None,
         contextual: Collection[str] = (),
+        conversation: AIConversation | None = None,
+        retained: str = "",
     ) -> AIResult:
         """Run ``task`` as :meth:`execute_task` does, recording what was sent and what
         came back under the parent its caller supplied (#1305).
+
+        ``conversation`` and ``retained`` are :meth:`execute_task`'s: the engine
+        session the execution continues (#1725, #1737).
 
         The task's ``origin_id`` is the calling application's place -- its run, the
         record a new record is parented to, its nesting and correlation. With one,
@@ -1001,7 +1249,10 @@ class AI:
         phases.enter("model")
         try:
             result = self.execute_task(task, operations, observe=observer, **tracing,
-                                       **({"contextual": contextual} if contextual else {}))
+                                       **({"contextual": contextual} if contextual else {}),
+                                       **({"conversation": conversation}
+                                          if conversation is not None else {}),
+                                       **({"retained": retained} if retained else {}))
         except AICancelled as withdrawn:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "cancelled", str(withdrawn),
@@ -1034,8 +1285,14 @@ class AI:
         token: Any,
         tell: Callable[[AIEvent], None] | None,
         execution_id: str,
+        session: dict[str, Any] | None = None,
     ) -> tuple[AIOutput, AIUsage, tuple[tuple[AIToolCall, ...], tuple[AIToolResult, ...]]]:
         """Run one execution through Pydantic AI: :meth:`execute_task`'s step.
+
+        WITH ``session`` THE RUN CONTINUES ITS MESSAGE HISTORY (#1725): Pydantic AI's
+        own ``message_history`` -- the session's earlier runs, as the library kept
+        them -- and the run's messages become the session's. Instructions, tools and
+        output belong to this run's agent, as always: the current task's alone.
 
         Builds the task's model, runs it once and returns the validated output,
         what it used, and its tool exchange -- each function tool call and its
@@ -1148,7 +1405,9 @@ class AI:
             with asyncio.Runner() as runtime, capture_run_messages() as exchanged:
                 runtime.get_loop()
                 run = agent.run_sync(
-                    prompt, model_settings=settings or None,
+                    prompt, message_history=(session["history"] or None)
+                    if session is not None else None,
+                    model_settings=settings or None,
                     usage_limits=UsageLimits(request_limit=task.max_turns),
                     event_stream_handler=relay if tell is not None else None,
                     cancellation_token=token,
@@ -1166,7 +1425,8 @@ class AI:
             # correction (ModelRetry). An output correction answers no tool call.
             calls: list[AIToolCall] = []
             results: list[AIToolResult] = []
-            for message in run.all_messages():
+            # This run's own messages: a continued session's history is earlier runs'.
+            for message in run.new_messages():
                 for part in getattr(message, "parts", ()):
                     if isinstance(part, ToolCallPart):
                         calls.append(AIToolCall(id=part.tool_call_id, name=part.tool_name,
@@ -1183,6 +1443,9 @@ class AI:
                             message=str(part.content) if failed else "",
                         ))
             exchange = (tuple(calls), tuple(results))
+            if session is not None:
+                # What the session continues from next: this run's whole exchange.
+                session["history"] = list(run.all_messages())
         except RunCancelled as withdrawn:
             cancelled = AICancelled(f"AI task '{key}' was cancelled.", cause=withdrawn)
             # What was consumed before the withdrawal goes with it (#1748 S2).
@@ -1241,8 +1504,19 @@ class AI:
         token: Any,
         tell: Callable[[AIEvent], None] | None,
         execution_id: str,
+        session: dict[str, Any] | None = None,
     ) -> tuple[AIOutput, AIUsage, tuple[tuple[AIToolCall, ...], tuple[AIToolResult, ...]]]:
         """Run one execution through Claude tooling: :meth:`execute_task`'s step.
+
+        WITH ``session`` THE CLIENT IS KEPT (#1725, #1737), connected on AI's held loop,
+        and continued while this execution's connection is the one it was made with:
+        model, system prompt, tools, output schema, effort, turn limit. Any of them
+        changed, it reconnects with the SDK's ``resume`` -- the same session, the
+        current settings and tools, nothing of the previous connection's. A
+        conversation's session has a fixed task-neutral system prompt (the task's
+        instructions travel in the request, ``_continuing``); a retained stateless one
+        has the task's instructions as today and is cleared before each execution.
+        Its tools carry each call out through the current execution's set.
 
         The Claude Agent SDK drives the Claude CLI, which authenticates with
         the user's Claude subscription (backlog 1136). The CLI is isolated to
@@ -1292,7 +1566,15 @@ class AI:
             ) from missing
 
         structured = task.output.is_structured() and schema is not None
-        tools = toolset.sdk_tools()
+        conversing = session is not None and not session["stateless"]
+        if session is not None:
+            # The calls of a held session are carried out by the current execution.
+            session["toolset"] = toolset
+        tools = toolset.sdk_tools(
+            current=(lambda: session["toolset"]) if session is not None else None)
+        system_prompt = ("\n\n".join(part for part in (
+                             _SESSION_SYSTEM_PROMPT, task.system_wide_instructions()) if part)
+                         if conversing else task.system_instructions() or None)
         launcher, cli = _headless_claude(key)
         options = ClaudeAgentOptions(
             # THE CLI GETS AN EXPLICITLY ALLOWED ENVIRONMENT (#1647): the SDK merges
@@ -1303,7 +1585,7 @@ class AI:
             cli_path=launcher,
             env={_HEADLESS_CLI_VARIABLE: cli},
             model=task.model_identifier,
-            system_prompt=task.system_instructions() or None,
+            system_prompt=system_prompt,
             tools=[],
             setting_sources=[],
             mcp_servers=(
@@ -1345,6 +1627,8 @@ class AI:
             results.clear()
             while True:
                 await client.query(message)
+                if session is not None:
+                    session["delivered"] = True
                 outcome: Any = None
                 async for item in client.receive_response():
                     if isinstance(item, ResultMessage):
@@ -1376,6 +1660,9 @@ class AI:
                     raise unanswered
                 queries.append(_sdk_usage(outcome.usage))
                 used = _accumulated(queries)
+                if session is not None and outcome.session_id:
+                    # The engine's own session identity: what a reconnection resumes.
+                    session["session_id"] = outcome.session_id
                 if outcome.is_error:
                     if outcome.subtype == "error_max_turns":
                         limited = AIExecutionError(f"AI task '{key}' reached a usage limit.")
@@ -1422,13 +1709,49 @@ class AI:
                 finally:
                     watcher.cancel()
 
+        # What the held client was connected with, compared as a whole: the governed
+        # settings and the tools offered (name, description, schema) as they stand now.
+        connection = json.dumps({
+            "model": task.model_identifier, "system_prompt": system_prompt,
+            "tools": [[tool.name, tool.description, tool.input_schema]
+                      for tool in toolset.tools()],
+            "output": schema if structured else None, "effort": task.effort,
+            "max_turns": task.max_turns, "partial": tell is not None,
+        }, sort_keys=True, default=str)
+
+        async def continued() -> tuple[AIOutput, AIUsage]:
+            """The held session's next execution, reconnected where its connection changed."""
+            client = session["client"]
+            if client is None or session["connected"] != connection:
+                if client is not None:
+                    session["client"] = None
+                    await client.disconnect()
+                resumed = "" if session["stateless"] else session["session_id"]
+                client = ClaudeSDKClient(
+                    options=replace(options, resume=resumed) if resumed else options)
+                await client.connect()
+                session["client"], session["connected"] = client, connection
+            elif session["stateless"]:
+                # A stateless session starts each execution from its system prompt.
+                await client.query(_CLEAR)
+                async for _item in client.receive_response():
+                    pass
+            watcher = asyncio.create_task(withdraw(client))
+            try:
+                return await converse(client)
+            finally:
+                watcher.cancel()
+
         logger.debug(
-            "executing AI task %s on %s through Claude tooling (instruction %s, output %s)",
+            "executing AI task %s on %s through Claude tooling (instruction %s, output %s, "
+            "session %s)",
             key, task.model_identifier, task.instruction_key or "(none)",
             "structured" if structured else "text",
+            "none" if session is None else "held" if session["client"] is not None else "new",
         )
         try:
-            output, used = asyncio.run(run())
+            output, used = (asyncio.run(run()) if session is None
+                            else self._held_loop().call(continued))
             return output, used, (tuple(calls), tuple(results))
         except CLINotFoundError as error:
             raise AIConfigurationError(
@@ -1436,6 +1759,9 @@ class AI:
                 "installed here.", cause=error,
             ) from error
         except (CLIConnectionError, ProcessError) as error:
+            if session is not None:
+                # The CLI's process or its connection is gone: so is the session.
+                session["broken"] = True
             unreached = AIProviderError(
                 f"The engine for AI task '{key}' refused or could not be reached.",
                 cause=error,
@@ -1444,6 +1770,9 @@ class AI:
             unreached.usage = _accumulated(measured)
             raise unreached from error
         except Exception as unexpected:
+            if session is not None and not isinstance(unexpected, AIError):
+                # A failure Rey cannot place leaves the session in a state it cannot know.
+                session["broken"] = True
             # Any other failure keeps what the completed queries measured, unless it
             # already carries its own (#1748 S2); it is raised unchanged.
             if getattr(unexpected, "usage", None) is None:

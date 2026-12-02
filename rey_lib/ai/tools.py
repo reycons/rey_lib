@@ -250,7 +250,7 @@ class AIToolSet:
             for tool in self._tools.values()
         ]
 
-    def sdk_tools(self) -> list[Any]:
+    def sdk_tools(self, current: Callable[[], "AIToolSet"] | None = None) -> list[Any]:
         """The tools as the Claude Agent SDK serves them in-process (backlog 1136).
 
         Each call is carried out here through :meth:`invoke`, synchronously, so
@@ -259,13 +259,19 @@ class AIToolSet:
         text -- JSON when it is not already text -- or an error result whose
         message the model reads, whether its arguments broke the schema
         (``AIToolError``) or the canonical owner refused it.
+
+        ``current`` names the set that carries each call out, where it is not this
+        one (#1725): an engine session held across executions serves the tools it
+        was connected with, and each call is invoked through the CURRENT execution's
+        set -- its bindings, its replay window -- which refuses any tool it does not
+        offer. Without it, this set carries its own calls, as before.
         """
         from claude_agent_sdk import tool as sdk_tool  # noqa: PLC0415 -- AI's dependency only
 
         def carried(name: str) -> Callable[[dict[str, Any]], Any]:
             async def run(arguments: dict[str, Any]) -> dict[str, Any]:
                 try:
-                    value = self.invoke(name, arguments)
+                    value = (current() if current is not None else self).invoke(name, arguments)
                 except AppError as refused:
                     return {"content": [{"type": "text", "text": str(refused)}], "is_error": True}
                 text = value if isinstance(value, str) else json.dumps(value, default=str)

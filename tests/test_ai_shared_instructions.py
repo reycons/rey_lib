@@ -35,7 +35,9 @@ def _shared(*rows: dict[str, Any]) -> list[dict[str, Any]]:
     """The view's instructions list for the given rows, in the order given."""
     return [{"instruction_key": row["instruction_key"], "instruction_kind": row["kind"],
              "contract_key": row["contract_key"], "contract_version": row["contract_version"],
-             "sort_order": order}
+             "sort_order": order,
+             # Whether the installation narrows it to tasks (#1725), where the row says.
+             **({"narrowed": row["narrowed"]} if "narrowed" in row else {})}
             for order, row in enumerate(rows, start=1)]
 
 
@@ -54,12 +56,22 @@ class TestHydration:
     def test_the_rows_shared_instructions_are_carried_in_order_with_their_bodies(self) -> None:
         task = _hydrate(_shared(GOVERNANCE, STYLE), task_key="search_index")
 
+        # Unstated, an instruction is narrowed (#1725): never system-wide by its absence.
         assert [dict(one) for one in task.instructions] == [
             {"instruction_key": "development_governance", "contract_key": "development_governance",
-             "contract_version": "1.0.0", "body": GOVERNANCE["body"]},
+             "contract_version": "1.0.0", "narrowed": True, "body": GOVERNANCE["body"]},
             {"instruction_key": "house_style", "contract_key": "house_style",
-             "contract_version": "2.1.0", "body": STYLE["body"]},
+             "contract_version": "2.1.0", "narrowed": True, "body": STYLE["body"]},
         ]
+
+    def test_an_instruction_the_installation_does_not_narrow_is_system_wide(self) -> None:
+        # #1725: what an engine session holding several tasks keeps as its system prompt.
+        task = _hydrate(_shared({**GOVERNANCE, "narrowed": False}, STYLE), task_key="search_index")
+
+        assert task.system_wide_instructions() == GOVERNANCE["body"]
+        assert task.task_instructions().startswith(STYLE["body"])
+        assert GOVERNANCE["body"] not in task.task_instructions()
+        assert task.system_instructions().startswith(GOVERNANCE["body"] + "\n\n" + STYLE["body"])
 
     def test_the_task_contract_is_unchanged_by_them(self) -> None:
         task = _hydrate(_shared(GOVERNANCE), task_key="search_index")

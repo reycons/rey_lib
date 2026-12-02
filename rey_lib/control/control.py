@@ -1892,16 +1892,21 @@ class Control:
 
     def append_ai_conversation_message(self, conversation_id: int, *, run_id: Optional[int],
                                        role: str, content: str,
+                                       profile_key: Optional[str] = None,
+                                       task_key: Optional[str] = None,
                                        required: bool = True) -> Optional[int]:
         """Append one message to an active AI conversation; return its id.
 
-        Its order is the routine's: the conversation's next sequence.
+        Its order is the routine's: the conversation's next sequence. An assistant
+        message names the engine profile and task that gave it (#1725).
         """
         return self._call("insert_ai_conversation_message", {
             "conversation_id": int(conversation_id),
             "run_id": run_id,
             "role": str(role),
             "content": str(content),
+            "profile_key": profile_key,
+            "task_key": task_key,
         }, required=required)
 
     def update_ai_conversation_status(self, conversation_id: int, status: str,

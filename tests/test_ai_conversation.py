@@ -59,11 +59,13 @@ class _Control:
         return conversation_id
 
     def append_ai_conversation_message(self, conversation_id: int, *, run_id: Any,
-                                       role: str, content: str) -> int:
+                                       role: str, content: str, profile_key: Any = None,
+                                       task_key: Any = None) -> int:
         sequence = 1 + sum(one["conversation_id"] == conversation_id for one in self.messages)
         self.messages.append({"message_id": len(self.messages) + 1,
                               "conversation_id": conversation_id, "run_id": run_id,
-                              "sequence": sequence, "role": role, "content": content})
+                              "sequence": sequence, "role": role, "content": content,
+                              "profile_key": profile_key, "task_key": task_key})
         return len(self.messages)
 
     def update_ai_conversation_status(self, conversation_id: int, status: str) -> None:
@@ -107,6 +109,21 @@ class TestRecording:
                 saved["subject_identity"]) == (1, 7, _SUBJECT)
         assert [(one["role"], one["content"], one["run_id"]) for one in control.messages] == [
             ("user", "Build it", 11), ("assistant", "Proposal", 11)]
+
+    def test_the_answer_names_the_engine_and_task_that_gave_it_and_the_prompt_neither(
+            self) -> None:
+        # #1725: every recorded response names its actual engine and task.
+        control = _Control()
+        conversation = _restored(control)
+
+        conversation.record_exchange(prompt="Build it", run_id=11, answer="Proposal",
+                                     profile_key="claude_subscription", task_key="rey_assistant")
+
+        assert [(one["role"], one["profile_key"], one["task_key"])
+                for one in control.messages] == [
+            ("user", None, None), ("assistant", "claude_subscription", "rey_assistant")]
+        assert [(one["role"], one["task_key"]) for one in conversation.messages()] == [
+            ("user", None), ("assistant", "rey_assistant")]
 
     def test_a_failed_exchange_keeps_its_prompt_and_run_and_no_answer(self) -> None:
         control = _Control(run_statuses={12: "FAILED"})
