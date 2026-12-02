@@ -510,6 +510,11 @@ class ApplicationAI:
         ``publish`` is called. A task with no destination, or one that ends
         otherwise, records nothing: its status is the AITask's.
 
+        With a ``request_id`` each message is marked ``request_end`` (#1884): false
+        until the task's ending, which is sent last. A request another AI request
+        handed here (``requested_by_task_run_id``) that completes shows its subject
+        first, under the same request (``_presented``, #1889).
+
         ``ai_conversation``: the AI's conversation about the subject, read
         (``conversation``), as ``{"ai_conversation", "request_id"}``.
 
@@ -538,12 +543,25 @@ class ApplicationAI:
             if cleared:
                 publish()
 
+            # A request another AI request handed here (#1767, #1881): its subject is
+            # shown under it once the task completes (#1889).
+            handed = bool(command.get("requested_by_task_run_id"))
+
             def relay(message: dict[str, Any]) -> None:
                 # The request is this task's run: answered by every message about it,
                 # and ended by the task's ending (#1884) -- this application's to say.
-                emit({"ai": message, "request_id": request_id,
-                      **({REQUEST_END: _task_ended(message)} if request_id else {})})
+                ended = bool(request_id) and _task_ended(message)
+                if not ended:
+                    emit({"ai": message, "request_id": request_id,
+                          **({REQUEST_END: False} if request_id else {})})
+                    self._disposed(message, task_key, subject, publish)
+                    return
+                # Ending: the decision applied, the subject shown -- both before the
+                # end, so neither ends the request early -- then the end itself.
                 self._disposed(message, task_key, subject, publish)
+                if handed:
+                    self._presented(message, subject, emit, request_id)
+                emit({"ai": message, "request_id": request_id, REQUEST_END: True})
 
             # The engine the reader chose for the session, where one is; with no task
             # named, the application's AI chooses among the tasks applicable to the
@@ -562,6 +580,37 @@ class ApplicationAI:
             refusal.report(f"ApplicationAI: {name}", source=__name__)
             emit({"error": str(refusal), "command": name, "request_id": request_id,
                   **({REQUEST_END: True} if request_id and name == "ai" else {})})
+
+    @staticmethod
+    def _presented(message: Mapping[str, Any], subject: ApplicationAISubject,
+                   emit: Relay, request_id: Any) -> None:
+        """Ask for the subject to be shown, under the request that changed it (#1889).
+
+        Only when the task completed. What is shown is the application's own: the
+        subject's ``presentation()`` -- ``{"object", "projection"}``, its projection
+        under its governed presentation and the hosted object it is, where it is
+        one -- an optional part of ``ApplicationAISubject``, so a subject without it
+        shows nothing here. It goes as ``{"opened": ...}`` under the request's id,
+        marked ``request_end: false``: never the end of the request. Where it is
+        placed is the BFF's (#1885). Nothing is saved.
+        """
+        projection = message.get("projection")
+        if not isinstance(projection, Mapping) or projection.get("status") != "completed":
+            return
+        presentation = getattr(subject, "presentation", None)
+        if not callable(presentation):
+            return
+        try:
+            shown = presentation()
+        except AppError as refused:
+            # The task's outcome stands; only showing it failed.
+            refused.report("ApplicationAI: presenting the changed subject", source=__name__)
+            return
+        if not isinstance(shown, Mapping) or not isinstance(shown.get("projection"), Mapping):
+            return
+        emit({"opened": {"object": str(shown.get("object") or ""),
+                         "projection": dict(shown["projection"])},
+              "request_id": request_id, REQUEST_END: False})
 
     def _disposed(self, message: Mapping[str, Any], task_key: str,
                   subject: ApplicationAISubject, publish: Callable[[], None]) -> None:
