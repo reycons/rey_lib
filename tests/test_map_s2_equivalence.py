@@ -16,6 +16,7 @@ from typing import Any, Callable
 import pytest
 
 from rey_lib.errors.error_utils import AppError, ConfigError
+from rey_lib.inferred_architecture.readings import ReadingCommon
 
 GOLDEN = Path(__file__).parent / "golden" / "map_s2_equivalence.json"
 
@@ -163,6 +164,15 @@ def test_the_map_behaves_as_before_s2(name: str, monkeypatch: pytest.MonkeyPatch
                     node["title"] = qualified.rsplit(".", 1)[1]
                     hint = node.get("hint")
                     node["hint"] = f"{qualified}\n{hint}" if hint else qualified
+    if name in ("schema", "lineage", "context"):  # #1720 (user approval 2026-12-01): each reading
+        # declares its own map-type label, and the canonical map object states its title -- the
+        # subject's name and its map type; a presentation change only, compared as recorded.
+        for step in expected:
+            projection = step["projection"]
+            projection["reading_labels"] = {kind: ReadingCommon.of(kind).LABEL
+                                            for kind in projection["reading_labels"]}
+            projection["title"] = {"name": projection["subject"]["schema"],
+                                   "map_type": ReadingCommon.of("schema").LABEL}
     # #1560/#1561 (published members and their own connections) and #1646 (each box states
     # its content and actions; the Console map box draws its parts) are in the recorded
     # results: #1646 replaced every step after its behavioural equivalence was shown step
