@@ -99,6 +99,9 @@ _CLEAR = "/clear"
 #: compact_metadata, observed in #1849): kept as stated. It states no token
 #: consumption for the compaction itself.
 _COMPACTION_STATED = ("trigger", "pre_tokens", "post_tokens", "duration_ms")
+#: The engine session facts an execution's record states (#1849): Rey's (history,
+#: tools_offered) for every engine; the engine's (state, session_id) where it keeps one.
+_SESSION_STATED = ("state", "session_id", "history", "tools_offered")
 #: The Claude CLI's context reading (get_context_usage) as Rey names it (#1849).
 _CONTEXT_STATED = {"totalTokens": "tokens", "maxTokens": "limit_tokens",
                    "autoCompactThreshold": "compaction_threshold_tokens",
@@ -617,8 +620,9 @@ class AI:
 
     @staticmethod
     def _continuing(task: AITask, conversation: AIConversation, session: dict[str, Any],
-                    prompt: str) -> tuple[str, int]:
-        """The request a conversation's session is sent, and the sequence it brings it to.
+                    prompt: str) -> tuple[str, int, dict[str, Any]]:
+        """The request a conversation's session is sent, the sequence it brings it to,
+        and what of Rey's history it carries (#1849).
 
         The current task's instructions, whole, where the engine's session keeps a fixed
         system prompt (the Claude Agent SDK) and they differ from the last carried --
@@ -629,15 +633,19 @@ class AI:
         history = conversation.messages()
         seen = max((int(one.get("sequence") or 0) for one in history), default=0)
         parts: list[str] = []
+        supplied: dict[str, Any] = {"supplied": "none", "message_count": len(history)}
         if task.execution_mechanism == "claude_agent_sdk":
             instructions = task.task_instructions()
             if instructions != session["instructions"]:
                 parts.append(_GOVERNING.format(instructions or "(none)"))
         if session["seen"] is None:
             if history:
-                parts.append(_HISTORY.format(json.dumps(
-                    conversation.context(task.installation, task.task_key),
-                    indent=2, default=str)))
+                offered = conversation.context(task.installation, task.task_key)
+                parts.append(_HISTORY.format(json.dumps(offered, indent=2, default=str)))
+                supplied.update(supplied="whole", messages=len(offered["messages"]),
+                                omitted=offered["omitted"],
+                                message_limit=offered["message_limit"],
+                                characters=len(parts[-1]))
         else:
             unseen = [{key: one.get(key) for key in ("sequence", "role", "content", "run_id")}
                       for one in history
@@ -645,8 +653,10 @@ class AI:
                       and str(one.get("run_id")) not in session["runs"]]
             if unseen:
                 parts.append(_UPDATE.format(json.dumps(unseen, indent=2, default=str)))
+                supplied.update(supplied="update", messages=len(unseen),
+                                characters=len(parts[-1]))
         parts.append(prompt)
-        return "\n\n".join(parts), seen
+        return "\n\n".join(parts), seen, supplied
 
     @staticmethod
     def _continued(task: AITask, session: dict[str, Any], seen: int | None,
@@ -1018,15 +1028,25 @@ class AI:
             # Streamed only for an observer: without one the run is exactly the
             # unstreamed request it always was.
             try:
+                # What Rey gave the engine's session (#1849), told once the step ends,
+                # answered or not, so it never stands in for the first response.
+                supplied: dict[str, Any] = {"supplied": "none", "reason": "no conversation"}
                 try:
                     seen = None
                     if session is not None and conversation is not None:
-                        prompt, seen = self._continuing(task, conversation, session, prompt)
-                    output, usage, (tool_calls, tool_results) = step(
-                        task, prompt, schema, toolset, token,
-                        tell if observe is not None or record is not None else None,
-                        execution_id, session,
-                    )
+                        prompt, seen, supplied = self._continuing(
+                            task, conversation, session, prompt)
+                    try:
+                        output, usage, (tool_calls, tool_results) = step(
+                            task, prompt, schema, toolset, token,
+                            tell if observe is not None or record is not None else None,
+                            execution_id, session,
+                        )
+                    finally:
+                        tell(AIEvent.engine_session(execution_id, {
+                            "history": supplied,
+                            "tools_offered": [tool.name for tool in toolset.tools()],
+                        }))
                 except BaseException:
                     # A FAILED REQUEST ENDS ITS SESSION ONLY WHERE THE SESSION IS GONE
                     # (#1725): the engine's process or connection lost, or a failure Rey
@@ -1156,6 +1176,10 @@ class AI:
         observable content, artifact or tool request; it is unknown for an
         unobserved non-streaming execution and does not claim provider first-token
         time (envelope text is buffered by the existing execution boundary).
+        The timing's ``engine_session`` states the session the execution ran on: the
+        history Rey supplied (whole, update or none, with its size), the tools offered,
+        and from the engine whether its session was single, established, continued,
+        cleared or resumed, and its identity.
         An engine's compaction of its execution context is a ``compaction`` phase of
         its own (#1849), and the timing's ``engine_context`` keeps what the engine
         stated: its context before and after the request, its limit and compaction
@@ -1207,6 +1231,14 @@ class AI:
         context: dict[str, dict[str, Any]] = {}
         compactions: list[dict[str, Any]] = []
         compacting_since: int | None = None
+        # The engine session it ran on: Rey's and the engine's facts, merged (#1849).
+        session_facts: dict[str, Any] = {}
+
+        def engine_session() -> dict[str, Any]:
+            """The session facts told; any not told is named unavailable."""
+            return {**session_facts,
+                    "unavailable": [name for name in _SESSION_STATED
+                                    if name not in session_facts]}
 
         def engine_context() -> dict[str, Any]:
             """What the engine stated about its execution context. A measurement it
@@ -1238,6 +1270,7 @@ class AI:
             return {"phases": phases.phases(), "total_ms": phases.total_ms(),
                     "unattributed_ms": phases.unattributed_ms(),
                     "first_activity_ms": first_activity_ms,
+                    "engine_session": engine_session(),
                     "engine_context": engine_context()}
 
         def trace(event: AIEvent) -> None:
@@ -1250,6 +1283,8 @@ class AI:
                 first_activity_ms = elapsed_ms
             if event.kind == AIEventKind.CONTEXT_MEASURED:
                 context.update(event.metadata)
+            elif event.kind == AIEventKind.ENGINE_SESSION:
+                session_facts.update(event.metadata)
             elif event.kind == AIEventKind.COMPACTION_STARTED:
                 # Compaction is its own phase, never counted as the model's request time.
                 compacting_since = elapsed_ms
@@ -1725,6 +1760,8 @@ class AI:
                     raise unanswered
                 queries.append(_sdk_usage(outcome.usage))
                 used = _accumulated(queries)
+                if outcome.session_id:
+                    engine_session["session_id"] = outcome.session_id
                 if session is not None and outcome.session_id:
                     # The engine's own session identity: what a reconnection resumes.
                     session["session_id"] = outcome.session_id
@@ -1771,12 +1808,16 @@ class AI:
 
         async def answered(client: Any) -> tuple[AIOutput, AIUsage]:
             """``converse``; for an observed execution the engine's context is read before
-            and after it and told once the answer is in (#1849), so the reading never
-            stands in for the model's first response."""
+            and after it and told once the answer is in, and the engine session's facts
+            once it ends, answered or not (#1849), so neither stands in for the model's
+            first response."""
             if tell is None:
                 return await converse(client)
             before = await reading(client)
-            outcome = await converse(client)
+            try:
+                outcome = await converse(client)
+            finally:
+                tell(AIEvent.engine_session(execution_id, dict(engine_session)))
             tell(AIEvent.context_measured(
                 execution_id, {"before": before, "after": await reading(client)}))
             return outcome
@@ -1784,9 +1825,14 @@ class AI:
         calls: list[AIToolCall] = []
         results: list[AIToolResult] = []
         measured: list[AIUsage] = []
+        # The engine session this execution ran on (#1849): how it came to be, and the
+        # identity the engine gave it.
+        engine_session: dict[str, Any] = {}
 
         async def run() -> tuple[AIOutput, AIUsage]:
             """One session, the token watched for as long as it is open."""
+            # Neither kept nor resumed: the session begins and ends with this execution.
+            engine_session["state"] = "single"
             async with ClaudeSDKClient(options=options) as client:
                 watcher = asyncio.create_task(withdraw(client))
                 try:
@@ -1812,15 +1858,23 @@ class AI:
                     session["client"] = None
                     await client.disconnect()
                 resumed = "" if session["stateless"] else session["session_id"]
+                engine_session.update(
+                    state="resumed" if resumed else "established",
+                    reason="connection changed" if client is not None else "no held client")
+                if resumed:
+                    engine_session["resumed_from"] = resumed
                 client = ClaudeSDKClient(
                     options=replace(options, resume=resumed) if resumed else options)
                 await client.connect()
                 session["client"], session["connected"] = client, connection
             elif session["stateless"]:
                 # A stateless session starts each execution from its system prompt.
+                engine_session["state"] = "cleared"
                 await client.query(_CLEAR)
                 async for _item in client.receive_response():
                     pass
+            else:
+                engine_session["state"] = "continued"
             watcher = asyncio.create_task(withdraw(client))
             try:
                 return await answered(client)

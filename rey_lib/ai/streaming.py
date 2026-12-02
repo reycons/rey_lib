@@ -37,6 +37,7 @@ class AIEventKind(str, Enum):
     COMPACTION_STARTED = "compaction_started"
     COMPACTION_ENDED = "compaction_ended"
     CONTEXT_MEASURED = "context_measured"
+    ENGINE_SESSION = "engine_session"
     EXECUTION_COMPLETED = "execution_completed"
     EXECUTION_FAILED = "execution_failed"
     EXECUTION_CANCELLED = "execution_cancelled"
@@ -177,6 +178,15 @@ class AIEvent:
         none."""
         return AIEvent(
             kind=AIEventKind.CONTEXT_MEASURED, execution_id=execution_id, metadata=dict(metadata),
+        )
+
+    @staticmethod
+    def engine_session(execution_id: str, metadata: dict[str, Any]) -> "AIEvent":
+        """Facts of the engine session this execution ran on (#1849), told by whoever
+        knows them: Rey the history it supplied and the tools it offered, the engine
+        whether its session was established, continued or resumed, and its identity."""
+        return AIEvent(
+            kind=AIEventKind.ENGINE_SESSION, execution_id=execution_id, metadata=dict(metadata),
         )
 
     @staticmethod
