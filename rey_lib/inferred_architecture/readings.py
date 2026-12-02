@@ -3345,6 +3345,9 @@ class StructureReading(ReadingCommon):
         pair = self.pairs.get(node_id)
         if pair is not None:
             self._drill(*pair)
+            # The drill clears the map's selection, as every drill does (ReadingCommon): the
+            # pill drilled is no longer drawn once its ends open.
+            self.map.click(None)
             return None
         entries = self._entries().get(node_id)
         if entries:
