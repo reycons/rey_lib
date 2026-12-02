@@ -31,7 +31,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.logs import AppLogger
-from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END, LaunchedApp
+from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_CANCEL, REQUEST_END, LaunchedApp
 from rey_lib.run.async_runtime import CLOSED_ERRORS
 
 __all__ = ["AppTransport", "AppTransports", "HeldTransport", "Listener", "TransportNotHeld",
@@ -264,7 +264,9 @@ class AppTransport:
         to one of its own pending requests to that request alone; anything else to
         every subscriber.
         """
-        if self._route is not None and isinstance(message.get(_ROUTE_KEY), dict):
+        if self._route is not None and (isinstance(message.get(_ROUTE_KEY), dict)
+                                        or message.get(REQUEST_CANCEL) is True):
+            # A routed request, or its asker's cancellation of one (#1897).
             self._route(self, message)
             return
         request_id = message.get("request_id")
@@ -321,6 +323,9 @@ class AppTransports:
         # the ref of the asking transport. The request's own, never its
         # destination's, so concurrent requests never overwrite each other.
         self._requested_by: dict[str, str] = {}
+        # Where each of those requests went (#1897): by its request_id, the ref of the
+        # transport answering it, so its asker's cancellation reaches only that one.
+        self._routed_to: dict[str, str] = {}
         self._guard = threading.Lock()
         # Who is told the running list when it changes, and which held transports'
         # applications have ended (no longer running, until they are closed).
@@ -582,9 +587,38 @@ class AppTransports:
             one.result()
 
     def _route(self, source: AppTransport, message: dict[str, Any]) -> None:
-        """Route one application's request on its own worker, so the asker's pump never waits."""
+        """Route one application's request on its own worker, so the asker's pump never waits.
+
+        An asker's cancellation of its outstanding request (#1897) is passed on at once.
+        """
+        if message.get(REQUEST_CANCEL) is True:
+            self._cancel_routed(source, message)
+            return
         threading.Thread(target=self._forward, args=(source, message),
                          name="app-transport-route", daemon=True).start()
+
+    def _cancel_routed(self, source: AppTransport, message: dict[str, Any]) -> None:
+        """Pass an asker's cancellation to the application answering its request (#1897).
+
+        Only for a request this context routed, still outstanding, asked by ``source``
+        itself: the cancellation goes to that request's destination alone, as
+        ``{"request_cancel": true, "request_id"}``, and the destination owns cancelling
+        its work. The request still ends as the destination ends it (``request_end``),
+        which releases its tracking. Anything else -- a request already ended, another
+        asker's, or one answered by the holder itself -- is not passed on. No payload is
+        read.
+        """
+        request_id = str(message.get("request_id") or "")
+        with self._guard:
+            asker = next((ref for ref, one in self._held.items() if one is source), "")
+            if not asker or self._requested_by.get(request_id) != asker:
+                return
+            destination = self._routed_to.get(request_id, "")
+        try:
+            self.get(destination).send({REQUEST_CANCEL: True, "request_id": request_id})
+        except (TransportNotHeld, StateError, *CLOSED_ERRORS):
+            # The answering application has ended: its request ends with it (#1884).
+            _logger.info("A routed request's cancellation found its destination ended.")
 
     def _forward(self, source: AppTransport, message: dict[str, Any]) -> None:
         """Send a request to the transport it names and its answer back to the asker (#1196).
@@ -632,6 +666,7 @@ class AppTransports:
                 asker = next((ref for ref, one in self._held.items() if one is source), "")
                 if asker:
                     self._requested_by[str(request_id)] = asker
+                    self._routed_to[str(request_id)] = named
 
             def relayed(later: dict[str, Any]) -> None:
                 # A later message of a request the target answers with several (#1884):
@@ -674,6 +709,7 @@ class AppTransports:
         """A routed request has ended: its origin is no longer kept (#1885)."""
         with self._guard:
             self._requested_by.pop(str(request_id), None)
+            self._routed_to.pop(str(request_id), None)
 
 
 def _answer(source: AppTransport, answer: dict[str, Any]) -> None:

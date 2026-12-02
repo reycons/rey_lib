@@ -2195,6 +2195,17 @@ class AI:
         token.cancel()
         return True
 
+    def cancelling(self, task_id: str) -> bool:
+        """Whether the running execution of one task has been withdrawn (#1897).
+
+        Reads the token ``cancel_task`` signals, for work the execution is waiting on
+        -- a synchronous tool call ``cancel_task`` does not interrupt -- to withdraw
+        what it asked of others. False for a task with nothing running.
+        """
+        with self._running_lock:
+            token = self._running.get(str(task_id or ""))
+        return token is not None and bool(token())
+
     def rehydrate_task(
         self, control: Any, task_id: str, changes: Mapping[str, Any],
     ) -> AITask:

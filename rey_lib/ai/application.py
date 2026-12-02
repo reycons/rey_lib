@@ -38,7 +38,8 @@ from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailabl
 from rey_lib.artifacts.envelope import permitted_artifact_types, undelivered_reason_from_notes
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
-from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END
+from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END, on_request_cancel
+from rey_lib.run.async_runtime import CLOSED_ERRORS
 from rey_lib.run.app_transports import Answerer, AppTransport, AppTransports
 
 __all__ = ["AIAcceptance", "ApplicationAI", "ApplicationAISubject", "Relay"]
@@ -370,7 +371,7 @@ class ApplicationAI:
              coordinates: Mapping[str, Any] | None = None,
              engine: str | None = None,
              requested_by_task_run_id: str | None = None,
-             subject: "ApplicationAISubject | None" = None) -> None:
+             subject: "ApplicationAISubject | None" = None) -> str:
         """Run one available task on ai_app's live AI with ``text`` as its input.
 
         The AI's own sequence over its hosted commands: ``task`` opens the governed
@@ -402,6 +403,9 @@ class ApplicationAI:
 
         Blocks only for the opening; call it off the thread reading commands, as
         any work that outlives a command runs.
+
+        Returns:
+            The object ai_app holds the task under: what its own cancel names.
 
         Raises:
             AIRequestError: When the task is not available to this application, or
@@ -476,6 +480,8 @@ class ApplicationAI:
         transport.send({"command": "edit", "object": object_id, "changes": changes})
         transport.send({"command": "run", "object": object_id,
                         **({"coordinates": dict(coordinates)} if coordinates is not None else {})})
+        # The task's own object in ai_app: what its existing per-task cancel names (#1897).
+        return object_id
 
     def seat(self, subject: ApplicationAISubject | None = None) -> dict[str, Any]:
         """This application's AI facts, for its projection (#1369).
@@ -549,6 +555,9 @@ class ApplicationAI:
             # A request another AI request handed here (#1767, #1881): its subject is
             # shown under it once the task completes (#1889).
             handed = bool(command.get("requested_by_task_run_id"))
+            # The request's cancellation, while it is outstanding (#1897): withdrawn
+            # once the request ends, whichever comes first.
+            cancellation: dict[str, Any] = {"ended": False, "withdraw": lambda: None}
 
             def relay(message: dict[str, Any]) -> None:
                 # The request is this task's run: answered by every message about it,
@@ -559,6 +568,8 @@ class ApplicationAI:
                           **({REQUEST_END: False} if request_id else {})})
                     self._disposed(message, task_key, subject, publish)
                     return
+                cancellation["ended"] = True
+                cancellation["withdraw"]()
                 # Ending: the decision applied, the subject shown -- both before the
                 # end, so neither ends the request early -- then the end itself.
                 self._disposed(message, task_key, subject, publish)
@@ -569,20 +580,45 @@ class ApplicationAI:
             # The engine the reader chose for the session, where one is; with no task
             # named, the application's AI chooses among the tasks applicable to the
             # subject (#1341, #1789).
-            self.call(runtime, task_key, text, relay, context=subject.context(),
-                      origin=self.origin(run_log),
-                      engine=str(command.get("engine") or "") or None,
-                      requested_by_task_run_id=str(
-                          command.get("requested_by_task_run_id") or "") or None,
-                      subject=subject,
-                      **({"subject_reference": dict(reference)} if reference else {}),
-                      **({"coordinates": dict(coordinates)}
-                         if reference and coordinates is not None else {}))
+            object_id = self.call(runtime, task_key, text, relay, context=subject.context(),
+                                  origin=self.origin(run_log),
+                                  engine=str(command.get("engine") or "") or None,
+                                  requested_by_task_run_id=str(
+                                      command.get("requested_by_task_run_id") or "") or None,
+                                  subject=subject,
+                                  **({"subject_reference": dict(reference)} if reference else {}),
+                                  **({"coordinates": dict(coordinates)}
+                                     if reference and coordinates is not None else {}))
+            if request_id:
+                # Its asker may cancel it (#1897): this application cancels its own task
+                # with ai_app's existing per-task cancel; nothing else is touched.
+                cancellation["withdraw"] = on_request_cancel(
+                    str(request_id), lambda: self._cancel_task(object_id))
+                if cancellation["ended"]:
+                    cancellation["withdraw"]()
         except AppError as refusal:
             # Answered to the application's launcher, so reported here (rule 79).
             refusal.report(f"ApplicationAI: {name}", source=__name__)
             emit({"error": str(refusal), "command": name, "request_id": request_id,
                   **({REQUEST_END: True} if request_id and name == "ai" else {})})
+
+    def _cancel_task(self, object_id: str) -> None:
+        """Withdraw one task this application runs, by ai_app's own cancel (#1897).
+
+        The ``cancel`` command ai_app answers on that task's object -- its existing
+        per-task cancellation (AI.cancel_task) -- and nothing else: the task then ends
+        as a cancelled task ends, and what it already changed stays as the
+        application holds it, unsaved. Nothing where this AI's ai_app has ended.
+        """
+        with self._guard:
+            transport = self._transport
+        if transport is None or transport.ended():
+            return
+        try:
+            transport.send({"command": "cancel", "object": object_id})
+        except (AppError, *CLOSED_ERRORS) as failure:
+            # The ai_app ended meanwhile: the task ends with it (#1896).
+            logger.info("ApplicationAI: the cancel found its ai_app ended: %s", failure)
 
     @staticmethod
     def _presented(message: Mapping[str, Any], subject: ApplicationAISubject,

@@ -43,8 +43,8 @@ from rey_lib.files.json import json_value
 from rey_lib.run import async_runtime
 
 __all__ = [
-    "AttachedApp", "CONNECTED", "EXITED", "IO_REQUEST_SECONDS", "LaunchedApp", "REQUEST_END",
-    "STARTING", "STOPPED",
+    "AttachedApp", "CONNECTED", "EXITED", "IO_REQUEST_SECONDS", "LaunchedApp", "REQUEST_CANCEL",
+    "REQUEST_END", "STARTING", "STOPPED", "on_request_cancel",
 ]
 
 #: Where a launched application finds its launcher, and the token it proves itself with.
@@ -72,6 +72,12 @@ IO_REQUEST_SECONDS = 30.0
 #: application alone decides; the transport reads only this flag, never the payload.
 #: The end releases the request -- never the application or the object it holds.
 REQUEST_END = "request_end"
+#: A request's cancellation in the transport envelope (#1897): ``{"request_cancel":
+#: true, "request_id"}``, sent by the asker of an outstanding routed request and routed
+#: to the application answering it, which owns cancelling the work of that request
+#: (``on_request_cancel``). The request still ends as its answerer ends it, with
+#: ``request_end``; nothing else is cancelled.
+REQUEST_CANCEL = "request_cancel"
 #: How often a waiting request looks to see whether its channel has closed.
 _REQUEST_POLL_SECONDS = 0.2
 
@@ -465,6 +471,11 @@ class AttachedApp:
                 # The launcher's, never the application's (#1578).
                 _present_credential(message[_CREDENTIAL_MESSAGE])
                 continue
+            if isinstance(message, dict) and message.get(REQUEST_CANCEL) is True:
+                # A cancellation of a request this application is answering (#1897):
+                # given to the work registered for it, never yielded as a command.
+                self._cancel_request(str(message.get("request_id") or ""))
+                continue
             waiter = self._waiter(message)
             if waiter is not None:
                 _hand(waiter, message)
@@ -482,6 +493,7 @@ class AttachedApp:
         payload: Mapping[str, Any],
         timeout: float = IO_REQUEST_SECONDS,
         following: Optional[Callable[[dict[str, Any]], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> dict[str, Any]:
         """Send one request to another application, and answer what comes back (#1196).
 
@@ -502,6 +514,12 @@ class AttachedApp:
         routing) or this channel closing. Without ``following`` the first answer is
         returned at once, as before, and the later ones are not kept.
 
+        CANCELLED BY ITS ASKER (#1897): once ``cancelled`` -- the caller's own
+        withdrawal, any ``() -> bool`` -- answers true, the request's cancellation is
+        sent once (``request_cancel``) and the request is still waited on until it
+        ends as its answerer ends it: cancelling withdraws the work, never the wait
+        for its end.
+
         The answer is read by :meth:`commands`, so this must be called from a
         thread other than the one iterating it, as any work that outlives a
         command already runs (recipe app.serve_a_live_object_to_a_panel step 4).
@@ -520,8 +538,18 @@ class AttachedApp:
         try:
             self.emit({"route": {"destination": str(destination), "payload": dict(payload)},
                        "request_id": request_id})
+            withdrawn = False
+
+            def withdraw() -> None:
+                # The asker's cancellation, sent once, the first time it is seen (#1897).
+                nonlocal withdrawn
+                if not withdrawn and cancelled is not None and cancelled():
+                    withdrawn = True
+                    self.emit({REQUEST_CANCEL: True, "request_id": request_id})
+
             deadline = time.monotonic() + timeout
             while True:
+                withdraw()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise AppError(
@@ -538,7 +566,11 @@ class AttachedApp:
                 break
             if following is not None and message.get(REQUEST_END) is False:
                 while True:
-                    later = answered.get()
+                    withdraw()
+                    try:
+                        later = answered.get(timeout=_REQUEST_POLL_SECONDS)
+                    except queue.Empty:
+                        continue
                     if later is None:
                         raise AppError(
                             f"The channel closed before {destination!r} ended its request."
@@ -550,6 +582,14 @@ class AttachedApp:
         finally:
             with self._waiting:
                 self._pending.pop(request_id, None)
+
+    @staticmethod
+    def _cancel_request(request_id: str) -> None:
+        """Cancel the work registered for ``request_id``; nothing for one already ended."""
+        with _CANCELLING:
+            cancel = _CANCELLERS.pop(request_id, None)
+        if cancel is not None:
+            cancel()
 
     def _receive_credential(self, ctx: Any) -> None:
         """Receive the credential the launcher sends after the hello; present and bind it.
@@ -621,6 +661,31 @@ def _present_credential(carried: Any) -> str:
     else:
         connection_owner().present(identity, UserCredential.from_channel_form(form))
     return identity
+
+
+#: What cancels the work of each request this process is answering (#1897), by its
+#: request_id: the process's one attached channel hands each ``request_cancel`` here.
+_CANCELLERS: dict[str, Callable[[], None]] = {}
+_CANCELLING = threading.Lock()
+
+
+def on_request_cancel(request_id: str, cancel: Callable[[], None]) -> Callable[[], None]:
+    """Register what cancels the work of one request this application answers (#1897).
+
+    When that request's asker cancels it (``request_cancel``, routed to this
+    application's channel), ``cancel`` is called once -- the application's own
+    cancellation of that work -- and nothing else is touched. Answers the call that
+    withdraws the registration, which the work makes when its request ends.
+    """
+    key = str(request_id or "")
+    with _CANCELLING:
+        _CANCELLERS[key] = cancel
+
+    def withdrawn() -> None:
+        with _CANCELLING:
+            if _CANCELLERS.get(key) is cancel:
+                _CANCELLERS.pop(key, None)
+    return withdrawn
 
 
 def _hand(answered: "queue.Queue[Optional[dict[str, Any]]]",
