@@ -1,22 +1,10 @@
-"""The logging writer: the one place a built record's outputs are chosen.
+"""The logging writer: the one output of every built record, the control database.
 
 A record is built once -- by ``LogRecordBuilder`` for an application log event,
 or by ``RunLog`` for a typed run record -- and handed to ``LogWriter``, which
-writes it to the outputs ``logging.run_store`` selects:
-
-    db     -> DatabaseLogWriter -> control.run_log
-    jsonl  -> JsonLogWriter     -> primitive_file_io.append_jsonl
-    both   -> both, the database first
-
-Unset means ``db``. Whether a run happens to be bound decides nothing here:
-binding supplies a record's run context, never its outputs. JSONL is an
-optional output; nothing writes it unless it is selected, and with it
-unselected there is no JSONL path at all.
-
-The database mints ``run_log_id`` when it inserts the row. Under ``both`` the
-row is written first and its id is added to the record before the JSONL line is
-written, so the line and the row name each other. Under ``jsonl`` there is no
-``run_log_id``.
+writes it through ``DatabaseLogWriter`` to ``control.run_log`` (#1946). There is
+no file output: JSONL, ``both`` and the readable text log are retired, and the
+database mints ``run_log_id`` when it inserts the row.
 
 The self-persistence guard lives here too. The database output executes SQL,
 and SQL execution is itself a logged event, so a record produced while a record
@@ -30,55 +18,9 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any, Iterator, Optional
 
-__all__ = ["DatabaseLogWriter", "JsonLogWriter", "LogWriter", "build_log_writer"]
-
-
-class JsonLogWriter:
-    """The JSONL output: one process file, its path, and the only writes to it.
-
-    Args:
-        path: The resolved JSONL path. A subprocess step receives its parent's
-            path and continues the same file.
-    """
-
-    def __init__(self, path: Path | str) -> None:
-        self._path = str(path)
-        self._written = False
-
-    def path(self) -> Path:
-        """The JSONL file this writer appends to."""
-        return Path(self._path)
-
-    def bind_path(self, path: Path | str) -> None:
-        """Name the file before anything is written to it.
-
-        A pipeline only learns its own log directory after launch, so it names
-        the file then.
-
-        Raises:
-            StateError: When lines have already been written to a different
-                path. The path is the identity of the log; moving it mid-run
-                would split one run across two files.
-        """
-        resolved = str(path)
-        if self._written and resolved != self._path:
-            from rey_lib.errors.error_utils import StateError
-
-            raise StateError(
-                f"Cannot rebind the run log to {resolved!r}: records are "
-                f"already written to {self._path!r}. One run is one log."
-            )
-        self._path = resolved
-
-    def write(self, record: dict[str, Any]) -> None:
-        """Append one record as one JSON line."""
-        from rey_lib.files import primitive_file_io
-
-        primitive_file_io.append_jsonl(self.path(), record)
-        self._written = True
+__all__ = ["DatabaseLogWriter", "LogWriter", "build_log_writer"]
 
 
 #: The columns a run-log row is written to, besides the one payload column its
@@ -99,8 +41,9 @@ _ROW_COLUMNS: tuple[str, ...] = (
 def _encoded(value: Any) -> Any:
     """A record value as the record encoding writes it, ready to bind as jsonb.
 
-    The one encoding of a record (``render_jsonl_line``), read back as values,
-    so a jsonb column holds exactly what a JSONL line of the same record holds.
+    The one encoding of a record (``render_jsonl_line``), read back as values:
+    a value that is not JSON-native is stringified rather than refused, so the
+    record is never lost to the driver's encoder.
     """
     from rey_lib.files.primitive_file_io import render_jsonl_line
 
@@ -208,56 +151,16 @@ class DatabaseLogWriter:
 
 
 class LogWriter:
-    """Selects a record's outputs from ``logging.run_store`` and writes them.
+    """Writes each built record to the control database.
 
     Args:
-        mode: ``db``, ``jsonl`` or ``both``.
-        database: The database output; required when the mode includes it.
-        json: The JSONL output; required when the mode includes it, and absent
-            otherwise -- there is no JSONL path unless JSONL is selected.
+        database: The database output, ``control.run_log`` through the launch
+            Control.
     """
 
-    def __init__(
-        self,
-        mode: str,
-        *,
-        database: Optional[DatabaseLogWriter] = None,
-        json: Optional[JsonLogWriter] = None,
-    ) -> None:
-        from rey_lib.errors.error_utils import ConfigError
-        from rey_lib.logs.run_store import RUN_STORE_MODES
-
-        self.mode = str(mode).strip().lower()
-        if self.mode not in RUN_STORE_MODES:
-            raise ConfigError(
-                f"logging.run_store is '{mode}'. Use one of {', '.join(RUN_STORE_MODES)}."
-            )
-        if self.writes_db and database is None:
-            raise ConfigError(f"run_store '{self.mode}' needs a database output.")
-        if self.writes_jsonl and json is None:
-            raise ConfigError(f"run_store '{self.mode}' needs a JSONL output.")
-        self._database = database if self.writes_db else None
-        self._json = json if self.writes_jsonl else None
+    def __init__(self, database: DatabaseLogWriter) -> None:
+        self._database = database
         self._persisting = False
-
-    @property
-    def writes_db(self) -> bool:
-        """Whether the control database is a selected output."""
-        return self.mode in ("db", "both")
-
-    @property
-    def writes_jsonl(self) -> bool:
-        """Whether the JSONL file is a selected output."""
-        return self.mode in ("jsonl", "both")
-
-    def json_path(self) -> Optional[Path]:
-        """The JSONL file, or None when JSONL is not selected."""
-        return self._json.path() if self._json is not None else None
-
-    def bind_path(self, path: Path | str) -> None:
-        """Name the JSONL file before anything is written; nothing to name without JSONL."""
-        if self._json is not None:
-            self._json.bind_path(path)
 
     @property
     def persisting(self) -> bool:
@@ -283,74 +186,37 @@ class LogWriter:
             self._persisting = outer
 
     def write(self, record: dict[str, Any]) -> Optional[int]:
-        """Write one built record to every selected output.
+        """Write one built record to the control database.
 
         Args:
-            record: The record as built; every output keeps this record whole.
+            record: The record as built; the database keeps it whole.
 
         Returns:
-            The ``run_log_id`` the database minted, or None when the database is
-            not selected or the record was produced inside the guard.
+            The ``run_log_id`` the database minted, or None when the record was
+            produced inside the guard.
 
         Raises:
-            Whatever an output raises. The caller decides how a failed write is
-            reported; logging must not mask execution.
+            Whatever the database output raises. The caller decides how a failed
+            write is reported; logging must not mask execution.
         """
         if self._persisting:
             return None
-        run_log_id: Optional[int] = None
-        if self._database is not None:
-            with self.persistence():
-                run_log_id = self._database.write(record)
-            record["run_log_id"] = run_log_id
-        if self._json is not None:
-            self._json.write(record)
+        with self.persistence():
+            run_log_id = self._database.write(record)
+        record["run_log_id"] = run_log_id
         return run_log_id
 
     def write_database(self, record: dict[str, Any]) -> Optional[int]:
-        """Write one built record to the database output only; the id it minted.
+        """Write one built record of ANOTHER run than this writer's; the id it minted.
 
-        For evidence that belongs to ANOTHER run than this writer's (#1305): the
-        control database is the one output every process shares, so a record
-        stamped with another run's identity goes there and nowhere else -- the
-        JSONL file is this process's own run's, and a line in it would be
-        evidence under the wrong run.
-
-        Raises:
-            ConfigError: When the database is not a selected output.
+        Evidence stamped with another run's identity (#1305) goes to the control
+        database, the one output every process shares. Unlike ``write``, the
+        minted id is not stamped on the record.
         """
-        from rey_lib.errors.error_utils import ConfigError
-
-        if self._database is None:
-            raise ConfigError(
-                "run_store selects no database output: evidence of another run has "
-                "nowhere this process may write it."
-            )
         if self._persisting:
             return None
         with self.persistence():
             return self._database.write(record)
-
-    def require_persisted(self, run_log_id: Optional[int], record_type: str) -> None:
-        """Escalate a record the caller requires that was not written everywhere.
-
-        Under ``both`` a missing ``run_log_id`` means the record reached one
-        output and not the other. The caller decides which records are
-        required; this decides whether their write succeeded. Under ``db`` and
-        ``jsonl`` nothing is raised, as before.
-
-        Raises:
-            StateError: Under ``both``, when ``run_log_id`` is None.
-        """
-        if run_log_id is not None or self.mode != "both":
-            return
-        from rey_lib.errors.error_utils import StateError
-
-        raise StateError(
-            f"run_store is 'both' but the {record_type} record was not committed "
-            "to every destination. Both are required; the run log now describes "
-            "this run in one place and not the other."
-        )
 
 
 def build_log_writer(ctx: Any, operation: str = "app") -> LogWriter:
@@ -363,47 +229,23 @@ def build_log_writer(ctx: Any, operation: str = "app") -> LogWriter:
 
     Args:
         ctx: The launch context, with run identity established.
-        operation: The operation name, substituted into the JSONL path.
+        operation: The operation the process starts. The database output does
+            not depend on it; the parameter is the callers' existing signature.
 
     Raises:
-        ConfigError: When ``logging.run_store`` is not a known mode, or selects
-            the database and the launch has no Control.
+        ConfigError: When ``logging.run_store`` names anything but ``db``, or the
+            launch has no Control to write ``control.run_log`` through.
     """
-    from rey_lib.logs.run_store import run_store_mode, validate_run_store
+    from rey_lib.logs.run_store import validate_run_store
 
     validate_run_store(ctx)
-    mode = run_store_mode(ctx)
-    json = None
-    if mode in ("jsonl", "both"):
-        json = JsonLogWriter(_resolve_jsonl_path(ctx, operation))
-    database = None
-    if mode in ("db", "both"):
-        # The launch Control: control.run_log is written through its governed routine.
-        control = getattr(ctx, "shared_control", None)
-        if control is None:
-            from rey_lib.errors.error_utils import ConfigError
+    # The launch Control: control.run_log is written through its governed routine.
+    control = getattr(ctx, "shared_control", None)
+    if control is None:
+        from rey_lib.errors.error_utils import ConfigError
 
-            raise ConfigError(
-                f"logging.run_store is '{mode}', but this launch has no Control to write "
-                "control.run_log through."
-            )
-        database = DatabaseLogWriter(control)
-    return LogWriter(mode, database=database, json=json)
-
-
-def _resolve_jsonl_path(ctx: Any, operation: str) -> Path:
-    """Resolve the JSONL path: ``jsonl_path``, else beside ``log_path``, else under ~/logs."""
-    from rey_lib.logs.app_logger import _resolve_log_path
-
-    timestamp = ctx.run_timestamp
-    application = getattr(ctx, "application", None)
-    settings = getattr(application, "settings", {})
-    jsonl_path = settings.get("jsonl_path") or getattr(ctx, "jsonl_path", None)
-    log_path = getattr(ctx, "log_path", None) or settings.get("log_path")
-    if jsonl_path:
-        return _resolve_log_path(jsonl_path, ctx, operation, timestamp)
-    if log_path:
-        return _resolve_log_path(log_path, ctx, operation, timestamp).with_suffix(".jsonl")
-    app_name = getattr(ctx, "app_name", None) or getattr(ctx, "name", None) or "app"
-    template = f"~/logs/{app_name}/{app_name}.{{operation}}.{{timestamp}}.jsonl"
-    return _resolve_log_path(template, ctx, operation, timestamp)
+        raise ConfigError(
+            "The run log is written to control.run_log, but this launch has no "
+            "Control to write it through."
+        )
+    return LogWriter(DatabaseLogWriter(control))

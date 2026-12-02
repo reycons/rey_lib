@@ -13,16 +13,13 @@ from rey_lib.logs.record_enrichment import log_run_record
 def log_run_start(run_log: 'RunLog', **fields: Any) -> None:
     """Append a RUN_START execution record marking the start of the run.
 
-    The first lifecycle operation, so it is where the run store's batch intent
-    is honoured: with ``db`` or ``both`` selected, a run start establishes the
-    batch this execution belongs to before anything else is recorded, because
-    steps and events are persisted against it.
+    The first lifecycle operation of the run's record in the control database.
     """
     # The batch already exists. It is started where the run-starting Control is
     # created, which is before anything can ask for a parent step -- so this
     # writer records that the run started and does not establish what it runs
     # under.
-    run_log.require_structural_record(run_log.append("RUN_START", **fields), "RUN_START")
+    run_log.append("RUN_START", **fields)
 
 
 def log_execution_plan(run_log: 'RunLog', *, total_steps: int,
@@ -42,11 +39,11 @@ def log_execution_plan(run_log: 'RunLog', *, total_steps: int,
 def log_step_start(run_log: 'RunLog', step_name: str, step_sequence: int,
                    step_type: str = "", step_id: str = "", **fields: Any) -> None:
     """Append a STEP_START execution record for one step."""
-    run_log.require_structural_record(run_log.append("STEP_START",
+    run_log.append("STEP_START",
         step_name=step_name, step_sequence=step_sequence, step_type=step_type,
         step_id=step_id or fields.pop("step_id", ""),
         **fields,
-    ), "STEP_START")
+    )
     run_log.open_step(step_name, step_sequence, step_type)
 
 
@@ -74,9 +71,9 @@ def monotonic_ms(started: float) -> int:
 def log_step_end(run_log: 'RunLog', step_name: str, status: str, *,
                  message: str = "", **fields: Any) -> None:
     """Append a STEP_END execution record with the step status (success/failure/skipped)."""
-    run_log.require_structural_record(run_log.append("STEP_END",
+    run_log.append("STEP_END",
         step_name=step_name, status=status, message=message, **fields,
-    ), "STEP_END")
+    )
     run_log.close_step(status, message)
 
 
@@ -86,9 +83,7 @@ def log_run_complete(run_log: 'RunLog', status: str, *, message: str = "", **fie
     # ending it is the Control lifecycle's: Control closes its own batch when
     # it is collected, and closes the steps beneath it first -- neither of
     # which this writer has any way to do.
-    run_log.require_structural_record(
-        run_log.append("RUN_COMPLETE", status=status, message=message, **fields),
-        "RUN_COMPLETE")
+    run_log.append("RUN_COMPLETE", status=status, message=message, **fields)
 
 
 def log_run_summary(run_log: 'RunLog', summary: dict[str, Any]) -> None:

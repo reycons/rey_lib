@@ -8,19 +8,10 @@ Everything that happens *at* an output belongs to the logging writer
 and whether a required write succeeded. Which records are structural belongs to
 ``RunLog``.
 
-``logging.run_store`` is the single authority for the logging outputs:
-
-    db      the control database only (the default when unset)
-    jsonl   the append-only JSONL file only
-    both    both, and both are required
-
-JSONL is never written unless ``jsonl`` or ``both`` is stated (backlog
-logging.app_logger.s8_json_output_cleanup).
-
-``both`` exists for the migration. It is not best-effort: if either destination
-fails the run log is only half written, which is the two-sources-of-truth
-problem this consolidation exists to remove, so a one-sided write is raised
-rather than logged and passed over.
+``logging.run_store`` has one value, ``db``, the default when unset: the run log
+is the control database (#1946). ``jsonl`` and ``both`` are retired with the
+JSONL output; a configuration still naming them is refused at launch rather
+than silently written somewhere else.
 
 Two boundaries that look alike and are not
 ------------------------------------------
@@ -31,8 +22,8 @@ that stays true here.
 The *run store* is a durability contract chosen in configuration. When an
 operator selects ``db`` or ``both`` they have said where this run must be
 recorded, and silently recording it somewhere else is not a degraded success.
-So a required destination failing is an error, while an individual record write
-failing under ``jsonl`` behaves exactly as it always has.
+So the database destination failing is an error, while an individual record
+write failing behaves exactly as it always has.
 
 Layering
 --------
@@ -51,7 +42,7 @@ __all__ = [
     "validate_run_store",
 ]
 
-RUN_STORE_MODES = ("jsonl", "db", "both")
+RUN_STORE_MODES = ("db",)
 
 _DEFAULT_MODE = "db"
 
@@ -83,7 +74,7 @@ def _logging_setting(ctx: Any, name: str) -> Any:
 def run_store_mode(ctx: Any) -> str:
     """Return the configured run-store mode, defaulting to ``db``.
 
-    Unset means the database only: JSONL is written only when it is asked for.
+    Unset means the database, which is the only output.
 
     Raises
     ------
