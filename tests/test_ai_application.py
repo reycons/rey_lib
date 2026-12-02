@@ -120,11 +120,34 @@ class _Transport:
         self.sent.append(dict(command))
 
 
-class _Transports:
+class _Watching:
+    """The running-list watch every AppTransports offers (AppTransports.watch).
+
+    ApplicationAI registers with it when made (#1896): the watcher is told the list
+    at once and again on every change -- here, whenever a test says so (``tell``).
+    """
+
+    def __init__(self) -> None:
+        self.watchers: list[Callable[[list[Any]], None]] = []
+        self.running: list[Any] = []
+
+    def watch(self, watcher: Callable[[list[Any]], None]) -> Callable[[], None]:
+        self.watchers.append(watcher)
+        watcher(list(self.running))
+        return lambda: self.watchers.remove(watcher)
+
+    def tell(self, running: list[Any]) -> None:
+        self.running = list(running)
+        for watcher in list(self.watchers):
+            watcher(list(self.running))
+
+
+class _Transports(_Watching):
     """A stand-in AppTransports: records each launch and keeps the listener it was given."""
 
     def __init__(self, transport: _Transport | None = None,
                  refuses: Exception | None = None) -> None:
+        super().__init__()
         self.transport = transport or _Transport()
         self.refuses = refuses
         self.launched: list[tuple[Any, str, str, dict[str, Any]]] = []
@@ -599,7 +622,7 @@ class _Lifecycle(ApplicationAI):
     def __init__(self, ends: str = "completed", answer: Any = None,
                  refuses: Exception | None = None, chose: str = "",
                  tasks: tuple[str, ...] = ("comment_code", "analyze_data")) -> None:
-        super().__init__(tasks, None,  # type: ignore[arg-type]
+        super().__init__(tasks, _Watching(),  # type: ignore[arg-type]
                          engines=("local", "remote"),
                          destinations={"query.statement": ["text/x-sql"]},
                          task_destinations={"comment_code": "query.statement"})
@@ -717,7 +740,7 @@ def test_an_ai_command_carries_its_handing_requests_run_to_the_call() -> None:
 def test_the_seat_carries_tasks_and_engines_and_no_disposition_before_any_run() -> None:
     assert _Lifecycle().seat() == {"ai_tasks": ["comment_code", "analyze_data"],
                                    "ai_engines": ["local", "remote"]}
-    assert ApplicationAI((), None).seat() == {}  # type: ignore[arg-type]
+    assert ApplicationAI((), _Watching()).seat() == {}  # type: ignore[arg-type]
 
 
 def test_an_accepted_answer_is_offered_to_the_subject_and_recorded_applied() -> None:
@@ -807,7 +830,9 @@ def test_a_refusal_is_answered_on_its_request_and_nothing_runs(_quiet: None) -> 
     emitted, published = _asked(ai, {"command": "ai", "task_key": "comment_code"},
                                 _Subject(refuses_input=True))
 
-    assert emitted == [{"error": "Enter what you want.", "command": "ai", "request_id": "r1"}]
+    # The refusal is the request's one answer and its end (#1884).
+    assert emitted == [{"error": "Enter what you want.", "command": "ai", "request_id": "r1",
+                        "request_end": True}]
     assert ai.calls == [] and published == 0
 
 
@@ -815,8 +840,9 @@ def test_a_refused_call_is_answered_on_its_request(_quiet: None) -> None:
     ai = _Lifecycle(refuses=AIRequestError("AI task 'x' is not available."))
     emitted, _ = _asked(ai, {"command": "ai", "task_key": "x", "text": "y"})
 
+    # The refusal is the request's one answer and its end (#1884).
     assert emitted == [{"error": "AI task 'x' is not available.", "command": "ai",
-                        "request_id": "r1"}]
+                        "request_id": "r1", "request_end": True}]
 
 
 def test_a_subject_with_no_reference_is_run_without_one_or_a_route_back() -> None:
