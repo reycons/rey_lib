@@ -566,11 +566,16 @@ class AttachedApp:
                 break
             if following is not None and message.get(REQUEST_END) is False:
                 while True:
-                    withdraw()
-                    try:
-                        later = answered.get(timeout=_REQUEST_POLL_SECONDS)
-                    except queue.Empty:
-                        continue
+                    if cancelled is None:
+                        # Nothing can withdraw it: wait for the next message (#1901).
+                        later = answered.get()
+                    else:
+                        # Only a request its caller may cancel looks again (#1897).
+                        withdraw()
+                        try:
+                            later = answered.get(timeout=_REQUEST_POLL_SECONDS)
+                        except queue.Empty:
+                            continue
                     if later is None:
                         raise AppError(
                             f"The channel closed before {destination!r} ended its request."
