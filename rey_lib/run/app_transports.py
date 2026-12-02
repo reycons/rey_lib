@@ -31,7 +31,9 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.logs import AppLogger
-from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_CANCEL, REQUEST_END, LaunchedApp
+from rey_lib.run.app_channel import (
+    IO_REQUEST_SECONDS, REQUEST_CANCEL, REQUEST_END, REQUEST_SENDER, LaunchedApp,
+)
 from rey_lib.run.async_runtime import CLOSED_ERRORS
 
 __all__ = ["AppTransport", "AppTransports", "HeldTransport", "Listener", "TransportNotHeld",
@@ -648,11 +650,15 @@ class AppTransports:
             named = str(route.get("destination") or "")
             with self._guard:
                 answerer = self._answerers.get(named)
+            # WHO ASKED, as this context knows it (#1325, #1929): the asking application
+            # and its run, established by routing. It travels with the request in the
+            # envelope, replacing whatever the payload stated, so the answering
+            # application's capabilities see the caller routing identified.
+            sender = {"application": source.application, "run_id": source.run_id}
+            routed = {**payload, "request_id": request_id, REQUEST_SENDER: sender}
             if answerer is not None:
-                # The holder answers it, told who asked as this context knows it.
-                sender = {"application": source.application, "run_id": source.run_id}
-                answer = {"answer": answerer({**payload, "request_id": request_id}, sender),
-                          "request_id": request_id}
+                # The holder answers it, told who asked.
+                answer = {"answer": answerer(routed, sender), "request_id": request_id}
                 _answer(source, answer)
                 return
             destination = self.get(named)
@@ -682,8 +688,7 @@ class AppTransports:
                 _answer(source, envelope)
 
             try:
-                first = destination.request({**payload, "request_id": request_id},
-                                            following=relayed)
+                first = destination.request(routed, following=relayed)
             except AppError:
                 self._released(request_id)
                 raise

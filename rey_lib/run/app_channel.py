@@ -78,6 +78,13 @@ REQUEST_END = "request_end"
 #: (``on_request_cancel``). The request still ends as its answerer ends it, with
 #: ``request_end``; nothing else is cancelled.
 REQUEST_CANCEL = "request_cancel"
+#: Who asked a routed request, in the transport envelope (#1929): ``{"application",
+#: "run_id"}`` of the asking application, set by the routing context that forwards it
+#: (``AppTransports._forward``) and overwriting anything the payload stated -- never
+#: something a request can state for itself. The answering application passes it to
+#: ``HostedCapabilities.invoke`` as the caller; a command that did not come through
+#: routing carries none.
+REQUEST_SENDER = "request_sender"
 #: How often a waiting request looks to see whether its channel has closed.
 _REQUEST_POLL_SECONDS = 0.2
 
