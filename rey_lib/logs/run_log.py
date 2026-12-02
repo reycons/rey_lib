@@ -219,6 +219,32 @@ class RunLogRecord:
         column = payload_column(self.record_type)
         return None if column is None else self._row.get(column)
 
+    def record(self) -> dict[str, Any]:
+        """The record as it was built, reconstructed from its row (#1945).
+
+        The inverse of ``DatabaseLogWriter.row``: each envelope and shared field
+        the row states, then the payload column's keys back at the top level.
+        A failure record's payload is its ``error_message`` object, which is a
+        shared field and stays the object it was written as.
+        ``nest_level`` and ``parent_run_log_id`` are stamped on every built
+        record, so they are kept when null; any other column that is null was
+        not stated. The run's own columns and the other record types' payload
+        columns are not part of the record.
+
+        Returns:
+            The record, keyed as the writer received it.
+        """
+        built: dict[str, Any] = {
+            key: self._row[key] for key in _ENVELOPE_FIELDS | _SHARED_FIELDS
+            if self._row.get(key) is not None
+        }
+        built["nest_level"] = self._row.get("nest_level")
+        built["parent_run_log_id"] = self._row.get("parent_run_log_id")
+        payload = self.payload()
+        if self.record_type not in FAILURE_RECORD_TYPES and isinstance(payload, Mapping):
+            built.update(payload)
+        return built
+
 #: The canonical run lineage every durable record carries.
 LINEAGE_FIELDS: tuple[str, ...] = (
     "parent_run_id", "subject_type", "subject_id", "subject_name",
