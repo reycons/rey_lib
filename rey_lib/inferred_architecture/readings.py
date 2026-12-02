@@ -3339,8 +3339,13 @@ class StructureReading(ReadingCommon):
         """A container drills nowhere: it opens in place through its control."""
 
     def double_click(self, node_id: str) -> dict[str, Any] | None:
-        """An entry point opens its operation flow on the Flow reading (#1826); any other
-        symbol its physical code map (#1638); anything else is selected."""
+        """A relationship pill drills into its relationship in place (#1903); an entry point opens
+        its operation flow on the Flow reading (#1826); any other symbol its physical code map
+        (#1638); anything else is selected."""
+        pair = self.pairs.get(node_id)
+        if pair is not None:
+            self._drill(*pair)
+            return None
         entries = self._entries().get(node_id)
         if entries:
             self.map.focus(**entries[0][1])
@@ -3350,6 +3355,47 @@ class StructureReading(ReadingCommon):
             return {"identity": {"kind": "database_schema", "code_symbol_id": held.code_symbol_id}}
         self.map.click(node_id)
         return None
+
+    def _drill(self, source: str, target: str) -> None:
+        """Drill into the relationship from ``source`` to ``target`` in place (#1903): each end
+        that holds anything opens to the objects in it that take part -- revealed beside those it
+        already shows (selective expansion); an end open to everything it holds stays so. Who
+        takes part is the index's: the governed links read over the two ends and their children,
+        the complete population, each relationship end at the deepest of them holding it -- an
+        end itself for what none of its children holds. The next projection reads the counts
+        between what is then drawn."""
+        ends = [one for one in (source, target) if one in self.drawn and self.drawn[one].opens]
+        if not ends:
+            return
+        rows = self.control.object_map_structure_children(ends, self.include_tests)
+        parent = {str(row["node_id"]): str(row["parent_id"]) for row in rows}
+        for row in rows:
+            read = MapContainer.read(row)
+            self.map.hold_object(read, read.node_id)
+        links = self.control.object_map_structure_links([source, target, *parent],
+                                                        self.include_tests)
+
+        def at(node: str, end: str) -> bool:
+            """Whether ``node`` is the end itself or one of its children."""
+            return node == end or parent.get(node) == end
+
+        taking_part: set[str] = set()
+        for row in links:
+            starts, finishes = str(row["source_node_id"]), str(row["target_node_id"])
+            if at(starts, source) and at(finishes, target):
+                taking_part |= {one for one in (starts, finishes) if one in parent}
+        opened, revealed = self.map.listed("opened"), self.map.listed("revealed")
+        # An end open to everything it holds already shows every child taking part.
+        everything = {end for end in ends
+                      if end in opened and not any(parent.get(one) == end for one in revealed)}
+        lists = {key: self.map.listed(key)
+                 for key in ("hidden_connections", "hidden_relationships", "shown_neighbours")}
+        lists["opened"] = opened + [end for end in ends if end not in opened
+                                    and any(parent[one] == end for one in taking_part)]
+        added = sorted(one for one in taking_part
+                       if one not in revealed and parent[one] not in everything)
+        lists["revealed"] = revealed + added
+        self.map.hold_lists({key: value for key, value in lists.items() if value})
 
     def open(self, node_id: str) -> dict[str, Any] | None:
         """A right-click opens a module's or symbol's indexed source file; anything else is
@@ -3361,9 +3407,11 @@ class StructureReading(ReadingCommon):
         self.map.click(node_id)
         return None
 
-    def _visible(self, rows: list[dict[str, Any]], opened: list[str]) -> list[dict[str, Any]]:
+    def _visible(self, rows: list[dict[str, Any]], opened: list[str],
+                 revealed: set[str]) -> list[dict[str, Any]]:
         """The rows drawn: the estate's children, and the children of each open container
-        that is itself drawn -- an open container inside a collapsed one draws nothing."""
+        that is itself drawn -- an open container inside a collapsed one draws nothing. An open
+        container holding any ``revealed`` shows only those (#1903), else everything it holds."""
         children: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             children.setdefault(str(row["parent_id"]), []).append(row)
@@ -3371,7 +3419,8 @@ class StructureReading(ReadingCommon):
         pending = [""]
         while pending:
             container = pending.pop(0)
-            for row in children.get(container, []):
+            held = children.get(container, [])
+            for row in [one for one in held if one["node_id"] in revealed] or held:
                 shown.append(row)
                 if row["node_id"] in opened:
                     pending.append(str(row["node_id"]))
@@ -3391,10 +3440,12 @@ class StructureReading(ReadingCommon):
         # What this screen read is kept while its structure is the same (#1826), as the Flow
         # reading keeps its steps and the Object reading its area context: a selection, a zoom
         # or a pan draws again from it; opening, collapsing or test code reads again.
-        key = (tuple(wanted), self.include_tests)
+        # What open containers show on their own (#1903): selective expansion.
+        revealed = set(self.map.listed("revealed"))
+        key = (tuple(wanted), tuple(sorted(revealed)), self.include_tests)
         kept = self.structure_read if self.structure_read and self.structure_read[0] == key else None
         rows = kept[1] if kept else self.control.object_map_structure_children(["", *wanted], self.include_tests)
-        visible = self._visible(rows, list(wanted))
+        visible = self._visible(rows, list(wanted), revealed)
         self.drawn = {}
         self.parent_of = {}
         for row in visible:
@@ -3411,8 +3462,14 @@ class StructureReading(ReadingCommon):
                  for key in ("hidden_connections", "hidden_relationships", "shown_neighbours")}
         lists["opened"] = [one for one in held_opened
                            if not self._container(one) and one not in opened] + opened
+        # A revealed object stays revealed while it is drawn: a collapsed container -- minus --
+        # draws nothing it held, so it opens again to everything (plus) (#1903).
+        lists["revealed"] = [one for one in self.map.listed("revealed") if one in self.drawn]
         self.map.hold_lists({key: value for key, value in lists.items() if value})
-        frontier = [node_id for node_id in self.drawn if node_id not in opened]
+        # Every drawn object, open ones included (#1903): each relationship end goes to the deepest
+        # drawn object holding it, so an open container is the end of what none of the objects it
+        # shows holds -- counted once, never lost.
+        frontier = list(self.drawn)
         links = kept[2] if kept else (
             self.control.object_map_structure_links(frontier, self.include_tests) if frontier else [])
         # Each dependency the read states, held by the map (rule item 7): drawn from its object.
