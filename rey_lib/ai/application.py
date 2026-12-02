@@ -488,9 +488,14 @@ class ApplicationAI:
 
         ``ai_tasks`` and ``ai_engines`` where it has tasks applicable to ``subject``
         (``applicable_tasks``, #1789), and ``ai_disposition`` where it decided about a
-        completed task's output. Nothing where neither.
+        completed task's output. ``subject_reference`` where the subject states one
+        (#1955): its own identity, as it gives it, so a live reference to it carries
+        what it is beside where it is held. Nothing where none of these.
         """
         seat: dict[str, Any] = {}
+        reference = subject.subject_reference() if subject is not None else None
+        if reference:
+            seat["subject_reference"] = dict(reference)
         applicable = self.applicable_tasks(subject)
         if applicable:
             seat["ai_tasks"] = list(applicable)
