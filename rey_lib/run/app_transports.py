@@ -317,6 +317,10 @@ class AppTransports:
         # The holder's own answers (#1325): what the application holding these
         # transports answers itself, by the ref it handed out for it.
         self._answerers: dict[str, Answerer] = {}
+        # Who asked each routed request still outstanding (#1885): by its request_id,
+        # the ref of the asking transport. The request's own, never its
+        # destination's, so concurrent requests never overwrite each other.
+        self._requested_by: dict[str, str] = {}
         self._guard = threading.Lock()
         # Who is told the running list when it changes, and which held transports'
         # applications have ended (no longer running, until they are closed).
@@ -493,6 +497,17 @@ class AppTransports:
             self._tell()
             transport.close()
 
+    def requested_by(self, request_id: str) -> Optional[str]:
+        """The ref of the application that asked the routed request ``request_id``.
+
+        Only while that request is outstanding (#1885): from routing until it ends --
+        its one answer, or its ``request_end`` -- or the asker or its target ends.
+        None for a request this context did not route, or one already ended. A
+        routing fact only: what the request asked is never read.
+        """
+        with self._guard:
+            return self._requested_by.get(str(request_id or ""))
+
     def held(self) -> list[HeldTransport]:
         """The running applications this context holds, each by its token, in no order
         that means anything.
@@ -612,20 +627,33 @@ class AppTransports:
             ordering = threading.Lock()
             held_back: list[dict[str, Any]] = []
             first_sent = False
+            # The request's origin, while it is outstanding (#1885).
+            with self._guard:
+                asker = next((ref for ref, one in self._held.items() if one is source), "")
+                if asker:
+                    self._requested_by[str(request_id)] = asker
 
             def relayed(later: dict[str, Any]) -> None:
                 # A later message of a request the target answers with several (#1884):
                 # to the asker, under the same id, its end said in the envelope.
-                envelope = {"answer": later, "request_id": request_id,
-                            REQUEST_END: later.get(REQUEST_END) is not False}
+                ended = later.get(REQUEST_END) is not False
+                envelope = {"answer": later, "request_id": request_id, REQUEST_END: ended}
+                if ended:
+                    self._released(request_id)
                 with ordering:
                     if not first_sent:
                         held_back.append(envelope)
                         return
                 _answer(source, envelope)
 
-            first = destination.request({**payload, "request_id": request_id},
-                                        following=relayed)
+            try:
+                first = destination.request({**payload, "request_id": request_id},
+                                            following=relayed)
+            except AppError:
+                self._released(request_id)
+                raise
+            if first.get(REQUEST_END) is not False:
+                self._released(request_id)
             answer = {"answer": first, "request_id": request_id,
                       **({REQUEST_END: first[REQUEST_END]} if REQUEST_END in first else {})}
             with ordering:
@@ -640,6 +668,12 @@ class AppTransports:
         except AppError as refused:
             answer = {"error": str(refused), "request_id": request_id}
         _answer(source, answer)
+
+
+    def _released(self, request_id: Any) -> None:
+        """A routed request has ended: its origin is no longer kept (#1885)."""
+        with self._guard:
+            self._requested_by.pop(str(request_id), None)
 
 
 def _answer(source: AppTransport, answer: dict[str, Any]) -> None:
