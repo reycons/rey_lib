@@ -3433,7 +3433,13 @@ class StructureReading(ReadingCommon):
             [(self.drawn[node_id], self.parent_of[node_id]) for node_id in self.drawn],
             set(opened), dependencies, evaluations,
             {node_id: " · ".join(one[0] for one in listed)
-             for node_id, listed in self._entries().items()})
+             for node_id, listed in self._entries().items()},
+            {kind: self.map.flagged(state) for kind, state in self.CONTROL_STATES.items()})
+        # The database boxes' line controls (#1887): a box's own lines, and those of what it
+        # holds, each hidden on its own; every structure box owns its lines.
+        held = {node_id for node_id in self.drawn if self.parent_of[node_id]}
+        presentation.drop_hidden_lines(nodes, edges, self.map.flagged("hidden_connections"),
+                                       self.map.flagged("hidden_relationships"), held)
         self.pairs = dict(presentation.structure_pills)
         self.lineage_ids = set(self.pairs)
         self._retain(presentation)

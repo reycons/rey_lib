@@ -908,6 +908,7 @@ class MapPresentation:
                   dependencies: list[Any],
                   evaluations: dict[str, dict[str, int]] | None = None,
                   titles: dict[str, str] | None = None,
+                  states: dict[str, set[str]] | None = None,
                   ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """The code index's structure as boxes and their dependencies (#1773).
 
@@ -922,8 +923,13 @@ class MapPresentation:
         ``evaluations`` (Phase 5): each drawn object's canonical claims, counted by outcome --
         the claims it holds while collapsed, its own while open -- drawn as the box's
         evaluation bar (#1633); governance only, never what is drawn or where.
+        ``states`` (#1887): the objects each kind of control is pressed for, as the reading
+        states them -- every box has a database box's controls that hide or restore the
+        lines of what it holds (``links``) and its own lines (``relations``), each on its own.
         """
         titles = titles or {}
+        states = states or {}
+        hidden, unrelated = states.get("links", set()), states.get("relations", set())
         nodes: list[dict[str, Any]] = []
         for held, parent in shown:
             is_open = held.node_id in opened
@@ -941,7 +947,12 @@ class MapPresentation:
                 **({"evaluation": dict(evaluations[held.node_id])}
                    if evaluations and evaluations.get(held.node_id) else {}),
                 "actions": ([self._action(held.node_id, "toggle", "toggle_area_objects", 0,
-                                          is_open, expanded=is_open)] if held.opens else [])})
+                                          is_open, expanded=is_open)] if held.opens else []) + [
+                    self._action(held.node_id, "links", "hide_connections", 1,
+                                 held.node_id not in hidden, hidden=held.node_id in hidden),
+                    self._action(held.node_id, "relations", "hide_relationships", 2,
+                                 held.node_id not in unrelated,
+                                 hidden=held.node_id in unrelated)]})
             self.drawn_ids.add(held.node_id)
         counts: dict[tuple[str, str], dict[str, int]] = {}
         for dependency in dependencies:
@@ -1160,17 +1171,36 @@ class MapPresentation:
 
     @staticmethod
     def drop_hidden_lines(nodes: list[dict[str, Any]], edges: list[dict[str, Any]],
-                          hidden: set[str], unrelated: set[str]) -> None:
+                          hidden: set[str], unrelated: set[str],
+                          held: set[str] | None = None) -> None:
         """Take out the hidden lines (#1426), each kind on its own: a header line
         (object to object) of an object whose relationships are hidden (``unrelated``),
         and a column line (with a row or transform at an end) of an object whose
         connections are hidden (``hidden``). The objects, their rows and every other
-        line stay."""
+        line stay.
+
+        ``held`` (#1887): the objects drawn inside another object -- a box held in a
+        container -- which own their lines as any object does, never a row of their
+        container's. A line of one is its own header line, hidden with its relationships,
+        and is one of the connections of every object holding it, hidden with theirs."""
         if not hidden and not unrelated:
             return
-        owner = {node["id"]: node.get("parent") or node["id"] for node in nodes}
+        held = held or set()
+        parent = {node["id"]: node.get("parent") for node in nodes}
+        owner = {node["id"]: node["id"] if node["id"] in held else node.get("parent") or node["id"]
+                 for node in nodes}
         objects = {node["id"] for node in nodes
-                   if not node.get("parent") and node.get("kind") != "transform"}
+                   if (not node.get("parent") or node["id"] in held)
+                   and node.get("kind") != "transform"}
+
+        def holders(node_id: str) -> set[str]:
+            """The objects holding a held object, innermost first: its connections' owners."""
+            found: set[str] = set()
+            while node_id in held and parent.get(node_id):
+                node_id = str(parent[node_id])
+                found.add(node_id)
+            return found
+
         # A relationship pill (#1477) stands on its object-to-object line: both its
         # halves are that line, and hide with its objects' relationships.
         pills = {node["id"]: node["relationship"] for node in nodes if node.get("relationship")}
@@ -1184,8 +1214,12 @@ class MapPresentation:
             """Whether a line stays: no end's object hides lines of its kind."""
             pill = next((one for one in (edge["source"], edge["target"]) if one in pills), None)
             if pill is not None:
-                return not beyond[pill] & unrelated
+                return not (beyond[pill] & unrelated
+                            or any(holders(end) & hidden for end in beyond[pill]))
             header_line = edge["source"] in objects and edge["target"] in objects
+            ends = (edge["source"], edge["target"])
+            if header_line and any(holders(end) & hidden for end in ends):
+                return False
             off = unrelated if header_line else hidden
             return (owner.get(edge["source"], edge["source"]) not in off
                     and owner.get(edge["target"], edge["target"]) not in off)
