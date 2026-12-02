@@ -13,14 +13,14 @@ the app, workflow and pipeline, lineage, the bound step and correlation,
 context is used; where none is, the builder's own run identity is used at
 ``nest_level`` 0 with no parent.
 
-An application event is built into two views of the one record. The JSONL line
-is the full structured record: the envelope, the ``record_type`` its level maps
-to (ERROR, WARNING, otherwise INFO), the actual ``level``, ``sequence``,
-``parent_sequence``, ``depth`` (from ``record.log_depth``), the caller's extras
-and context fields. The database row keeps today's content -- the envelope,
-message, logger, the ERROR payload and the shared sensitivity column -- and not
-the whole structured envelope (row logging.call_depth_never_reaches_the_run_log
-holds the schema question).
+An application event is built into one record, and every output receives that
+record whole (#1945): the envelope, the ``record_type`` its level maps to (ERROR,
+WARNING, otherwise INFO), the actual ``level``, ``sequence``,
+``parent_sequence``, ``depth`` (from ``record.log_depth``), the event
+``timestamp``, ``source``, the caller's extras and context fields, and the
+exception. A failure record's own fields are held inside its ``error_message``
+object, which is that record type's payload; what the object already states
+(the logger, the sanitized exception) is not repeated beside it.
 
 The builder chooses no output. ``LogWriter`` does.
 
@@ -62,6 +62,39 @@ def _record_type(levelno: int) -> str:
     if levelno >= logging.WARNING:
         return "WARNING"
     return "INFO"
+
+
+def _hold_failure_detail(record: dict[str, Any]) -> dict[str, Any]:
+    """Hold a failure record's own fields inside its ``error_message`` object.
+
+    A failure record's payload is its ``error_message`` object
+    (``run_log.payload_column``): envelope and shared facts stay flat and
+    everything else goes inside the object, as ``build_error_record_payload``
+    places a caller's fields. Any other record type is returned unchanged.
+
+    Raises:
+        DataStructureError: When a field names a key the error object already
+            holds with a different value. Neither value is dropped silently.
+    """
+    from rey_lib.logs.run_log import _ENVELOPE_FIELDS, _SHARED_FIELDS, payload_column
+
+    if payload_column(str(record.get("record_type") or "")) != "error_message":
+        return record
+    detail = {key: record.pop(key) for key in list(record)
+              if key not in _ENVELOPE_FIELDS and key not in _SHARED_FIELDS}
+    if not detail:
+        return record
+    error = dict(record.get("error_message") or {})
+    for key, value in detail.items():
+        if key in error and error[key] != value:
+            from rey_lib.data.errors import DataStructureError  # noqa: PLC0415 -- import cycle
+            raise DataStructureError(
+                f"{record.get('record_type')} record field '{key}' differs from the "
+                "value its error_message object already holds."
+            )
+        error[key] = value
+    record["error_message"] = error
+    return record
 
 
 class LogRecordBuilder:
@@ -178,7 +211,7 @@ class LogRecordBuilder:
         _validate_run_record(record)
         record["nest_level"] = run.get("nest_level", 0)
         record["parent_run_log_id"] = run.get("parent_run_log_id")
-        return record
+        return _hold_failure_detail(record)
 
     # -- application log events -----------------------------------------------
 
@@ -187,16 +220,17 @@ class LogRecordBuilder:
         record: logging.LogRecord,
         *,
         run: Optional[dict[str, Any]] = None,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Build an application log event once, as its JSONL and database views.
+    ) -> dict[str, Any]:
+        """Build an application log event once, as the one record every output keeps.
 
         Args:
             record: The stdlib record.
             run: The bound run log's run context, or None when no run is bound.
 
         Returns:
-            ``(record, database_record)``: the full structured record, which is
-            the JSONL line, and the row the database keeps for it.
+            The full structured record. An ERROR's own fields are inside its
+            ``error_message`` object; its logger and sanitized exception are
+            stated there once and not repeated as ``source`` and ``exception``.
         """
         from rey_lib.logs.jsonl_handler import SENSITIVE_FIELD
 
@@ -233,9 +267,13 @@ class LogRecordBuilder:
         sensitive = getattr(record, SENSITIVE_FIELD, None)
         if sensitive is not None:
             fields[SENSITIVE_FIELD] = sensitive
-        database_record = self.run_record(record_type, message, fields, run=run)
+        # When the event happened, which is the record's timestamp rather than
+        # the moment it was built or persisted.
+        fields["timestamp"] = getattr(record, "timestamp", None) or datetime.fromtimestamp(
+            record.created, tz=timezone.utc
+        ).isoformat(timespec="milliseconds")
+        full = self.run_record(record_type, message, fields, run=run)
 
-        full = dict(database_record)
         self._sequence += 1
         depth = max(0, getattr(record, "log_depth", 0))
         parent_sequence = self._resolve_parent(depth)
@@ -244,11 +282,10 @@ class LogRecordBuilder:
         full["sequence"] = self._sequence
         full["parent_sequence"] = parent_sequence
         full["depth"] = depth
-        full["timestamp"] = getattr(record, "timestamp", None) or datetime.fromtimestamp(
-            record.created, tz=timezone.utc
-        ).isoformat(timespec="milliseconds")
         full["level"] = record.levelname
-        full["source"] = record.name
+        if record_type != "ERROR":
+            # An ERROR's error object already names its logger.
+            full["source"] = record.name
         for key, value in self._context.items():
             full.setdefault(key, value)
         self._snapshot_ctx(full, diag_level)
@@ -262,9 +299,10 @@ class LogRecordBuilder:
             if not dump_sql and key in _SQL_EXTRA_KEYS:
                 continue
             full.setdefault(key, value)
-        if dump_stack_trace and exception is not None:
+        if dump_stack_trace and exception is not None and record_type != "ERROR":
+            # An ERROR's error object already holds it, as sanitized_exception.
             full["exception"] = exception
-        return full, database_record
+        return _hold_failure_detail(full)
 
     def _resolve_parent(self, depth: int) -> Optional[int]:
         """Return the sequence number of the nearest ancestor event."""

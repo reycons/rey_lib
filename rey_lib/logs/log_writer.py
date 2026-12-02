@@ -28,6 +28,7 @@ Backlog: logging.app_logger.s8_json_output_cleanup.
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -95,6 +96,17 @@ _ROW_COLUMNS: tuple[str, ...] = (
 )
 
 
+def _encoded(value: Any) -> Any:
+    """A record value as the record encoding writes it, ready to bind as jsonb.
+
+    The one encoding of a record (``render_jsonl_line``), read back as values,
+    so a jsonb column holds exactly what a JSONL line of the same record holds.
+    """
+    from rey_lib.files.primitive_file_io import render_jsonl_line
+
+    return json.loads(render_jsonl_line(value))
+
+
 class DatabaseLogWriter:
     """The database output: one ``control.run_log`` row per record.
 
@@ -160,8 +172,13 @@ class DatabaseLogWriter:
         # Absent means unclassified, which is not the same as non-sensitive and
         # is written as NULL rather than as false.
         row["contains_sensitive_data"] = record.get(SENSITIVE_FIELD)
+        # The jsonb columns hold what the record encoding writes (#1945): the
+        # driver's own encoder refuses a value that is not JSON-native, which
+        # would lose the whole record, where render_jsonl_line stringifies it.
+        if isinstance(row.get("error_message"), (dict, list)):
+            row["error_message"] = _encoded(row["error_message"])
         if payload:
-            row[payload_column] = payload
+            row[payload_column] = _encoded(payload)
         return {column: value for column, value in row.items() if value is not None}
 
     def write(self, record: dict[str, Any]) -> Any:
@@ -262,19 +279,11 @@ class LogWriter:
         finally:
             self._persisting = outer
 
-    def write(
-        self,
-        record: dict[str, Any],
-        *,
-        database_record: Optional[dict[str, Any]] = None,
-    ) -> Optional[int]:
+    def write(self, record: dict[str, Any]) -> Optional[int]:
         """Write one built record to every selected output.
 
         Args:
-            record: The record as built; the JSONL line is this record.
-            database_record: What the database row holds, when it differs from
-                ``record`` -- an application event's row keeps today's content,
-                not the whole structured envelope.
+            record: The record as built; every output keeps this record whole.
 
         Returns:
             The ``run_log_id`` the database minted, or None when the database is
@@ -288,9 +297,8 @@ class LogWriter:
             return None
         run_log_id: Optional[int] = None
         if self._database is not None:
-            row = database_record if database_record is not None else record
             with self.persistence():
-                run_log_id = self._database.write(row)
+                run_log_id = self._database.write(record)
             record["run_log_id"] = run_log_id
         if self._json is not None:
             self._json.write(record)

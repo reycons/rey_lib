@@ -85,8 +85,8 @@ class JsonlHandler(logging.Handler):
 
             run_log = bound_run_log()
             run = run_log.run_fields() if run_log is not None else None
-            built, row = self._builder.log_record(record, run=run)
-            run_log_id = self._writer.write(built, database_record=row)
+            built = self._builder.log_record(record, run=run)
+            run_log_id = self._writer.write(built)
             if run_log is not None:
                 run_log.recorded(built["nest_level"], run_log_id)
         except Exception:  # noqa: BLE001 — handler must never raise
