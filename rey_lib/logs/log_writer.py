@@ -170,9 +170,11 @@ class DatabaseLogWriter:
         row["message"] = record.get("message")
         row["nest_level"] = int(record["nest_level"])
         row["record_schema_version"] = int(record["record_schema_version"])
-        # Absent means unclassified, which is not the same as non-sensitive and
-        # is written as NULL rather than as false.
-        row["contains_sensitive_data"] = record.get(SENSITIVE_FIELD)
+        # The producing application declares sensitivity, because it knows the
+        # content; this writer enforces that declaration, and a record that
+        # declares none is written as sensitive (#1938) -- never as NULL or false.
+        declared = record.get(SENSITIVE_FIELD)
+        row["contains_sensitive_data"] = True if declared is None else bool(declared)
         # The jsonb columns hold what the record encoding writes (#1945): the
         # driver's own encoder refuses a value that is not JSON-native, which
         # would lose the whole record, where render_jsonl_line stringifies it.
