@@ -166,7 +166,8 @@ class DatabaseLogWriter:
         row = {column: record.get(column) for column in _ROW_COLUMNS}
         row["record_type"] = record_type
         row["record_group"] = str(record.get("record_group") or "")
-        row["message"] = str(record.get("message") or "") or None
+        # As given: an empty message is a value, not an absent one.
+        row["message"] = record.get("message")
         row["nest_level"] = int(record["nest_level"])
         row["record_schema_version"] = int(record["record_schema_version"])
         # Absent means unclassified, which is not the same as non-sensitive and

@@ -71,17 +71,17 @@ SEMANTIC_BASES: dict[str, int] = {
 #:
 #: Read against ``_record`` and ``append``: anything here is passed to the
 #: control writer by name, and everything else in a record is what the caller
-#: supplied for that record type. ``timestamp`` is not here: it is when the event
-#: happened, which ``created_ts`` (when the database persisted it) is not, so it
-#: is kept in the record's payload like every other field without a column
-#: (#1945).
+#: supplied for that record type. Only fields with a column belong here: a field
+#: without one (``timestamp``, ``run_timestamp``, ``pipeline_run_id``,
+#: ``workflow_run_id``) is kept in the record's payload, so no field of the
+#: record is left without a destination (#1945, #1960).
 _ENVELOPE_FIELDS: frozenset[str] = frozenset({
     "record_type", "record_group", "record_subgroup", "message",
-    "run_id", "run_timestamp", "record_schema_version",
+    "run_id", "record_schema_version",
     "app", "workflow_name", "pipeline_name",
     "step_id", "step_name", "step_sequence", "correlation_id",
     "parent_run_id", "subject_type", "subject_id", "subject_name",
-    "pipeline_run_id", "workflow_run_id", "pipeline_id", "workflow_id",
+    "pipeline_id", "workflow_id",
     "run_log_id", "parent_run_log_id", "nest_level",
 })
 
