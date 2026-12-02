@@ -636,25 +636,21 @@ class RunLog:
             self._level_anchors[nest_level] = run_log_id
 
     def records(self) -> list[dict[str, Any]]:
-        """This log's records, read from its JSONL file; empty without one.
+        """This log's records, read from the control database; empty without a Control.
 
-        Available at any point in the log's life, independently of ``close``.
+        The database is the run log (#1954): each row is read through
+        ``Control.run_log_records`` and rebuilt by ``RunLogRecord``. Available at
+        any point in the log's life, independently of ``close``.
 
         Returns
         -------
         list[dict[str, Any]]
-            The records in file order; ``[]`` when the log has no JSONL file.
+            The records in written order; ``[]`` when the log has no Control.
         """
-        from rey_lib.files.data_file.base import DataFile
-
-        path = self.path()
-        if path is None or not Path(path).exists():
+        if self.control is None:
             return []
-        # Keep the read out of this log's own evidence.
-        content = Path(path).read_text(encoding="utf-8")
-        source = DataFile.for_path(path, file_type="JSONL", encoding="utf-8")
-        _, values = source.read_jsonl_records(content, max_records=None)
-        return [record for record in values if isinstance(record, dict)]
+        return [RunLogRecord(row).record()
+                for row in self.control.run_log_records(self.run_id)]
 
     def summary(self) -> Optional[dict[str, Any]]:
         """Build this log's results summary from its records, without persisting it.

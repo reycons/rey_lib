@@ -2747,6 +2747,16 @@ class Control:
                                required=required)
         return rows[0] if rows else None
 
+    def run_log_records(self, run_id: int,
+                        required: bool = True) -> list[dict[str, Any]]:
+        """Return every record of one run, whole, in written order (#1954).
+
+        The rows ``control.f_run_log_records`` answers; what each row means is
+        ``RunLogRecord``'s.
+        """
+        return self._call_rows("find_run_log_records", {"run_id": run_id},
+                               required=required)
+
     def file_profile(self, file_manifest_id: int, representation: str,
                      required: bool = True) -> Optional[dict[str, Any]]:
         """Return one file's profile document, for one representation.
