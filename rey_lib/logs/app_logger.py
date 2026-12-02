@@ -47,6 +47,7 @@ import os
 import stat
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -142,8 +143,19 @@ class AppLogger:
             because a redirected stream turns every governed record into a second
             text copy of the run log at a destination configuration never named.
           - The logging writer: every record is built once by ``LogRecordBuilder``
-            and handed to ``writer``, which writes it to the control database
-            (``rey_lib.logs.log_writer``). There is no log file (#1946).
+            and handed to ``writer``, which writes it to the outputs it holds
+            (``rey_lib.logs.log_writer``). Which outputs those are is the writer's;
+            this method knows none of them.
+          - Human-readable file: opt-in legacy only (readable_enabled=true). New runs
+            do not produce a separate human-readable execution log
+            (SGC_Rey_Log_Utils_JSONL_Only_Human_View_Cleanup).
+
+        The readable path template supports two placeholders:
+          {operation}  — the current operation name (e.g. 'scan', 'import')
+          {timestamp}  — run start time as YYYYMMDD_HHMMSS
+
+        ctx.log_file is set to the writer's JSONL path when it writes one,
+        otherwise the human-readable log path when that is enabled.
 
         The resolved log level is written back to ctx.log_level. Named
         third-party libraries get their configured level (``_LIBRARY_LEVELS``).
@@ -151,11 +163,11 @@ class AppLogger:
         Parameters
         ----------
         ctx : Any
-            Application context Namespace. ctx.log_level is updated in place
+            Application context Namespace. Optionally has .log_path and/or
+            .jsonl_path. ctx.log_level and ctx.log_file are updated in-place
             after setup.
         operation : str
-            Current operation name. Logging no longer names a file by it; the
-            parameter is the callers' existing signature.
+            Current operation name. Substituted into path templates.
         writer : LogWriter
             The process's logging writer, assembled by the caller
             (``rey_lib.logs.log_writer.build_log_writer``).
@@ -193,11 +205,33 @@ class AppLogger:
             logging.getLogger(library).setLevel(library_level)
 
         # The run identity is already established by the launch boundary; this
-        # requires it so run_id exists before the first log record
-        # (SGC_Rey_Run_ID_Standard).
+        # requires it so run_id exists before the first log record, and the log
+        # filename uses the stable run_timestamp
+        # (SGC_Rey_Run_ID_Standard). The run log is a run-created artifact and follows
+        # the same <name>.<run_timestamp>.<ext> convention as every other artifact.
         require_run_id(ctx)
 
+        timestamp = ctx.run_timestamp
+        log_file  = None
+
+        # The append-only JSONL run log is the single durable execution log
+        # (SGC_Rey_Log_Utils_JSONL_Only_Human_View_Cleanup). A separate human-readable
+        # execution log is no longer produced for new runs; it is opt-in legacy only via
+        # readable_enabled=true. When log_path is configured it is still resolved so the
+        # JSONL log is written beside it, but the text handler is added only when opted in.
+        resolved_log: Path | None = None
         application_settings = getattr(getattr(ctx, "application", None), "settings", {})
+        log_path = getattr(ctx, "log_path", None) or application_settings.get("log_path")
+        if log_path:
+            resolved_log = _resolve_log_path(log_path, ctx, operation, timestamp)
+            if _log_bool(ctx, "readable_enabled", False):
+                file_handler = _TextFileHandler(resolved_log)
+                file_handler.setLevel(level)
+                file_handler.setFormatter(formatter)
+                file_handler.addFilter(_ProviderWarningFilter())
+                file_handler.addFilter(_DepthFilter())
+                root.addHandler(file_handler)
+                log_file = str(resolved_log)
 
         from rey_lib.logs.log_record_builder import LogRecordBuilder
 
@@ -220,6 +254,8 @@ class AppLogger:
         root.addHandler(output_handler)
         cls._writer = writer
         cls._builder = builder
+        if writer.json_path() is not None:
+            log_file = str(writer.json_path())  # JSONL takes precedence for ctx.log_file
 
         # The live transport is for a reader watching a terminal. When stderr is
         # not a terminal it is a file or a pipe somebody redirected, and every
@@ -239,6 +275,11 @@ class AppLogger:
             _bridge_stderr_to_logger()
 
         ctx.log_level = level_name
+
+        # ctx.log_file used by hooks (e.g. begin_batch) to record the log path.
+        # JSONL path takes precedence when both are configured.
+        if log_file:
+            setattr(ctx, "log_file", log_file)
 
 
 def _from_caller(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -333,11 +374,71 @@ class _ProviderWarningFilter(logging.Filter):
         return True
 
 
+class _TextFileHandler(logging.StreamHandler):
+    """Human-readable log handler whose file stream is opened by file_utils."""
+
+    def __init__(self, path: Path) -> None:
+        from rey_lib.files.file_utils import open_text_file
+
+        self._rey_stream = open_text_file(path, "a", encoding="utf-8")
+        super().__init__(self._rey_stream)
+
+    def close(self) -> None:
+        """Flush and close the file stream owned by this handler."""
+        try:
+            self.flush()
+            self._rey_stream.close()
+        finally:
+            super().close()
+
+
 def _is_too_many_requests_record(logger_name: str, message: str) -> bool:
     """Return True when a provider HTTP log record is a rate-limit response."""
     if logger_name != "httpx":
         return False
     return "429" in message and "Too Many Requests" in message
+
+
+def _log_bool(ctx: Any, key: str, default: bool) -> bool:
+    """Read a boolean logging option from ctx.logging first, then ctx."""
+    logging_cfg = getattr(ctx, "logging", None)
+    for source in (logging_cfg, ctx):
+        if source is None:
+            continue
+        value = getattr(source, key, None)
+        if value is not None:
+            return _coerce_bool(value)
+    return default
+
+
+def _coerce_bool(value: Any) -> bool:
+    """Return a conservative bool for YAML/env friendly values."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(value)
+
+
+def _resolve_log_path(template: Any, ctx: Any, operation: str, timestamp: str) -> Path:
+    """Resolve a configured log path template against ctx values."""
+    return Path(
+        str(template).format_map(_LogPathValues(ctx, operation, timestamp))
+    ).expanduser().resolve()
+
+
+class _LogPathValues(dict[str, Any]):
+    """Path format values backed by operation, timestamp, and ctx attrs."""
+
+    def __init__(self, ctx: Any, operation: str, timestamp: str) -> None:
+        super().__init__(operation=operation, timestamp=timestamp)
+        self._ctx = ctx
+
+    def __missing__(self, key: str) -> str:
+        value = getattr(self._ctx, key, None)
+        if value is None:
+            return "unknown"
+        return str(value)
 
 
 class _UngovernedStderr:

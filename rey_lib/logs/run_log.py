@@ -445,7 +445,7 @@ class RunLog:
         )
 
     def __repr__(self) -> str:
-        return f"<RunLog {self.app} {self.run_id}>"
+        return f"<RunLog {self.app} {self.run_id} {self.path() or 'no JSONL'}>"
 
     # -- identity ------------------------------------------------------------
 
@@ -600,6 +600,13 @@ class RunLog:
 
     # -- the log itself ------------------------------------------------------
 
+    def path(self) -> Optional[Path]:
+        """The JSONL file the logging writer appends to, or None without JSONL.
+
+        A compatibility surface for the readers that open the file; the path
+        is the JSONL writer's.
+        """
+        return self.writer.json_path()
 
     def run_fields(self) -> dict[str, Any]:
         """This run's context for a record built now: identity, names, lineage, nesting."""
@@ -651,15 +658,16 @@ class RunLog:
         Returns
         -------
         dict[str, Any] | None
-            The summary; None when the log has no records to summarize.
+            The summary; None when the log has no JSONL file to summarize.
         """
         from datetime import datetime, timezone
 
-        records = self.records()
-        if not records:
+        path = self.path()
+        if path is None or not Path(path).exists():
             return None
+        records = self.records()
         sections = self._run_log_sections(records)
-        identity = self._run_log_identity(records, sections)
+        identity = self._run_log_identity(Path(path), records, sections)
         return results_summary.build_results_summary(
             sections, identity, records, {"kind": "app"},
             timestamp=datetime.now(timezone.utc).isoformat(),
@@ -894,6 +902,19 @@ class RunLog:
 
     # -- structural records and steps ----------------------------------------
 
+    def require_structural_record(self, run_log_id: Optional[int],
+                                  record_type: str) -> None:
+        """Require the configured persistence of a structural record.
+
+        Structural records only -- run start, step start, step end, run
+        complete. Losing one leaves a run log that does not describe a run.
+        Evidence records degrade as they always have, because logging must not
+        mask execution and an errored row count is not worth failing a run over.
+
+        This run log decides which records are structural; the logging writer
+        decides whether their write succeeded (``LogWriter.require_persisted``).
+        """
+        self.writer.require_persisted(run_log_id, record_type)
 
     def open_batch(self, batch_name: str) -> None:
         """No longer starts a batch. Kept so existing callers do not break.
@@ -1383,7 +1404,7 @@ class RunLog:
                 rows[path] = file
         return sorted(rows.values(), key=lambda row: str(row.get("display_name") or row.get("path") or "").lower())
 
-    def _run_log_identity(self, records: list[dict[str, Any]], sections: dict[str, Any]) -> dict[str, Any]:
+    def _run_log_identity(self, path: Path, records: list[dict[str, Any]], sections: dict[str, Any]) -> dict[str, Any]:
         """Return the identity of the **top-level execution** this log is the artifact of.
 
         One run log is one top-level execution artifact, not one run. A pipeline and
@@ -1403,7 +1424,7 @@ class RunLog:
         run's own count.
         """
         if not records:
-            raise RunLogIdentityError(f"Run log holds no records: run {self.run_id}")
+            raise RunLogIdentityError(f"Run log holds no records: {path}")
         first = records[0]
         # Kept as the record holds it -- the identity is the manifest's integer key
         # and the projection reports it, so a string copy here would be a second
@@ -1412,7 +1433,7 @@ class RunLog:
         top_level_run_id = first.get("run_id")
         if top_level_run_id in (None, ""):
             raise RunLogIdentityError(
-                f"Run log's first record carries no run_id: run {self.run_id}. Every durable run "
+                f"Run log's first record carries no run_id: {path}. Every durable run "
                 "record carries one; a record without it is malformed, not legacy."
             )
         # The completion belonging to the top-level run, matched by id rather than
@@ -1438,7 +1459,7 @@ class RunLog:
         return {
             # The top-level run this artifact belongs to. See the docstring above.
             "run_id": top_level_run_id,
-            "run_timestamp": str(first.get("run_timestamp") or self.run_timestamp),
+            "run_timestamp": str(first.get("run_timestamp") or self._timestamp_from_run_log_name(path)),
             "run_started_at": str(first.get("run_started_at") or first.get("timestamp") or ""),
             "run_completed_at": str(complete.get("timestamp") or ""),
             "status": str(complete.get("status") or ""),
@@ -1447,6 +1468,8 @@ class RunLog:
             "app": str(first.get("app") or ""),
             "workflow": str(first.get("workflow") or first.get("workflow_name") or ""),
             "pipeline": str(first.get("pipeline") or first.get("pipeline_name") or ""),
+            "log_path": str(path),
+            "log_display_name": path.name,
             "execution_count": sections["execution"]["count"],
             "input_file_count": sections["files"]["input_files"]["count"],
             "config_file_count": sections["files"]["config_files"]["count"],
@@ -1456,3 +1479,6 @@ class RunLog:
             "result_count": sections["results"]["count"],
         }
 
+    def _timestamp_from_run_log_name(self, path: Path) -> str:
+        match = re.search(r"\.(\d{8}_\d{6})\.jsonl$", path.name)
+        return match.group(1) if match else ""
