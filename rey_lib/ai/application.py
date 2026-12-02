@@ -189,6 +189,9 @@ class ApplicationAI:
         # made one: {task_key, run_id, applied, reason}. Never the task's status,
         # which is the AITask's own.
         self._disposition: dict[str, Any] | None = None
+        # Told when the applications these transports hold stop running (#1896): an
+        # ai_app that ends ends every task it still relays.
+        transports.watch(self._watched)
 
     @classmethod
     def at_load(cls, control: Any, installation: str, installation_id: int | None,
@@ -748,6 +751,23 @@ class ApplicationAI:
             self._ai_object = str(answer["object"])
             self._transport, self._ref = transport, ref
             return transport
+
+    def _watched(self, running: Sequence[Any]) -> None:
+        """End every relayed task once this AI's ai_app is no longer running (#1896).
+
+        The transports' own running list (``AppTransports.watch``) says when the
+        launched ai_app has ended. No task it held can end by itself any more, so
+        each one still relayed is told so, once, as an ai_app refusal is -- an error
+        with no projection, the ending ``answer`` and ``run_to_end`` both read
+        (``_task_ended``). A requester never waits on an execution that has ended.
+        """
+        with self._guard:
+            ref = self._ref
+            if not ref or any(getattr(one, "ref", "") == ref for one in running):
+                return
+            ended, self._relays = dict(self._relays), {}
+        for object_id, relay in ended.items():
+            relay({"error": "The AI ended before this task ended.", "object": object_id})
 
     def _pushed(self, message: dict[str, Any]) -> None:
         """Relay only messages of a task this caller opened.
