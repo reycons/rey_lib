@@ -104,10 +104,12 @@ _SHARED_FIELDS: frozenset[str] = frozenset({
 
 #: record type -> the one jsonb column that may carry its structure.
 #:
-#: Every record type this estate writes appears here except ERROR and
-#: STEP_FAILURE, whose whole payload is the ``error_message`` object. A record
-#: type missing from this map cannot be persisted, which is deliberate: the
-#: alternative is a generic bucket, and a generic bucket is what this replaced.
+#: Every record type this estate writes appears here, ERROR and STEP_FAILURE
+#: included (#1958): their ``error_message`` object is a shared field with its
+#: own column, and their other fields are their payload like any type's. A
+#: record type missing from this map cannot be persisted, which is deliberate:
+#: the alternative is a generic bucket, and a generic bucket is what this
+#: replaced.
 #:
 #: Generated from the same scan that generated the table, so the schema and
 #: this map describe one vocabulary.
@@ -121,6 +123,7 @@ TYPE_PAYLOAD_COLUMNS: dict[str, str] = {
     "ARTIFACT_REFERENCE": "artifact_reference",
     "CONFIG_FILE_MANIFEST": "config_file_manifest",
     "CONFIG_FILE_REFERENCE": "config_file_reference",
+    "ERROR": "error",
     "EXECUTION_PLAN": "execution_plan",
     "FILE_OPERATION": "file_operation",
     "INFO": "info",
@@ -149,22 +152,17 @@ TYPE_PAYLOAD_COLUMNS: dict[str, str] = {
     "SOURCE_FILE_ROLLBACK": "source_file_rollback",
     "SQL_EXECUTION": "sql_execution",
     "STEP_END": "step_end",
+    "STEP_FAILURE": "step_failure",
     "STEP_START": "step_start",
     "VALIDATION_RESULT": "validation_result",
     "WARNING": "warning",
 }
 
-#: The record types whose whole payload is the shared ``error_message`` object,
-#: and which therefore have no entry in TYPE_PAYLOAD_COLUMNS.
-FAILURE_RECORD_TYPES: frozenset[str] = frozenset({"ERROR", "STEP_FAILURE"})
-
-
 def payload_column(record_type: str) -> str | None:
     """Return the column that holds one record type's payload, for a reader.
 
-    The writer's answer, stated once: a failure record's payload is its
-    ``error_message`` object; every other type's is the column
-    TYPE_PAYLOAD_COLUMNS names. None for a type that carries no payload.
+    The writer's answer, stated once: the column TYPE_PAYLOAD_COLUMNS names.
+    None for a type that carries no payload.
 
     Args:
         record_type: The record's type, in any case.
@@ -172,10 +170,7 @@ def payload_column(record_type: str) -> str | None:
     Returns:
         The column name, or None.
     """
-    kind = str(record_type or "").upper()
-    if kind in FAILURE_RECORD_TYPES:
-        return "error_message"
-    return TYPE_PAYLOAD_COLUMNS.get(kind)
+    return TYPE_PAYLOAD_COLUMNS.get(str(record_type or "").upper())
 
 
 class RunLogRecord:
@@ -223,9 +218,9 @@ class RunLogRecord:
         """The record as it was built, reconstructed from its row (#1945).
 
         The inverse of ``DatabaseLogWriter.row``: each envelope and shared field
-        the row states, then the payload column's keys back at the top level.
-        A failure record's payload is its ``error_message`` object, which is a
-        shared field and stays the object it was written as.
+        the row states, then the payload column's keys back at the top level,
+        for every record type (a failure record's ``error_message`` object is a
+        shared field and stays the object it was written as).
         ``nest_level`` and ``parent_run_log_id`` are stamped on every built
         record, so they are kept when null; any other column that is null was
         not stated. The run's own columns and the other record types' payload
@@ -241,7 +236,7 @@ class RunLogRecord:
         built["nest_level"] = self._row.get("nest_level")
         built["parent_run_log_id"] = self._row.get("parent_run_log_id")
         payload = self.payload()
-        if self.record_type not in FAILURE_RECORD_TYPES and isinstance(payload, Mapping):
+        if isinstance(payload, Mapping):
             built.update(payload)
         return built
 
