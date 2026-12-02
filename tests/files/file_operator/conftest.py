@@ -56,26 +56,22 @@ def make_run_log(
     app: str = "data_engine",
     run_id: str = "00000000-0000-4000-8000-000000000001",
     run_timestamp: str = "20260822_000000",
-    path: str | None = None,
 ):
-    """Build a RunLog writing into ``tmp_path``.
+    """Build a RunLog writing to the in-memory database stand-in (#1946).
 
     Run logging is owned by ``RunLog``; a test that writes records takes one
-    rather than handing logging a context to read fields off.
+    rather than handing logging a context to read fields off. Its records are
+    read back with ``tests.conftest.written_records``.
     """
-    from pathlib import Path
-
     from rey_lib.logs.log_record_builder import LogRecordBuilder
-    from rey_lib.logs.log_writer import JsonLogWriter, LogWriter
     from rey_lib.logs.run_log import RunLog
+    from tests.conftest import make_log_writer
 
-    # The JSONL output is the logging writer's (logging.run_store: jsonl).
-    json_path = path or str(Path(tmp_path) / f"{app or 'app'}.{run_timestamp}.jsonl")
     return RunLog(
         app=app,
         run_id=run_id,
         run_timestamp=run_timestamp,
-        writer=LogWriter("jsonl", json=JsonLogWriter(json_path)),
+        writer=make_log_writer(tmp_path),
         builder=LogRecordBuilder(run_id=run_id, run_timestamp=run_timestamp, app=app),
     )
 

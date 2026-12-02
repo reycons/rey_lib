@@ -15,29 +15,25 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.conftest import make_run_log
+from typing import Any
+
+from tests.conftest import make_run_log, written_records
 
 from rey_lib.config.config_utils import record_config_file_references
 from rey_lib.config.provenance import ConfigMetadata
 
 
 
-def _config_refs(log_path: Path) -> list[dict]:
-    """Return CONFIG_FILE_REFERENCE records from a run log."""
-    return [
-        record
-        for line in Path(log_path).read_text(encoding="utf-8").splitlines() if line.strip()
-        for record in [json.loads(line)]
-        if record.get("record_type") == "CONFIG_FILE_REFERENCE"
-    ]
+def _config_refs(run_log: Any) -> list[dict]:
+    """Return the CONFIG_FILE_REFERENCE records a run log wrote."""
+    return [record for record in written_records(run_log)
+            if record.get("record_type") == "CONFIG_FILE_REFERENCE"]
 
 
 def _ctx_with_metadata(tmp_path: Path, metadata: ConfigMetadata) -> SimpleNamespace:
     """Return a minimal run-bound ctx carrying provenance metadata."""
-    log_path = tmp_path / "run_log.20260707_000000.jsonl"
-    run_log = make_run_log(tmp_path, path=str(log_path))
+    del tmp_path
     return SimpleNamespace(
-        run_log_path=str(log_path),
         run_id="r1",
         run_timestamp="20260707_000000",
         workflow_name="demo_workflow",
@@ -64,9 +60,9 @@ def _two_layer_metadata() -> ConfigMetadata:
 def test_effective_context_emits_config_records(tmp_path: Path) -> None:
     """Each contributing config file emits one CONFIG_FILE_REFERENCE record."""
     ctx = _ctx_with_metadata(tmp_path, _two_layer_metadata())
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     record_config_file_references(ctx, run_log)
-    refs = _config_refs(Path(run_log.path()))
+    refs = _config_refs(run_log)
     paths = {record["path"] for record in refs}
     assert paths == {"/cfg/config.yaml", "/cfg/runtime/overrides.yaml"}
     by_path = {record["path"]: record for record in refs}
@@ -90,9 +86,9 @@ def test_duplicate_config_files_emitted_once(tmp_path: Path) -> None:
         layer="installation",
     )
     ctx = _ctx_with_metadata(tmp_path, metadata)
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     record_config_file_references(ctx, run_log)
-    refs = _config_refs(Path(run_log.path()))
+    refs = _config_refs(run_log)
     assert [record["path"] for record in refs] == ["/cfg/config.yaml"]
 
 
@@ -106,9 +102,9 @@ def test_role_comes_from_provenance_not_filename(tmp_path: Path) -> None:
         layer="runtime",
     )
     ctx = _ctx_with_metadata(tmp_path, metadata)
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     record_config_file_references(ctx, run_log)
-    record = _config_refs(Path(run_log.path()))[0]
+    record = _config_refs(run_log)[0]
     assert record["file_role"] == "Runtime"
     assert record["configuration_layer"] == "runtime"
 
@@ -116,9 +112,9 @@ def test_role_comes_from_provenance_not_filename(tmp_path: Path) -> None:
 def test_variable_provenance_and_overrides_associated_with_file(tmp_path: Path) -> None:
     """Contributed sections and overrides stay with their originating file."""
     ctx = _ctx_with_metadata(tmp_path, _two_layer_metadata())
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     record_config_file_references(ctx, run_log)
-    refs = {record["path"]: record for record in _config_refs(Path(run_log.path()))}
+    refs = {record["path"]: record for record in _config_refs(run_log)}
     runtime_ref = refs["/cfg/runtime/overrides.yaml"]
     # The runtime file overrode logging.level from the installation layer.
     assert runtime_ref["overrides"] == ["logging.level"]
@@ -131,9 +127,9 @@ def test_variable_provenance_and_overrides_associated_with_file(tmp_path: Path) 
 def test_log_inspector_config_files_populated(tmp_path: Path) -> None:
     """The projected Config Files section is populated from the records."""
     ctx = _ctx_with_metadata(tmp_path, _two_layer_metadata())
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     record_config_file_references(ctx, run_log)
-    observed_records = [json.loads(line) for line in Path(Path(run_log.path())).read_text(encoding="utf-8").splitlines() if line.strip()]
+    observed_records = written_records(run_log)
     sections = run_log._run_log_sections(observed_records)
     config_files = sections["files"]["config_files"]
     assert config_files["count"] == 2
@@ -146,26 +142,25 @@ def test_log_inspector_config_files_populated(tmp_path: Path) -> None:
 
 def test_no_metadata_records_nothing(tmp_path: Path) -> None:
     """A ctx without provenance metadata emits no config records."""
-    log_path = tmp_path / "run_log.20260707_000000.jsonl"
-    run_log = make_run_log(tmp_path, path=str(log_path))
-    ctx = SimpleNamespace(
-        run_log_path=str(log_path), run_id="r1", run_timestamp="20260707_000000",
-    )
+    run_log = make_run_log(tmp_path)
+    ctx = SimpleNamespace(run_id="r1", run_timestamp="20260707_000000")
     record_config_file_references(ctx, run_log)
-    assert not log_path.exists()
+    assert written_records(run_log) == []
 
 
-def test_recording_is_fail_safe(tmp_path: Path) -> None:
+def test_recording_is_fail_safe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A recording failure never raises into the caller."""
-    blocker = tmp_path / "blocker"
-    blocker.write_text("x", encoding="utf-8")
     ctx = SimpleNamespace(
-        run_log_path=str(blocker / "nested" / "run_log.jsonl"),
         run_id="r1", run_timestamp="20260707_000000",
         _config_metadata=_two_layer_metadata(),
     )
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
-    # Must not raise even though the run log path cannot be written.
+    run_log = make_run_log(tmp_path)
+
+    def _refuse(record: dict) -> int:
+        raise OSError("the database output is unavailable")
+
+    monkeypatch.setattr(run_log.writer._database, "write", _refuse)
+    # Must not raise even though the database output refuses the write.
     record_config_file_references(ctx, run_log)
 
 

@@ -41,19 +41,16 @@ from rey_lib.errors.error_utils import ConfigError, DatabaseError
 
 
 def _log_ctx(tmp_path: Path) -> SimpleNamespace:
-    ctx = SimpleNamespace(
-        log_file=str(tmp_path / "procedure_map.run.jsonl"),
-        owner_app_name="test_app",
-    )
+    del tmp_path
+    ctx = SimpleNamespace(owner_app_name="test_app")
     start_test_run(ctx)
     return ctx
 
 
 def _run_records(run_log) -> list[dict]:
-    return [
-        json.loads(line)
-        for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-    ]
+    from tests.conftest import written_records
+
+    return written_records(run_log)
 
 
 def _rb(name="start_batch", routine="control.mapped_function", call_type=None,

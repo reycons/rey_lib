@@ -15,8 +15,8 @@ from typing import Any
 import pytest
 
 from rey_lib.logs.log_record_builder import LogRecordBuilder
-from rey_lib.logs.log_writer import DatabaseLogWriter, JsonLogWriter, LogWriter
-from rey_lib.logs.run_log import RunLog
+from rey_lib.logs.log_writer import DatabaseLogWriter, LogWriter
+from rey_lib.logs.run_log import RunLog, RunLogRecord
 from rey_lib.run import establish_run_identity
 
 _NEXT_TEST_RUN_ID = [1]
@@ -51,25 +51,20 @@ def make_run_log(
     app: str = "data_engine",
     run_id: str = "00000000-0000-4000-8000-000000000001",
     run_timestamp: str = "20260822_000000",
-    destination: str = "jsonl",
     control: Any = None,
     workflow: str | None = None,
     pipeline: str | None = None,
-    path: str | None = None,
 ) -> RunLog:
-    """Build a RunLog whose logging writer writes into ``tmp_path``.
+    """Build a RunLog whose records go to an in-memory stand-in for the database.
 
-    ``destination`` is the logging.run_store mode. The JSONL file is
-    ``<pipeline|workflow|app>.<run_timestamp>.jsonl`` in ``tmp_path``, or ``path``
-    when one is supplied -- how a second writer joins an existing run, the
-    cross-process continuation case. The database output is a
+    The run log is the control database (#1946). The output is a
     ``MintingDatabaseWriter``, or, with a ``MintingControl``, the real
     ``DatabaseLogWriter`` writing through that Control -- as production writes and
-    reads a run's records through the one Control (#1954).
+    reads a run's records through the one Control (#1954). ``written_records``
+    reads them back. ``tmp_path`` is where a test keeps its other files.
     """
     writer = make_log_writer(
-        tmp_path, destination=destination,
-        path=path or str(Path(tmp_path) / f"{pipeline or workflow or app or 'app'}.{run_timestamp}.jsonl"),
+        tmp_path,
         database=DatabaseLogWriter(control) if isinstance(control, MintingControl) else None,
     )
     return RunLog(
@@ -101,22 +96,22 @@ class MintingDatabaseWriter(DatabaseLogWriter):
         return run_log_id
 
 
-def make_log_writer(
-    tmp_path: Path | str,
-    *,
-    destination: str = "jsonl",
-    path: str | None = None,
-    database: Any = None,
-) -> LogWriter:
-    """A logging writer for ``destination``: JSONL at ``path`` (or in ``tmp_path``)
-    and/or a ``MintingDatabaseWriter`` (or ``database`` when given)."""
-    json = None
-    if destination in ("jsonl", "both"):
-        json = JsonLogWriter(path or str(Path(tmp_path) / "app.jsonl"))
-    db = None
-    if destination in ("db", "both"):
-        db = database if database is not None else MintingDatabaseWriter()
-    return LogWriter(destination, database=db, json=json)
+def make_log_writer(tmp_path: Path | str, *, database: Any = None) -> LogWriter:
+    """The logging writer: a ``MintingDatabaseWriter``, or ``database`` when given."""
+    del tmp_path
+    return LogWriter(database if database is not None else MintingDatabaseWriter())
+
+
+def written_records(run_log: RunLog) -> list[dict[str, Any]]:
+    """Every record the run log wrote, read back as the database holds it (#1946).
+
+    Through ``RunLog.records`` when the run log has a ``MintingControl`` -- the
+    production read -- and otherwise from the ``MintingDatabaseWriter`` rows,
+    rebuilt by the same ``RunLogRecord``.
+    """
+    if isinstance(run_log.control, MintingControl):
+        return run_log.records()
+    return [RunLogRecord(row).record() for row in run_log.writer._database.rows]
 
 
 #: The columns ``control.update_file_manifest`` writes.
@@ -338,19 +333,18 @@ class ControlDouble(MintingControl):
 
 
 def make_db_run_log(tmp_path: Path | str, **kwargs: Any) -> RunLog:
-    """A run log writing to both destinations, with ids minted for it.
+    """A run log writing through a ``MintingControl``, with ids minted for it.
 
-    This is how production runs: `run_store: both`, so records carry the
-    identity the database gave them and the JSONL serializes it.
+    This is how production runs: records are written to and read from the
+    control database through the one Control.
     """
-    kwargs.setdefault("destination", "both")
     kwargs.setdefault("control", MintingControl())
     return make_run_log(tmp_path, **kwargs)
 
 
 @pytest.fixture()
 def run_log(tmp_path: Path) -> RunLog:
-    """A JSONL run log writing into the test's tmp_path."""
+    """A run log writing to the in-memory database stand-in."""
     return make_run_log(tmp_path)
 
 
@@ -365,7 +359,7 @@ def assembled_logging(monkeypatch: pytest.MonkeyPatch) -> None:
     from rey_lib.logs.app_logger import AppLogger
 
     monkeypatch.setattr(AppLogger, "_writer",
-                        LogWriter("db", database=DatabaseLogWriter(control=None)))
+                        LogWriter(DatabaseLogWriter(control=None)))
     monkeypatch.setattr(AppLogger, "_builder",
                         LogRecordBuilder(run_id=1, run_timestamp="20260822_000000"))
 
@@ -392,13 +386,14 @@ def recorded_run(monkeypatch: pytest.MonkeyPatch) -> None:
         return Run(run_id=run_id, control=control, **{
             k: v for k, v in kwargs.items() if k != "control"})
 
-    class _ResolvingControl:
+    class _ResolvingControl(MintingControl):
         """The Control surface the launch boundary uses before the run exists.
 
         It starts a batch, because bootstrap does between opening control and
         creating the run. Installation settlement happens inside
         ``_open_control``, which this fixture replaces whole, so the double
-        needs no resolver (backlog 887).
+        needs no resolver (backlog 887). The run log is written to and read
+        from it, as the launch Control is in production (#1946).
         """
 
         batch_id = None

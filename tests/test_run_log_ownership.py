@@ -322,24 +322,7 @@ class TestTheAmbientBindingIsScoped:
 
 
 class TestOneRunIsOneLog:
-    """The JSONL path is the log's identity; the JSONL writer owns it (S8)."""
-
-    def test_rebinding_after_records_are_written_is_refused(self, tmp_path) -> None:
-        from rey_lib.errors.error_utils import StateError
-        from tests.conftest import make_run_log
-
-        run_log = make_run_log(tmp_path, path=str(tmp_path / "a.jsonl"))
-        run_log.append("ROW_COUNT", count_name="c", count=1)
-        with pytest.raises(StateError, match="One run is one log"):
-            run_log.writer.bind_path(tmp_path / "b.jsonl")
-
-    def test_rebinding_before_any_record_is_allowed(self, tmp_path) -> None:
-        """A pipeline learns its log directory after launch, so it may still name it."""
-        from tests.conftest import make_run_log
-
-        run_log = make_run_log(tmp_path, path=str(tmp_path / "a.jsonl"))
-        run_log.writer.bind_path(tmp_path / "b.jsonl")
-        assert Path(run_log.path()).name == "b.jsonl"
+    """One run is one log: the ambient binding is the run log itself."""
 
     def test_concurrent_scopes_for_one_run_are_supported(self, tmp_path) -> None:
         """Threads sharing one run is the intended case and must stay silent.
@@ -355,7 +338,7 @@ class TestOneRunIsOneLog:
         from tests.conftest import make_run_log
 
         reset_run_binding()
-        run_log = make_run_log(tmp_path, path=str(tmp_path / "a.jsonl"), run_id="A")
+        run_log = make_run_log(tmp_path, run_id="A")
         bind_run(run_log)
         worker = threading.Thread(target=lambda: (bind_run(run_log), clear_run()))
         worker.start()
@@ -386,8 +369,8 @@ class TestOneRunIsOneLog:
         from tests.conftest import make_run_log
 
         reset_run_binding()
-        first = make_run_log(tmp_path, path=str(tmp_path / "a.jsonl"), run_id="A")
-        second = make_run_log(tmp_path, path=str(tmp_path / "b.jsonl"), run_id="B")
+        first = make_run_log(tmp_path, run_id="A")
+        second = make_run_log(tmp_path, run_id="B")
 
         with caplog.at_level(logging.WARNING):
             bind_run(first)
@@ -599,7 +582,7 @@ class TestTheControlLifecycleOwnsTheBatch:
         and persisting those would call the database to record the call that
         was recording something.
         """
-        from tests.conftest import MintingDatabaseWriter, make_run_log
+        from tests.conftest import MintingDatabaseWriter, make_run_log, written_records
         from rey_lib.logs.sql_records import log_sql_execution
 
         events: list = []
@@ -613,7 +596,7 @@ class TestTheControlLifecycleOwnsTheBatch:
                                   status="success")
                 return super().write(record)
 
-        run_log = make_run_log(tmp_path, path=str(tmp_path / "a.jsonl"), destination="both")
+        run_log = make_run_log(tmp_path)
         run_log.writer._database = _Database()
         holder["run_log"] = run_log
 
@@ -622,8 +605,7 @@ class TestTheControlLifecycleOwnsTheBatch:
         assert events == ["ROW_COUNT"], (
             f"persistence recursed or recorded itself: {events}"
         )
-        written = [json.loads(line) for line
-                   in (tmp_path / "a.jsonl").read_text().splitlines() if line.strip()]
+        written = written_records(run_log)
         assert [r["record_type"] for r in written] == ["ROW_COUNT"], (
             "the run log recorded its own persistence as run evidence"
         )

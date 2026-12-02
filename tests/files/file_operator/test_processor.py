@@ -6,6 +6,7 @@ import argparse
 import json
 import types
 
+from tests.conftest import written_records
 from tests.files.file_operator.conftest import make_run_log
 from pathlib import Path
 from unittest.mock import patch
@@ -137,11 +138,7 @@ class TestRunBatch:
         assert len(logged) == 1
         assert type(logged[0].exc_info[1]) is RedactorError
         assert logged[0].exc_info[1].__cause__ is failure
-        records = [
-            json.loads(line)
-            for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        records = written_records(run_log)
         assert [record["record_type"] for record in records] == [
             "INPUT_DISCOVERED",
             "INPUT_DISCOVERED",
@@ -192,12 +189,9 @@ class TestRunBatch:
         processed_dir = tmp_path / "data" / "pipelines" / "daily" / "processed" / "client_a"
 
         state_ctx = _make_state_ctx(tmp_path)
-        log_path = tmp_path / "logs" / "daily.20260713_120000.jsonl"
-        # The run log owns where records land, so it is opened on the log this
-        # test reads rather than on the fixture's default.
         batch_log = make_run_log(
             tmp_path, app="data_engine", run_id="run-1",
-            run_timestamp="20260713_120000", path=str(log_path),
+            run_timestamp="20260713_120000",
         )
 
         with patch("rey_lib.files.processor.process_file"):
@@ -207,9 +201,7 @@ class TestRunBatch:
                 _make_args(output_dir=str(tmp_path / "out"), processed_path=processed_dir),
             )
 
-        records = [
-            json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()
-        ]
+        records = written_records(batch_log)
         record = next(item for item in records if item["record_type"] == "FILE_OPERATION")
         assert record["record_type"] == "FILE_OPERATION"
         assert record["pipeline"] == "daily"
@@ -615,11 +607,7 @@ class TestProcessDelimitedIntegration:
 
         process_file(ctx, run_log, src, args)
 
-        records = [
-            json.loads(line)
-            for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        records = written_records(run_log)
         counts = {
             record["count_name"]: record
             for record in records

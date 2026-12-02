@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 import pytest
 
-from tests.conftest import make_db_run_log, start_test_run
+from tests.conftest import make_db_run_log, start_test_run, written_records
 from tests.support.workflow_publication import prepared
 from tests.support.workflow_runs import RecordingControl, parent_run
 
@@ -76,12 +76,11 @@ def _recording(calls: list[str], behaviour: dict[str, Callable[[], Any]] | None 
 
 
 def _log(tmp_path: Path) -> Any:
-    """A run log for a launched-looking run, both destinations, ids minted."""
+    """A run log for a launched-looking run, ids minted."""
     tmp_path.mkdir(parents=True, exist_ok=True)
-    ctx = SimpleNamespace(log_file=str(tmp_path / "app.jsonl"))
+    ctx = SimpleNamespace()
     start_test_run(ctx)
-    return make_db_run_log(tmp_path, run_id=ctx.run_id, run_timestamp=str(ctx.run_timestamp),
-                           path=str(tmp_path / "app.jsonl"))
+    return make_db_run_log(tmp_path, run_id=ctx.run_id, run_timestamp=str(ctx.run_timestamp))
 
 
 def _build(workflow: dict[str, Any], application: Application, approved: dict[str, Any],
@@ -135,12 +134,8 @@ def _direct(tmp_path: Path, workflow: dict[str, Any], *,
 
 def _records(run_log: Any) -> list[Any]:
     """Every record's type, with the content of the compared records, volatile fields out."""
-    path = Path(run_log.path())
-    if not path.exists():
-        return []
     stable: list[Any] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
+    for record in written_records(run_log):
         if record["record_type"] not in _COMPARED:
             stable.append(record["record_type"])
             continue
@@ -189,10 +184,8 @@ def test_the_selection_releases_its_steps_in_order(selection: dict[str, Any],
 
 def _step_ends(run_log: Any) -> list[tuple[str, str, str]]:
     """Each STEP_END as (step_id, status, message)."""
-    records = [json.loads(line) for line in
-               Path(run_log.path()).read_text(encoding="utf-8").splitlines()]
     return [(r["step_id"], r["status"], r.get("message") or "")
-            for r in records if r["record_type"] == "STEP_END"]
+            for r in written_records(run_log) if r["record_type"] == "STEP_END"]
 
 
 @pytest.mark.parametrize("selection", [{}, {"from_step": "s1", "to_step": "s3"}],
@@ -337,8 +330,7 @@ def test_a_released_steps_contract_refusal_creates_no_step_run(tmp_path: Path) -
     # No Step Run was created, and there is no Workflow Run.
     assert control.rows == []
 
-    records = [json.loads(line) for line in
-               Path(run_log.path()).read_text(encoding="utf-8").splitlines()]
+    records = written_records(run_log)
     failure = next(r for r in records if r["record_type"] == "STEP_FAILURE")
     complete = next(r for r in records if r["record_type"] == "RUN_COMPLETE")
     evidence = failure["error_message"]
@@ -423,8 +415,7 @@ def test_a_step_sequence_is_its_ordinal_within_a_selection(tmp_path: Path) -> No
 
     _run(graph, parent_run(control, log=run_log), ctx, from_step="s3")
 
-    starts = [json.loads(line) for line in
-              Path(run_log.path()).read_text(encoding="utf-8").splitlines()]
+    starts = written_records(run_log)
     assert [(r["step_id"], r["step_sequence"]) for r in starts
             if r["record_type"] == "STEP_START"] == [("s3", 3), ("s4", 4)]
 
@@ -437,9 +428,7 @@ def test_the_workflow_assigns_sequence_and_the_step_indent_level(tmp_path: Path)
 
     _run(graph, parent_run(control, log=run_log), ctx, apply=False)
 
-    lines = Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-    starts = [json.loads(line) for line in lines]
-    starts = [r for r in starts if r["record_type"] == "STEP_START"]
+    starts = [r for r in written_records(run_log) if r["record_type"] == "STEP_START"]
     assert [(r["step_id"], r["step_sequence"]) for r in starts] == [
         ("s1", 1), ("s2", 2), ("s3", 3), ("s4", 4)]
     assert {r["nest_level"] for r in starts} == {5}
@@ -875,8 +864,7 @@ def test_an_observer_failing_as_a_step_starts_does_not_stop_the_step(
     assert calls == ["p1"]
     assert step.state == "SUCCEEDED"
     assert control.finished[step.current_run.run_id] == "SUCCEEDED"
-    types = [json.loads(line)["record_type"]
-             for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()]
+    types = [record["record_type"] for record in written_records(run_log)]
     assert "STEP_START" in types and "STEP_END" in types
     assert "STEP_FAILURE" not in types
     assert current_run() is None

@@ -44,12 +44,6 @@ def test_build_ctx_for_app_loads_shared_installation_configs(
         f"    path: {tmp_path}\n"
         "  - name: configs\n"
         "    path: '{root}/development/installations/ccc'\n"
-        # The bootstrap starts logging from the resolved context, so the
-        # context has to name a destination or the run log lands under the
-        # home directory of whoever ran the suite.
-        f"log_path: '{tmp_path}/logs/sample_app.{{operation}}.{{timestamp}}.log'\n"
-        # JSONL is written only when asked for (logging.run_store).
-        "logging:\n  run_store: jsonl\n"
         "config_loading:\n"
         "  apps:\n"
         "    sample_app:\n"
@@ -103,9 +97,6 @@ def test_the_run_records_the_installation_it_runs_under(
         f"    path: {tmp_path}\n"
         "  - name: configs\n"
         "    path: '{root}/development/installations/ccc'\n"
-        f"log_path: '{tmp_path}/logs/sample_app.{{operation}}.{{timestamp}}.log'\n"
-        # JSONL is written only when asked for (logging.run_store).
-        "logging:\n  run_store: jsonl\n"
         "config_loading:\n"
         "  apps:\n"
         "    sample_app:\n"
@@ -147,9 +138,7 @@ def test_the_resolve_branch_starts_logging_from_the_context_it_built(tmp_path: P
         "  name: sample\n"
         "paths:\n"
         "  - name: root\n"
-        f"    path: {tmp_path}\n"
-        f"log_path: '{tmp_path}/logs/sample.{{operation}}.{{timestamp}}.log'\n"
-        "logging:\n  run_store: jsonl\n",
+        f"    path: {tmp_path}\n",
         encoding="utf-8",
     )
 
@@ -157,14 +146,12 @@ def test_the_resolve_branch_starts_logging_from_the_context_it_built(tmp_path: P
 
     assert ctx.installation.name == "sample"
     assert _jsonl_handlers(), "the bootstrap returned without starting logging"
-    assert str(ctx.log_file).startswith(str(tmp_path))
 
 
 def test_the_supplied_branch_uses_the_context_it_was_given(tmp_path: Path) -> None:
     """A caller that already holds a context hands it over and is not re-resolved."""
+    del tmp_path
     supplied = SimpleNamespace(
-        logging=SimpleNamespace(run_store="jsonl"),
-        log_path=f"{tmp_path}/logs/supplied.{{operation}}.{{timestamp}}.log",
         log_level="INFO",
         marker="the caller's own context",
     )

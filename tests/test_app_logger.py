@@ -21,6 +21,7 @@ from tests.conftest import recorded_run  # noqa: F401  (fixture)
 from rey_lib.config.bootstrap import build_ctx_for_app
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.logs import AppLogger
+from rey_lib.logs.run_log import RunLogRecord
 
 _NAME = "rey_lib.tests.app_logger"
 
@@ -81,12 +82,8 @@ class TestConfiguration:
 
     @staticmethod
     def _ctx(tmp_path: Path) -> SimpleNamespace:
-        return SimpleNamespace(
-            logging=SimpleNamespace(run_store="jsonl"),
-            log_level="INFO",
-            log_path=str(tmp_path / "app.{operation}.{timestamp}.log"),
-            jsonl_ctx_fields=(),
-        )
+        del tmp_path
+        return SimpleNamespace(log_level="INFO", jsonl_ctx_fields=())
 
     def test_configuration_is_not_on_the_public_surface(self) -> None:
         assert callable(getattr(AppLogger, "_configure"))
@@ -114,7 +111,7 @@ class TestConfiguration:
         assert len(second) == len(first)
         assert not {id(handler) for handler in first} & {id(handler) for handler in second}
 
-    def test_configuration_writes_the_settled_level_and_the_jsonl_log(
+    def test_configuration_writes_the_settled_level_and_the_database_log(
         self, run_log, recorded_run, tmp_path: Path,
     ) -> None:
         ctx = self._ctx(tmp_path)
@@ -126,7 +123,9 @@ class TestConfiguration:
 
         assert logging.root.level == logging.INFO
         assert ctx.log_level == "INFO"
-        assert ctx.log_file == str(next(tmp_path.glob("*.jsonl")).resolve())
+        messages = [RunLogRecord(row).record().get("message")
+                    for row in ctx.shared_control.run_log_records(ctx.run_id)]
+        assert "hello" in messages
 
     def test_configuration_sets_the_sqlfluff_level(
         self, run_log, recorded_run, tmp_path: Path,
@@ -201,13 +200,8 @@ class TestDepth:
 
     @staticmethod
     def _configured(tmp_path: Path) -> SimpleNamespace:
-        ctx = SimpleNamespace(
-            logging=SimpleNamespace(run_store="jsonl"),
-            log_level="DEBUG",
-            log_path=str(tmp_path / "app.{operation}.{timestamp}.log"),
-            jsonl_ctx_fields=(),
-            readable_enabled=True,
-        )
+        del tmp_path
+        ctx = SimpleNamespace(log_level="DEBUG", jsonl_ctx_fields=())
         build_ctx_for_app(ctx=ctx, operation="run")
         return ctx
 
@@ -219,16 +213,16 @@ class TestDepth:
     def test_depth_entered_in_one_module_is_on_records_from_another(
         self, run_log, recorded_run, tmp_path: Path,
     ) -> None:
-        import json
-
-        self._configured(tmp_path)
+        ctx = self._configured(tmp_path)
 
         AppLogger("module.a").enter("outer")
         AppLogger("module.b").info("inside")
         AppLogger("module.a").exit("outer")
         self._flush()
 
-        lines = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()]
+        lines = [RunLogRecord(row).record()
+                 for row in ctx.shared_control.run_log_records(ctx.run_id)]
+        lines = [line for line in lines if "source" in line]
         by_message = {line["message"]: line for line in lines if line["source"].startswith("module.")}
         outer, inside, back = by_message["→ outer"], by_message["inside"], by_message["← outer"]
         assert (outer["depth"], inside["depth"], back["depth"]) == (0, 1, 0)
@@ -237,33 +231,13 @@ class TestDepth:
         assert back["parent_sequence"] == outer["parent_sequence"]
         assert all("log_depth" not in line for line in lines)
 
-    def test_the_console_formatter_indents_by_the_record_depth(
-        self, run_log, recorded_run, tmp_path: Path,
-    ) -> None:
-        self._configured(tmp_path)
-
-        AppLogger("module.a").enter("outer")
-        AppLogger("module.b").info("inside")
-        AppLogger("module.a").exit("outer")
-        self._flush()
-
-        text = next(tmp_path.glob("*.log")).read_text(encoding="utf-8")
-        # Timestamp, level and the 32-wide name are fixed; the indent follows.
-        messages = [
-            line.split(name.ljust(32), 1)[1]
-            for line in text.splitlines()
-            for name in ("module.a", "module.b")
-            if name.ljust(32) in line
-        ]
-        assert messages == ["→ outer", "  inside", "← outer"]
-
     def test_the_console_handler_indents_by_the_record_depth(
         self, run_log, recorded_run, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         from rey_lib.logs import app_logger
 
-        # A reader on stderr keeps the console handler after the JSONL log is live.
+        # A reader on stderr keeps the console handler after the run log is live.
         monkeypatch.setattr(app_logger, "_stderr_is_watched", lambda: True)
         self._configured(tmp_path)
 

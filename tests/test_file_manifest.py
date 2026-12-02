@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.conftest import make_db_run_log, start_test_run
+from tests.conftest import make_db_run_log, start_test_run, written_records
 
 from rey_lib.logs import (
     FileManifestError,
@@ -102,7 +102,7 @@ def _run_ctx(tmp_path: Path) -> SimpleNamespace:
 
 def test_log_run_record_returns_the_committed_run_log_id(tmp_path: Path) -> None:
     ctx = _run_ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     first = log_run_record(run_log, "SOURCE_FILE_INVENTORY", path="/a")
     second = log_run_record(run_log, "SOURCE_FILE_INVENTORY", path="/b")
 
@@ -111,14 +111,10 @@ def test_log_run_record_returns_the_committed_run_log_id(tmp_path: Path) -> None
 
 def test_returned_record_id_matches_the_run_log_row(tmp_path: Path) -> None:
     ctx = _run_ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log_id = log_run_record(run_log, "SOURCE_FILE_INVENTORY", path="/a")
 
-    rows = [
-        json.loads(line)
-        for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    rows = written_records(run_log)
     assert rows[run_log_id - 1]["run_log_id"] == run_log_id
     assert rows[run_log_id - 1]["path"] == "/a"
 
@@ -127,7 +123,7 @@ def test_log_run_record_returns_none_when_it_cannot_append(tmp_path: Path) -> No
     """The never-raise contract holds: an unusable run log returns None, not an error."""
     from tests.conftest import make_run_log
 
-    unusable = make_run_log(tmp_path, app="rey_lib", run_id="R1", destination="db")
+    unusable = make_run_log(tmp_path, app="rey_lib", run_id="R1")
 
     def _unreachable(record):
         raise OSError("database gone")
@@ -138,12 +134,10 @@ def test_log_run_record_returns_none_when_it_cannot_append(tmp_path: Path) -> No
 
 def test_source_file_inventory_is_grouped_with_file_records(tmp_path: Path) -> None:
     ctx = _run_ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     log_run_record(run_log, "SOURCE_FILE_INVENTORY", path="/a")
 
-    record = json.loads(
-        Path(run_log.path()).read_text(encoding="utf-8").splitlines()[0]
-    )
+    record = written_records(run_log)[0]
     assert record["record_group"] == "files"
     assert record["record_subgroup"] == "input_files"
 
@@ -151,15 +145,11 @@ def test_source_file_inventory_is_grouped_with_file_records(tmp_path: Path) -> N
 def test_normal_run_log_writing_is_unaffected(tmp_path: Path) -> None:
     """Existing record types keep their group and still append normally."""
     ctx = _run_ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     log_run_record(run_log, "STEP_START", step_name="one")
     log_run_record(run_log, "STEP_END", step_name="one", status="ok")
 
-    rows = [
-        json.loads(line)
-        for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    rows = written_records(run_log)
     assert [row["record_type"] for row in rows] == ["STEP_START", "STEP_END"]
     assert all(row["record_group"] == "execution" for row in rows)
 

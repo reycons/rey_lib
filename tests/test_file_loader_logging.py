@@ -7,7 +7,7 @@ import pytest
 import json
 from pathlib import Path
 
-from tests.conftest import make_run_log, start_test_run
+from tests.conftest import make_run_log, start_test_run, written_records
 from types import SimpleNamespace
 
 from rey_lib.files import file_loader
@@ -19,24 +19,19 @@ class Config(SimpleNamespace):
 
 
 def _ctx(tmp_path: Path) -> SimpleNamespace:
-    ctx = SimpleNamespace(
-        log_file=str(tmp_path / "loader.run.jsonl"),
-        owner_app_name="data_engine",
-    )
+    del tmp_path
+    ctx = SimpleNamespace(owner_app_name="data_engine")
     start_test_run(ctx)
     return ctx
 
 
 def _records(run_log) -> list[dict]:
-    return [
-        json.loads(line)
-        for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-    ]
+    return written_records(run_log)
 
 
 def test_transform_unmatched_header_logs_validation_result(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     inbox_file = tmp_path / "incoming.csv"
     inbox_file.write_text("bad,header\n1,2\n", encoding="utf-8")
     data_source = SimpleNamespace(
@@ -65,7 +60,7 @@ def test_transform_unmatched_header_logs_validation_result(tmp_path: Path) -> No
 
 def test_transform_unmatched_header_does_not_log_sql_execution(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     inbox_file = tmp_path / "incoming.csv"
     inbox_file.write_text("bad,header\n1,2\n", encoding="utf-8")
     data_source = SimpleNamespace(
@@ -93,7 +88,7 @@ def test_transform_failure_logs_error_and_referencing_step_failure(
 ) -> None:
     """A loader failure records sanitized STEP_FAILURE evidence."""
     ctx = _ctx(tmp_path)
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
     inbox_file = tmp_path / "incoming.csv"
     inbox_file.write_text("expected,header\n1,2\n", encoding="utf-8")
     data_source = SimpleNamespace(

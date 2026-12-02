@@ -23,7 +23,6 @@ import pytest
 from tests.conftest import make_db_run_log, make_log_writer, start_test_run
 
 from rey_lib.control import Control
-from rey_lib.errors.error_utils import ConfigError, DatabaseError, StateError
 from rey_lib.logs import log_run_complete, log_run_start, log_step_end, log_step_start
 from rey_lib.logs.log_record_builder import LogRecordBuilder
 from rey_lib.logs.log_writer import DatabaseLogWriter
@@ -54,11 +53,11 @@ def _control_map() -> SimpleNamespace:
     )
 
 
-def _ctx(tmp_path: Path, run_store: str, **extra: Any):
-    """A run log with the given destination.
+def _ctx(tmp_path: Path, **extra: Any):
+    """A run log writing to the control database, its one output (#1946).
 
-    Destination routing belongs to RunLog, so these exercise it directly rather
-    than through a context that used to carry the setting.
+    These exercise RunLog directly rather than through a context that used to
+    carry the setting.
     """
     from rey_lib.logs.run_log import RunLog
 
@@ -108,9 +107,7 @@ def _ctx(tmp_path: Path, run_store: str, **extra: Any):
             _CONTROL_CALLS.append(("insert_run_log_row", {
                 **self.row(record), "batch_id": control.batch_id,
             }, True))
-            # The database mints the row's identity and returns it. A writer
-            # that got nothing back would read as a record that never
-            # committed, which under `both` fails the run.
+            # The database mints the row's identity and returns it.
             self._minted += 1
             return self._minted
 
@@ -119,11 +116,7 @@ def _ctx(tmp_path: Path, run_store: str, **extra: Any):
         app="data_engine",
         run_id=run_id,
         run_timestamp="20260822_000000",
-        writer=make_log_writer(
-            tmp_path, destination=run_store,
-            path=str(tmp_path / "rey_loader.20260822_000000.jsonl"),
-            database=_RecordingDatabase(),
-        ),
+        writer=make_log_writer(tmp_path, database=_RecordingDatabase()),
         builder=LogRecordBuilder(run_id=run_id, run_timestamp="20260822_000000",
                                  app="data_engine"),
         control=control,
@@ -138,77 +131,30 @@ def _ctx(tmp_path: Path, run_store: str, **extra: Any):
 _CONTROL_CALLS: list = []
 
 
-def _records(run_log: Any) -> list[dict]:
-    """Every JSONL record written for this run, or [] if no log exists."""
-    path = run_log.path()
-    if path is None or not Path(path).exists():
-        return []
-    return [json.loads(line) for line in
-            Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
 def _actions(calls: list) -> list[str]:
     return [name for name, _, _ in calls]
 
 
-class TestJsonlMode:
-    """The historical behaviour, preserved exactly."""
-
-    def test_jsonl_writes_no_control_RECORDS_but_still_forwards_steps(
-        self, tmp_path, control_calls,
-    ) -> None:
-        """run_store routes RECORDS. It does not decide what is attributed.
-
-        This asserted `control_calls == []` -- that choosing jsonl meant the
-        control database was never touched at all. It is what made the batch
-        depend on a logging setting, and it left four of six installations
-        doing database work with nothing to attribute it to.
-        """
-        run_log = _ctx(tmp_path, "jsonl")
-
-        log_run_start(run_log, operation="scan")
-        log_step_start(run_log, "extract", 1)
-        log_step_end(run_log, "extract", "success")
-        log_run_complete(run_log, "success")
-
-        # No run-log RECORD reaches the database: that is what jsonl means.
-        assert "insert_run_log_row" not in _actions(control_calls)
-        # The steps still do, because a step is attribution, not a record.
-        assert _actions(control_calls) == ["start_step", "end_step"]
-        # And no batch: the run log never starts one now, whatever the mode.
-        assert "start_batch" not in _actions(control_calls)
-
-    def test_jsonl_writes_the_run_log(self, tmp_path, control_calls) -> None:
-        run_log = _ctx(tmp_path, "jsonl")
-
-        log_run_start(run_log, operation="scan")
-
-        assert [r["record_type"] for r in _records(run_log)] == ["RUN_START"]
+class TestDbMode:
+    """The control database, the run log's one output (#1946)."""
 
     def test_an_absent_setting_means_db(self) -> None:
-        # JSONL is written only when it is asked for (backlog
-        # logging.app_logger.s8_json_output_cleanup): unset means the database.
         from rey_lib.logs.run_store import run_store_mode
 
         assert run_store_mode(SimpleNamespace()) == "db"
         assert run_store_mode(SimpleNamespace(logging=SimpleNamespace())) == "db"
 
-
-class TestDbMode:
-    """The control database only."""
-
-    def test_db_writes_control_and_not_jsonl(self, tmp_path, control_calls) -> None:
-        run_log = _ctx(tmp_path, "db")
+    def test_a_record_reaches_control(self, tmp_path, control_calls) -> None:
+        run_log = _ctx(tmp_path)
 
         log_run_start(run_log, operation="scan")
 
         # No start_batch. The batch was opened where the run-starting Control
         # was created, before this run log existed.
         assert _actions(control_calls) == ["insert_run_log_row"]
-        assert _records(run_log) == []
 
     def test_the_full_lifecycle_reaches_control(self, tmp_path, control_calls) -> None:
-        run_log = _ctx(tmp_path, "db")
+        run_log = _ctx(tmp_path)
 
         log_run_start(run_log, operation="scan")
         log_step_start(run_log, "extract", 1)
@@ -227,67 +173,12 @@ class TestDbMode:
     def test_every_run_log_control_call_is_required(self, tmp_path, control_calls) -> None:
         # Run-log persistence chose this destination; a silent None is not a
         # degraded success.
-        run_log = _ctx(tmp_path, "db")
+        run_log = _ctx(tmp_path)
 
         log_run_start(run_log, operation="scan")
         log_step_start(run_log, "extract", 1)
 
         assert all(required for _, _, required in control_calls)
-
-
-class TestBothMode:
-    """Both destinations, both required."""
-
-    def test_both_writes_both(self, tmp_path, control_calls) -> None:
-        run_log = _ctx(tmp_path, "both")
-
-        log_run_start(run_log, operation="scan")
-
-        assert _actions(control_calls) == ["insert_run_log_row"]
-        assert [r["record_type"] for r in _records(run_log)] == ["RUN_START"]
-
-    def test_a_db_failure_under_both_is_surfaced(self, tmp_path) -> None:
-        """The database output fails; the logging writer surfaces it.
-
-        Writing the RECORD is what breaks here, in the database output the
-        logging writer holds.
-
-        It surfaces as StateError rather than the DatabaseError underneath it,
-        and that is the more accurate answer: under `both` the fault is not
-        that a call failed but that the run is now described in one destination
-        and not the other. The point the test holds is unchanged -- the failure
-        is surfaced, not swallowed.
-        """
-        def _unreachable(record):
-            raise DatabaseError("control unreachable")
-
-        run_log = _ctx(tmp_path, "both")
-        run_log.writer._database.write = _unreachable
-
-        with pytest.raises(StateError, match="not committed to every destination"):
-            log_run_start(run_log, operation="scan")
-
-    def test_a_jsonl_failure_under_both_is_surfaced(self, tmp_path, control_calls,
-                                                   monkeypatch) -> None:
-        # The record writer warns and returns None on its own terms; the run
-        # store's durability contract is the separate boundary on top of it.
-        from rey_lib.logs.run_log import RunLog
-
-        monkeypatch.setattr(RunLog, "append", lambda self, *a, **k: None)
-        run_log = _ctx(tmp_path, "both")
-
-        with pytest.raises(StateError, match="one place and not the other"):
-            log_run_start(run_log, operation="scan")
-
-    def test_a_jsonl_failure_under_jsonl_alone_still_does_not_raise(
-            self, tmp_path, control_calls, monkeypatch) -> None:
-        """Logging must not mask execution -- unchanged where nothing else was chosen."""
-        from rey_lib.logs.run_log import RunLog
-
-        monkeypatch.setattr(RunLog, "append", lambda self, *a, **k: None)
-        run_log = _ctx(tmp_path, "jsonl")
-
-        log_run_start(run_log, operation="scan")  # must not raise
 
 
 class TestBatchIntentIsNotTheRunLogs:
@@ -309,14 +200,14 @@ class TestBatchIntentIsNotTheRunLogs:
     ) -> None:
         for extra in ({}, {"new_batch": True}, {"new_batch": False, "batch_id": 99}):
             control_calls.clear()
-            run_log = _ctx(tmp_path, "db", **extra)
+            run_log = _ctx(tmp_path, **extra)
 
             log_run_start(run_log, operation="scan")
 
             assert "start_batch" not in _actions(control_calls), extra
 
     def test_the_run_log_ends_no_batch(self, tmp_path, control_calls) -> None:
-        run_log = _ctx(tmp_path, "db")
+        run_log = _ctx(tmp_path)
 
         log_run_start(run_log, operation="scan")
         log_run_complete(run_log, "success")
@@ -327,7 +218,7 @@ class TestBatchIntentIsNotTheRunLogs:
         self, tmp_path, control_calls,
     ) -> None:
         """A run log neither manufactures a batch nor disturbs one."""
-        run_log = _ctx(tmp_path, "db", batch_id=1234)
+        run_log = _ctx(tmp_path, batch_id=1234)
 
         log_run_start(run_log, operation="scan")
 
@@ -341,11 +232,11 @@ class TestOneBatchManyRuns:
                                                              control_calls) -> None:
         # The batch is bound by the Control lifecycle before either run log
         # exists, so both are handed the same one.
-        first = _ctx(tmp_path, "db", batch_id=7)
+        first = _ctx(tmp_path, batch_id=7)
         log_run_start(first, operation="scan")
         log_step_start(first, "extract", 1)
 
-        second = _ctx(tmp_path, "db",
+        second = _ctx(tmp_path,
                       batch_id=first.control.batch_id,
                       run_id="00000000-0000-4000-8000-000000000002")
         log_run_start(second, operation="scan")
@@ -359,7 +250,7 @@ class TestOneBatchManyRuns:
     def test_a_reusing_run_does_not_end_the_shared_batch(self, tmp_path,
                                                          control_calls) -> None:
         # Ending it would close the batch under the runs still using it.
-        run_log = _ctx(tmp_path, "db", new_batch=False, batch_id=7)
+        run_log = _ctx(tmp_path, new_batch=False, batch_id=7)
 
         log_run_start(run_log, operation="scan")
         log_run_complete(run_log, "success")
@@ -367,7 +258,7 @@ class TestOneBatchManyRuns:
         assert "end_batch" not in _actions(control_calls)
 
     def test_step_and_event_carry_run_id(self, tmp_path, control_calls) -> None:
-        run_log = _ctx(tmp_path, "db")
+        run_log = _ctx(tmp_path)
 
         log_run_start(run_log, operation="scan")
         log_step_start(run_log, "extract", 1)
@@ -396,7 +287,7 @@ class TestIdsArriveThroughTheMap:
             batch_step_id = None
             batch_root_step_id = None
 
-        run_log = _ctx(tmp_path, "db")
+        run_log = _ctx(tmp_path)
         run_log.control = _NoPlacement()
 
         log_run_start(run_log, operation="scan")
@@ -423,7 +314,7 @@ class TestEveryRecordHonoursTheDestination:
     def test_a_failure_record_reaches_the_database(self, tmp_path, control_calls) -> None:
         from rey_lib.logs import log_step_failure
 
-        run_log = _ctx(tmp_path, "db")
+        run_log = _ctx(tmp_path)
         log_run_start(run_log, operation="scan")
         control_calls.clear()
 
@@ -433,23 +324,10 @@ class TestEveryRecordHonoursTheDestination:
         events = [v for name, v, _ in control_calls if name == "insert_run_log_row"]
         assert [e["record_type"] for e in events] == ["STEP_FAILURE"]
 
-    def test_a_failure_record_writes_no_jsonl_under_db(self, tmp_path,
-                                                       control_calls) -> None:
-        from rey_lib.logs import log_step_failure
-
-        run_log = _ctx(tmp_path, "db")
-        log_run_start(run_log, operation="scan")
-
-        log_step_failure(run_log, failed_step_id="scan", failed_step_name="scan",
-                         message="something failed", error_type="AppError")
-
-        assert _records(run_log) == []
-
-    def test_a_row_count_reaches_both_destinations(self, tmp_path,
-                                                   control_calls) -> None:
+    def test_a_row_count_reaches_the_database(self, tmp_path, control_calls) -> None:
         from rey_lib.logs import log_row_count
 
-        run_log = _ctx(tmp_path, "both")
+        run_log = _ctx(tmp_path)
         log_run_start(run_log, operation="scan")
         control_calls.clear()
 
@@ -457,7 +335,6 @@ class TestEveryRecordHonoursTheDestination:
 
         events = [v for name, v, _ in control_calls if name == "insert_run_log_row"]
         assert [e["record_type"] for e in events] == ["ROW_COUNT"]
-        assert [r["record_type"] for r in _records(run_log)][-1] == "ROW_COUNT"
 
     def test_the_envelope_is_written_by_name_and_fields_holds_the_rest(
         self, tmp_path, control_calls,
@@ -465,7 +342,7 @@ class TestEveryRecordHonoursTheDestination:
         """A stamped field hiding in a payload is a column nobody can query."""
         from rey_lib.logs import log_row_count
 
-        run_log = _ctx(tmp_path, "db")
+        run_log = _ctx(tmp_path)
         log_run_start(run_log, operation="scan")
         control_calls.clear()
 
@@ -478,8 +355,11 @@ class TestEveryRecordHonoursTheDestination:
         # database mints that and hands it back.
         assert written.get("parent_run_log_id") is None
         # `subject` is log_row_count's own field, so it belongs in that record
-        # type's payload column -- and in no other.
-        assert written["row_count"] == {
+        # type's payload column -- and in no other -- beside the record's other
+        # fields without a column of their own (#1960).
+        payload = written["row_count"]
+        assert {key: payload[key] for key in ("count_name", "count", "subject")} == {
             "count_name": "loaded", "count": 42, "subject": "",
         }
+        assert set(payload) == {"count_name", "count", "subject", "timestamp", "run_timestamp"}
         assert "sql_execution" not in written

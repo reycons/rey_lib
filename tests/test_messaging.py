@@ -6,7 +6,7 @@ import json
 import logging
 from pathlib import Path
 
-from tests.conftest import make_run_log
+from tests.conftest import make_run_log, written_records
 
 import pytest
 
@@ -273,9 +273,7 @@ def test_execute_message_set_logs_archive_as_messaging_artifact(run_log, tmp_pat
     log_file.write_text(json.dumps({"level": "INFO", "message": "done"}), encoding="utf-8")
 
     ctx = _ctx(tmp_path)
-    log_path = tmp_path / "run_log.20260708_000000.jsonl"
-    run_log = make_run_log(tmp_path, path=str(log_path))
-    object.__setattr__(ctx, "run_log_path", str(run_log))
+    run_log = make_run_log(tmp_path)
     object.__setattr__(ctx, "run_id", "rm1")
     object.__setattr__(ctx, "run_timestamp", "20260708_000000")
 
@@ -284,8 +282,7 @@ def test_execute_message_set_logs_archive_as_messaging_artifact(run_log, tmp_pat
         context_file=log_file, context_type="jsonl_log",
     )
 
-    records = [json.loads(line) for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-               if line.strip()]
+    records = written_records(run_log)
     input_discovered = next(r for r in records if r["record_type"] == "INPUT_DISCOVERED")
     input_reference = next(r for r in records if r["record_type"] == "INPUT_FILE_REFERENCE")
     counts = {

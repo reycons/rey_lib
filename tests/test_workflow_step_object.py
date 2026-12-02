@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import make_db_run_log, start_test_run
+from tests.conftest import make_db_run_log, start_test_run, written_records
 from tests.support.workflow_runs import RecordingControl, execution_values, parent_run
 
 from rey_lib.config.applications import Application, ApplicationOperation
@@ -160,10 +160,9 @@ def test_the_step_holds_no_execution_api_or_state(name: str) -> None:
 
 def _log(tmp_path: Path) -> Any:
     """A run log for a launched-looking run, ids minted."""
-    ctx = SimpleNamespace(log_file=str(tmp_path / "app.jsonl"))
+    ctx = SimpleNamespace()
     start_test_run(ctx)
-    return make_db_run_log(tmp_path, run_id=ctx.run_id, run_timestamp=str(ctx.run_timestamp),
-                           path=str(tmp_path / "app.jsonl"))
+    return make_db_run_log(tmp_path, run_id=ctx.run_id, run_timestamp=str(ctx.run_timestamp))
 
 
 def test_a_refused_contract_raises_before_any_run_exists(tmp_path: Path) -> None:
@@ -191,8 +190,7 @@ def test_a_released_step_runs_under_its_own_child_run(tmp_path: Path) -> None:
     assert [(c["subject_type"], c["subject_id"], c["parent_run_id"], c["status"])
             for c in control.children(parent)] == [("step", "s1", 42, "SUCCEEDED")]
     assert child.run_id == control.rows[0]["run_id"]
-    starts = [json.loads(line) for line in
-              Path(run_log.path()).read_text(encoding="utf-8").splitlines()]
+    starts = written_records(run_log)
     assert [r["step_sequence"] for r in starts if r["record_type"] == "STEP_START"] == [1]
 
 

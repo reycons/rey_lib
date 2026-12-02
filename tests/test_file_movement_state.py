@@ -17,7 +17,7 @@ from rey_lib.files.file_utils import (
     iter_file_operations,
     move_file,
 )
-from tests.conftest import make_run_log, start_test_run
+from tests.conftest import make_run_log, start_test_run, written_records
 
 
 from rey_lib.errors.error_utils import ConfigError
@@ -72,7 +72,7 @@ def test_move_file_writes_run_log_not_state_file(tmp_path: Path) -> None:
         reason="processed",
     )
 
-    observed_records = [json.loads(line) for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines() if line.strip()]
+    observed_records = written_records(run_log)
     record = observed_records[0]
     assert record["record_type"] == "FILE_OPERATION"
     assert record["app"] == "data_engine"

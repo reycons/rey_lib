@@ -152,7 +152,7 @@ def _unwritable_run_log(tmp_path):
     """A run log whose only output refuses every write."""
     from tests.conftest import make_run_log
 
-    run_log = make_run_log(tmp_path, destination="db")
+    run_log = make_run_log(tmp_path)
 
     def _unreachable(record):
         raise OSError("database gone")

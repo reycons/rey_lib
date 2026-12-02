@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.conftest import make_run_log
+from typing import Any
+
+from tests.conftest import make_run_log, written_records
 
 import pytest
 
@@ -36,22 +38,16 @@ from rey_lib.logs import (
 )
 
 
-def _ops(run_log: Path) -> list[dict]:
-    """Return FILE_OPERATION records from a run log."""
-    return [
-        record
-        for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines() if line.strip()
-        for record in [json.loads(line)]
-        if record.get("record_type") == "FILE_OPERATION"
-    ]
+def _ops(run_log: Any) -> list[dict]:
+    """Return the FILE_OPERATION records a run log wrote."""
+    return [record for record in written_records(run_log)
+            if record.get("record_type") == "FILE_OPERATION"]
 
 
 @pytest.fixture()
 def bound_run(tmp_path: Path):
     """Bind a run log for the test and clear it afterwards."""
-    log_path = tmp_path / "run_log.20260707_000000.jsonl"
-    run_log = make_run_log(tmp_path, path=str(log_path), app="",
-                           run_id="r1", run_timestamp="20260707_000000")
+    run_log = make_run_log(tmp_path, app="", run_id="r1", run_timestamp="20260707_000000")
     bind_run(run_log)
     try:
         yield run_log
@@ -136,9 +132,7 @@ def test_a_file_write_records_nothing_by_itself(bound_run: Path, tmp_path: Path)
     """Writing is the File's; recording it is the caller's choice (#1133)."""
     DataFile.for_path(tmp_path / "quiet.json", file_type="JSON").write({"a": 1})
 
-    # A run log nothing was recorded to does not exist yet.
-    assert not Path(bound_run.path()).exists() or not any(
-        o["operation"] == "write" for o in _ops(bound_run))
+    assert not any(o["operation"] == "write" for o in _ops(bound_run))
 
 
 def test_no_run_bound_records_nothing(tmp_path: Path) -> None:
@@ -147,8 +141,7 @@ def test_no_run_bound_records_nothing(tmp_path: Path) -> None:
     assert current_run() is None
     _write_json(tmp_path / "x.json", {"a": 1})
     move_file(_touch(tmp_path / "m.txt"), tmp_path / "dst")
-    # No run log file is created by recording.
-    assert not list(tmp_path.glob("run_log.*.jsonl"))
+    assert current_run() is None
 
 
 def test_bind_clear_current_run(tmp_path: Path) -> None:
@@ -157,12 +150,12 @@ def test_bind_clear_current_run(tmp_path: Path) -> None:
 
     reset_run_binding()
     assert current_run() is None
-    bind_run(make_run_log(tmp_path, path=str(tmp_path / "run_log.x.jsonl"), run_id="r9"))
-    assert current_run() == {"run_log_path": str(tmp_path / "run_log.x.jsonl"), "run_id": "r9"}
-    # Any run log binds, JSONL or not (S8); a nested scope pushes, and the
-    # matching clear pops its own frame rather than someone else's.
-    bind_run(make_run_log(tmp_path, run_id="r0", destination="db"))
-    assert current_run() == {"run_log_path": None, "run_id": "r0"}
+    bind_run(make_run_log(tmp_path, run_id="r9"))
+    assert current_run() == {"run_id": "r9"}
+    # A nested scope pushes, and the matching clear pops its own frame rather
+    # than someone else's.
+    bind_run(make_run_log(tmp_path, run_id="r0"))
+    assert current_run() == {"run_id": "r0"}
     clear_run()
     assert current_run()["run_id"] == "r9"
     clear_run()
@@ -179,8 +172,8 @@ def test_a_nested_scope_ending_does_not_unbind_the_enclosing_run(tmp_path: Path)
     from rey_lib.logs.record_enrichment import reset_run_binding
 
     reset_run_binding()
-    outer = make_run_log(tmp_path, path=str(tmp_path / "app.jsonl"), run_id="outer")
-    inner = make_run_log(tmp_path, path=str(tmp_path / "wf.jsonl"), run_id="inner")
+    outer = make_run_log(tmp_path, run_id="outer")
+    inner = make_run_log(tmp_path, run_id="inner")
 
     bind_run(outer)
     bind_run(inner)
@@ -197,7 +190,7 @@ def test_teardown_drops_a_collected_run_log(tmp_path: Path) -> None:
     from rey_lib.logs.record_enrichment import reset_run_binding
 
     reset_run_binding()
-    bind_run(make_run_log(tmp_path, path=str(tmp_path / "app.jsonl"), run_id="r1"))
+    bind_run(make_run_log(tmp_path, run_id="r1"))
     assert current_run() is not None
     reset_run_binding()
     assert current_run() is None
@@ -205,11 +198,14 @@ def test_teardown_drops_a_collected_run_log(tmp_path: Path) -> None:
 
 def test_recording_is_fail_safe(tmp_path: Path, monkeypatch) -> None:
     """A recording failure never raises into the file operation."""
-    # Bind a run whose log dir cannot be created (a file blocks the path).
-    blocker = tmp_path / "blocker"
-    blocker.write_text("x", encoding="utf-8")
-    bind_run(make_run_log(tmp_path, path=str(blocker / "nested" / "run_log.jsonl"),
-                          run_id="r1"))
+    # Bind a run whose database output refuses every write.
+    run_log = make_run_log(tmp_path, run_id="r1")
+
+    def _refuse(record: dict) -> int:
+        raise OSError("the database output is unavailable")
+
+    monkeypatch.setattr(run_log.writer._database, "write", _refuse)
+    bind_run(run_log)
     try:
         # The write itself must still succeed even though recording cannot.
         result = _write_json(tmp_path / "safe.json", {"ok": True})

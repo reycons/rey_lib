@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.conftest import make_db_run_log
+from tests.conftest import make_db_run_log, written_records
 from typing import Any
 
 from rey_lib.config.config_utils import Namespace
@@ -47,10 +47,9 @@ def _ctx(tmp_path: Path) -> Namespace:
     )
 
 
-def _records(tmp_path: Path) -> list[dict[str, Any]]:
+def _records(run_log: Any) -> list[dict[str, Any]]:
     """Return every record appended to the run log, in emission order."""
-    log = next(tmp_path.glob("*.jsonl"))
-    return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+    return written_records(run_log)
 
 
 def _identity(record: dict[str, Any]) -> tuple[int, int | None, int]:
@@ -114,7 +113,7 @@ def test_previous_at_the_base_does_not_descend(run_log) -> None:
 def test_record_writes_do_not_change_the_base_or_the_floor(tmp_path: Path) -> None:
     """Informational writes leave parent_level and minimum_nest_level intact."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     log_run_record(run_log, "CONFIG_FILE_REFERENCE", path="installation.yaml")
@@ -129,7 +128,7 @@ def test_relative_child_anchors_to_the_scope_owner_not_the_last_write(
 ) -> None:
     """Records written at the base do not become the parent of the relative child."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     log_run_record(run_log, "CONFIG_FILE_REFERENCE", path="installation.yaml")
@@ -137,7 +136,7 @@ def test_relative_child_anchors_to_the_scope_owner_not_the_last_write(
     run_log.enter()
     log_run_record(run_log, "STEP_START", step_name="prepare_trade_files")
 
-    run_start, config, plan, step = _records(tmp_path)
+    run_start, config, plan, step = _records(run_log)
     # Base-level records are siblings sharing the enclosing parent.
     assert _identity(run_start) == (1, _ROOT, 1)
     assert _identity(config) == (2, _ROOT, 1)
@@ -164,7 +163,7 @@ def test_subsequent_set_resets_the_relative_context_and_rebases(run_log) -> None
 def test_same_level_set_starts_a_new_sibling_scope(tmp_path: Path) -> None:
     """A set at the current level clears that level's anchor for a new sibling scope."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     # Sibling scope one.
@@ -177,7 +176,7 @@ def test_same_level_set_starts_a_new_sibling_scope(tmp_path: Path) -> None:
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="data_engine")
 
-    pipeline, first_step, _file_op, second_step, app = _records(tmp_path)
+    pipeline, first_step, _file_op, second_step, app = _records(run_log)
     # Both steps are siblings anchored on the pipeline.
     assert _identity(first_step) == (2, 1, 2)
     assert _identity(second_step) == (4, 1, 2)
@@ -189,7 +188,7 @@ def test_same_level_set_starts_a_new_sibling_scope(tmp_path: Path) -> None:
 def test_set_next_enters_collection_and_sibling_reopens_peer_branches(tmp_path: Path) -> None:
     """Next enters once; sibling replaces peer anchors without changing level."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="demo")
 
@@ -205,20 +204,20 @@ def test_set_next_enters_collection_and_sibling_reopens_peer_branches(tmp_path: 
     run_log.enter()
     log_run_record(run_log, "LLM_CONTRACT", contract_path="v02.md")
 
-    app, first_input, first_child, second_input, second_child = _records(tmp_path)
+    app, first_input, first_child, second_input, second_child = _records(run_log)
     assert _identity(app) == (1, _ROOT, 3)
     assert _identity(first_input) == (2, 1, 4)
     assert _identity(first_child) == (3, 2, 5)
     assert _identity(second_input) == (4, 1, 4)
     assert _identity(second_child) == (5, 4, 5)
     assert second_input["parent_run_log_id"] != first_input["run_log_id"]
-    assert [record["run_log_id"] for record in _records(tmp_path)] == [1, 2, 3, 4, 5]
+    assert [record["run_log_id"] for record in _records(run_log)] == [1, 2, 3, 4, 5]
 
 
 def test_set_then_write_orders_the_scope_spine(tmp_path: Path) -> None:
     """Each base's first record anchors the next base's records."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     log_run_record(run_log, "CONFIG_FILE_REFERENCE", path="installation.yaml")
@@ -229,7 +228,7 @@ def test_set_then_write_orders_the_scope_spine(tmp_path: Path) -> None:
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="data_engine")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     pipeline, _config, step, _file_op, _app_exec, app = records
     assert _identity(pipeline) == (1, _ROOT, 1)
     # The step's records anchor on the pipeline's first record.

@@ -11,23 +11,24 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.conftest import make_run_log
+from typing import Any
+
+from tests.conftest import make_run_log, written_records
 
 from rey_lib.logs.log_utils import bind_run, clear_run
 from rey_lib.logs.file_records import record_file_operation
 
 
-def _file_ops(log: Path) -> list[dict]:
-    rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
-    return [r for r in rows if r.get("record_type") == "FILE_OPERATION"]
+def _file_ops(log: Any) -> list[dict]:
+    return [r for r in written_records(log) if r.get("record_type") == "FILE_OPERATION"]
 
 
 def test_ambient_file_operation_receives_app_and_context(tmp_path: Path) -> None:
-    log = tmp_path / "app.ts.jsonl"
-    bind_run(make_run_log(
-        tmp_path, path=str(log), app="rey_analyzer", run_id="r", run_timestamp="ts",
+    log = make_run_log(
+        tmp_path, app="rey_analyzer", run_id="r", run_timestamp="ts",
         pipeline="trade_analyzer_generate_apply_ddl",
-    ))
+    )
+    bind_run(log)
     try:
         record_file_operation(
             "read", source_path=str(tmp_path / "x"), target_path=str(tmp_path / "y")
@@ -43,9 +44,8 @@ def test_ambient_file_operation_receives_app_and_context(tmp_path: Path) -> None
 
 def test_ambient_file_operation_omits_absent_identity(tmp_path: Path) -> None:
     # No app identity on the run log -> app is simply absent, exactly as before.
-    log = tmp_path / "app.ts.jsonl"
-    bind_run(make_run_log(tmp_path, path=str(log), app="", run_id="r",
-                          run_timestamp="ts"))
+    log = make_run_log(tmp_path, app="", run_id="r", run_timestamp="ts")
+    bind_run(log)
     try:
         record_file_operation("read", source_path=str(tmp_path / "x"))
     finally:

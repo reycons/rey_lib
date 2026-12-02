@@ -24,6 +24,7 @@ import pytest
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs.jsonl_handler import JsonlHandler
 from rey_lib.logs.log_record_builder import LogRecordBuilder
+from rey_lib.logs.run_log import RunLogRecord
 from tests.conftest import MintingDatabaseWriter, make_log_writer
 
 
@@ -58,20 +59,19 @@ def _emit_and_read(
     logger.log(level, message, extra=extra or {})
 
     handler.close()
-    path = handler._writer.json_path()
-    return json.loads(path.read_text(encoding="utf-8").strip())
+    [written] = _lines(handler._writer._database)
+    return written
 
 
 def _make_handler(
-    tmp_path: Path, ctx: Any, ctx_fields: tuple = (), *, destination: str = "jsonl",
-    database: Any = None,
-) -> tuple[JsonlHandler, Path]:
-    """Return (handler, jsonl_path): the handler over a builder and a writer."""
-    p = tmp_path / "test.jsonl"
-    writer = make_log_writer(tmp_path, destination=destination, path=str(p), database=database)
+    tmp_path: Path, ctx: Any, ctx_fields: tuple = (), *, database: Any = None,
+) -> tuple[JsonlHandler, Any]:
+    """Return (handler, database): the handler over a builder and the database writer."""
+    database = database if database is not None else MintingDatabaseWriter()
+    writer = make_log_writer(tmp_path, database=database)
     builder = LogRecordBuilder(run_id=7, run_timestamp="20260822_000000", ctx=ctx,
                                ctx_fields=ctx_fields)
-    return JsonlHandler(builder, writer), p
+    return JsonlHandler(builder, writer), database
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +84,7 @@ class TestLegacyFlatBehavior:
     def test_flat_fields_written_to_record(self, tmp_path: Path) -> None:
         """ctx_fields from constructor are written as flat top-level keys."""
         ctx = _make_ctx(batch_id=99, env="dev")
-        handler, path = _make_handler(tmp_path, ctx, ctx_fields=("batch_id", "env"))
+        handler, database = _make_handler(tmp_path, ctx, ctx_fields=("batch_id", "env"))
 
         logger = logging.getLogger(f"test.legacy.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -93,7 +93,7 @@ class TestLegacyFlatBehavior:
         logger.error("legacy test")
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert record["batch_id"] == 99
         assert record["env"] == "dev"
         assert "ctx_dump" not in record
@@ -101,7 +101,7 @@ class TestLegacyFlatBehavior:
     def test_missing_ctx_attr_writes_none(self, tmp_path: Path) -> None:
         """A ctx_field that doesn't exist on ctx writes None without raising."""
         ctx = _make_ctx(batch_id=1)
-        handler, path = _make_handler(tmp_path, ctx, ctx_fields=("batch_id", "missing_attr"))
+        handler, database = _make_handler(tmp_path, ctx, ctx_fields=("batch_id", "missing_attr"))
 
         logger = logging.getLogger(f"test.missing.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -110,7 +110,7 @@ class TestLegacyFlatBehavior:
         logger.error("missing attr test")
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert record["batch_id"] == 1
         assert record["missing_attr"] is None
 
@@ -127,7 +127,7 @@ class TestDumpCtxTrue:
             dump_stack_trace=False,
             dump_sql=True,
         )
-        handler, path = _make_handler(tmp_path, ctx)
+        handler, database = _make_handler(tmp_path, ctx)
 
         logger = logging.getLogger(f"test.dumpctx.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -136,7 +136,7 @@ class TestDumpCtxTrue:
         logger.error("dump ctx test")
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert "ctx_dump" in record
         assert record["ctx_dump"]["batch_id"] == 42
         assert record["ctx_dump"]["env"] == "test"
@@ -152,7 +152,7 @@ class TestDumpCtxTrue:
             dump_sql=True,
         )
         # destination_table not set on ctx
-        handler, path = _make_handler(tmp_path, ctx)
+        handler, database = _make_handler(tmp_path, ctx)
 
         logger = logging.getLogger(f"test.none.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -161,7 +161,7 @@ class TestDumpCtxTrue:
         logger.error("none field test")
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert "ctx_dump" in record
         assert "destination_table" not in record["ctx_dump"]
 
@@ -174,7 +174,7 @@ class TestDumpCtxTrue:
             dump_stack_trace=False,
             dump_sql=True,
         )
-        handler, path = _make_handler(tmp_path, ctx)
+        handler, database = _make_handler(tmp_path, ctx)
 
         logger = logging.getLogger(f"test.eventfields.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -183,7 +183,7 @@ class TestDumpCtxTrue:
         logger.error("event fields test", extra={"operation": "REJECT", "source_path": "/tmp/f.csv"})
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert record["operation"] == "REJECT"
         assert record["source_path"] == "/tmp/f.csv"
         assert "ctx_dump" in record
@@ -209,7 +209,7 @@ class TestDotPathResolution:
                 )
             ),
         )
-        handler, path = _make_handler(tmp_path, ctx)
+        handler, database = _make_handler(tmp_path, ctx)
 
         logger = logging.getLogger(f"test.dotpath.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -218,7 +218,7 @@ class TestDotPathResolution:
         logger.error("dot path test")
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert record["ctx_dump"]["loads.name"] == "advantage_transactions"
         assert record["ctx_dump"]["loads.load.destination_table"] == "NaviStage.Advantage_SCH.transaction"
 
@@ -236,7 +236,7 @@ class TestDotPathResolution:
                 )
             ),
         )
-        handler, path = _make_handler(tmp_path, ctx)
+        handler, database = _make_handler(tmp_path, ctx)
 
         logger = logging.getLogger(f"test.missing_seg.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -245,7 +245,7 @@ class TestDotPathResolution:
         logger.error("missing segment test")
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert record.get("ctx_dump", {}).get("loads.load.destination_table") is None
 
 
@@ -261,7 +261,7 @@ class TestDumpCtxFalse:
             dump_stack_trace=False,
             dump_sql=True,
         )
-        handler, path = _make_handler(tmp_path, ctx)
+        handler, database = _make_handler(tmp_path, ctx)
 
         logger = logging.getLogger(f"test.nodump.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -270,7 +270,7 @@ class TestDumpCtxFalse:
         logger.error("no dump test")
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert "ctx_dump" not in record
 
     def test_event_fields_still_logged(self, tmp_path: Path) -> None:
@@ -282,7 +282,7 @@ class TestDumpCtxFalse:
             dump_stack_trace=False,
             dump_sql=True,
         )
-        handler, path = _make_handler(tmp_path, ctx)
+        handler, database = _make_handler(tmp_path, ctx)
 
         logger = logging.getLogger(f"test.eventsonly.{tmp_path}")
         logger.setLevel(logging.DEBUG)
@@ -291,7 +291,7 @@ class TestDumpCtxFalse:
         logger.error("event only", extra={"operation": "LOAD", "rows": 500})
         handler.close()
 
-        record = json.loads(path.read_text(encoding="utf-8").strip())
+        [record] = _lines(database)
         assert record["operation"] == "LOAD"
         assert record["rows"] == 500
         assert "ctx_dump" not in record
@@ -309,8 +309,9 @@ def _logger_for(handler: JsonlHandler) -> logging.Logger:
     return logger
 
 
-def _lines(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+def _lines(database: Any) -> list[dict[str, Any]]:
+    """Every record the database writer holds, rebuilt as the database read rebuilds it."""
+    return [RunLogRecord(row).record() for row in database.rows]
 
 
 def _bound_run_log(handler: JsonlHandler) -> Any:
@@ -325,10 +326,10 @@ def _bound_run_log(handler: JsonlHandler) -> Any:
 
 class TestOneWriterOneShape:
 
-    def test_bound_and_unbound_events_are_one_shape_in_one_file(self, tmp_path: Path) -> None:
+    def test_bound_and_unbound_events_are_one_shape_in_one_log(self, tmp_path: Path) -> None:
         from rey_lib.logs.record_enrichment import bind_run, reset_run_binding
 
-        handler, path = _make_handler(tmp_path, _make_ctx())
+        handler, database = _make_handler(tmp_path, _make_ctx())
         logger = _logger_for(handler)
         logger.info("before")
         bind_run(_bound_run_log(handler))
@@ -338,7 +339,7 @@ class TestOneWriterOneShape:
             reset_run_binding()
         handler.close()
 
-        before, during = _lines(path)
+        before, during = _lines(database)
         for line in (before, during):
             assert {"record_type", "sequence", "parent_sequence", "depth", "level",
                     "source", "run_id", "nest_level"} <= set(line)
@@ -349,33 +350,22 @@ class TestOneWriterOneShape:
     @pytest.mark.parametrize("level, record_type", [
         (logging.WARNING, "WARNING"), (logging.INFO, "INFO"), (logging.DEBUG, "INFO"),
     ])
-    def test_both_writes_the_row_first_and_the_line_names_it(
+    def test_an_event_is_written_whole_to_the_database(
         self, tmp_path: Path, level: int, record_type: str,
     ) -> None:
-        database = MintingDatabaseWriter()
-        handler, path = _make_handler(tmp_path, _make_ctx(), destination="both", database=database)
+        handler, database = _make_handler(tmp_path, _make_ctx())
         _logger_for(handler).log(level, "said %s", "this", extra={"step": "load"})
         handler.close()
 
-        [line] = _lines(path)
+        [record] = _lines(database)
         [row] = database.rows
-        assert line["run_log_id"] == row["run_log_id"]
-        assert (line["record_type"], line["level"], line["step"]) == (
+        # The minted id is the record's, and the record is kept whole (#1945).
+        assert record["run_log_id"] == row["run_log_id"]
+        assert (record["record_type"], record["level"], record["step"]) == (
             record_type, logging.getLevelName(level), "load")
-        # The row keeps today's content, not the structured envelope.
-        assert row["record_type"] == record_type and row["message"] == "said this"
-        assert row[record_type.lower()] == {"logger": f"test.bound.{id(handler)}"}
-        assert not {"sequence", "depth", "step", "level"} & set(row)
-
-    def test_db_writes_no_file(self, tmp_path: Path) -> None:
-        database = MintingDatabaseWriter()
-        handler, path = _make_handler(tmp_path, _make_ctx(), destination="db", database=database)
-        _logger_for(handler).warning("only a row")
-        handler.close()
-
-        assert handler._writer.json_path() is None
-        assert not path.exists()
-        assert [row["message"] for row in database.rows] == ["only a row"]
+        assert record["message"] == "said this"
+        assert record["logger"] == record["source"] == f"test.bound.{id(handler)}"
+        assert {"sequence", "depth", "timestamp"} <= set(record)
 
     def test_what_persistence_produces_is_dropped_everywhere(self, tmp_path: Path) -> None:
         class _Noisy(MintingDatabaseWriter):
@@ -386,13 +376,12 @@ class TestOneWriterOneShape:
                 return super().write(record)
 
         database = _Noisy()
-        handler, path = _make_handler(tmp_path, _make_ctx(), destination="both", database=database)
+        handler, _ = _make_handler(tmp_path, _make_ctx(), database=database)
         database.logger = _logger_for(handler)
         database.logger.warning("outer")
         handler.close()
 
-        assert [line["message"] for line in _lines(path)] == ["outer"]
-        assert [row["message"] for row in database.rows] == ["outer"]
+        assert [record["message"] for record in _lines(database)] == ["outer"]
 
 
 class _Refused(AppError):
@@ -410,13 +399,12 @@ def _log_app_error(logger: logging.Logger, level: int) -> None:
 class TestAnAppErrorIsOneErrorRecord:
 
     @pytest.mark.parametrize("level", [logging.ERROR, logging.CRITICAL])
-    def test_it_is_an_error_record_in_both_outputs(self, tmp_path: Path, level: int) -> None:
-        database = MintingDatabaseWriter()
-        handler, path = _make_handler(tmp_path, _make_ctx(), destination="both", database=database)
+    def test_it_is_one_error_record(self, tmp_path: Path, level: int) -> None:
+        handler, database = _make_handler(tmp_path, _make_ctx())
         _log_app_error(_logger_for(handler), level)
         handler.close()
 
-        [line] = _lines(path)
+        [line] = _lines(database)
         [row] = database.rows
         assert row["record_type"] == line["record_type"] == "ERROR"
         assert line["level"] == logging.getLevelName(level)
@@ -432,14 +420,15 @@ class TestDepthFromTheRecord:
 
     @staticmethod
     def _write(tmp_path: Path, extra: dict | None = None) -> dict:
-        handler, path = _make_handler(tmp_path, _make_ctx(log_depth=7))
+        handler, database = _make_handler(tmp_path, _make_ctx(log_depth=7))
         logger = logging.getLogger(f"test.depth.{id(handler)}")
         logger.setLevel(logging.DEBUG)
         logger.addHandler(handler)
         logger.propagate = False
         logger.info("depth", extra=extra or {})
         handler.close()
-        return json.loads(path.read_text(encoding="utf-8").strip())
+        [written] = _lines(database)
+        return written
 
     def test_depth_is_read_from_the_record_and_not_written_as_an_extra(self, tmp_path: Path) -> None:
         written = self._write(tmp_path, {"log_depth": 2})

@@ -26,8 +26,8 @@ def _feed(name: str, pattern: str, mode: str = "single_file",
 
 def _run_ctx(tmp_path: Path) -> SimpleNamespace:
     """Build a minimal run-log context for evidence assertions."""
+    del tmp_path
     return SimpleNamespace(
-        run_log_path=str(tmp_path / "run_log.20260709_000000.jsonl"),
         run_id="r1",
         run_timestamp="20260709_000000",
         owner_app_name="data_engine",
@@ -51,12 +51,11 @@ def _feed_args() -> argparse.Namespace:
 
 
 def _records(ctx: SimpleNamespace, run_log) -> list[dict]:
-    """Read JSONL records from a test run context."""
-    return [
-        json.loads(line)
-        for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    """Every record the run log wrote, read back from the database stand-in."""
+    del ctx
+    from tests.conftest import written_records
+
+    return written_records(run_log)
 
 
 class TestValidateFeedGroups:

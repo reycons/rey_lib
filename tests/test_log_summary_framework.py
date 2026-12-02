@@ -9,7 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.conftest import make_db_run_log
+from typing import Any
+
+from tests.conftest import make_db_run_log, make_run_log, written_records
 
 from rey_lib.logs import (
     log_file_operation,
@@ -22,8 +24,9 @@ from rey_lib.logs import (
 from rey_lib.logs.record_enrichment import log_run_record
 
 
-def _records(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+def _records(run_log: Any) -> list[dict]:
+    """Every record the run log wrote, read back from the database stand-in."""
+    return written_records(run_log)
 
 
 def _ctx(tmp_path: Path):
@@ -38,7 +41,8 @@ def _completed_run(
     *,
     semantic_level: str = "app",
     complete: bool = True,
-) -> tuple[SimpleNamespace, Path]:
+) -> tuple[Any, Any]:
+    """The run log that wrote a completed run, and the run log to read it back from."""
     run_log = _ctx(tmp_path)
     run_log.set_nest_level(semantic_level)
     log_run_start(run_log, run_started_at="2026-07-11T12:00:00+00:00")
@@ -57,7 +61,7 @@ def _completed_run(
                 "failed_step_name": "one", "failure_message": "boom",
             }
         log_run_complete(run_log, status, **complete_fields)
-    return run_log, Path(run_log.path())
+    return run_log, run_log
 
 
 def test_results_summary_is_appended_to_completed_run_log(tmp_path: Path) -> None:
@@ -92,7 +96,8 @@ def test_a_separately_opened_run_log_uses_authoritative_companion_state(
         tmp_path: Path) -> None:
     """A finalizer that did not write the run still continues its sequence."""
     _, log = _completed_run(tmp_path)
-    make_db_run_log(tmp_path, path=str(log)).close()
+    make_run_log(tmp_path, control=log.control, app="demo_app", run_id="r1",
+                 run_timestamp="20260711_120000").close()
     assert any(r["record_type"] == "RESULTS_SUMMARY" for r in _records(log))
 
 
@@ -136,7 +141,7 @@ def test_results_summary_uses_active_scope(
 ) -> None:
     run_log, _ = _completed_run(tmp_path, semantic_level=semantic_level)
     run_log.close()
-    summary = next(r for r in _records(Path(run_log.path())) if r["record_type"] == "RESULTS_SUMMARY")
+    summary = next(r for r in _records(run_log) if r["record_type"] == "RESULTS_SUMMARY")
     assert summary["nest_level"] == expected_nest
     assert summary["parent_run_log_id"] is None
 
@@ -145,14 +150,14 @@ def test_results_summary_uses_active_workflow_parentage(tmp_path: Path) -> None:
     run_log = _ctx(tmp_path)
     run_log.set_nest_level("app")
     log_run_start(run_log, run_started_at="2026-07-11T12:00:00+00:00")
-    app_record_id = _records(Path(run_log.path()))[0]["run_log_id"]
+    app_record_id = _records(run_log)[0]["run_log_id"]
     run_log.set_nest_level("workflow")
     log_step_start(run_log, "one", 1, step_id="one")
     log_step_end(run_log, "one", "success", step_id="one")
     log_run_complete(run_log, "success")
 
     run_log.close()
-    summary = next(r for r in _records(Path(run_log.path())) if r["record_type"] == "RESULTS_SUMMARY")
+    summary = next(r for r in _records(run_log) if r["record_type"] == "RESULTS_SUMMARY")
     assert summary["nest_level"] == 4
     assert summary["parent_run_log_id"] == app_record_id
 
@@ -172,7 +177,7 @@ def test_durable_result_record_matrix_preserves_hierarchy_invariant(run_log,
     )
     for record_type in result_types:
         log_run_record(run_log, record_type, record_group="results", value=record_type)
-    log_file_operation(run_log, "read", source_path=str(log))
+    log_file_operation(run_log, "read", source_path=str(tmp_path / "read.csv"))
 
     records = _records(log)
     ids = [record["run_log_id"] for record in records]
@@ -186,16 +191,14 @@ def test_durable_result_record_matrix_preserves_hierarchy_invariant(run_log,
         preceding_ids.add(record["run_log_id"])
 
 
-def test_close_without_jsonl_keeps_database_output_and_skips_summary(tmp_path):
-    from tests.conftest import make_run_log
-
-    log = make_run_log(tmp_path, destination="db")
+def test_close_without_a_control_keeps_its_records_and_skips_summary(tmp_path):
+    """With no Control there is no database read, so nothing is summarized."""
+    log = make_run_log(tmp_path)
     log_run_start(log)
     log_run_complete(log, "success")
     log.close()
     log.close()
     assert log.is_closed
-    assert log.path() is None
     assert [row["record_type"] for row in log.writer._database.rows] == [
         "RUN_START", "RUN_COMPLETE", "RUN_PHASES",
     ]
@@ -214,14 +217,14 @@ def test_close_persistence_failure_is_reported_and_finishes_timeline(
         raise OSError("storage failure")
 
     if broken == "read":
-        original_read = Path.read_text
+        original_read = log.control.run_log_records
 
-        def read(source, *args, **kwargs):
-            if source == path and not log.is_closed:
+        def read(run_id, *args, **kwargs):
+            if not log.is_closed:
                 refuse()
-            return original_read(source, *args, **kwargs)
+            return original_read(run_id, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_text", read)
+        monkeypatch.setattr(log.control, "run_log_records", read)
     else:
         original = log.append
 
@@ -237,12 +240,12 @@ def test_close_persistence_failure_is_reported_and_finishes_timeline(
     assert log.phases.active_phase() is None
     assert len(reported) == 1
     assert isinstance(reported[0].__cause__, OSError)
-    assert [r["record_type"] for r in _records(path)][-1] == "RUN_PHASES"
+    assert [r["record_type"] for r in _records(log)][-1] == "RUN_PHASES"
 
 
 def test_completion_does_not_record_its_own_read_or_reinterpret_artifacts_in_the_builder(tmp_path, monkeypatch):
     log, path = _completed_run(tmp_path)
-    before = _records(path)
+    before = _records(log)
     original = log.normalize_artifacts
     seen = []
     def normalize(records):
@@ -250,7 +253,7 @@ def test_completion_does_not_record_its_own_read_or_reinterpret_artifacts_in_the
         return original(records)
     monkeypatch.setattr(log, "normalize_artifacts", normalize)
     log.close()
-    after = _records(path)
+    after = _records(log)
     assert len(seen) == 1 and seen[0] == before
     assert [r for r in after if r["record_type"] == "FILE_OPERATION"] == [
         r for r in before if r["record_type"] == "FILE_OPERATION"]
@@ -266,46 +269,23 @@ def test_summary_builder_requires_owner_supplied_normalized_artifacts():
     assert parameter.default is inspect.Parameter.empty
 
 
-def test_completion_honors_the_declared_jsonl_output_even_with_a_nonstandard_suffix(tmp_path):
-    from tests.conftest import make_run_log
-    from rey_lib.logs.record_enrichment import log_run_record
-
-    path = tmp_path / "declared-jsonl.data"
-    log = make_run_log(tmp_path, path=path)
-    log_run_record(log, "RUN_START")
-    log_run_record(log, "RUN_COMPLETE", status="success")
-    log.close()
-    types = [record["record_type"] for record in _records(path)]
-    assert types[-2:] == ["RESULTS_SUMMARY", "RUN_PHASES"]
-
-
 @pytest.mark.parametrize("status", ["success", "failed"])
-def test_records_are_read_from_the_database_with_what_the_jsonl_holds(
-    tmp_path: Path, status: str,
-) -> None:
-    """records() reads the database at any point, without closing it (#1954).
+def test_records_are_read_from_the_database_before_close(tmp_path: Path, status: str) -> None:
+    """records() reads the run's records from the database at any point (#1954)."""
+    run_log, _ = _completed_run(tmp_path, status)
+    read = run_log.records()
 
-    Each record read back holds what its JSONL line holds: every field with a
-    value, the same value, and nothing the line does not have. A null in the
-    line is the database's NULL, which is representation, not loss.
-    """
-    run_log, log = _completed_run(tmp_path, status)
-    read, written = run_log.records(), _records(log)
-
-    assert len(read) == len(written)
-    for record, line in zip(read, written):
-        assert set(record) <= set(line)
-        assert {key: value for key, value in line.items() if value is not None} == {
-            key: value for key, value in record.items() if value is not None}
-    assert [r["record_type"] for r in read][-1] == "RUN_COMPLETE"
+    expected = ["RUN_START", "STEP_START"]
+    expected += ["STEP_FAILURE"] if status == "failed" else []
+    expected += ["STEP_END", "RUN_COMPLETE"]
+    assert [r["record_type"] for r in read] == expected
+    assert all(r["run_id"] == "r1" for r in read)
     assert not run_log.is_closed
 
 
 def test_records_is_empty_without_a_control(tmp_path: Path) -> None:
     """A log with no Control has no database to read its records from."""
-    from tests.conftest import make_run_log
-
-    log = make_run_log(tmp_path, destination="db")
+    log = make_run_log(tmp_path)
     log_run_start(log)
     assert log.records() == []
 
@@ -322,11 +302,9 @@ def test_summary_builds_without_persisting(tmp_path: Path) -> None:
     assert not run_log.is_closed
 
 
-def test_summary_is_none_without_jsonl(tmp_path: Path) -> None:
-    """A log with no JSONL file has nothing to summarize."""
-    from tests.conftest import make_run_log
-
-    log = make_run_log(tmp_path, destination="db")
+def test_summary_is_none_without_a_control(tmp_path: Path) -> None:
+    """A log with no Control reads no records, so it has nothing to summarize."""
+    log = make_run_log(tmp_path)
     log_run_start(log)
     log_run_complete(log, "success")
     assert log.summary() is None
@@ -346,11 +324,9 @@ def test_generate_summary_persists_one_results_summary(tmp_path: Path) -> None:
     assert types[-1] == "RUN_PHASES"
 
 
-def test_generate_summary_without_jsonl_persists_nothing(tmp_path: Path) -> None:
-    """Without a JSONL file generate_summary() returns None and appends nothing."""
-    from tests.conftest import make_run_log
-
-    log = make_run_log(tmp_path, destination="db")
+def test_generate_summary_without_a_control_persists_nothing(tmp_path: Path) -> None:
+    """Without a Control generate_summary() returns None and appends nothing."""
+    log = make_run_log(tmp_path)
     log_run_start(log)
     log_run_complete(log, "success")
     assert log.generate_summary() is None
@@ -410,11 +386,9 @@ def test_interpret_summary_runs_the_governed_task_on_the_summary(tmp_path: Path)
     assert _records(log) == before
 
 
-def test_interpretation_without_jsonl(tmp_path: Path) -> None:
-    """Without a JSONL file: records are interpreted as empty; no summary is interpreted."""
-    from tests.conftest import make_run_log
-
-    log = make_run_log(tmp_path, destination="db")
+def test_interpretation_without_a_control(tmp_path: Path) -> None:
+    """Without a Control: records are interpreted as empty; no summary is interpreted."""
+    log = make_run_log(tmp_path)
     log_run_start(log)
     log_run_complete(log, "success")
     application_ai, calls = _application_ai({"status": "COMPLETED"})

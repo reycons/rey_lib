@@ -383,11 +383,11 @@ def test_a_broken_live_observer_does_not_disable_the_durable_trace(monkeypatch):
     assert kinds==['execution_started','tool_call_requested','tool_result_accepted','execution_completed']
 
 
-def test_failed_tool_trace_is_written_through_real_run_log_to_jsonl_and_db(monkeypatch,tmp_path):
+def test_failed_tool_trace_is_written_through_real_run_log_to_the_database(monkeypatch,tmp_path):
     from pydantic_ai.models.function import DeltaToolCall
     from rey_lib.ai.errors import AIExecutionError
     from rey_lib.ai.tools import AITool
-    from tests.conftest import make_db_run_log
+    from tests.conftest import make_db_run_log, written_records
     log=make_db_run_log(tmp_path,app='ai_app')
     async def repeats(messages,info):
         yield {0:DeltaToolCall(name='lookup',json_args='{}',tool_call_id='call1')}
@@ -397,14 +397,12 @@ def test_failed_tool_trace_is_written_through_real_run_log_to_jsonl_and_db(monke
     task.record_run('5416')
     with pytest.raises(AIExecutionError,match='usage limit'):
         ai.execute_recorded(task,{'lookup':lambda *args:{'revision':'abc123','text':'source evidence'}},log)
-    lines=[json.loads(line) for line in log.path().read_text().splitlines()]
+    lines=written_records(log)
     # With no origin the package and the failure are this run's records too (#1344),
     # beside the traces, and joined to the task run the same way.
     assert [line['record_type'] for line in lines if 'ai_trace' not in line]==['LLM_PACKAGE','LLM_ANALYSIS_FAILURE']
     assert all(line['task_run_id']=='5416' for line in lines if 'ai_trace' not in line)
     disk=[line['ai_trace'] for line in lines if 'ai_trace' in line]
-    stored=[row['info']['ai_trace'] for row in log.writer._database.rows if (row.get('info') or {}).get('ai_trace')]
-    assert disk==stored
     assert [trace['event']['kind'] for trace in disk]==['execution_started','tool_call_requested','tool_result_accepted','execution_failed']
     assert disk[2]['event']['tool_result']['value']=={'revision':'abc123','text':'source evidence'}
     assert all(trace['task_run_id']=='5416' for trace in disk)
@@ -592,23 +590,19 @@ def test_canonical_execution_timing_partitions_parallel_tool_wait(monkeypatch, o
     assert [one["elapsed_ms"] for one in traces] == [500, 1000, 2000, 3000, 4000]
 
 
-def test_numeric_usage_and_timing_survive_canonical_jsonl_and_database_writers(monkeypatch, tmp_path):
-    from tests.conftest import make_db_run_log
+def test_numeric_usage_and_timing_survive_the_database_writer(monkeypatch, tmp_path):
+    from tests.conftest import make_db_run_log, written_records
     log = make_db_run_log(tmp_path, app="ai_app")
     ai = _ai(_Engine(), monkeypatch)
     result = ai.execute_recorded(_task(origin_id=""), evidence=log)
-    disk = [json.loads(line) for line in log.path().read_text().splitlines()]
-    result_record = next(row for row in disk if row["record_type"] == "LLM_INTERPRETATION")
-    stored = next(row["llm_interpretation"] for row in log.writer._database.rows
-                  if row.get("llm_interpretation"))
+    stored = next(row for row in written_records(log) if row["record_type"] == "LLM_INTERPRETATION")
     # Every usage count the engine reported, null where it reported none (#1748 S2):
-    # the count fields pass the writers' secret masking as integers or null.
+    # the count fields pass the writer's secret masking as integers or null.
     expected = {name: getattr(result.usage, name) for name in (
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
         "effective_input_tokens")}
-    assert result_record["usage"] == stored["usage"] == expected
+    assert stored["usage"] == expected
     assert all(value is None or type(value) is int for value in stored["usage"].values())
-    assert stored["timing"] == result_record["timing"]
     assert stored["timing"]["unattributed_ms"] == 0
     # This non-streaming engine is not forced to stream for instrumentation.
     assert stored["timing"]["first_activity_ms"] is None

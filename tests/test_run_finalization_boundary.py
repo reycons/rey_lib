@@ -183,12 +183,11 @@ class TestTerminationPolicy:
 @pytest.mark.parametrize("broken", [None, "summary", "phases"])
 def test_log_completion_precedes_dependency_collection_and_preserves_outcome(
         monkeypatch, tmp_path, outcome, broken) -> None:
-    from tests.conftest import make_run_log
+    from tests.conftest import make_db_run_log, written_records
     from rey_lib.logs import results_summary
     from rey_lib.logs.phase_timeline import PhaseTimeline
     from rey_lib.logs.record_enrichment import log_run_record
     from rey_lib.runtime import register_runtime_object
-    import json
 
     events = []
     run = _Run()
@@ -199,12 +198,12 @@ def test_log_completion_precedes_dependency_collection_and_preserves_outcome(
         original_finish(status, finished_at)
 
     run.finish = finish
-    log = make_run_log(tmp_path)
+    log = make_db_run_log(tmp_path)
     ctx = SimpleNamespace(run=run, run_failed=outcome == "reported_failure")
 
     def close_dependency():
         assert log.is_closed
-        records = [json.loads(line) for line in Path(log.path()).read_text().splitlines()]
+        records = written_records(log)
         types = [record["record_type"] for record in records]
         assert types.count("RESULTS_SUMMARY") == (broken != "summary")
         assert types.count("RUN_PHASES") == (broken != "phases")
@@ -253,12 +252,11 @@ def test_log_completion_precedes_dependency_collection_and_preserves_outcome(
 
 
 def test_finishing_a_child_does_not_close_its_shared_log(tmp_path) -> None:
-    from tests.conftest import make_run_log
+    from tests.conftest import make_db_run_log, written_records
     from rey_lib.run.run import AppExecute
     from rey_lib.logs.record_enrichment import log_run_record
-    import json
 
-    log = make_run_log(tmp_path)
+    log = make_db_run_log(tmp_path)
     finished = []
     control = SimpleNamespace(finish_run_manifest=lambda *a, **k: finished.append(a))
     child = AppExecute(run_id=2, control=control, parent_run_id=1)
@@ -268,7 +266,6 @@ def test_finishing_a_child_does_not_close_its_shared_log(tmp_path) -> None:
     assert finished == [(2, "SUCCEEDED")]
     assert not log.is_closed
     log_run_record(log, "RUN_COMPLETE", status="success")
-    assert all(json.loads(line)["record_type"] != "RESULTS_SUMMARY"
-               for line in Path(log.path()).read_text().splitlines())
+    assert all(record["record_type"] != "RESULTS_SUMMARY" for record in written_records(log))
     log.close()
     assert log.is_closed

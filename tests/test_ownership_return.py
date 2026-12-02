@@ -14,7 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import make_run_log
+from typing import Any
+
+from tests.conftest import make_run_log, written_records
 
 from rey_lib.config.config_utils import Namespace
 from rey_lib.run_lifecycle import run_app_operation
@@ -31,16 +33,14 @@ def _ctx(tmp_path: Path) -> Namespace:
     )
 
 
-def _run_complete_records(tmp_path: Path) -> list[dict]:
-    log = next(tmp_path.glob("*.jsonl"))
-    rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
-    return [r for r in rows if r.get("record_type") == "RUN_COMPLETE"]
+def _run_complete_records(run_log: Any) -> list[dict]:
+    return [r for r in written_records(run_log) if r.get("record_type") == "RUN_COMPLETE"]
 
 
 # Deeper app scope -> app RUN_COMPLETE returns to app level (success path).
 def test_success_completion_returns_to_app_level(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
 
     def func() -> int:
         run_log.set_nest_level("workflow")       # 4
@@ -48,14 +48,14 @@ def test_success_completion_returns_to_app_level(tmp_path: Path) -> None:
         return 0
 
     run_app_operation(ctx, run_log, "op", func)
-    completes = _run_complete_records(tmp_path)
+    completes = _run_complete_records(run_log)
     assert completes and completes[-1]["nest_level"] == 3
 
 
 # Deeper app scope + raising body -> failed RUN_COMPLETE still returns to app level.
 def test_failed_completion_returns_to_app_level(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_run_log(tmp_path)
 
     def func() -> int:
         run_log.set_nest_level("workflow")
@@ -64,5 +64,5 @@ def test_failed_completion_returns_to_app_level(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="boom"):
         run_app_operation(ctx, run_log, "op", func)
-    completes = _run_complete_records(tmp_path)
+    completes = _run_complete_records(run_log)
     assert completes and completes[-1]["nest_level"] == 3

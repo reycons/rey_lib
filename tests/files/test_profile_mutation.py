@@ -36,7 +36,7 @@ def _run_log(tmp_path: Path, control: Any) -> Any:
     """A run log that commits, which is what governed evidence requires."""
     from tests.conftest import make_run_log
 
-    return make_run_log(tmp_path, app="data_engine", destination="both", control=control)
+    return make_run_log(tmp_path, app="data_engine", control=control)
 
 
 def _ctx(tmp_path: Path, **extra: Any) -> SimpleNamespace:

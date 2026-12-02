@@ -12,8 +12,10 @@ from rey_lib.load.load_operation import _execute_post_load_sql
 
 
 def records(run_log):
-    return [json.loads(line) for line in Path(run_log.path()).read_text().splitlines()
-            if json.loads(line)["record_type"] == "SQL_EXECUTION"]
+    from tests.conftest import written_records
+
+    return [record for record in written_records(run_log)
+            if record["record_type"] == "SQL_EXECUTION"]
 
 
 def test_post_load_files_follow_declared_order_and_record_each_whole_execution(tmp_path, run_log):
@@ -52,4 +54,4 @@ def test_a_missing_declared_file_is_refused_before_execution(tmp_path, run_log):
             _execute_post_load_sql(None, run_log, conn,
                                   SimpleNamespace(name="source", post_load_sql=["absent.sql"]), tmp_path)
         assert conn.execute("SELECT 1").fetchone() == (1,)
-    assert not Path(run_log.path()).exists()
+    assert records(run_log) == []

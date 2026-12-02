@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from contextlib import contextmanager
-from tests.conftest import make_db_run_log, start_test_run
+from tests.conftest import make_db_run_log, start_test_run, written_records
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -124,7 +124,7 @@ def test_mutation_evidence_failure_before_run_log_commit_is_structured(
     tmp_path: Path,
 ) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=ctx.run_log_path)
+    run_log = make_db_run_log(tmp_path)
     with _bound(run_log), patch(
         "rey_lib.files.log_run_rollback.log_run_record", return_value=None
     ), patch(
@@ -152,7 +152,7 @@ def test_mutation_evidence_filename_failure_preserves_committed_record_id(
     tmp_path: Path,
 ) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=ctx.run_log_path)
+    run_log = make_db_run_log(tmp_path)
     del ctx.run_log_path
     with _bound(run_log), patch(
         "rey_lib.files.log_run_rollback.log_run_record", return_value=17
@@ -183,7 +183,7 @@ def test_mutation_serialization_failure_after_run_log_commit_is_structured(
     failure: Exception,
 ) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=ctx.run_log_path)
+    run_log = make_db_run_log(tmp_path)
     with _bound(run_log), patch(
         "rey_lib.files.log_run_rollback.log_run_record", return_value=19
     ), patch(
@@ -204,7 +204,7 @@ def test_manifest_append_failure_reports_post_run_log_phase_without_a_row(
     tmp_path: Path,
 ) -> None:
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=ctx.run_log_path)
+    run_log = make_db_run_log(tmp_path)
     with _bound(run_log), patch(
         "rey_lib.files.log_run_rollback.log_run_record", return_value=23
     ), patch(
@@ -246,7 +246,7 @@ def test_mutation_evidence_phase_owns_commit_state() -> None:
 def test_appended_mutation_carries_no_legacy_field_names(tmp_path: Path) -> None:
     """Every field the canonical layout groups is gone from the record root."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=ctx.run_log_path)
+    run_log = make_db_run_log(tmp_path)
     start_test_run(ctx)
 
     with _bound(run_log):
@@ -295,7 +295,7 @@ def test_caller_cannot_inject_a_canonical_root_field(
 def test_run_log_fields_never_reach_the_manifest_record(tmp_path: Path) -> None:
     """Run-log enrichment is evidence, not a way into the governed record."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=ctx.run_log_path)
+    run_log = make_db_run_log(tmp_path)
     start_test_run(ctx)
 
     with _bound(run_log):
@@ -311,10 +311,7 @@ def test_run_log_fields_never_reach_the_manifest_record(tmp_path: Path) -> None:
     manifest_record = _rows(ctx)[0]
     assert "workbook_name" not in manifest_record
     assert "extraction_kind" not in manifest_record
-    run_rows = [
-        json.loads(line)
-        for line in Path(ctx.run_log_path).read_text(encoding="utf-8").splitlines()
-    ]
+    run_rows = written_records(run_log)
     assert run_rows[0]["workbook_name"] == "book.xlsx"
 
 
@@ -390,7 +387,7 @@ def test_a_table_load_mutation_records_its_table(tmp_path: Path) -> None:
     database holds.
     """
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=ctx.run_log_path)
+    run_log = make_db_run_log(tmp_path)
     start_test_run(ctx)
 
     with _bound(run_log):

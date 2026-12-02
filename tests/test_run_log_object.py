@@ -15,13 +15,11 @@ from unittest.mock import patch
 import pytest
 
 from rey_lib.logs.run_log import RunLog
-from tests.conftest import make_db_run_log
+from tests.conftest import make_db_run_log, make_run_log, written_records
 
 
 def _rows(run_log: RunLog) -> list[dict]:
-    return [json.loads(line)
-            for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-            if line.strip()]
+    return written_records(run_log)
 
 
 class TestItTakesNoContext:
@@ -103,22 +101,15 @@ class TestSequencing:
     def test_a_failed_write_never_raises(self, tmp_path: Path) -> None:
         run_log = make_db_run_log(tmp_path)
 
-        with patch("rey_lib.files.primitive_file_io.append_jsonl",
-                   side_effect=OSError("disk gone")):
+        with patch.object(run_log.writer._database, "write",
+                          side_effect=OSError("database gone")):
             assert run_log.append("ROW_COUNT", count_name="a", count=1) is None
 
 class TestDestination:
-    """The logging writer decides where a record goes; RunLog decides nothing (S8)."""
+    """The control database is the run log's one output (#1946); RunLog decides nothing (S8)."""
 
-    def test_jsonl_writes_only_the_file(self, tmp_path: Path) -> None:
-        run_log = make_db_run_log(tmp_path, destination="jsonl")
-
-        assert (run_log.writer.writes_jsonl, run_log.writer.writes_db) == (True, False)
-        assert run_log.append("ROW_COUNT", count_name="a", count=1) is None
-        assert list(Path(tmp_path).glob("*.jsonl"))
-
-    def test_db_writes_only_the_database(self, tmp_path: Path) -> None:
-        run_log = make_db_run_log(tmp_path, destination="db")
+    def test_a_record_is_written_to_the_database(self, tmp_path: Path) -> None:
+        run_log = make_run_log(tmp_path)
 
         assert run_log.append("ROW_COUNT", count_name="a", count=1) == 1
 
@@ -126,17 +117,17 @@ class TestDestination:
         assert [row["record_type"] for row in rows] == ["ROW_COUNT"]
         # The envelope is written by column; what the caller supplied for this
         # record type goes to that type's own jsonb column, selected by
-        # record_type. There is no generic `fields` bucket to hide a stamped
-        # field in, and no other payload column is written.
-        assert rows[0]["row_count"] == {"count_name": "a", "count": 1}
+        # record_type, with every field that has no column of its own. There is
+        # no generic `fields` bucket, and no other payload column is written.
+        payload = rows[0]["row_count"]
+        assert {"count_name": payload["count_name"], "count": payload["count"]} == {
+            "count_name": "a", "count": 1}
         assert "sql_execution" not in rows[0]
         # The database mints the identity; a root record names no parent.
         assert "parent_run_log_id" not in rows[0]
-        assert run_log.path() is None
-        assert not list(Path(tmp_path).glob("*.jsonl"))
 
     def test_a_failing_database_write_is_a_write_fault_not_a_crash(self, tmp_path: Path) -> None:
-        run_log = make_db_run_log(tmp_path, destination="db")
+        run_log = make_db_run_log(tmp_path)
 
         def _unreachable(record):
             raise OSError("database gone")
@@ -191,8 +182,8 @@ class TestTheDatabaseOutputUsesTheGovernedRoutine:
         from rey_lib.logs.log_writer import DatabaseLogWriter, LogWriter
         from tests.conftest import make_run_log
 
-        run_log = make_run_log(tmp_path, destination="db")
-        run_log.writer = LogWriter("db", database=DatabaseLogWriter(None))
+        run_log = make_run_log(tmp_path)
+        run_log.writer = LogWriter(DatabaseLogWriter(None))
 
         assert run_log.append("ROW_COUNT", count_name="a", count=1) is None
 
@@ -208,19 +199,30 @@ class TestTheAssemblyHandsOverTheLaunchControl:
         control = object()
         writer = build_log_writer(SimpleNamespace(shared_control=control), "run")
 
-        assert writer.mode == "db"
         assert writer._database._control is control
 
-    @pytest.mark.parametrize("mode", ["db", "both"])
-    def test_a_database_mode_without_a_control_refuses_at_launch(self, mode: str) -> None:
+    def test_a_launch_without_a_control_refuses(self) -> None:
         from types import SimpleNamespace
 
         from rey_lib.errors.error_utils import ConfigError
         from rey_lib.logs.log_writer import build_log_writer
 
         ctx = SimpleNamespace(run_timestamp="20260822_000000",
-                              logging=SimpleNamespace(run_store=mode))
+                              logging=SimpleNamespace(run_store="db"))
         with pytest.raises(ConfigError, match="no Control"):
+            build_log_writer(ctx, "run")
+
+    @pytest.mark.parametrize("mode", ["jsonl", "both"])
+    def test_a_retired_run_store_is_refused_at_launch(self, mode: str) -> None:
+        """jsonl and both are retired (#1946): named, they are refused, never ignored."""
+        from types import SimpleNamespace
+
+        from rey_lib.errors.error_utils import ConfigError
+        from rey_lib.logs.log_writer import build_log_writer
+
+        ctx = SimpleNamespace(run_timestamp="20260822_000000", shared_control=object(),
+                              logging=SimpleNamespace(run_store=mode))
+        with pytest.raises(ConfigError, match="run_store"):
             build_log_writer(ctx, "run")
 
 

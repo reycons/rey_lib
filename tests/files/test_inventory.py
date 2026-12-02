@@ -135,12 +135,10 @@ def _ctx(tmp_path: Path) -> SimpleNamespace:
 
 
 def _run_log_records(run_log) -> list[dict]:
-    """The records this run log wrote, read from its own path."""
-    return [
-        json.loads(line)
-        for line in Path(run_log.path()).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    """The records this run log wrote, read back from the database stand-in."""
+    from tests.conftest import written_records
+
+    return written_records(run_log)
 
 
 def _manifest_rows(ctx: SimpleNamespace) -> list[dict]:

@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tests.conftest import make_db_run_log
+from tests.conftest import make_db_run_log, written_records
 from typing import Any
 
 from rey_lib.config.config_utils import Namespace
@@ -45,10 +45,9 @@ def _ctx(tmp_path: Path) -> Namespace:
     )
 
 
-def _records(tmp_path: Path) -> list[dict[str, Any]]:
+def _records(run_log: Any) -> list[dict[str, Any]]:
     """Return every record appended to the run log, in emission order."""
-    log = next(tmp_path.glob("*.jsonl"))
-    return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+    return written_records(run_log)
 
 
 def _by_type(records: list[dict[str, Any]], record_type: str) -> list[dict[str, Any]]:
@@ -71,7 +70,7 @@ def _identity(record: dict[str, Any]) -> tuple[int, int | None, int]:
 def test_pipeline_delayed_descent_anchors_to_the_pipeline_owner(tmp_path: Path) -> None:
     """Pipeline-level records written before the descent must not own the step."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     log_run_record(run_log, "CONFIG_FILE_REFERENCE", path="installation.yaml")
@@ -80,7 +79,7 @@ def test_pipeline_delayed_descent_anchors_to_the_pipeline_owner(tmp_path: Path) 
     run_log.set_nest_level("pipeline_step")
     log_run_record(run_log, "STEP_START", step_name="prepare_trade_files")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     run_start = _by_type(records, "RUN_START")[0]
     step_start = _by_type(records, "STEP_START")[0]
     # The step belongs to the pipeline, not to the EXECUTION_PLAN written just before it.
@@ -92,7 +91,7 @@ def test_pipeline_delayed_descent_anchors_to_the_pipeline_owner(tmp_path: Path) 
 def test_step_delayed_descent_anchors_to_the_step_owner(tmp_path: Path) -> None:
     """Step-level records written before the descent must not own the app."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     run_log.set_nest_level("pipeline_step")
@@ -102,7 +101,7 @@ def test_step_delayed_descent_anchors_to_the_step_owner(tmp_path: Path) -> None:
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="data_engine")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     step_start = _by_type(records, "STEP_START")[0]
     app_start = _by_type(records, "RUN_START")[1]
     # The app belongs to the step, not to the APP_EXECUTION written just before it.
@@ -114,7 +113,7 @@ def test_step_delayed_descent_anchors_to_the_step_owner(tmp_path: Path) -> None:
 def test_app_delayed_descent_anchors_to_the_app_owner(tmp_path: Path) -> None:
     """App-level records written before the descent must not own the nested scope."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="rey_analyzer")
     log_run_record(run_log, "INPUT_DISCOVERED", path="a.csv")
@@ -122,7 +121,7 @@ def test_app_delayed_descent_anchors_to_the_app_owner(tmp_path: Path) -> None:
     run_log.enter()
     log_run_record(run_log, "INPUT_FILE_REFERENCE", source_name="a.csv")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     app_start = _by_type(records, "RUN_START")[0]
     analysis = _by_type(records, "INPUT_FILE_REFERENCE")[0]
     # The analysis scope belongs to the app, not to the last INPUT_DISCOVERED.
@@ -134,7 +133,7 @@ def test_app_delayed_descent_anchors_to_the_app_owner(tmp_path: Path) -> None:
 def test_sibling_pipeline_steps_share_the_pipeline_owner(tmp_path: Path) -> None:
     """Both steps parent to the pipeline despite intervening pipeline/step records."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     log_run_record(run_log, "CONFIG_FILE_REFERENCE", path="pipeline.yaml")
@@ -148,7 +147,7 @@ def test_sibling_pipeline_steps_share_the_pipeline_owner(tmp_path: Path) -> None
     run_log.set_nest_level("pipeline_step")
     log_run_record(run_log, "STEP_START", step_name="redact_trade_inbox")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     run_start = _by_type(records, "RUN_START")[0]
     first, second = _by_type(records, "STEP_START")
     assert int(first["parent_run_log_id"]) == int(run_start["run_log_id"])
@@ -166,7 +165,7 @@ def test_each_app_execution_has_its_own_pipeline_step(tmp_path: Path) -> None:
     base is re-asserted in the inner finally the instant each app returns.
     """
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     # Step one invokes rey_analyzer.
@@ -182,7 +181,7 @@ def test_each_app_execution_has_its_own_pipeline_step(tmp_path: Path) -> None:
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="rey_analyzer")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     pipeline = _by_type(records, "RUN_START")[0]
     first_step, second_step = _by_type(records, "STEP_START")
     first_app, second_app = _by_type(records, "RUN_START")[1:3]
@@ -203,7 +202,7 @@ def test_workflow_nests_inside_its_app_under_the_step(tmp_path: Path) -> None:
     before the descent must not re-anchor the level below.
     """
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     log_run_record(run_log, "EXECUTION_PLAN")
@@ -219,7 +218,7 @@ def test_workflow_nests_inside_its_app_under_the_step(tmp_path: Path) -> None:
     run_log.set_nest_level("workflow_step")
     log_run_record(run_log, "STEP_START", app="data_engine", step_name="extract")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     pipeline, app_start, workflow = _by_type(records, "RUN_START")
     pipeline_step, workflow_step = _by_type(records, "STEP_START")
     assert _identity(pipeline) == (1, _ROOT, 1)
@@ -237,7 +236,7 @@ def test_workflow_nests_inside_its_app_under_the_step(tmp_path: Path) -> None:
 def test_successful_return_then_descent_anchors_to_the_new_step(tmp_path: Path) -> None:
     """After a step completes, the next step's app parents to the next step."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     # Step one runs an app and completes.
@@ -253,7 +252,7 @@ def test_successful_return_then_descent_anchors_to_the_new_step(tmp_path: Path) 
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="rey_analyzer")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     second_step = _by_type(records, "STEP_START")[1]
     second_app = _by_type(records, "RUN_START")[2]
     # The second app belongs to the second step, not the first.
@@ -265,7 +264,7 @@ def test_successful_return_then_descent_anchors_to_the_new_step(tmp_path: Path) 
 def test_failed_return_then_descent_anchors_to_the_new_step(tmp_path: Path) -> None:
     """A failed step resets ownership exactly as the success path does."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("pipeline")
     log_run_record(run_log, "RUN_START", pipeline_name="demo_pipeline")
     # Step one fails inside its app.
@@ -282,7 +281,7 @@ def test_failed_return_then_descent_anchors_to_the_new_step(tmp_path: Path) -> N
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="rey_analyzer")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     pipeline = _by_type(records, "RUN_START")[0]
     failure = _by_type(records, "STEP_FAILURE")[0]
     second_step = _by_type(records, "STEP_START")[1]
@@ -297,7 +296,7 @@ def test_failed_return_then_descent_anchors_to_the_new_step(tmp_path: Path) -> N
 def test_direct_app_with_intervening_records(tmp_path: Path) -> None:
     """A directly invoked app owns its nested scope despite intervening records."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("app")
     log_run_record(run_log, "RUN_START", app="data_engine")
     log_run_record(run_log, "INPUT_DISCOVERED", path="a.csv")
@@ -305,7 +304,7 @@ def test_direct_app_with_intervening_records(tmp_path: Path) -> None:
     run_log.set_nest_level("workflow")
     log_run_record(run_log, "RUN_START", app="data_engine", workflow="daily_load")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     app_start, workflow = _by_type(records, "RUN_START")
     assert _identity(app_start) == (1, _ROOT, 3)
     assert _identity(workflow) == (4, int(app_start["run_log_id"]), 4)
@@ -314,7 +313,7 @@ def test_direct_app_with_intervening_records(tmp_path: Path) -> None:
 def test_direct_workflow_with_intervening_records(tmp_path: Path) -> None:
     """A directly invoked workflow owns its steps despite intervening records."""
     ctx = _ctx(tmp_path)
-    run_log = make_db_run_log(tmp_path, path=getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None))
+    run_log = make_db_run_log(tmp_path)
     run_log.set_nest_level("workflow")
     log_run_record(run_log, "RUN_START", workflow="daily_load")
     log_run_record(run_log, "INPUT_DISCOVERED", path="a.csv")
@@ -322,7 +321,7 @@ def test_direct_workflow_with_intervening_records(tmp_path: Path) -> None:
     run_log.set_nest_level("workflow_step")
     log_run_record(run_log, "STEP_START", step_name="extract")
 
-    records = _records(tmp_path)
+    records = _records(run_log)
     workflow = _by_type(records, "RUN_START")[0]
     step = _by_type(records, "STEP_START")[0]
     assert _identity(workflow) == (1, _ROOT, 4)

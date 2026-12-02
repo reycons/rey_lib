@@ -54,7 +54,7 @@ def _base_record(ctx, record_type: str, message: str) -> dict:
                 or getattr(ctx, "name", "") or ""),
         run_id=run_id,
         run_timestamp=run_timestamp,
-        writer=LogWriter("db", database=DatabaseLogWriter(control=None)),
+        writer=LogWriter(DatabaseLogWriter(control=None)),
         builder=builder,
         workflow=getattr(ctx, "workflow_name", None),
         pipeline=getattr(ctx, "pipeline_name", None),
@@ -227,15 +227,11 @@ class TestAmbientRecordsCarryTheSameLineage:
     """A file operation written through the bound run is enriched identically."""
 
     def test_bind_run_captures_lineage_for_ambient_records(self, tmp_path: Path) -> None:
-        log = tmp_path / "amalgamate.20260821_101500.jsonl"
-        log.write_text("", encoding="utf-8")
-        import json
-
-        from tests.conftest import make_run_log
+        from tests.conftest import make_run_log, written_records
 
         from rey_lib.logs.file_records import record_file_operation
 
-        ambient = make_run_log(tmp_path, path=str(log), app="data_engine",
+        ambient = make_run_log(tmp_path, app="data_engine",
                                run_id="R102", run_timestamp="20260821_101500")
         ambient.bind_lineage(parent_run_id="R101", subject_type="app",
                              pipeline_run_id="R100")
@@ -247,8 +243,7 @@ class TestAmbientRecordsCarryTheSameLineage:
             # The bound run log writes the ambient record, so it carries the same
             # lineage as anything else that run log writes.
             record_file_operation("read", source_path=str(tmp_path / "x"))
-            record = [json.loads(line) for line in
-                      log.read_text(encoding="utf-8").splitlines() if line.strip()][-1]
+            record = written_records(ambient)[-1]
             assert record["record_type"] == "FILE_OPERATION"
             assert record["parent_run_id"] == "R101"
             assert record["subject_type"] == "app"

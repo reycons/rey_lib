@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from tests.conftest import recorded_run  # noqa: F401  (fixture)
 
 from rey_lib.config.bootstrap import build_ctx_for_app
+from rey_lib.logs.run_log import RunLogRecord
 
 
 
@@ -72,17 +73,8 @@ def test_log_utils_public_api_includes_package_facade_exports() -> None:
 
 
 def test_httpx_429_records_are_promoted_to_warning(run_log, recorded_run, tmp_path) -> None:
-    """OpenAI/HTTPX 429 messages are warning-level in text and JSONL logs."""
-    ctx = SimpleNamespace(
-        logging=SimpleNamespace(run_store="jsonl"),
-        env="test",
-        log_level="INFO",
-        log_path=str(tmp_path / "app.{operation}.{timestamp}.log"),
-        jsonl_path=str(tmp_path / "app.{operation}.{timestamp}.jsonl"),
-        jsonl_ctx_fields=(),
-        # Opt in to the legacy readable log so the text handler is exercised too.
-        readable_enabled=True,
-    )
+    """OpenAI/HTTPX 429 messages are warning-level in the run log."""
+    ctx = SimpleNamespace(env="test", log_level="INFO", jsonl_ctx_fields=())
     build_ctx_for_app(ctx=ctx, operation="run")
 
     logger = logging.getLogger("httpx")
@@ -94,75 +86,15 @@ def test_httpx_429_records_are_promoted_to_warning(run_log, recorded_run, tmp_pa
     for handler in logging.getLogger().handlers:
         handler.flush()
 
-    text_log = next(tmp_path.glob("*.log")).read_text(encoding="utf-8")
-    json_log = next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8")
-    record = json.loads(json_log.strip())
+    records = [RunLogRecord(row).record()
+               for row in ctx.shared_control.run_log_records(ctx.run_id)]
+    [record] = [one for one in records if "429 Too Many Requests" in str(one.get("message"))]
 
-    assert "WARNING" in text_log
-    assert "429 Too Many Requests" in text_log
+    assert record["record_type"] == "WARNING"
     assert record["level"] == "WARNING"
     assert "429 Too Many Requests" in record["message"]
 
 
-def test_configuration_writes_jsonl_only_when_only_text_log_configured(run_log, recorded_run, tmp_path) -> None:
-    """JSONL is written beside the configured log_path; no readable log is produced."""
-    ctx = SimpleNamespace(
-        logging=SimpleNamespace(run_store="jsonl"),
-        env="test",
-        log_level="INFO",
-        app_name="sample_app",
-        log_path=str(tmp_path / "sample.{operation}.{timestamp}.log"),
-        jsonl_ctx_fields=(),
-    )
-
-    build_ctx_for_app(ctx=ctx, operation="run")
-    logging.getLogger("sample").info("hello")
-
-    for handler in logging.getLogger().handlers:
-        handler.flush()
-
-    jsonl_log = next(tmp_path.glob("*.jsonl"))
-
-    # New runs produce only the JSONL run log, written beside the configured path.
-    assert list(tmp_path.glob("*.log")) == []
-    assert json.loads(jsonl_log.read_text(encoding="utf-8"))["message"] == "hello"
-    assert ctx.log_file == str(jsonl_log.resolve())
-
-
-def test_the_database_mode_writes_no_jsonl(
-    run_log, recorded_run, tmp_path, monkeypatch,
-) -> None:
-    """logging.run_store: db writes the database and no JSONL file at all.
-
-    The database output is stood in for: its rows are captured as
-    DatabaseLogWriter translates them. The readable log is opted into so the
-    text handler shows the event reached the pipeline.
-    """
-    from rey_lib.logs import log_writer
-
-    rows: list[dict] = []
-    monkeypatch.setattr(
-        log_writer.DatabaseLogWriter, "write",
-        lambda self, record: rows.append(self.row(record)) or len(rows),
-    )
-    ctx = SimpleNamespace(
-        env="test",
-        log_level="INFO",
-        log_path=str(tmp_path / "sample.{operation}.{timestamp}.log"),
-        logging=SimpleNamespace(run_store="db", readable_enabled=True),
-    )
-
-    build_ctx_for_app(ctx=ctx, operation="run")
-    logging.getLogger("sample").info("hello")
-
-    for handler in logging.getLogger().handlers:
-        handler.flush()
-
-    assert next(tmp_path.glob("*.log")).read_text(encoding="utf-8")
-    assert list(tmp_path.glob("*.jsonl")) == []
-    hello = [row for row in rows if row.get("message") == "hello"]
-    assert hello and hello[0]["record_type"] == "INFO"
-    assert hello[0]["info"] == {"logger": "sample"}
 
 
 
@@ -189,65 +121,13 @@ def test_the_database_mode_writes_no_jsonl(
 
 def test_configuration_works_without_env_attribute(run_log, recorded_run, tmp_path) -> None:
     """ctx built via build_ctx_from_path has no .env — must not raise."""
-    ctx = SimpleNamespace(
-        logging=SimpleNamespace(run_store="jsonl"),
-        log_level="INFO",
-        log_path=str(tmp_path / "app.{operation}.{timestamp}.log"),
-        jsonl_ctx_fields=(),
-    )
+    ctx = SimpleNamespace(log_level="INFO", jsonl_ctx_fields=())
     build_ctx_for_app(ctx=ctx, operation="run")
     logging.getLogger("sample").info("no-env ctx")
 
     for handler in logging.getLogger().handlers:
         handler.flush()
 
-    assert next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8")
-
-
-def test_configuration_accepts_path_object_for_log_path(run_log, recorded_run, tmp_path) -> None:
-    """PathResolver sets log_path as a Path; configuration must handle it."""
-    from pathlib import Path
-
-    log_template = Path(tmp_path) / "app.{operation}.{timestamp}.log"
-    ctx = SimpleNamespace(
-        logging=SimpleNamespace(run_store="jsonl"),
-        log_level="INFO",
-        log_path=log_template,
-        jsonl_ctx_fields=(),
-    )
-    build_ctx_for_app(ctx=ctx, operation="run")
-    logging.getLogger("path_test").info("path object ctx")
-
-    for handler in logging.getLogger().handlers:
-        handler.flush()
-
-    # A Path log_path is accepted and used to place the JSONL run log; no readable
-    # log is produced for new runs.
-    logs = list(tmp_path.glob("*.jsonl"))
-    assert len(logs) == 1
-    assert "run" in logs[0].name
-    assert list(tmp_path.glob("*.log")) == []
-
-
-def test_configuration_substitutes_operation_and_timestamp(run_log, recorded_run, tmp_path) -> None:
-    """{operation} and {timestamp} in the resolved log path are filled at runtime."""
-    ctx = SimpleNamespace(
-        logging=SimpleNamespace(run_store="jsonl"),
-        log_level="INFO",
-        log_path=str(tmp_path / "app.{operation}.{timestamp}.log"),
-        jsonl_path=str(tmp_path / "app.{operation}.{timestamp}.jsonl"),
-        jsonl_ctx_fields=(),
-    )
-    build_ctx_for_app(ctx=ctx, operation="ingest")
-    logging.getLogger("sub").info("check placeholders")
-
-    for handler in logging.getLogger().handlers:
-        handler.flush()
-
-    jsonl_files = list(tmp_path.glob("*.jsonl"))
-    # No readable execution log for new runs; substitution is verified on the JSONL.
-    assert list(tmp_path.glob("*.log")) == []
-    assert len(jsonl_files) == 1
-    assert "ingest" in jsonl_files[0].name
-    assert "{operation}" not in jsonl_files[0].name
-    assert "{timestamp}" not in jsonl_files[0].name
+    messages = [RunLogRecord(row).record().get("message")
+                for row in ctx.shared_control.run_log_records(ctx.run_id)]
+    assert "no-env ctx" in messages

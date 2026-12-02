@@ -16,7 +16,9 @@ from types import SimpleNamespace
 import pytest
 
 
-from tests.conftest import make_db_run_log, start_test_run
+from typing import Any
+
+from tests.conftest import make_db_run_log, start_test_run, written_records
 
 from rey_lib.logs import (
     bind_correlation,
@@ -55,12 +57,8 @@ def _ctx(tmp_path: Path) -> SimpleNamespace:
     it through ``rey_lib.run`` before logging opens, so the fixture does the
     same rather than relying on the write path to invent one.
     """
+    del tmp_path
     ctx = SimpleNamespace(
-        log_file=str(tmp_path / "app.scan.jsonl"),
-        # AppLogger's configuration resolves the run log and names it on both fields; the
-        # fixture does the same so code reading the path as a fact about the
-        # execution sees the file the owner writes.
-        run_log_path=str(tmp_path / "app.scan.jsonl"),
         owner_app_name="data_engine",
         workflow_name="transform_load",
     )
@@ -79,31 +77,12 @@ def _log(ctx: SimpleNamespace, tmp_path: Path):
         app=str(getattr(ctx, "owner_app_name", "") or "data_engine"),
         run_id=ctx.run_id,
         run_timestamp=str(ctx.run_timestamp),
-        path=str(getattr(ctx, "run_log_path", None) or getattr(ctx, "log_file", None)),
     )
 
 
-def _read(path: Path) -> list[dict]:
-    """Read all JSONL records from a run-log file."""
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-
-
-def test_run_log_named_with_run_timestamp(tmp_path: Path) -> None:
-    """The JSONL file is named beside the configured log path, with the run timestamp.
-
-    The path is the JSONL writer's, resolved when the logging writer is
-    assembled (backlog logging.app_logger.s8_json_output_cleanup).
-    """
-    from rey_lib.logs.log_writer import build_log_writer
-
-    ctx = SimpleNamespace(
-        run_timestamp="20260822_000000",
-        log_path=str(tmp_path / "transform_load.{operation}.{timestamp}.log"),
-        logging=SimpleNamespace(run_store="jsonl"),
-    )
-    path = build_log_writer(ctx, "scan").json_path()
-    assert path.name == "transform_load.scan.20260822_000000.jsonl"
-    assert path.parent == tmp_path
+def _read(run_log: Any) -> list[dict]:
+    """Every record the run log wrote, read back from the database stand-in."""
+    return written_records(run_log)
 
 
 def test_log_execution_plan_writes_execution_grouped_record(tmp_path: Path) -> None:
@@ -117,7 +96,7 @@ def test_log_execution_plan_writes_execution_grouped_record(tmp_path: Path) -> N
     ]
     log_execution_plan(run_log, total_steps=2, steps=steps)
 
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     plans = [r for r in records if r["record_type"] == "EXECUTION_PLAN"]
     assert len(plans) == 1
     plan = plans[0]
@@ -137,7 +116,7 @@ def test_records_carry_run_id_and_group(tmp_path: Path) -> None:
     log_run_summary(run_log, {"steps": 1, "status": "success"})
     log_run_complete(run_log, "success")
 
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     assert all(r["run_id"] == ctx.run_id for r in records)
     by_type = {r["record_type"]: r for r in records}
     assert by_type["RUN_START"]["record_group"] == "execution"
@@ -153,7 +132,7 @@ def test_append_only_accumulates(tmp_path: Path) -> None:
     log_run_start(run_log)
     log_artifact_reference(run_log, str(tmp_path / "out.csv"), role="output")
     log_run_complete(run_log, "success")
-    assert len(_read(Path(run_log.path()))) == 3
+    assert len(_read(run_log)) == 3
 
 
 def test_run_app_operation_success_records_lifecycle(tmp_path: Path) -> None:
@@ -164,7 +143,7 @@ def test_run_app_operation_success_records_lifecycle(tmp_path: Path) -> None:
     result = lifecycle_run_app_operation(ctx, run_log, "transform", lambda: 0)
 
     assert result == 0
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     # The execution JSONL stays the authoritative event log — no summary record.
     assert [record["record_type"] for record in records] == ["RUN_START", "RUN_COMPLETE"]
     assert records[0]["operation"] == "transform"
@@ -195,7 +174,7 @@ def test_run_app_operation_records_what_it_was_asked_to_do(tmp_path: Path) -> No
             settings={"table": "test", "connection": "", "apply": False},
         )
 
-    start = _read(Path(run_log.path()))[0]
+    start = _read(run_log)[0]
     assert start["record_type"] == "RUN_START"
     # The empty one is the point: it is what explains the refusal.
     assert start["settings"] == {"table": "test", "connection": "", "apply": False}
@@ -210,7 +189,7 @@ def test_run_app_operation_records_no_settings_when_given_none(
     run_log = _log(ctx, tmp_path)
     lifecycle_run_app_operation(ctx, run_log, "transform", lambda: 0)
 
-    start = _read(Path(run_log.path()))[0]
+    start = _read(run_log)[0]
     assert "settings" not in start
     assert "requested_by" not in start
 
@@ -237,7 +216,7 @@ def test_run_app_operation_records_the_signed_in_requester(tmp_path: Path) -> No
     finally:
         connection_owner().withdraw(identity)
 
-    start = _read(Path(run_log.path()))[0]
+    start = _read(run_log)[0]
     assert start["record_type"] == "RUN_START"
     assert start["requested_by"] == {"login": "rey_admin",
                                      "issuer": "https://127.0.0.1/realms/rey"}
@@ -295,7 +274,7 @@ def test_run_app_operation_failure_records_error_and_reraises(
 
     assert raised.value.args == ("password=hunter2 failed",)
     assert [r for r in caplog.records if r.levelname == "ERROR"] == []
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     by_type = {record["record_type"]: record for record in records}
     assert [record["record_type"] for record in records] == [
         "RUN_START",
@@ -327,7 +306,7 @@ def test_run_app_operation_nonzero_result_records_failed_lifecycle(
     assert result == 1
     logged = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(logged) == 1 and isinstance(logged[0].exc_info[1], AppError)
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     by_type = {record["record_type"]: record for record in records}
     assert [record["record_type"] for record in records] == [
         "RUN_START",
@@ -341,19 +320,12 @@ def test_run_app_operation_nonzero_result_records_failed_lifecycle(
     assert not any(record["record_type"] == "RESULTS_SUMMARY" for record in records)
 
 
-def test_a_run_log_without_jsonl_has_no_path(tmp_path: Path) -> None:
-    """With JSONL not selected there is no JSONL path; none is manufactured."""
-    from tests.conftest import make_run_log
-
-    assert make_run_log(tmp_path, destination="db").path() is None
-
-
 def test_record_append_is_fail_safe(tmp_path: Path) -> None:
     """A record whose value is not JSON-serialisable is still written (default=str)."""
     ctx = _ctx(tmp_path)
     run_log = _log(ctx, tmp_path)
     log_run_start(run_log, weird=object())
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     assert records[0]["record_type"] == "RUN_START"
 
 
@@ -373,7 +345,7 @@ def test_typed_records_inherit_step_and_correlation_context(tmp_path: Path) -> N
         clear_correlation()
         clear_step()
 
-    record = _read(Path(run_log.path()))[0]
+    record = _read(run_log)[0]
     assert record["record_type"] == "INPUT_DISCOVERED"
     assert record["record_group"] == "files"
     assert record["record_subgroup"] == "input_files"
@@ -397,7 +369,7 @@ def test_write_side_sanitizer_masks_secret_like_keys(tmp_path: Path) -> None:
         metadata={"api_key": "abc", "nested": {"password": "pw"}, "safe": "ok"},
     )
 
-    record = _read(Path(run_log.path()))[0]
+    record = _read(run_log)[0]
     assert record["metadata"]["api_key"] == "[REDACTED]"
     assert record["metadata"]["nested"]["password"] == "[REDACTED]"
     assert record["metadata"]["safe"] == "ok"
@@ -445,7 +417,7 @@ def test_step_failure_returns_record_id_for_failed_run_complete(tmp_path: Path) 
         failure_message="loader failed",
     )
 
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     assert records[0]["record_type"] == "STEP_FAILURE"
     assert records[0]["error_message"]["failure_record_id"] == failure_id
     assert records[1]["record_type"] == "RUN_COMPLETE"
@@ -462,7 +434,7 @@ def test_new_event_helpers_emit_approved_record_types(tmp_path: Path) -> None:
     log_row_count(run_log, count_name="loaded", count=10, subject="trades")
     log_validation_result(run_log, validation_name="headers", status="success")
 
-    types = [record["record_type"] for record in _read(Path(run_log.path()))]
+    types = [record["record_type"] for record in _read(run_log)]
     assert types == ["SQL_EXECUTION", "ROW_COUNT", "VALIDATION_RESULT"]
 
 
@@ -470,25 +442,6 @@ def test_new_event_helpers_emit_approved_record_types(tmp_path: Path) -> None:
 
 
 
-
-
-def _write_run_log(
-    path: Path, run_timestamp: str, metadata: dict[str, str] | None = None,
-) -> Path:
-    """Write a minimal typed run log (RUN_START + RUN_COMPLETE) and return its path."""
-    run_id = f"r-{run_timestamp}"
-    start = {
-        "record_type": "RUN_START", "run_id": run_id, "run_timestamp": run_timestamp,
-        "timestamp": "2026-07-07T00:00:00+00:00", **(metadata or {}),
-    }
-    complete = {
-        "record_type": "RUN_COMPLETE", "run_id": run_id, "run_timestamp": run_timestamp,
-        "timestamp": "2026-07-07T00:05:00+00:00", "status": "success",
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(json.dumps(record) for record in (start, complete)),
-                    encoding="utf-8")
-    return path
 
 
 
@@ -511,7 +464,6 @@ def _write_run_log(
 
 def test_run_log_sections_project_execution_files_and_results(run_log, tmp_path: Path) -> None:
     """Run logs are projected into execution/files/results without exposing file content."""
-    log_path = tmp_path / "postgres_version_lint_comment.20260706_091845.jsonl"
     records = [
         {
             "record_type": "RUN_START",
@@ -554,10 +506,7 @@ def test_run_log_sections_project_execution_files_and_results(run_log, tmp_path:
             "status": "success",
         },
     ]
-    log_path.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
-
-    observed_records = [json.loads(line) for line in Path(log_path).read_text(encoding="utf-8").splitlines() if line.strip()]
-    files = run_log._run_log_sections(observed_records)
+    files = run_log._run_log_sections(records)
 
     assert files["execution"]["count"] == 2
     assert files["files"]["config_files"]["files"][0]["display_name"] == "workflow.yaml"
@@ -587,7 +536,7 @@ def test_writer_helpers_group_records_by_view(tmp_path: Path) -> None:
     log_run_summary(run_log, {"status": "success"})
     log_run_complete(run_log, "success")
 
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     by_type = {r["record_type"]: r for r in records}
 
     # Every record carries run identity.
@@ -611,8 +560,7 @@ def test_writer_helpers_group_records_by_view(tmp_path: Path) -> None:
     assert by_type["RUN_SUMMARY"]["record_group"] == "results"
 
     # And the projection routes each into the right operator section.
-    observed_records = [json.loads(line) for line in Path(Path(ctx.run_log_path)).read_text(encoding="utf-8").splitlines() if line.strip()]
-    sections = run_log._run_log_sections(observed_records)
+    sections = run_log._run_log_sections(records)
     assert sections["files"]["input_files"]["files"][0]["display_name"] == "file.csv"
     assert sections["files"]["config_files"]["files"][0]["display_name"] == "workflow.yaml"
     assert sections["files"]["artifacts"]["files"][0]["display_name"] == "report.json"
@@ -644,7 +592,7 @@ def test_config_reference_normalized_fields(tmp_path: Path) -> None:
         config_hash="abc123",
     )
 
-    record = _read(Path(run_log.path()))[0]
+    record = _read(run_log)[0]
     assert record["record_type"] == "CONFIG_FILE_REFERENCE"
     assert record["record_subgroup"] == "config_files"
     assert record["config_name"] == "workflow.yaml"
@@ -662,7 +610,7 @@ def test_nested_app_operation_does_not_emit_restore_policy(tmp_path: Path) -> No
     start_test_run(ctx)
     run_log = _log(ctx, tmp_path)
     lifecycle_run_app_operation(ctx, run_log, "transform", lambda: 0)
-    records = _read(Path(run_log.path()))
+    records = _read(run_log)
     assert records  # lifecycle records were written
     assert not any(r["record_type"] == "RUN_RESTORE_POLICY" for r in records)
 
@@ -684,7 +632,7 @@ def test_sql_execution_records_are_marked_sensitive(tmp_path: Path) -> None:
         status="succeeded", sql_label="a label",
     )
 
-    written = [r for r in _read(Path(run_log.path()))
+    written = [r for r in _read(run_log)
                if r["record_type"] == "SQL_EXECUTION"]
     assert len(written) == 1
     assert written[0][SENSITIVE_FIELD] is True
@@ -703,7 +651,7 @@ def test_the_marked_record_is_written_whole(tmp_path: Path) -> None:
         status="failed", error_message='column "salary" does not exist',
     )
 
-    record = [r for r in _read(Path(run_log.path()))
+    record = [r for r in _read(run_log)
               if r["record_type"] == "SQL_EXECUTION"][0]
     assert record[SENSITIVE_FIELD] is True
     # The driver's own wording is still there, for whoever may read it.
@@ -725,7 +673,7 @@ def test_an_unmarked_record_type_says_nothing(tmp_path: Path) -> None:
         {"sequence": 1, "step_id": "a", "step_name": "a", "app": "tool"},
     ])
 
-    plan = [r for r in _read(Path(run_log.path()))
+    plan = [r for r in _read(run_log)
             if r["record_type"] == "EXECUTION_PLAN"][0]
     assert SENSITIVE_FIELD not in plan
 
@@ -750,7 +698,7 @@ def test_a_caller_may_classify_any_record(tmp_path: Path) -> None:
     run_log.append("INFO", message="a note", info={"note": "x"},
                    **{SENSITIVE_FIELD: True})
 
-    note = [r for r in _read(Path(run_log.path()))
+    note = [r for r in _read(run_log)
             if r["record_type"] == "INFO"][0]
     assert note[SENSITIVE_FIELD] is True
     assert note["info"] == {"note": "x"}

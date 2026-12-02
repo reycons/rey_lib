@@ -13,18 +13,23 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from tests.conftest import make_run_log
+from typing import Any
+
+from tests.conftest import make_db_run_log, make_run_log, written_records
 
 from rey_lib.ai.evidence import package_of
 from rey_lib.logs.record_enrichment import log_run_record
 
 
-def _write_completed_run(path: Path, records: list[dict]) -> None:
-    """Emit a completed fixture through the hierarchy-stamped run-log writer."""
+def _write_completed_run(tmp_path: Path, records: list[dict]) -> Any:
+    """Emit a completed fixture through the hierarchy-stamped run-log writer.
+
+    Returns the run log that wrote it; its records are in the database stand-in
+    its Control holds.
+    """
     first = records[0]
-    run_log = make_run_log(
-        Path(path).parent,
-        path=str(path),
+    run_log = make_db_run_log(
+        tmp_path,
         app=first.get("app", ""),
         run_id=first["run_id"],
         run_timestamp=first["run_timestamp"],
@@ -39,32 +44,22 @@ def _write_completed_run(path: Path, records: list[dict]) -> None:
         ):
             fields.pop(envelope_field, None)
         log_run_record(run_log, record_type, **fields)
+    return run_log
 
 
-def _records(path: Path) -> list[dict]:
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line
-    ]
+def _records(run_log: Any) -> list[dict]:
+    return written_records(run_log)
 
 
-def _log(log_path: Path):
-    """The run log that owns the log at ``log_path``: finalization continues the
-    run the log's own records name."""
-    identity = {}
-    path = Path(log_path)
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                identity = json.loads(line)
-                break
+def _log(written: Any, tmp_path: Path):
+    """The run log that finalizes the written run: finalization continues the run
+    its own records name, through the same Control."""
+    identity = written_records(written)[0]
     return make_run_log(
-        path.parent,
-        path=str(path),
+        tmp_path,
+        control=written.control,
         app=str(identity.get("app") or "data_engine"),
-        run_id=str(identity.get("run_id")
-                   or "00000000-0000-4000-8000-000000000001"),
+        run_id=identity.get("run_id"),
         run_timestamp=str(identity.get("run_timestamp") or "20260822_000000"),
         pipeline=identity.get("pipeline_name"),
         workflow=identity.get("workflow_name"),
@@ -85,10 +80,8 @@ def _completed_records() -> list[dict]:
     ]
 
 
-def _unfinalized_run(tmp_path: Path) -> Path:
-    log_path = tmp_path / "demo.20260714_120000.jsonl"
-    _write_completed_run(log_path, _completed_records())
-    return log_path
+def _unfinalized_run(tmp_path: Path) -> Any:
+    return _write_completed_run(tmp_path, _completed_records())
 
 
 # ---------------------------------------------------------------------------
@@ -96,12 +89,12 @@ def _unfinalized_run(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 def test_close_writes_the_summary_and_phases_without_ai(tmp_path: Path) -> None:
-    log_path = _unfinalized_run(tmp_path)
-    before = [record["record_type"] for record in _records(log_path)]
+    written = _unfinalized_run(tmp_path)
+    before = [record["record_type"] for record in _records(written)]
 
-    _log(log_path).close()
+    _log(written, tmp_path).close()
 
-    types = [record["record_type"] for record in _records(log_path)]
+    types = [record["record_type"] for record in _records(written)]
     assert types[:len(before)] == before
     assert types[len(before):] == ["RESULTS_SUMMARY", "RUN_PHASES"]
     assert types.count("RUN_COMPLETE") == before.count("RUN_COMPLETE") == 1
@@ -111,24 +104,23 @@ def test_close_writes_the_summary_and_phases_without_ai(tmp_path: Path) -> None:
 
 
 def test_finalizing_twice_returns_the_one_summary(tmp_path: Path) -> None:
-    log_path = _unfinalized_run(tmp_path)
+    written = _unfinalized_run(tmp_path)
 
-    run_log = _log(log_path)
+    run_log = _log(written, tmp_path)
     run_log.close()
     run_log.close()
 
-    types = [record["record_type"] for record in _records(log_path)]
+    types = [record["record_type"] for record in _records(written)]
     assert types.count("RESULTS_SUMMARY") == 1
     assert types.count("RUN_PHASES") == 1
 
 
 def test_a_run_with_no_terminal_record_is_not_summarized(tmp_path: Path) -> None:
-    log_path = tmp_path / "demo.20260714_120000.jsonl"
-    _write_completed_run(log_path, _completed_records()[:-1])
+    written = _write_completed_run(tmp_path, _completed_records()[:-1])
 
-    _log(log_path).close()
+    _log(written, tmp_path).close()
 
-    assert not any(r["record_type"] == "RESULTS_SUMMARY" for r in _records(log_path))
+    assert not any(r["record_type"] == "RESULTS_SUMMARY" for r in _records(written))
 
 
 def test_finalization_calls_no_ai_and_builds_no_package() -> None:
@@ -162,9 +154,9 @@ def _task(contract_body: str = CONTRACT) -> SimpleNamespace:
 
 
 def test_the_package_pairs_the_tasks_contract_with_the_source_record(tmp_path: Path) -> None:
-    log_path = _unfinalized_run(tmp_path)
-    _log(log_path).close()
-    summary = next(r for r in _records(log_path) if r["record_type"] == "RESULTS_SUMMARY")
+    written = _unfinalized_run(tmp_path)
+    _log(written, tmp_path).close()
+    summary = next(r for r in _records(written) if r["record_type"] == "RESULTS_SUMMARY")
 
     package = package_of(_task(), summary, "RESULTS_SUMMARY", runtime=None)
 

@@ -34,7 +34,7 @@ def _context(
 ) -> FileRoutingContext:
     return FileRoutingContext(
         state_ctx=SimpleNamespace(),
-        run_log=make_run_log(root, path=str(root / "run.jsonl")),
+        run_log=make_run_log(root),
         application_name="test_app",
         operation="test_operation",
         routes=(

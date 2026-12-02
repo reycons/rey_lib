@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import make_db_run_log, start_test_run
+from tests.conftest import make_db_run_log, start_test_run, written_records
 from tests.support.workflow_runs import RecordingControl, parent_run
 
 from rey_lib.config.applications import Application, ApplicationOperation
@@ -39,19 +39,15 @@ def _step(handler: Any, *, settings: dict[str, Any] | None = None) -> WorkflowSt
 
 
 def _log(tmp_path: Path) -> Any:
-    """A run log for a launched-looking run, both destinations, ids minted."""
+    """A run log for a launched-looking run, ids minted."""
     tmp_path.mkdir(parents=True, exist_ok=True)
-    ctx = SimpleNamespace(log_file=str(tmp_path / "app.jsonl"))
+    ctx = SimpleNamespace()
     start_test_run(ctx)
-    return make_db_run_log(tmp_path, run_id=ctx.run_id, run_timestamp=str(ctx.run_timestamp),
-                           path=str(tmp_path / "app.jsonl"))
+    return make_db_run_log(tmp_path, run_id=ctx.run_id, run_timestamp=str(ctx.run_timestamp))
 
 
 def _read(run_log: Any) -> list[dict[str, Any]]:
-    path = Path(run_log.path())
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return written_records(run_log)
 
 
 def _child(control: RecordingControl, parent: Run) -> Run:
