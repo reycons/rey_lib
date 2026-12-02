@@ -80,6 +80,12 @@ _KNOWN_DRIFT: set[tuple[str, str, str, str]] = {
     ('rey_db_admin', 'serve', 'subject', 'parser'),
     ('rey_db_admin', 'serve', 'subject-kind', 'parser'),
     ('rey_db_admin', 'serve', 'table', 'parser'),
+    # A prepared standalone query's proposed Saved Query settings, added to serve by
+    # #1868 (rey_db_admin 5e8465d); the same hosted-cutover residue, owned by #945.
+    ('rey_db_admin', 'serve', 'backlog-ids', 'parser'),
+    ('rey_db_admin', 'serve', 'description', 'parser'),
+    ('rey_db_admin', 'serve', 'plan', 'parser'),
+    ('rey_db_admin', 'serve', 'query-name', 'parser'),
     ('rey_db_admin', 'shared', 'connection-alias', 'parser'),
     ('rey_db_admin', 'shared', 'log-level', 'parser'),
     ('rey_db_admin', 'shared', 'run-id', 'parser'),
