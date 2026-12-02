@@ -34,6 +34,9 @@ class AIEventKind(str, Enum):
     ARTIFACT_PRODUCED = "artifact_produced"
     USAGE_UPDATED = "usage_updated"
     RATE_LIMITED = "rate_limited"
+    COMPACTION_STARTED = "compaction_started"
+    COMPACTION_ENDED = "compaction_ended"
+    CONTEXT_MEASURED = "context_measured"
     EXECUTION_COMPLETED = "execution_completed"
     EXECUTION_FAILED = "execution_failed"
     EXECUTION_CANCELLED = "execution_cancelled"
@@ -148,6 +151,32 @@ class AIEvent:
         """
         return AIEvent(
             kind=AIEventKind.RATE_LIMITED, execution_id=execution_id, metadata=dict(metadata),
+        )
+
+    @staticmethod
+    def compaction_started(execution_id: str) -> "AIEvent":
+        """The engine began compacting its execution context (#1849)."""
+        return AIEvent(kind=AIEventKind.COMPACTION_STARTED, execution_id=execution_id)
+
+    @staticmethod
+    def compaction_ended(execution_id: str, metadata: dict[str, Any]) -> "AIEvent":
+        """The engine finished compacting its execution context (#1849).
+
+        What the engine stated about it -- its outcome, trigger, context size before
+        and after, its own duration -- travels as metadata; what it did not state
+        is absent, never estimated.
+        """
+        return AIEvent(
+            kind=AIEventKind.COMPACTION_ENDED, execution_id=execution_id, metadata=dict(metadata),
+        )
+
+    @staticmethod
+    def context_measured(execution_id: str, metadata: dict[str, Any]) -> "AIEvent":
+        """The engine's own reading of its execution context before and after a
+        request (#1849): its usage, limit and compaction threshold, or why it gave
+        none."""
+        return AIEvent(
+            kind=AIEventKind.CONTEXT_MEASURED, execution_id=execution_id, metadata=dict(metadata),
         )
 
     @staticmethod

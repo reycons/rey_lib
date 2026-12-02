@@ -95,6 +95,14 @@ _UPDATE = "<conversation_update>\n{}\n</conversation_update>"
 #: What resets a retained stateless engine session before each execution: the
 #: Claude CLI's own /clear (verified in #1725 S1: context back to the system prompt).
 _CLEAR = "/clear"
+#: What the Claude CLI states about a completed compaction (its compact_boundary's
+#: compact_metadata, observed in #1849): kept as stated. It states no token
+#: consumption for the compaction itself.
+_COMPACTION_STATED = ("trigger", "pre_tokens", "post_tokens", "duration_ms")
+#: The Claude CLI's context reading (get_context_usage) as Rey names it (#1849).
+_CONTEXT_STATED = {"totalTokens": "tokens", "maxTokens": "limit_tokens",
+                   "autoCompactThreshold": "compaction_threshold_tokens",
+                   "isAutoCompactEnabled": "compaction_enabled"}
 
 
 def _headless_claude(key: str) -> tuple[str, str]:
@@ -1148,6 +1156,12 @@ class AI:
         observable content, artifact or tool request; it is unknown for an
         unobserved non-streaming execution and does not claim provider first-token
         time (envelope text is buffered by the existing execution boundary).
+        An engine's compaction of its execution context is a ``compaction`` phase of
+        its own (#1849), and the timing's ``engine_context`` keeps what the engine
+        stated: its context before and after the request, its limit and compaction
+        threshold, and each compaction's start, end, elapsed time and stated sizes.
+        Anything not stated is listed unavailable; compaction token consumption
+        always is.
 
         Tool executions also journal canonical lifecycle/call/result events as
         INFO records, incrementally, so failure does not discard the exchange.
@@ -1188,21 +1202,71 @@ class AI:
         phases = PhaseTimeline(started=started, phase="package")
         pending_tools: set[str] = set()
         first_activity_ms: int | None = None
+        # The engine's execution context (#1849): its readings before and after the
+        # request, and each compaction it reported, timed on this execution's clock.
+        context: dict[str, dict[str, Any]] = {}
+        compactions: list[dict[str, Any]] = []
+        compacting_since: int | None = None
+
+        def engine_context() -> dict[str, Any]:
+            """What the engine stated about its execution context. A measurement it
+            did not state is named unavailable, never estimated; it never states
+            what a compaction itself consumed."""
+            before, after = context.get("before") or {}, context.get("after") or {}
+            # A compaction the engine began and never reported ending stays visible.
+            reported = compactions + ([{"started_ms": compacting_since, "result": "not ended"}]
+                                      if compacting_since is not None else [])
+            stated = {
+                "limit_tokens": after.get("limit_tokens", before.get("limit_tokens")),
+                "compaction_threshold_tokens": after.get(
+                    "compaction_threshold_tokens", before.get("compaction_threshold_tokens")),
+                "compaction_enabled": after.get(
+                    "compaction_enabled", before.get("compaction_enabled")),
+                "before_tokens": before.get("tokens"),
+                "after_tokens": after.get("tokens"),
+            }
+            reading_failed = {moment: reading["unavailable"]
+                              for moment, reading in context.items() if "unavailable" in reading}
+            return {**{name: value for name, value in stated.items() if value is not None},
+                    "compactions": reported,
+                    "unavailable": [name for name, value in stated.items() if value is None]
+                    + ["compaction_tokens_consumed"],
+                    **({"reading_failed": reading_failed} if reading_failed else {})}
 
         def timing() -> dict[str, Any]:
             phases.finish()
             return {"phases": phases.phases(), "total_ms": phases.total_ms(),
                     "unattributed_ms": phases.unattributed_ms(),
-                    "first_activity_ms": first_activity_ms}
+                    "first_activity_ms": first_activity_ms,
+                    "engine_context": engine_context()}
 
         def trace(event: AIEvent) -> None:
-            nonlocal first_activity_ms
+            nonlocal first_activity_ms, compacting_since
             elapsed_ms = int((time.monotonic() - started) * 1000)
             if first_activity_ms is None and event.kind in {
                 AIEventKind.CONTENT_DELTA, AIEventKind.STRUCTURED_DELTA,
                 AIEventKind.TOOL_CALL_REQUESTED, AIEventKind.ARTIFACT_PRODUCED,
             }:
                 first_activity_ms = elapsed_ms
+            if event.kind == AIEventKind.CONTEXT_MEASURED:
+                context.update(event.metadata)
+            elif event.kind == AIEventKind.COMPACTION_STARTED:
+                # Compaction is its own phase, never counted as the model's request time.
+                compacting_since = elapsed_ms
+                phases.enter("compaction")
+            elif event.kind == AIEventKind.COMPACTION_ENDED:
+                stated = dict(event.metadata)
+                compactions.append({
+                    **({"started_ms": compacting_since, "ended_ms": elapsed_ms,
+                        "elapsed_ms": elapsed_ms - compacting_since}
+                       if compacting_since is not None else {"ended_ms": elapsed_ms}),
+                    **stated,
+                    "unavailable": [name for name in _COMPACTION_STATED if name not in stated]
+                    + ["tokens_consumed"],
+                })
+                if compacting_since is not None:
+                    phases.enter("tool_wait" if pending_tools else "model")
+                compacting_since = None
             if event.tool_call is not None:
                 if not pending_tools:
                     phases.enter("tool_wait")
@@ -1553,6 +1617,7 @@ class AI:
             from claude_agent_sdk import (
                 ClaudeAgentOptions,
                 ClaudeSDKClient,
+                ClaudeSDKError,
                 CLIConnectionError,
                 CLINotFoundError,
                 ProcessError,
@@ -1696,6 +1761,26 @@ class AI:
                     corrections -= 1
                     message = str(invalid)
 
+        async def reading(client: Any) -> dict[str, Any]:
+            """The engine's own reading of its execution context, or why it gave none."""
+            try:
+                stated = await client.get_context_usage()
+            except ClaudeSDKError as error:
+                return {"unavailable": str(error)}
+            return {ours: stated.get(theirs) for theirs, ours in _CONTEXT_STATED.items()}
+
+        async def answered(client: Any) -> tuple[AIOutput, AIUsage]:
+            """``converse``; for an observed execution the engine's context is read before
+            and after it and told once the answer is in (#1849), so the reading never
+            stands in for the model's first response."""
+            if tell is None:
+                return await converse(client)
+            before = await reading(client)
+            outcome = await converse(client)
+            tell(AIEvent.context_measured(
+                execution_id, {"before": before, "after": await reading(client)}))
+            return outcome
+
         calls: list[AIToolCall] = []
         results: list[AIToolResult] = []
         measured: list[AIUsage] = []
@@ -1705,7 +1790,7 @@ class AI:
             async with ClaudeSDKClient(options=options) as client:
                 watcher = asyncio.create_task(withdraw(client))
                 try:
-                    return await converse(client)
+                    return await answered(client)
                 finally:
                     watcher.cancel()
 
@@ -1738,7 +1823,7 @@ class AI:
                     pass
             watcher = asyncio.create_task(withdraw(client))
             try:
-                return await converse(client)
+                return await answered(client)
             finally:
                 watcher.cancel()
 
@@ -1784,18 +1869,37 @@ class AI:
         """One Claude Agent SDK message as canonical AIEvents.
 
         Text as the model streams it, each tool call the model makes and each
-        result it is given, and the engine's rate-limit report. A complete
-        assistant message's text is not told again: it arrived as the stream.
-        Anything else tells an observer nothing it does not learn from these.
+        result it is given, the engine's rate-limit report, and its compaction of
+        its execution context (#1849): the start, and the end with what the engine
+        stated about it. A complete assistant message's text is not told again: it
+        arrived as the stream. Anything else tells an observer nothing it does not
+        learn from these.
         """
         from claude_agent_sdk import (  # noqa: PLC0415 -- AI's dependency only
             AssistantMessage,
             RateLimitEvent,
             StreamEvent,
+            SystemMessage,
             ToolResultBlock,
             ToolUseBlock,
             UserMessage,
         )
+
+        if isinstance(item, SystemMessage):
+            data = item.data or {}
+            if item.subtype == "status" and data.get("status") == "compacting":
+                return [AIEvent.compaction_started(execution_id)]
+            if item.subtype == "status" and data.get("compact_result") not in (None, "success"):
+                # A compaction that did not succeed has no boundary; its end is this.
+                return [AIEvent.compaction_ended(
+                    execution_id, {"result": data.get("compact_result")})]
+            if item.subtype == "compact_boundary":
+                stated = data.get("compact_metadata") or {}
+                return [AIEvent.compaction_ended(execution_id, {
+                    "result": "success",
+                    **{name: stated[name] for name in _COMPACTION_STATED if name in stated},
+                })]
+            return []
 
         if isinstance(item, StreamEvent):
             event = item.event or {}
