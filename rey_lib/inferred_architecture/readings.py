@@ -3440,6 +3440,13 @@ class StructureReading(ReadingCommon):
         held = {node_id for node_id in self.drawn if self.parent_of[node_id]}
         presentation.drop_hidden_lines(nodes, edges, self.map.flagged("hidden_connections"),
                                        self.map.flagged("hidden_relationships"), held)
+        # A double click zooms the view to a box (#1899) -- the Console's own presentation, the
+        # map unchanged -- but on an entry point or a symbol, which drill (double_click).
+        entries = self._entries()
+        for node in nodes:
+            drawn = self.drawn.get(node["id"])
+            if drawn is not None and node["id"] not in entries and drawn.code_symbol_id is None:
+                node["double"] = "zoom"
         self.pairs = dict(presentation.structure_pills)
         self.lineage_ids = set(self.pairs)
         self._retain(presentation)
