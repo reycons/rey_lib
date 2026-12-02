@@ -1171,12 +1171,20 @@ def test_application_map_is_scoped_and_has_no_estate_navigation(monkeypatch):
         def object_map_flow_operations(self): return []
         def object_map_flow_requests(self): return []
         def map_layout(self, *_): return None  # its layout persistence (#1492): none saved
+        # Its overview is the application's code structure (#1826): nothing indexed here.
+        def object_map_structure_children(self, *_): return []
+        def object_map_structure_links(self, *_): return []
+        def object_map_structure_governance(self, *_): return []
+        def object_map_application(self, *_): return []
     held = ObjectMap.for_application('example', Control())
     assert held.projection()['subject'] == {'kind':'application', 'application':'example'}
-    assert held.projection()['focus'] == {'flow':None, 'application':'example'}
-    assert all(s['label'] != 'Applications' for s in held.projection()['path'])
-    held.focus()
+    # It opens on the application's own structure (#1826), with no estate navigation.
+    assert held.projection()['projection'] == 'structure'
+    assert [s['label'] for s in held.projection()['path']] == ['example']
+    # Its Flow reading beside it stays the application's.
+    held.focus(reading='flow')
     assert held.projection()['focus']['application'] == 'example'
+    assert all(s['label'] != 'Applications' for s in held.projection()['path'])
     with pytest.raises(module.AppError, match='another application'):
         held.focus(application='missing')
     with pytest.raises(module.AppError, match='no flow'):

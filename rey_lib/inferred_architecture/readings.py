@@ -1133,6 +1133,20 @@ class FlowReading(ReadingCommon):
     READS: ClassVar[tuple[str, ...]] = ("flows", "flow_commands", "flow_operations",
                                         "flow_requests")
     OPENING: ClassVar[dict[str, Any]] = {"flow": None}
+    #: An application's declared inputs (#1304): each kind, the read stating it, its id and
+    #: its name -- the one statement of them, read here and by the Code Map's entry points.
+    DECLARATIONS: ClassVar[tuple[tuple[str, str, str, str], ...]] = (
+        ("command", "flow_commands", "application_command_id", "command_name"),
+        ("request", "flow_requests", "application_request_id", "request_name"),
+        ("operation", "flow_operations", "application_operation_id", "operation_name"))
+    #: How each kind of declared input is named on a map.
+    _DECLARATION_KINDS: ClassVar[dict[str, str]] = {
+        "command": "CLI", "request": "Request", "operation": "Operation"}
+
+    @classmethod
+    def declaration_label(cls, kind: str, name: str) -> str:
+        """A declared input's label: its kind and its declared name, e.g. ``CLI: index``."""
+        return f"{cls._DECLARATION_KINDS[kind]}: {name}"
 
     def __init__(self, owner: ObjectMap, *, subject: dict[str, Any], control: Any,
                  read: dict[str, Any], database: DatabaseSchema | None,
@@ -1144,6 +1158,10 @@ class FlowReading(ReadingCommon):
         #: The control-flow steps it has read through Control for the flows it showed:
         #: its own, never part of the map's read.
         self.flow_steps: list[dict[str, Any]] = []
+        # An application's map (#1826) opens this reading on that application's inputs, as
+        # its own focus answers an owned application -- not on the estate's applications.
+        if self.subject.get("kind") == "application":
+            self.focus({})
 
     def scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """The flows, a flow's declarations, or its control-flow steps."""
@@ -1398,17 +1416,14 @@ class FlowReading(ReadingCommon):
                           "label": "This application is not present in the code index", "role": "boundary"},
                          {"resolution": "application_not_indexed"})], []
             declarations: dict[str, _Mapped] = {}
-            for kind, read, id_key, name_key in (
-                    ("command", "flow_commands", "application_command_id", "command_name"),
-                    ("request", "flow_requests", "application_request_id", "request_name"),
-                    ("operation", "flow_operations", "application_operation_id", "operation_name")):
+            for kind, read, id_key, name_key in self.DECLARATIONS:
                 for row in self.read.get(read, []):
                     if row["application_name"] != application:
                         continue
                     identity = f"{kind}:{row[id_key]}"
                     existing = declarations.get(identity)
                     resolved = bool(row.get("code_symbol_id")) or bool(existing and not existing[0]["role"])
-                    declarations[identity] = ({"id": identity, "kind": "flow", "label": f"{dict(command='CLI', request='Request', operation='Operation')[kind]}: {row[name_key]}",
+                    declarations[identity] = ({"id": identity, "kind": "flow", "label": self.declaration_label(kind, row[name_key]),
                         "role": "" if resolved else "unresolved", "declaration_kind": kind,
                         "declaration_id": row[id_key], "flow_key": next(
                             f["flow_key"] for f in flows if f["entry_repository_key"] == application)}, row)
@@ -3235,6 +3250,8 @@ class StructureReading(ReadingCommon):
 
     KIND: ClassVar[str] = "structure"
     LABEL: ClassVar[str] = "Code Map"
+    #: An application's map (#1826) reads its declared inputs, as the Flow reading does.
+    READS: ClassVar[tuple[str, ...]] = FlowReading.READS
     OPENING: ClassVar[dict[str, Any]] = {"level": "structure"}
     NOTHING_PUBLISHED: ClassVar[str] = "The code index publishes no repository."
     #: How the map's Auto-arrange places it: by dependency level, dependents above what they
@@ -3255,19 +3272,57 @@ class StructureReading(ReadingCommon):
         #: focus named them since the last projection (then they govern; else the map's).
         self.screen_opened: list[str] = []
         self.focused_opened = False
+        #: What the screen last read (#1826) -- its structure (open containers, test code) and
+        #: that structure's children, dependencies and governance -- kept while it is the same.
+        self.structure_read: tuple[Any, ...] | None = None
+        #: The details last read, for the screen's structure and the selection they describe.
+        self.details_read: tuple[Any, Any, dict[str, Any] | None] | None = None
 
     def path(self) -> list[dict[str, Any]]:
-        """The estate: one screen, containers opening in place."""
+        """The estate -- or the application the map is of (#1826): one screen, containers
+        opening in place."""
+        application = self._application()
+        if application:
+            return [{"value": f"application:{application}", "label": application,
+                     "focus": dict(self.OPENING)}]
         return [{"value": "estate", "label": "Estate", "focus": dict(self.OPENING)}]
 
     def focus(self, focus: dict[str, Any]) -> None:
-        """The estate, its open containers (``opened``) and whether test code is drawn."""
+        """The estate, its open containers (``opened``) and whether test code is drawn. An
+        application's map (#1826) opens collapsed, as the estate does: the reader opens what
+        they want."""
         self.include_tests = bool(focus.get("include_tests", self.include_tests))
         self.screen = {**self.OPENING, **({"include_tests": True} if self.include_tests else {})}
         if "opened" in focus:
             self.screen_opened = [str(one) for one in focus.get("opened") or []]
             self.focused_opened = True
         self.edge_inspection = None
+
+    def _application(self) -> str | None:
+        """The application this map is of (#1826); None on the estate."""
+        return str(self.subject["application"]) if self.subject.get("kind") == "application" else None
+
+    def _entries(self) -> dict[str, list[tuple[str, dict[str, Any], dict[str, Any]]]]:
+        """The application's declared inputs its own code implements (#1826), by the node of
+        the implementing symbol: each one's label, the focus opening its flow on the Flow
+        reading, and the row its entry read states (its code_file_id and package_ids)."""
+        application = self._application()
+        if not application:
+            return {}
+        flow_key = next((one["flow_key"] for one in self.read.get("flows", [])
+                         if one["entry_repository_key"] == application), None)
+        entries: dict[str, list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
+        for kind, read, id_key, name_key in FlowReading.DECLARATIONS:
+            for row in self.read.get(read, []):
+                if (row["application_name"] != application or not row.get("code_symbol_id")
+                        or row.get("repository_key") != application or flow_key is None):
+                    continue
+                label = FlowReading.declaration_label(kind, row[name_key])
+                focus = {"reading": FlowReading.KIND, "flow": flow_key, f"{kind}_id": row[id_key]}
+                listed = entries.setdefault(f"symbol:{row['code_symbol_id']}", [])
+                if all(one[0] != label for one in listed):
+                    listed.append((label, focus, row))
+        return entries
 
     def scope(self) -> tuple[list[_Mapped], list[_Mapped]]:
         """The containers drawn and their dependencies, as the last projection read them."""
@@ -3282,7 +3337,12 @@ class StructureReading(ReadingCommon):
         """A container drills nowhere: it opens in place through its control."""
 
     def double_click(self, node_id: str) -> dict[str, Any] | None:
-        """A symbol opens its physical code map (#1638); anything else is selected."""
+        """An entry point opens its operation flow on the Flow reading (#1826); any other
+        symbol its physical code map (#1638); anything else is selected."""
+        entries = self._entries().get(node_id)
+        if entries:
+            self.map.focus(**entries[0][1])
+            return None
         held = self.drawn.get(node_id)
         if held is not None and held.code_symbol_id is not None:
             return {"identity": {"kind": "database_schema", "code_symbol_id": held.code_symbol_id}}
@@ -3326,7 +3386,12 @@ class StructureReading(ReadingCommon):
         wanted = list(dict.fromkeys(self.screen_opened if self.focused_opened
                                     else [one for one in held_opened if self._container(one)]))
         self.focused_opened = False
-        rows = self.control.object_map_structure_children(["", *wanted], self.include_tests)
+        # What this screen read is kept while its structure is the same (#1826), as the Flow
+        # reading keeps its steps and the Object reading its area context: a selection, a zoom
+        # or a pan draws again from it; opening, collapsing or test code reads again.
+        key = (tuple(wanted), self.include_tests)
+        kept = self.structure_read if self.structure_read and self.structure_read[0] == key else None
+        rows = kept[1] if kept else self.control.object_map_structure_children(["", *wanted], self.include_tests)
         visible = self._visible(rows, list(wanted))
         self.drawn = {}
         self.parent_of = {}
@@ -3346,19 +3411,27 @@ class StructureReading(ReadingCommon):
                            if not self._container(one) and one not in opened] + opened
         self.map.hold_lists({key: value for key, value in lists.items() if value})
         frontier = [node_id for node_id in self.drawn if node_id not in opened]
-        links = self.control.object_map_structure_links(frontier, self.include_tests) if frontier else []
+        links = kept[2] if kept else (
+            self.control.object_map_structure_links(frontier, self.include_tests) if frontier else [])
         # Each dependency the read states, held by the map (rule item 7): drawn from its object.
         dependencies = [self.map.hold_relationship(StructureDependency.read(row)) for row in links]
+        if self._application():
+            dependencies = self._application_scope(dependencies)
         # Governance (Phase 5): each canonical claim at the most specific drawn object holding
         # its owner -- open ones included, so an open container counts only its own -- by outcome.
+        governance = kept[3] if kept else (
+            self.control.object_map_structure_governance(list(self.drawn), self.include_tests)
+            if self.drawn else [])
+        self.structure_read = (key, rows, links, governance)
         evaluations: dict[str, dict[str, int]] = {}
-        for row in (self.control.object_map_structure_governance(list(self.drawn), self.include_tests)
-                    if self.drawn else []):
+        for row in governance:
             evaluations.setdefault(str(row["node_id"]), {})[str(row["outcome"])] = int(row["claim_count"])
         presentation = MapPresentation(self.map, self.map.current_focus)
         nodes, edges = presentation.structure(
             [(self.drawn[node_id], self.parent_of[node_id]) for node_id in self.drawn],
-            set(opened), dependencies, evaluations)
+            set(opened), dependencies, evaluations,
+            {node_id: " · ".join(one[0] for one in listed)
+             for node_id, listed in self._entries().items()})
         self.pairs = dict(presentation.structure_pills)
         self.lineage_ids = set(self.pairs)
         self._retain(presentation)
@@ -3370,6 +3443,35 @@ class StructureReading(ReadingCommon):
                 # Auto-arrange by dependency level (Structure101's levelized structure).
                 "arrangement": self.ARRANGEMENT}
 
+    def _application_scope(self, dependencies: list[Any]) -> list[Any]:
+        """An application's map (#1826): its own repository with everything open inside it,
+        and each other repository a dependency of it reaches -- collapsed, as the estate draws
+        it, or open on what it reaches, inside it; no other repository, and no dependency
+        between two others."""
+        root = f"repository:{self._application()}"
+
+        def holders(node_id: str) -> list[str]:
+            """The containers holding a drawn object, innermost first."""
+            chain: list[str] = []
+            while self.parent_of.get(node_id):
+                node_id = str(self.parent_of[node_id])
+                chain.append(node_id)
+            return chain
+
+        own = {node_id for node_id in self.drawn if ([node_id, *holders(node_id)])[-1] == root}
+        reached = {end for dependency in dependencies
+                   for near, end in ((dependency.source_node_id, dependency.target_node_id),
+                                     (dependency.target_node_id, dependency.source_node_id))
+                   if near in own and end not in own}
+        # What a dependency reaches inside an open repository is drawn inside it: the
+        # containers holding it are kept with it.
+        kept = own | reached | {up for end in reached for up in holders(end)}
+        self.drawn = {node_id: held for node_id, held in self.drawn.items() if node_id in kept}
+        self.parent_of = {node_id: parent for node_id, parent in self.parent_of.items()
+                          if node_id in kept}
+        return [one for one in dependencies
+                if one.source_node_id in kept and one.target_node_id in kept]
+
     def _container(self, name: str) -> bool:
         """Whether a name the map holds is one of this reading's structural containers -- the
         held object's own answer, never its name's form."""
@@ -3378,8 +3480,18 @@ class StructureReading(ReadingCommon):
     def _details(self, nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
         """The selection's details: a container's facts -- a repository's application, its
         canonical claims -- or a dependency's relationships; with nothing selected, the
-        estate's governance deficiencies."""
+        estate's governance deficiencies. Read once for a structure and a selection (#1826):
+        drawing again with the same ones reads nothing."""
         selected = self.map.selected or ""
+        structure = self.structure_read[0] if self.structure_read else None
+        if self.details_read and self.details_read[:2] == (structure, selected):
+            return self.details_read[2]
+        details = self._read_details(nodes, selected)
+        self.details_read = (structure, selected, details)
+        return details
+
+    def _read_details(self, nodes: list[dict[str, Any]], selected: str) -> dict[str, Any] | None:
+        """The details of ``selected`` -- nothing selected, the estate's -- as their reads state."""
         if not selected:
             return MapPresentation.estate_details(
                 self.control.object_map_structure_governance([], self.include_tests, ""),

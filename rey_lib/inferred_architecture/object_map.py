@@ -149,8 +149,10 @@ class ObjectMap:
         # An architecture map opened on the code index's structure (#1773) holds the Data
         # Flow reading beside it, as an Object map does.
         architecture = projection_kind in (OBJECT_PROJECTION, STRUCTURE_PROJECTION)
+        # A reading is offered where its reads are (#1826): Data Flow where the architecture's
+        # claims were read -- never empty on a map of no architecture, such as an application's.
         self._readings: tuple[str, ...] = (projection_kind,) + (
-            (DATA_FLOW_PROJECTION,) if architecture else ()) + (
+            (DATA_FLOW_PROJECTION,) if architecture and "claims" in read else ()) + (
             (FLOW_PROJECTION,) if architecture and "flows" in read else ())
         #: The selected node (#1099), which a click sets and the projection
         #: highlights. None when nothing is selected.
@@ -602,7 +604,9 @@ class ObjectMap:
 
     @classmethod
     def for_application(cls, application: str, control: Any) -> "ObjectMap":
-        """The selected application's input flows, with no estate-level navigation.
+        """The selected application's map, with no estate-level navigation (#1826): its code
+        structure -- its repository and what it depends on, collapsed until the reader opens them --
+        with its input flows beside it as the Flow reading.
 
         The four flow reads are the shared Control's governed reads (#1360).
         """
@@ -616,9 +620,9 @@ class ObjectMap:
         read["flows"] = [row for row in read["flows"] if row["entry_repository_key"] == application]
         for name in ("flow_commands", "flow_operations", "flow_requests"):
             read[name] = [row for row in read[name] if row["application_name"] == application]
-        held = cls({"kind": "application", "application": application}, FLOW_PROJECTION, read,
+        held = cls({"kind": "application", "application": application}, STRUCTURE_PROJECTION, read,
                    control=control, layout_control=control)
-        held.focus(application=application)
+        held.focus()
         return held
 
     @classmethod

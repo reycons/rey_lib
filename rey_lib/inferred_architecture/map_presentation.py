@@ -174,10 +174,29 @@ class RelationshipPill:
         """Its two half lines' ids: in from the line's source, out to its target."""
         return f"{self.line['id']}{self.INTO}", f"{self.line['id']}{self.OUT_OF}"
 
-    def node(self) -> dict[str, Any]:
-        """The node it is drawn as: the transform node, inline on its line."""
+    def node(self, parent: str | None = None) -> dict[str, Any]:
+        """The node it is drawn as: the transform node, inline on its line -- a display
+        object inside ``parent``, the innermost container holding both its ends (#1826),
+        none where no container holds both."""
         return {"id": self.id, "kind": "transform", "relationship": self.line["id"],
-                "label": self.label, **({"role": self.ROLE} if not self.changes_data else {})}
+                "label": self.label, **({"role": self.ROLE} if not self.changes_data else {}),
+                **({"parent": parent} if parent else {})}
+
+    @staticmethod
+    def container(source: str, target: str, parent_of: dict[str, str | None]) -> str | None:
+        """The innermost container holding both ``source`` and ``target`` (#1826): the
+        first of the source's enclosing containers that also encloses the target, as
+        ``parent_of`` states each drawn node's container; None where none holds both."""
+        def enclosing(node_id: str) -> list[str]:
+            chain: list[str] = []
+            container = parent_of.get(node_id)
+            while container:
+                chain.append(container)
+                container = parent_of.get(container)
+            return chain
+
+        around_target = set(enclosing(target))
+        return next((one for one in enclosing(source) if one in around_target), None)
 
     def halves(self) -> list[dict[str, Any]]:
         """Its line's two halves through it, each the line's facts but its operations."""
@@ -872,7 +891,8 @@ class MapPresentation:
                     "source": source, "target": target}
             # The pill states the count only: it stands for no one held relationship.
             pill = RelationshipPill(line, (), str(len(group)), changes_data=False)
-            nodes.append(pill.node())
+            nodes.append(pill.node(RelationshipPill.container(source, target, {
+                node["id"]: node.get("parent") for node in nodes})))
             kept.extend(pill.halves())
             self.drawn_ids |= {line["id"], pill.id, *pill.half_ids}
         edges[:] = kept
@@ -887,6 +907,7 @@ class MapPresentation:
     def structure(self, shown: list[tuple[Any, str | None]], opened: set[str],
                   dependencies: list[Any],
                   evaluations: dict[str, dict[str, int]] | None = None,
+                  titles: dict[str, str] | None = None,
                   ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """The code index's structure as boxes and their dependencies (#1773).
 
@@ -902,6 +923,7 @@ class MapPresentation:
         the claims it holds while collapsed, its own while open -- drawn as the box's
         evaluation bar (#1633); governance only, never what is drawn or where.
         """
+        titles = titles or {}
         nodes: list[dict[str, Any]] = []
         for held, parent in shown:
             is_open = held.node_id in opened
@@ -910,7 +932,8 @@ class MapPresentation:
             inside = parent
             nodes.append({
                 "id": held.node_id, "kind": "code", "role": held.kind, "label": held.label,
-                "title": held.label,
+                # An application's entry point (#1826) titled by the inputs it implements.
+                "title": titles.get(held.node_id, held.label),
                 "object_type": self._STRUCTURE_ICONS.get(held.kind, "code"),
                 "hint": held.dotted_identity or held.relative_path or held.label,
                 "expandable": True, "expanded": is_open,
@@ -925,14 +948,16 @@ class MapPresentation:
             pair = (dependency.source_node_id, dependency.target_node_id)
             counts.setdefault(pair, {})[dependency.edge_kind] = dependency.relationship_count
         edges: list[dict[str, Any]] = []
+        parent_of = {held.node_id: parent for held, parent in shown}
         for (source, target), kinds in sorted(counts.items()):
             line = {"id": f"dep:{source}>{target}", "kind": "link", "source": source,
                     "target": target}
             label = " · ".join(f"{count} {kind}" for kind, count
                                in sorted(kinds.items(), key=lambda one: (-one[1], one[0])))
-            # The pill states the counts only: it stands for the relationships of its pair.
+            # The pill states the counts only: it stands for the relationships of its pair --
+            # drawn inside the innermost open container holding both (#1826).
             pill = RelationshipPill(line, ("structure", source, target), label, changes_data=False)
-            nodes.append(pill.node())
+            nodes.append(pill.node(RelationshipPill.container(source, target, parent_of)))
             edges.extend(pill.halves())
             # The pill and its two half lines each stand for the pair: any of them selects it.
             for drawn in (pill.id, *pill.half_ids):
@@ -1248,7 +1273,8 @@ class MapPresentation:
             label = (" · ".join(self._operation_label(one, created) for one in held.operations)
                      or self._operation_label(_PILL_KIND_LABELS.get(edge["kind"], edge["kind"])))
             pill = RelationshipPill(edge, held.identity, label, held.changes_data)
-            nodes.append(pill.node())
+            nodes.append(pill.node(RelationshipPill.container(ends[0]["id"], ends[1]["id"], {
+                node["id"]: node.get("parent") for node in nodes})))
             kept.extend(pill.halves())
             self.pills[pill.id] = pill
             self.drawn_ids |= {pill.id, *pill.half_ids}

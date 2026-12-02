@@ -175,6 +175,19 @@ def test_nested_frames_follow_the_containment() -> None:
     assert boxes["module:2"]["parent"] == "package:a/pkg"
 
 
+def test_a_pill_is_drawn_inside_the_innermost_container_holding_both_its_ends(monkeypatch: Any) -> None:
+    """A relationship's pill is a display object (#1826): between two objects inside one open
+    container it is that container's; between objects no container holds both, the map's."""
+    monkeypatch.setitem(LINKS, "module:1", [*LINKS["module:1"], ("module:1", "module:2", "call", 2)])
+    held = _estate()
+    held.focus(reading="structure", opened=["repository:a", "package:a/pkg"])
+    nodes = {node["id"]: node for node in held.projection()["nodes"]}
+    # main.py and pkg/core.py are both inside repository a -- core.py one level deeper.
+    assert nodes["pill:dep:module:1>module:2"]["parent"] == "repository:a"
+    # main.py to repository b: no container holds both.
+    assert "parent" not in nodes["pill:dep:module:1>repository:b"]
+
+
 def test_a_focus_names_the_open_containers_and_the_last_one_still_collapses() -> None:
     held = _estate()
     held.projection()
@@ -296,3 +309,163 @@ def test_details_state_a_containers_facts_and_a_dependencys_relationships() -> N
     details = held.projection()["details"]["rows"]
     # Its evidence is exactly the relationships its count states.
     assert dict((row[0], row[1]) for row in details)["Relationships"] == 4
+
+
+# -- An application's map (#1826) ------------------------------------------------------------
+
+#: The application "a" and its declared input: a request its own code implements in
+#: pkg/core.py, as code.f_object_map_flow_requests states it with its code_file_id and its
+#: ancestor package_ids (code.f_object_map_package_ids, outermost first).
+APPLICATION_READ = {
+    "flows": [{"flow_key": "a", "label": "main", "entry_repository_key": "a", "entry_identity": "main",
+               "entry_code_symbol_id": None}],
+    "flow_commands": [],
+    "flow_operations": [],
+    "flow_requests": [{"application_name": "a", "application_request_id": "20:open",
+                       "request_name": "open", "request_branch": "true", "description": "a.pkg.core.open_handler",
+                       "code_symbol_id": 20, "node_key": "condition:1", "dotted_identity": "a.pkg.core.open_handler",
+                       "repository_key": "a", "relative_path": "pkg/core.py", "coverage_status": "complete",
+                       "coverage_reason": None, "source_line": 3, "code_file_id": 2,
+                       "package_ids": ["package:a/pkg"]}],
+}
+
+
+class _ApplicationControl(_Control):
+    """The structure reads with a third repository the application never reaches, and one
+    symbol inside pkg/core.py; the flow steps of that symbol for the Flow reading; the four
+    flow reads as for_application reads them."""
+
+    def object_map_structure_children(self, containers: list[str], include_tests: bool) -> list[dict[str, Any]]:
+        rows = super().object_map_structure_children(containers, include_tests)
+        if "" in containers:
+            rows.append(_row("", "repository:c", "repository", "c", 1, repository_key="c"))
+        if "module:2" in containers:
+            rows.append(_row("module:2", "symbol:20", "function", "open_handler", 0, path="pkg/core.py",
+                             code_file_id=2, code_symbol_id=20))
+        if "repository:b" in containers:
+            rows.append(_row("repository:b", "package:b/lib", "package", "lib", 0, repository_key="b"))
+        return rows
+
+    def object_map_structure_links(self, nodes: list[str], include_tests: bool,
+                                   evidence: dict[str, str] | None = None) -> list[dict[str, Any]]:
+        # repository:b open: what repository:a reaches is its package lib.
+        if "package:b/lib" in nodes and evidence is None:
+            self.reads.append(("links", list(nodes)))
+            return [{"source_node_id": "repository:a", "target_node_id": "package:b/lib",
+                     "edge_kind": "call", "relationship_count": 3}]
+        return super().object_map_structure_links(nodes, include_tests, evidence)
+
+    def map_layout(self, *_: Any) -> None:
+        """Its layout persistence (#1492): none saved."""
+        return None
+
+    def object_map_flow_steps(self, symbol_id: int) -> list[dict[str, Any]]:
+        self.reads.append(("flow_steps", symbol_id))
+        return [{"code_symbol_id": symbol_id, "node_key": None, "repository_key": "a",
+                 "relative_path": "pkg/core.py"}]
+
+    def object_map_flows(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in APPLICATION_READ["flows"]]
+
+    def object_map_flow_commands(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in APPLICATION_READ["flow_commands"]]
+
+    def object_map_flow_operations(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in APPLICATION_READ["flow_operations"]]
+
+    def object_map_flow_requests(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in APPLICATION_READ["flow_requests"]]
+
+
+def _application() -> tuple[ObjectMap, _ApplicationControl]:
+    control = _ApplicationControl()
+    return ObjectMap.for_application("a", control), control
+
+
+def test_an_application_map_opens_collapsed_on_its_repository_and_what_it_depends_on() -> None:
+    held, control = _application()
+    projected = held.projection()
+    # Its own repository and the repository it depends on, both collapsed -- the reader opens
+    # what they want (the owner, 2026-12-01); no other repository.
+    assert set(_boxes(projected)) == {"repository:a", "repository:b"}
+    assert _boxes(projected)["repository:a"]["expanded"] is False
+    assert _boxes(projected)["repository:b"]["expanded"] is False
+    # Nothing opened: one structure read of the map's own level.
+    assert [read for read in control.reads if read[0] == "children"] == [("children", [""])]
+    # The map is the application's, not the estate.
+    assert [step["label"] for step in projected["path"]] == ["a"]
+    # Its readings are those its reads support: no empty Data Flow beside it.
+    assert projected["readings"] == ["structure", "flow"]
+
+
+def test_an_entry_point_is_titled_by_the_input_it_implements() -> None:
+    held, _control = _application()
+    held.projection()
+    # The reader opens the repository, the package and the module holding the entry point.
+    held.focus(opened=["repository:a", "package:a/pkg", "module:2"])
+    boxes = _boxes(held.projection())
+    assert boxes["symbol:20"]["title"] == "Request: open"
+    # Its own name stays its label; any other box keeps its name as its title.
+    assert boxes["symbol:20"]["label"] == "open_handler"
+    assert boxes["module:2"]["title"] == "core.py"
+
+
+def test_a_dependency_the_application_reaches_is_drawn_and_none_between_others() -> None:
+    held, _control = _application()
+    projected = held.projection()
+    assert "repository:c" not in _boxes(projected)
+    assert all("repository:c" not in pill for pill in _pills(projected))
+    assert _pills(projected) == {"pill:dep:repository:a>repository:b": "3 call · 1 import"}
+    # Opened, the dependency is drawn from the module that holds it.
+    held.focus(opened=["repository:a", "package:a/pkg"])
+    opened = held.projection()
+    assert "repository:c" not in _boxes(opened)
+    assert _pills(opened) == {"pill:dep:module:1>repository:b": "1 call · 1 import"}
+
+
+def test_a_dependency_opened_is_drawn_in_its_own_box_holding_what_the_application_reaches() -> None:
+    held, _control = _application()
+    held.projection()
+    held.focus(opened=["repository:b"])
+    projected = held.projection()
+    boxes = _boxes(projected)
+    # The repository opened is drawn, open, and what the application reaches is inside it.
+    assert boxes["repository:b"]["expanded"] is True
+    assert boxes["package:b/lib"]["parent"] == "repository:b"
+    assert _pills(projected) == {"pill:dep:repository:a>package:b/lib": "3 call"}
+
+
+def test_an_entry_point_opens_its_operation_on_the_flow_reading() -> None:
+    held, control = _application()
+    held.projection()
+    held.double_click("symbol:20")
+    assert held.projection()["projection"] == "flow"
+    assert ("flow_steps", 20) in control.reads
+
+
+def test_a_selection_or_a_redraw_reads_nothing_and_a_structural_change_reads_again() -> None:
+    control = _Control()
+    held = ObjectMap({"kind": "inferred_architecture", "installation": "admin"},
+                     STRUCTURE_PROJECTION, {name: [dict(r) for r in rows] for name, rows in READ.items()},
+                     control=control)
+    held.projection()
+    first = list(control.reads)
+    # Drawing again, and selecting a box: the screen's structure is the same -- nothing is read
+    # but the selection's own details, once.
+    held.projection()
+    held.click("repository:a")
+    held.projection()
+    held.projection()
+    after_selection = control.reads[len(first):]
+    assert [read[0] for read in after_selection] == ["governance", "application", "capabilities"]
+    # Opening a container changes the structure: it is read again.
+    held.focus(opened=["repository:a"])
+    held.projection()
+    assert [read[0] for read in control.reads[len(first) + len(after_selection):]][:3] == [
+        "children", "links", "governance"]
+
+
+def test_the_estate_is_unchanged_by_the_application_scope() -> None:
+    projected = _estate().projection()
+    assert set(_boxes(projected)) == {"repository:a", "repository:b"}
+    assert [step["label"] for step in projected["path"]] == ["Estate"]
