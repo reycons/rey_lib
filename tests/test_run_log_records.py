@@ -769,12 +769,14 @@ def test_row_value_records_route_to_the_shared_column(tmp_path: Path) -> None:
     assert SENSITIVE_FIELD == "contains_sensitive_data"
 
 
-@pytest.mark.parametrize("record_type", ["ERROR", "STEP_FAILURE", "error"])
-def test_a_failure_record_payload_is_its_error_message(record_type: str) -> None:
-    """The reader's answer for the two types the map leaves out on purpose."""
+@pytest.mark.parametrize("record_type, column", [
+    ("ERROR", "error"), ("STEP_FAILURE", "step_failure"), ("error", "error"),
+])
+def test_a_failure_record_payload_is_its_own_column(record_type: str, column: str) -> None:
+    """The failure types have their own payload column, as every type does (#1958)."""
     from rey_lib.logs import payload_column
 
-    assert payload_column(record_type) == "error_message"
+    assert payload_column(record_type) == column
 
 
 def test_every_other_type_answers_the_maps_column() -> None:

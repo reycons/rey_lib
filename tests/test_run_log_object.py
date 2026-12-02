@@ -176,7 +176,13 @@ class TestTheDatabaseOutputUsesTheGovernedRoutine:
         assert row["record_type"] == "ROW_COUNT"
         assert row["run_id"] == run_log.run_id
         assert row["nest_level"] == 0 and row["parent_run_log_id"] is None
-        assert row["payloads"]["row_count"] == {"count_name": "a", "count": 1}
+        # Every field without a column of its own is in the payload: the
+        # caller's fields, the event timestamp and run_timestamp (#1960).
+        payload = row["payloads"]["row_count"]
+        assert set(payload) == {"count_name", "count", "timestamp", "run_timestamp"}
+        assert {"count_name": payload["count_name"], "count": payload["count"]} == {
+            "count_name": "a", "count": 1}
+        assert payload["run_timestamp"] == run_log.run_timestamp
         assert row["payloads"]["sql_execution"] is None
         assert "batch_step_id" not in row  # Control attaches its own open step
         assert row["required"] is True

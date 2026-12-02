@@ -279,16 +279,30 @@ def test_completion_honors_the_declared_jsonl_output_even_with_a_nonstandard_suf
     assert types[-2:] == ["RESULTS_SUMMARY", "RUN_PHASES"]
 
 
-def test_records_returns_the_jsonl_records_before_close(tmp_path: Path) -> None:
-    """records() reads the log's file at any point, without closing it."""
-    run_log, log = _completed_run(tmp_path)
-    assert run_log.records() == _records(log)
-    assert [r["record_type"] for r in run_log.records()][-1] == "RUN_COMPLETE"
+@pytest.mark.parametrize("status", ["success", "failed"])
+def test_records_are_read_from_the_database_with_what_the_jsonl_holds(
+    tmp_path: Path, status: str,
+) -> None:
+    """records() reads the database at any point, without closing it (#1954).
+
+    Each record read back holds what its JSONL line holds: every field with a
+    value, the same value, and nothing the line does not have. A null in the
+    line is the database's NULL, which is representation, not loss.
+    """
+    run_log, log = _completed_run(tmp_path, status)
+    read, written = run_log.records(), _records(log)
+
+    assert len(read) == len(written)
+    for record, line in zip(read, written):
+        assert set(record) <= set(line)
+        assert {key: value for key, value in line.items() if value is not None} == {
+            key: value for key, value in record.items() if value is not None}
+    assert [r["record_type"] for r in read][-1] == "RUN_COMPLETE"
     assert not run_log.is_closed
 
 
-def test_records_is_empty_without_jsonl(tmp_path: Path) -> None:
-    """A log with no JSONL file has no records to read."""
+def test_records_is_empty_without_a_control(tmp_path: Path) -> None:
+    """A log with no Control has no database to read its records from."""
     from tests.conftest import make_run_log
 
     log = make_run_log(tmp_path, destination="db")

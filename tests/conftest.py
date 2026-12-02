@@ -63,11 +63,14 @@ def make_run_log(
     ``<pipeline|workflow|app>.<run_timestamp>.jsonl`` in ``tmp_path``, or ``path``
     when one is supplied -- how a second writer joins an existing run, the
     cross-process continuation case. The database output is a
-    ``MintingDatabaseWriter``.
+    ``MintingDatabaseWriter``, or, with a ``MintingControl``, the real
+    ``DatabaseLogWriter`` writing through that Control -- as production writes and
+    reads a run's records through the one Control (#1954).
     """
     writer = make_log_writer(
         tmp_path, destination=destination,
         path=path or str(Path(tmp_path) / f"{pipeline or workflow or app or 'app'}.{run_timestamp}.jsonl"),
+        database=DatabaseLogWriter(control) if isinstance(control, MintingControl) else None,
     )
     return RunLog(
         app=app,
@@ -175,6 +178,18 @@ class MintingControl:
         run_log_id = len(self.rows) + 1
         self.rows.append({"run_log_id": run_log_id, "required": required, **values})
         return run_log_id
+
+    def run_log_records(self, run_id: Any, required: bool = True) -> list[dict[str, Any]]:
+        """One run's rows as control.run_log holds them: each column, the payloads among them."""
+        stored = []
+        for row in self.rows:
+            if row.get("run_id") != run_id:
+                continue
+            columns = {key: value for key, value in row.items()
+                       if key not in ("required", "payloads")}
+            columns.update(row.get("payloads") or {})
+            stored.append(columns)
+        return stored
 
 
 class ControlDouble(MintingControl):
