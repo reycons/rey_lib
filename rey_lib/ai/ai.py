@@ -877,6 +877,7 @@ class AI:
         contextual: Collection[str] = (),
         conversation: AIConversation | None = None,
         retained: str = "",
+        evidence: Callable[[AIEvent], None] | None = None,
     ) -> AIResult:
         """Perform one hydrated unit of work (backlog 1020).
 
@@ -904,6 +905,12 @@ class AI:
         first failure is reported once and it is detached for the rest of this
         execution, which continues -- a consumer of the events cannot decide the
         task's outcome.
+
+        ``evidence`` is handed every event the engine gives whether or not the run is
+        streamed (#1849): an observer or ``record`` decides streaming, ``evidence``
+        never does. Unstreamed, it gets the events the engine produces anyway -- the
+        lifecycle, tool calls and results, the engine session, its context and
+        compactions -- and no content deltas.
 
         The task's choices are settled; this runs it once through the execution
         mechanism its engine states (backlog 1136) -- Pydantic AI, or Claude
@@ -972,7 +979,7 @@ class AI:
 
         key = task.task_key or "(default)"
         execution_id = uuid.uuid4().hex
-        observers = [sink for sink in (record, observe) if sink is not None]
+        observers = [sink for sink in (record, observe, evidence) if sink is not None]
 
         def tell(event: AIEvent) -> None:
             """Notify independent sinks: a broken reader cannot stop durable evidence."""
@@ -1037,10 +1044,11 @@ class AI:
                         prompt, seen, supplied = self._continuing(
                             task, conversation, session, prompt)
                     try:
+                        # The engine's events always reach the sinks (#1849); only an
+                        # observer or record streams the run.
                         output, usage, (tool_calls, tool_results) = step(
-                            task, prompt, schema, toolset, token,
-                            tell if observe is not None or record is not None else None,
-                            execution_id, session,
+                            task, prompt, schema, toolset, token, tell, execution_id,
+                            session, streamed=observe is not None or record is not None,
                         )
                     finally:
                         tell(AIEvent.engine_session(execution_id, {
@@ -1173,9 +1181,11 @@ class AI:
         form one interval, never a sum that double-counts overlap. This is a task
         execution's timing inside its existing result/failure record, not the
         hosting process's RUN_PHASES partition. first_activity_ms is the first
-        observable content, artifact or tool request; it is unknown for an
-        unobserved non-streaming execution and does not claim provider first-token
-        time (envelope text is buffered by the existing execution boundary).
+        observable content, artifact or tool request; an unstreamed execution gives
+        no content, so it is known there only from a tool request, and it does not
+        claim provider first-token time (envelope text is buffered by the existing
+        execution boundary). Every timing fact is collected whether or not the
+        execution is observed, streamed, has tools or succeeds (#1849).
         The timing's ``engine_session`` states the session the execution ran on: the
         history Rey supplied (whole, update or none, with its size), the tools offered,
         and from the engine whether its session was single, established, continued,
@@ -1324,15 +1334,14 @@ class AI:
                 # remains the owner; task_run_id links its INFO to the task run.
                 evidence.append("INFO", message="AI execution trace", **fields)
 
-        tracing = {"record": trace} if task.tools else {}
-        # Preserve the provider's existing streamed/unstreamed execution choice.
-        # Without tools, an existing live observer can supply timing events;
-        # absent one, first_activity_ms stays unknown rather than forcing streaming.
+        # THE TRACE ALWAYS SEES THE EXECUTION (#1849), whoever observes it and whether
+        # or not the task has tools: as ``record`` for a task with tools (which streams
+        # it, so its calls are journaled as they happen, as before), as ``evidence``
+        # otherwise (which never streams it). The streamed/unstreamed choice is
+        # unchanged; an unstreamed run gives no content, so first_activity_ms is known
+        # only from what the engine does give.
+        tracing = {"record": trace} if task.tools else {"evidence": trace}
         observer = observe
-        if not task.tools and observe is not None:
-            def observer(event: AIEvent) -> None:
-                trace(event)
-                observe(event)
 
         def record(record_type: str, **fields: Any) -> None:
             # Under the caller's place when it gave one; otherwise the hosting
@@ -1385,6 +1394,7 @@ class AI:
         tell: Callable[[AIEvent], None] | None,
         execution_id: str,
         session: dict[str, Any] | None = None,
+        streamed: bool = True,
     ) -> tuple[AIOutput, AIUsage, tuple[tuple[AIToolCall, ...], tuple[AIToolResult, ...]]]:
         """Run one execution through Pydantic AI: :meth:`execute_task`'s step.
 
@@ -1508,7 +1518,8 @@ class AI:
                     if session is not None else None,
                     model_settings=settings or None,
                     usage_limits=UsageLimits(request_limit=task.max_turns),
-                    event_stream_handler=relay if tell is not None else None,
+                    # Streamed only where asked (#1849): ``tell`` alone never streams.
+                    event_stream_handler=relay if tell is not None and streamed else None,
                     cancellation_token=token,
                 )
             used = _pydantic_usage(run.usage)
@@ -1604,6 +1615,7 @@ class AI:
         tell: Callable[[AIEvent], None] | None,
         execution_id: str,
         session: dict[str, Any] | None = None,
+        streamed: bool = True,
     ) -> tuple[AIOutput, AIUsage, tuple[tuple[AIToolCall, ...], tuple[AIToolResult, ...]]]:
         """Run one execution through Claude tooling: :meth:`execute_task`'s step.
 
@@ -1701,7 +1713,9 @@ class AI:
             extra_args={"strict-mcp-config": None},
             max_turns=task.max_turns,
             output_format={"type": "json_schema", "schema": schema} if structured else None,
-            include_partial_messages=tell is not None,
+            # Partial messages only where the run is streamed (#1849); every other
+            # message the engine gives reaches ``tell`` either way.
+            include_partial_messages=tell is not None and streamed,
             # THE PROFILE'S REASONING EFFORT (#1741), as hydration validated it against
             # the installed SDK; a profile stating none passes none, as before.
             **({"effort": task.effort} if task.effort else {}),
@@ -1807,20 +1821,19 @@ class AI:
             return {ours: stated.get(theirs) for theirs, ours in _CONTEXT_STATED.items()}
 
         async def answered(client: Any) -> tuple[AIOutput, AIUsage]:
-            """``converse``; for an observed execution the engine's context is read before
-            and after it and told once the answer is in, and the engine session's facts
-            once it ends, answered or not (#1849), so neither stands in for the model's
-            first response."""
+            """``converse``, with the engine's context read before and after it and told,
+            with the engine session's facts, once it ends, answered or not (#1849), so
+            neither stands in for the model's first response."""
             if tell is None:
                 return await converse(client)
             before = await reading(client)
             try:
-                outcome = await converse(client)
+                return await converse(client)
             finally:
+                # Answered or not (#1849): a failed request keeps both readings.
                 tell(AIEvent.engine_session(execution_id, dict(engine_session)))
-            tell(AIEvent.context_measured(
-                execution_id, {"before": before, "after": await reading(client)}))
-            return outcome
+                tell(AIEvent.context_measured(
+                    execution_id, {"before": before, "after": await reading(client)}))
 
         calls: list[AIToolCall] = []
         results: list[AIToolResult] = []
@@ -1847,7 +1860,7 @@ class AI:
             "tools": [[tool.name, tool.description, tool.input_schema]
                       for tool in toolset.tools()],
             "output": schema if structured else None, "effort": task.effort,
-            "max_turns": task.max_turns, "partial": tell is not None,
+            "max_turns": task.max_turns, "partial": tell is not None and streamed,
         }, sort_keys=True, default=str)
 
         async def continued() -> tuple[AIOutput, AIUsage]:
