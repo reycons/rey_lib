@@ -31,7 +31,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.logs import AppLogger
-from rey_lib.run.app_channel import IO_REQUEST_SECONDS, LaunchedApp
+from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END, LaunchedApp
 from rey_lib.run.async_runtime import CLOSED_ERRORS
 
 __all__ = ["AppTransport", "AppTransports", "HeldTransport", "Listener", "TransportNotHeld",
@@ -114,6 +114,9 @@ class AppTransport:
         self._route = route
         # This transport's own outstanding requests, by request_id.
         self._pending: dict[str, queue.Queue[dict[str, Any]]] = {}
+        # Requests followed past their first answer (#1884), by request_id: who is
+        # handed each later message, until the request ends.
+        self._following: dict[str, Listener] = {}
 
     @property
     def run_id(self) -> Optional[int]:
@@ -161,6 +164,7 @@ class AppTransport:
 
     def request(
         self, command: Mapping[str, Any], timeout: float = IO_REQUEST_SECONDS,
+        following: Optional[Listener] = None,
     ) -> dict[str, Any]:
         """Send one command and answer the message the application pushes for it (#1127).
 
@@ -171,6 +175,13 @@ class AppTransport:
         not pushed to subscribers (#1141 S3). What the answer means is the
         caller's: nothing here reads the payload, chooses an action or routes
         anything.
+
+        Followed (#1884): where the first answer says ``request_end: false``,
+        ``following`` is handed each later message carrying the id -- which still
+        reaches every subscriber, as it did -- until one is not marked
+        ``request_end: false``, or the application ends (told as an error that ends
+        the request). ``timeout`` bounds the first answer only. This returns at
+        the first answer either way.
 
         Pending before the command is sent, so an answer however fast is never
         missed; no longer pending whatever happens.
@@ -184,6 +195,8 @@ class AppTransport:
         answered: queue.Queue[dict[str, Any]] = queue.Queue()
         with self._guard:
             self._pending[request_id] = answered
+            if following is not None:
+                self._following[request_id] = following
         try:
             self.send({**command, "request_id": request_id})
             deadline = time.monotonic() + timeout
@@ -194,12 +207,18 @@ class AppTransport:
                         f"The application did not answer {name!r} within {timeout:g} s."
                     )
                 try:
-                    return answered.get(timeout=min(_REQUEST_POLL_SECONDS, remaining))
+                    first = answered.get(timeout=min(_REQUEST_POLL_SECONDS, remaining))
                 except queue.Empty:
                     if self.ended():
                         raise AppError(
                             f"The application ended before answering {name!r}."
                         ) from None
+                    continue
+                return first
+        except AppError:
+            with self._guard:
+                self._following.pop(request_id, None)
+            raise
         finally:
             with self._guard:
                 self._pending.pop(request_id, None)
@@ -228,6 +247,13 @@ class AppTransport:
             with self._guard:
                 self._pumping -= 1
                 last = self._pumping == 0
+                followed = list(self._following.items()) if last else []
+                if last:
+                    self._following.clear()
+            # A followed request outlived by its application ends with it (#1884).
+            for request_id, follower in followed:
+                follower({"error": "The application ended before its request ended.",
+                          "request_id": request_id, REQUEST_END: True})
             if last and self._on_end is not None:
                 self._on_end()
 
@@ -242,12 +268,25 @@ class AppTransport:
             self._route(self, message)
             return
         request_id = message.get("request_id")
+        follower: Optional[Listener] = None
         with self._guard:
-            waiting = self._pending.get(request_id) if isinstance(request_id, str) else None
+            # The first answer goes to its request once (#1884): anything after it is
+            # the request's follower's and the subscribers', never lost in its queue.
+            waiting = self._pending.pop(request_id, None) if isinstance(request_id, str) else None
+            if isinstance(request_id, str) and message.get(REQUEST_END) is not False:
+                # Ended, or answered once: nothing more is followed.
+                follower = None if waiting is not None else self._following.get(request_id)
+                self._following.pop(request_id, None)
+            elif waiting is None and isinstance(request_id, str):
+                follower = self._following.get(request_id)
             listeners = [] if waiting is not None else list(self._listeners)
         if waiting is not None:
             waiting.put(message)
             return
+        # A followed request's later message goes to its follower and, as every
+        # message not answering a pending request does, to every subscriber (#1884).
+        if follower is not None:
+            follower(message)
         for listener in listeners:
             listener(message)
 
@@ -540,6 +579,12 @@ class AppTransports:
         within IO_REQUEST_SECONDS or ends first -- each is answered to the asker as
         ``{"error": ..., "request_id": ...}``. An asker that has ended is not
         answered: its request ended with it, and nothing is kept.
+
+        A target that answers with several messages (``request_end: false``, #1884)
+        is followed: each later message goes to the asker under the same id, after
+        the first and in order, with ``request_end`` in the envelope, until one ends
+        the request; the page's subscribers still receive them. IO_REQUEST_SECONDS
+        bounds the first answer only. The payload is never read.
         """
         request_id = message.get("request_id")
         if not request_id:
@@ -562,8 +607,33 @@ class AppTransports:
                 _answer(source, answer)
                 return
             destination = self.get(named)
-            answer = {"answer": destination.request({**payload, "request_id": request_id}),
-                      "request_id": request_id}
+            # Later messages wait until the first answer has gone, so the asker reads
+            # them in the order the target sent them.
+            ordering = threading.Lock()
+            held_back: list[dict[str, Any]] = []
+            first_sent = False
+
+            def relayed(later: dict[str, Any]) -> None:
+                # A later message of a request the target answers with several (#1884):
+                # to the asker, under the same id, its end said in the envelope.
+                envelope = {"answer": later, "request_id": request_id,
+                            REQUEST_END: later.get(REQUEST_END) is not False}
+                with ordering:
+                    if not first_sent:
+                        held_back.append(envelope)
+                        return
+                _answer(source, envelope)
+
+            first = destination.request({**payload, "request_id": request_id},
+                                        following=relayed)
+            answer = {"answer": first, "request_id": request_id,
+                      **({REQUEST_END: first[REQUEST_END]} if REQUEST_END in first else {})}
+            with ordering:
+                _answer(source, answer)
+                for envelope in held_back:
+                    _answer(source, envelope)
+                first_sent = True
+            return
         except TransportNotHeld:
             answer = {"error": "No application with that transport is held here.",
                       "request_id": request_id}

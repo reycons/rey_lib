@@ -38,7 +38,7 @@ from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailabl
 from rey_lib.artifacts.envelope import permitted_artifact_types, undelivered_reason_from_notes
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
-from rey_lib.run.app_channel import IO_REQUEST_SECONDS
+from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END
 from rey_lib.run.app_transports import Answerer, AppTransport, AppTransports
 
 __all__ = ["AIAcceptance", "ApplicationAI", "ApplicationAISubject", "Relay"]
@@ -57,6 +57,20 @@ _ALIVE_POLL_SECONDS = 1.0
 _AI_APPLICATION = "ai_app"
 _AI_OPERATION = "serve"
 _AI_SUBJECT = "ai.settings"
+
+
+def _task_ended(message: Mapping[str, Any]) -> bool:
+    """Whether one message ai_app emitted about a task is that task's ending.
+
+    A refusal ai_app answered (an error with no projection), or the task's own
+    projection once its status is past idle and running. The one test both a wait
+    for a task (``run_to_end``) and a routed request's end (``answer``) use.
+    """
+    if "error" in message and "projection" not in message:
+        return True
+    projection = message.get("projection")
+    return isinstance(projection, Mapping) and \
+        str(projection.get("status") or "") not in ("", "idle", "running")
 
 
 def _engines(configured: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
@@ -525,7 +539,10 @@ class ApplicationAI:
                 publish()
 
             def relay(message: dict[str, Any]) -> None:
-                emit({"ai": message, "request_id": request_id})
+                # The request is this task's run: answered by every message about it,
+                # and ended by the task's ending (#1884) -- this application's to say.
+                emit({"ai": message, "request_id": request_id,
+                      **({REQUEST_END: _task_ended(message)} if request_id else {})})
                 self._disposed(message, task_key, subject, publish)
 
             # The engine the reader chose for the session, where one is; with no task
@@ -543,7 +560,8 @@ class ApplicationAI:
         except AppError as refusal:
             # Answered to the application's launcher, so reported here (rule 79).
             refusal.report(f"ApplicationAI: {name}", source=__name__)
-            emit({"error": str(refusal), "command": name, "request_id": request_id})
+            emit({"error": str(refusal), "command": name, "request_id": request_id,
+                  **({REQUEST_END: True} if request_id and name == "ai" else {})})
 
     def _disposed(self, message: Mapping[str, Any], task_key: str,
                   subject: ApplicationAISubject, publish: Callable[[], None]) -> None:
@@ -609,15 +627,12 @@ class ApplicationAI:
         outcome: dict[str, Any] = {}
 
         def relay(message: dict[str, Any]) -> None:
-            if "error" in message and "projection" not in message:
-                outcome.update(status="failed", error=str(message.get("error") or ""))
+            if _task_ended(message):
+                if "projection" in message:
+                    outcome.update(message["projection"])
+                else:
+                    outcome.update(status="failed", error=str(message.get("error") or ""))
                 ended.set()
-            else:
-                projection = message.get("projection")
-                if isinstance(projection, Mapping) and \
-                        str(projection.get("status") or "") not in ("", "idle", "running"):
-                    outcome.update(projection)
-                    ended.set()
             if observe is not None:
                 observe(message)
 

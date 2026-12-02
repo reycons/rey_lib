@@ -36,15 +36,15 @@ import secrets
 import threading
 import time
 import uuid
-from typing import Any, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.files.json import json_value
 from rey_lib.run import async_runtime
 
 __all__ = [
-    "AttachedApp", "CONNECTED", "EXITED", "IO_REQUEST_SECONDS", "LaunchedApp", "STARTING",
-    "STOPPED",
+    "AttachedApp", "CONNECTED", "EXITED", "IO_REQUEST_SECONDS", "LaunchedApp", "REQUEST_END",
+    "STARTING", "STOPPED",
 ]
 
 #: Where a launched application finds its launcher, and the token it proves itself with.
@@ -65,6 +65,13 @@ _KILL_GRACE_SECONDS = 5.0
 #: carries (#1127), whichever end asks -- a launcher of its application, or an application
 #: of another through its execution context's transports (#1196).
 IO_REQUEST_SECONDS = 30.0
+#: A request's lifecycle in the transport envelope, beside its request_id (#1884): an
+#: answering application that answers one request with several messages marks each but
+#: the last ``request_end: false`` and the last ``request_end: true``. A message without
+#: it is the request's one answer, as every request was answered before. The answering
+#: application alone decides; the transport reads only this flag, never the payload.
+#: The end releases the request -- never the application or the object it holds.
+REQUEST_END = "request_end"
 #: How often a waiting request looks to see whether its channel has closed.
 _REQUEST_POLL_SECONDS = 0.2
 
@@ -462,6 +469,10 @@ class AttachedApp:
             if waiter is not None:
                 _hand(waiter, message)
                 continue
+            if isinstance(message, dict) and REQUEST_END in message:
+                # A later answer to a request whose asker did not follow it (#1884):
+                # an answer, never a command, and no one is waiting for it.
+                continue
             yield message
         self._release_waiting()
 
@@ -470,6 +481,7 @@ class AttachedApp:
         destination: str,
         payload: Mapping[str, Any],
         timeout: float = IO_REQUEST_SECONDS,
+        following: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
         """Send one request to another application, and answer what comes back (#1196).
 
@@ -481,16 +493,28 @@ class AttachedApp:
         ``{"answer": <the target's message>, "request_id": ...}`` or ``{"error":
         ..., "request_id": ...}``; what it means is the caller's.
 
+        A REQUEST FOLLOWED TO ITS END (#1884): where the target answers with several
+        messages (``request_end: false`` on the first), a caller that gives
+        ``following`` is handed each later message, in order, as it arrived, and this
+        returns the first only once the request has ended -- a message not marked
+        ``request_end: false``. ``timeout`` bounds the first answer only; what
+        follows is bounded by the request's end, the target's end (answered by
+        routing) or this channel closing. Without ``following`` the first answer is
+        returned at once, as before, and the later ones are not kept.
+
         The answer is read by :meth:`commands`, so this must be called from a
         thread other than the one iterating it, as any work that outlives a
         command already runs (recipe app.serve_a_live_object_to_a_panel step 4).
 
         Raises:
             AppError: When no answer arrives within ``timeout`` seconds, or the
-                channel closes first -- naming the destination asked.
+                channel closes first -- or, while following, before the request
+                ended -- naming the destination asked.
         """
         request_id = uuid.uuid4().hex
-        answered: queue.Queue[Optional[dict[str, Any]]] = queue.Queue(maxsize=1)
+        # Unbounded while followed: every later message waits here for the caller.
+        answered: queue.Queue[Optional[dict[str, Any]]] = (
+            queue.Queue() if following is not None else queue.Queue(maxsize=1))
         with self._waiting:
             self._pending[request_id] = answered
         try:
@@ -511,7 +535,18 @@ class AttachedApp:
                     raise AppError(
                         f"The channel closed before {destination!r} answered."
                     )
-                return message
+                break
+            if following is not None and message.get(REQUEST_END) is False:
+                while True:
+                    later = answered.get()
+                    if later is None:
+                        raise AppError(
+                            f"The channel closed before {destination!r} ended its request."
+                        )
+                    following(later)
+                    if later.get(REQUEST_END) is not False:
+                        break
+            return message
         finally:
             with self._waiting:
                 self._pending.pop(request_id, None)
