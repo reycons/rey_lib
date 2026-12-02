@@ -383,15 +383,11 @@ def bound_run_log() -> Any:
 
 
 def current_run() -> dict[str, str] | None:
-    """Return the bound run's {run_log_path, run_id}, or None if unbound.
-
-    ``run_log_path`` is None when the run writes no JSONL file.
-    """
+    """Return the bound run's {run_id}, or None if unbound."""
     run = _CURRENT_RUN["run"]
     if run is None:
         return None
-    path = run.path()
-    return {"run_log_path": str(path) if path is not None else None, "run_id": run.run_id}
+    return {"run_id": run.run_id}
 
 
 def bind_step(
