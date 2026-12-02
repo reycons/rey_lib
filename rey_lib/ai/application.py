@@ -751,12 +751,19 @@ class ApplicationAI:
             return self._transport is not None and self._transport.ended()
 
     def close(self) -> None:
-        """The application stops serving: the ai_app it launched ends with it."""
+        """The application stops serving: the ai_app it launched ends with it.
+
+        Every task it still relays is ended first (#1900), as when its ai_app ends
+        (``_ended_relays``, #1896): each routed request gets its ending and releases
+        its cancellation registration. Only this AI's own tasks -- another hosted
+        object's AI on the same channel is its own ApplicationAI, untouched.
+        """
         with self._guard:
             self._transport = None
             self._ref = ""
             self._ai_object = ""
-            self._relays.clear()
+            ended, self._relays = dict(self._relays), {}
+        self._ended_relays(ended)
         self._transports.close_all()
 
     def _ai_app(self, runtime: Any) -> AppTransport:
@@ -802,6 +809,16 @@ class ApplicationAI:
             if not ref or any(getattr(one, "ref", "") == ref for one in running):
                 return
             ended, self._relays = dict(self._relays), {}
+        self._ended_relays(ended)
+
+    @staticmethod
+    def _ended_relays(ended: Mapping[str, Relay]) -> None:
+        """Tell each relayed task, once, that its AI ended before it did (#1896, #1900).
+
+        As an ai_app refusal is -- an error with no projection, the ending ``answer``
+        and ``run_to_end`` both read (``_task_ended``) -- so each routed request ends
+        and releases its cancellation registration.
+        """
         for object_id, relay in ended.items():
             relay({"error": "The AI ended before this task ended.", "object": object_id})
 
