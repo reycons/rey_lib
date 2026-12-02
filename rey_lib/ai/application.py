@@ -37,7 +37,7 @@ from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailableError
 from rey_lib.ai.instructions import AIInstructionKind
 from rey_lib.ai.task import declared_artifact_types
-from rey_lib.artifacts.envelope import ARTIFACT_MEDIA_TYPES, undelivered_reason_from_notes
+from rey_lib.artifacts.envelope import ARTIFACT_MEDIA_TYPES
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
 from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END, on_request_cancel
@@ -96,26 +96,6 @@ def resolved_destination(declared: Mapping[str, Sequence[str]],
             f"{media_type} is accepted by several destinations ({', '.join(accepting)}); "
             "the result is ambiguous and was not applied."))
     return accepting[0]
-
-
-def _result(answer: Any) -> "tuple[str, str] | AIAcceptance":
-    """A completed task's artifact as a subject receives it: ``(media_type, text)`` (#1931).
-
-    The artifact the AI produced and validated, its media type the one its model
-    declared; or the refusal where there is none to give -- no artifact, or one the
-    model said it could not deliver (#1714). Its content is not judged here.
-    """
-    if not isinstance(answer, Mapping):
-        return AIAcceptance(False, reason="The task's answer is no artifact.")
-    undelivered = undelivered_reason_from_notes(answer.get("notes") or ())
-    if undelivered is not None:
-        # Shown to the reader, never applied (#1714): the subject is unchanged.
-        return AIAcceptance(False, reason=f"The answer was not delivered: {undelivered}")
-    text = answer.get("text")
-    if not isinstance(text, str):
-        value = answer.get("value")
-        text = "" if value is None else json.dumps(value, default=str)
-    return str(answer.get("media_type") or ""), text
 
 
 def _engines(configured: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
@@ -225,10 +205,6 @@ class ApplicationAI:
         self._ai_object = ""
         # Where each held task's messages go, by the object id ai_app holds it under.
         self._relays: dict[str, Relay] = {}
-        # The application's decision about the last completed task's output, where it
-        # made one: {task_key, run_id, applied, reason}. Never the task's status,
-        # which is the AITask's own.
-        self._disposition: dict[str, Any] | None = None
         # Told when the applications these transports hold stop running (#1896): an
         # ai_app that ends ends every task it still relays.
         transports.watch(self._watched)
@@ -464,10 +440,10 @@ class ApplicationAI:
         """This application's AI facts, for its projection (#1369).
 
         ``ai_tasks`` and ``ai_engines`` where it has tasks applicable to ``subject``
-        (``applicable_tasks``, #1789), and ``ai_disposition`` where it decided about a
-        completed task's output. ``subject_reference`` where the subject states one
-        (#1955): its own identity, as it gives it, so a live reference to it carries
-        what it is beside where it is held. Nothing where none of these.
+        (``applicable_tasks``, #1789). ``subject_reference`` where the subject states
+        one (#1955): its own identity, as it gives it, so a live reference to it
+        carries what it is beside where it is held. Nothing where none of these. A
+        result returned to the subject (#1931) shows in the subject itself.
         """
         seat: dict[str, Any] = {}
         reference = subject.subject_reference() if subject is not None else None
@@ -479,9 +455,6 @@ class ApplicationAI:
             # The engines the reader may choose to run this session's AI on, the
             # installation's default first (#1341).
             seat["ai_engines"] = list(self._engines)
-        with self._guard:
-            if self._disposition is not None:
-                seat["ai_disposition"] = dict(self._disposition)
         return seat
 
     def answer(self, runtime: Any, command: Mapping[str, Any], emit: Relay,
@@ -492,19 +465,14 @@ class ApplicationAI:
         ``ai``: the task's input is the command's ``text``, else the subject's
         ``default_input``; beside it go the subject's ``context``, its
         ``subject_reference`` -- with ``coordinates``, the route back to it, where it
-        names one -- and this run's ``origin``. The previous disposition is cleared
-        first, so it is never read as this run's. Every message ai_app emits about
-        the task goes to ``emit`` as ``{"ai": <the message>, "request_id"}``. When the
-        task completes with an answer its governed declaration gives a destination,
-        the answer is offered to the subject (``accept``) only if ``acceptance``
-        accepts it, the application's decision is recorded as ``ai_disposition`` and
-        ``publish`` is called. A task with no destination, or one that ends
-        otherwise, records nothing: its status is the AITask's.
+        names one -- and this run's ``origin``. Every message ai_app emits about the
+        task goes to ``emit`` as ``{"ai": <the message>, "request_id"}``. The AI that
+        runs the task returns its result to the subject itself, through the subject's
+        own ``subject.accept_result`` at ``coordinates`` (#1931): nothing here applies
+        it, and the subject publishes itself.
 
         With a ``request_id`` each message is marked ``request_end`` (#1884): false
-        until the task's ending, which is sent last. A request another AI request
-        handed here (``requested_by_task_run_id``) that completes shows its subject
-        first, under the same request (``_presented``, #1889).
+        until the task's ending, which is sent last.
 
         ``ai_conversation``: the AI's conversation about the subject, read
         (``conversation``), as ``{"ai_conversation", "request_id"}``.
@@ -529,14 +497,6 @@ class ApplicationAI:
             task_key = str(command.get("task_key") or "")
             text = str(command.get("text") or "") or subject.default_input(task_key)
             reference = subject.subject_reference()
-            with self._guard:
-                cleared, self._disposition = self._disposition is not None, None
-            if cleared:
-                publish()
-
-            # A request another AI request handed here (#1767, #1881): its subject is
-            # shown under it once the task completes (#1889).
-            handed = bool(command.get("requested_by_task_run_id"))
             # The request's cancellation, while it is outstanding (#1897): withdrawn
             # once the request ends, whichever comes first.
             cancellation: dict[str, Any] = {"ended": False, "withdraw": lambda: None}
@@ -548,15 +508,9 @@ class ApplicationAI:
                 if not ended:
                     emit({"ai": message, "request_id": request_id,
                           **({REQUEST_END: False} if request_id else {})})
-                    self._disposed(message, task_key, subject, publish)
                     return
                 cancellation["ended"] = True
                 cancellation["withdraw"]()
-                # Ending: the decision applied, the subject shown -- both before the
-                # end, so neither ends the request early -- then the end itself.
-                self._disposed(message, task_key, subject, publish)
-                if handed:
-                    self._presented(message, subject, emit, request_id)
                 emit({"ai": message, "request_id": request_id, REQUEST_END: True})
 
             # The engine the reader chose for the session, where one is; with no task
@@ -565,8 +519,6 @@ class ApplicationAI:
             object_id = self.call(runtime, task_key, text, relay, context=subject.context(),
                                   origin=self.origin(run_log),
                                   engine=str(command.get("engine") or "") or None,
-                                  requested_by_task_run_id=str(
-                                      command.get("requested_by_task_run_id") or "") or None,
                                   subject=subject,
                                   **({"subject_reference": dict(reference)} if reference else {}),
                                   **({"coordinates": dict(coordinates)}
@@ -601,61 +553,6 @@ class ApplicationAI:
         except (AppError, *CLOSED_ERRORS) as failure:
             # The ai_app ended meanwhile: the task ends with it (#1896).
             logger.info("ApplicationAI: the cancel found its ai_app ended: %s", failure)
-
-    @staticmethod
-    def _presented(message: Mapping[str, Any], subject: ApplicationAISubject,
-                   emit: Relay, request_id: Any) -> None:
-        """Ask for the subject to be shown, under the request that changed it (#1889).
-
-        Only when the task completed. What is shown is the application's own: the
-        subject's ``presentation()`` -- ``{"object", "projection"}``, its projection
-        under its governed presentation and the hosted object it is, where it is
-        one -- an optional part of ``ApplicationAISubject``, so a subject without it
-        shows nothing here. It goes as ``{"opened": ...}`` under the request's id,
-        marked ``request_end: false``: never the end of the request. Where it is
-        placed is the BFF's (#1885). Nothing is saved.
-        """
-        projection = message.get("projection")
-        if not isinstance(projection, Mapping) or projection.get("status") != "completed":
-            return
-        presentation = getattr(subject, "presentation", None)
-        if not callable(presentation):
-            return
-        try:
-            shown = presentation()
-        except AppError as refused:
-            # The task's outcome stands; only showing it failed.
-            refused.report("ApplicationAI: presenting the changed subject", source=__name__)
-            return
-        if not isinstance(shown, Mapping) or not isinstance(shown.get("projection"), Mapping):
-            return
-        emit({"opened": {"object": str(shown.get("object") or ""),
-                         "projection": dict(shown["projection"])},
-              "request_id": request_id, REQUEST_END: False})
-
-    def _disposed(self, message: Mapping[str, Any], task_key: str,
-                  subject: ApplicationAISubject, publish: Callable[[], None]) -> None:
-        """Record the application's decision about a completed task's output, if any.
-
-        Only the task's own completed projection is acted on; the task that ran is
-        the one it names (the one asked, or the one chosen, #1341). A task with no
-        destination records nothing.
-        """
-        projection = message.get("projection")
-        if not isinstance(projection, Mapping) or projection.get("status") != "completed":
-            return
-        ran = str(projection.get("task_key") or task_key)
-        if not self.produces(ran):
-            return
-        # The subject receives the result as what it is -- its media type and text --
-        # and resolves where it goes itself (#1931); nothing here names a destination.
-        result = _result(projection.get("answer"))
-        delivered = (subject.accept(*result) if isinstance(result, tuple) else result)
-        with self._guard:
-            self._disposition = {"task_key": ran, "run_id": projection.get("run_id"),
-                                 "applied": delivered.accepted,
-                                 "reason": None if delivered.accepted else delivered.reason}
-        publish()
 
     @staticmethod
     def origin(run_log: Any) -> dict[str, Any] | None:
