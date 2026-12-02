@@ -457,7 +457,8 @@ class ObjectMap:
 
     def hold_node(self, node: dict[str, Any], *also: str) -> None:
         """The mapped object a drawn node names, held and named by the node's id
-        (and ``also``): a Python object through IndexObject.read; a database object
+        (and ``also``): a Python object from the published symbol the read states for it
+        (IndexObject.from_row), else through IndexObject.read; a database object
         from its schema's live listing where its type is a live one and the listing
         holds it, else as its indexed reference.
 
@@ -477,7 +478,13 @@ class ObjectMap:
             symbol = int(identity["code_symbol_id"])
             requested: Any = IndexIdentity(CODE_SYMBOL, symbol)
             if requested not in self._objects:
-                read = IndexObject.read(self._control, symbol)
+                # The published symbol the context read states for the node (#1840) --
+                # code.f_index_object's facts, as it states a member's (#1561) -- built from
+                # the read, never read again one object at a time; a node no read states it
+                # for is read by its id.
+                published = node.get("index_object")
+                read = (IndexObject.from_row(published) if published
+                        else IndexObject.read(self._control, symbol))
                 if read is None:
                     raise AppError(f"The index publishes no symbol {symbol}.")
                 self._register(requested, read)

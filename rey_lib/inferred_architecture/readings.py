@@ -279,8 +279,10 @@ class ReadingCommon(ABC):
         (#1491); a database object labelled by its indexed name, a code object by its
         dotted identity as the read states it."""
         for node in nodes:
-            # Every drawn object is a mapped object (#1488).
+            # Every drawn object is a mapped object (#1488), built from the published symbol
+            # the read states for it (#1840); that is the object's, not what is drawn.
             self.map.hold_node(node, *also.get(node["id"], ()))
+            node.pop("index_object", None)
             # Each method the read lists is its own mapped object (#1561), owned by the
             # class whose row it is.
             for member in node.get("members") or []:

@@ -1550,6 +1550,54 @@ def test_a_code_objects_physical_map_opens_by_its_symbol_with_no_database_scope(
     assert {element["id"] for element in inspected["elements"]} == {"symbol:77", "db:5"}
 
 
+def test_a_code_objects_map_holds_its_objects_from_the_context_read_alone() -> None:
+    """#1840: each code object the context read draws carries its published symbol as
+    code.f_index_object states it, as each member does (#1561): the map is built from that
+    one read, never reading the objects one at a time -- and draws exactly what it drew
+    when it read them one at a time."""
+    published = {
+        77: {"code_symbol_id": 77, "symbol_kind": "class", "name": "Source",
+             "qualified_name": "Source", "dotted_identity": "rey_lib.load.Source",
+             "is_public": True, "owner_code_symbol_id": None},
+        78: {"code_symbol_id": 78, "symbol_kind": "function", "name": "load",
+             "qualified_name": "load", "dotted_identity": "rey_lib.load.load",
+             "is_public": True, "owner_code_symbol_id": None},
+    }
+
+    class _Control:
+        def __init__(self, stated: bool) -> None:
+            self.stated = stated
+            self.single_reads: list[int] = []
+
+        def object_map_table_context(self, *args: Any) -> list[dict[str, Any]]:
+            def node(symbol: int, dotted: str, kind: str) -> dict[str, Any]:
+                row = {"id": f"symbol:{symbol}", "kind": "code", "label": dotted,
+                       "identity": {"code_symbol_id": symbol, "dotted_identity": dotted,
+                                    "object_type": kind}}
+                return {**row, "index_object": dict(published[symbol])} if self.stated else row
+            return [{"root_count": 1, "root_id": "symbol:77", "nodes": [
+                node(77, "rey_lib.load.Source", "class"), node(78, "rey_lib.load.load", "function")],
+                "edges": [{"id": "call:1", "source": "symbol:77", "target": "symbol:78",
+                           "kind": "calls", "from_member": None, "to_member": None}]}]
+
+        def index_object(self, code_symbol_id: int) -> dict[str, Any] | None:
+            self.single_reads.append(code_symbol_id)
+            return dict(published[code_symbol_id])
+
+        def map_layout(self, *_: Any) -> None:
+            return None
+
+    stated, read_singly = _Control(stated=True), _Control(stated=False)
+    from_set = ObjectMap.for_code_object(77, installation="admin", control=stated)
+    one_by_one = ObjectMap.for_code_object(77, installation="admin", control=read_singly)
+    # Built from the one read: no object read on its own.
+    assert stated.single_reads == []
+    assert sorted(read_singly.single_reads) == [77, 78]
+    # The same objects, and the same map drawn.
+    assert from_set.object_named("symbol:78") == one_by_one.object_named("symbol:78")
+    assert from_set.projection() == one_by_one.projection()
+
+
 def _method(member_id: str, symbol: int, owner: int, name: str) -> dict[str, Any]:
     """A class's member row as the context read lists it, its published symbol's facts."""
     return {"id": member_id, "name": name, "member_kind": "method", "is_public": True,
