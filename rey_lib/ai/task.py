@@ -49,10 +49,10 @@ from rey_lib.viewers.language import classify_text_language
 
 logger = AppLogger(__name__)
 
-__all__ = ["AITask"]
+__all__ = ["AITask", "declared_artifact_types"]
 
 
-def _declared_artifact_types(kind: AIInstructionKind, body: str) -> tuple[str, ...]:
+def declared_artifact_types(kind: AIInstructionKind, body: str) -> tuple[str, ...]:
     """The artifact type a task's contract declares it produces (#1931); () where none.
 
     The contract body's ``contract.artifact_type`` -- one of the canonical artifact
@@ -531,7 +531,7 @@ class AITask:
             # What the task produces is its contract's to declare (#1931): the
             # caller's choice where it states one, else the contract's artifact_type.
             artifact_types=(tuple(str(one) for one in (artifact_types or ()))
-                            or _declared_artifact_types(kind, str(instruction.get("body") or ""))),
+                            or declared_artifact_types(kind, str(instruction.get("body") or ""))),
             subject=subject,
             # Copied as given and held read-only; its meaning is the host's.
             subject_reference=MappingProxyType(dict(subject_reference or {})),

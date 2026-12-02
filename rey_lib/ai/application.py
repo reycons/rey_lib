@@ -35,14 +35,17 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailableError
-from rey_lib.artifacts.envelope import permitted_artifact_types, undelivered_reason_from_notes
+from rey_lib.ai.instructions import AIInstructionKind
+from rey_lib.ai.task import declared_artifact_types
+from rey_lib.artifacts.envelope import ARTIFACT_MEDIA_TYPES, undelivered_reason_from_notes
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
 from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END, on_request_cancel
 from rey_lib.run.async_runtime import CLOSED_ERRORS
 from rey_lib.run.app_transports import Answerer, AppTransport, AppTransports
 
-__all__ = ["AIAcceptance", "ApplicationAI", "ApplicationAISubject", "Relay"]
+__all__ = ["AIAcceptance", "ApplicationAI", "ApplicationAISubject", "Relay",
+           "resolved_destination"]
 
 logger = AppLogger(__name__)
 
@@ -72,6 +75,47 @@ def _task_ended(message: Mapping[str, Any]) -> bool:
     projection = message.get("projection")
     return isinstance(projection, Mapping) and \
         str(projection.get("status") or "") not in ("", "idle", "running")
+
+
+def resolved_destination(declared: Mapping[str, Sequence[str]],
+                         media_type: str) -> "str | AIAcceptance":
+    """Which of a subject's own destinations receives a result of ``media_type`` (#1931).
+
+    For the subject's own ``accept``: ``declared`` is its destinations and the media
+    types each accepts, as it declares them. The one destination accepting the type,
+    or a refusal -- none accepts it, or several do and the subject has not said which.
+    """
+    accepting = [key for key, types in declared.items() if str(media_type) in types]
+    if not accepting:
+        accepted = sorted({one for types in declared.values() for one in types})
+        return AIAcceptance(False, reason=(
+            f"{media_type or 'an undeclared type'} is not accepted here"
+            f" (accepts {', '.join(accepted) or 'nothing'})."))
+    if len(accepting) > 1:
+        return AIAcceptance(False, reason=(
+            f"{media_type} is accepted by several destinations ({', '.join(accepting)}); "
+            "the result is ambiguous and was not applied."))
+    return accepting[0]
+
+
+def _result(answer: Any) -> "tuple[str, str] | AIAcceptance":
+    """A completed task's artifact as a subject receives it: ``(media_type, text)`` (#1931).
+
+    The artifact the AI produced and validated, its media type the one its model
+    declared; or the refusal where there is none to give -- no artifact, or one the
+    model said it could not deliver (#1714). Its content is not judged here.
+    """
+    if not isinstance(answer, Mapping):
+        return AIAcceptance(False, reason="The task's answer is no artifact.")
+    undelivered = undelivered_reason_from_notes(answer.get("notes") or ())
+    if undelivered is not None:
+        # Shown to the reader, never applied (#1714): the subject is unchanged.
+        return AIAcceptance(False, reason=f"The answer was not delivered: {undelivered}")
+    text = answer.get("text")
+    if not isinstance(text, str):
+        value = answer.get("value")
+        text = "" if value is None else json.dumps(value, default=str)
+    return str(answer.get("media_type") or ""), text
 
 
 def _engines(configured: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
@@ -126,20 +170,22 @@ class ApplicationAISubject(Protocol):
                 refused before anything launches.
         """
 
-    def supported_destinations(self) -> Sequence[str]:
-        """The destinations this subject applies an accepted answer to (#1789).
+    def accepted_media_types(self) -> Sequence[str]:
+        """The media types this subject accepts an AI result as (#1931).
 
-        The subject's own answer, given without applying anything: exactly the
-        destinations ``accept`` applies. Empty where the subject applies no answer.
-        A task whose governed destination is not among them cannot deliver its
-        output here, so ``ApplicationAI`` does not offer it for this subject.
+        The subject's own declaration, given without applying anything -- what its
+        result capability's contract states. Empty where it accepts no result. A task
+        whose contract produces none of them cannot deliver here, so it is not
+        offered for this subject.
         """
 
-    def accept(self, destination: str, text: str) -> AIAcceptance:
-        """Apply an accepted artifact to ``destination``, or say why not.
+    def accept(self, media_type: str, text: str) -> AIAcceptance:
+        """Receive an AI result of ``media_type``: apply it, or say why not (#1931).
 
-        Called only for an artifact the governed declaration accepts for
-        ``destination``; whether and how it is applied is the application's.
+        The subject resolves, from its own declarations, the destination that
+        accepts ``media_type`` and applies ``text`` there. It refuses a type none of
+        its destinations accepts, and one several accept unless it itself states
+        which -- the caller never chooses a destination.
         """
 
 
@@ -155,20 +201,13 @@ class ApplicationAI:
 
     def __init__(self, task_keys: Sequence[str], transports: AppTransports,
                  application_id: int | None = None, engines: Sequence[str] = (),
-                 destinations: Mapping[str, Sequence[str]] | None = None,
-                 task_destinations: Mapping[str, str | None] | None = None) -> None:
+                 task_artifacts: Mapping[str, Sequence[str]] | None = None) -> None:
         self._task_keys = tuple(str(key) for key in task_keys)
-        #: Where this application applies each task's answer, as its declaration
-        #: states it: a destination_key, or None -- presentation only.
-        self._task_destinations = {
-            str(key): (str(value) if value else None)
-            for key, value in (task_destinations or {}).items()
-        }
-        #: What each of this application's destinations accepts from its AI, by
-        #: destination_key, as its governed declaration states it: the media types.
-        self._destinations = {
-            str(key): frozenset(str(one) for one in (types or ()))
-            for key, types in (destinations or {}).items()
+        #: What each task produces, as its contract declares it (#1931): its artifact
+        #: types, or none -- an answer presented, never delivered to a subject.
+        self._task_artifacts = {
+            str(key): tuple(str(one) for one in (kinds or ()))
+            for key, kinds in (task_artifacts or {}).items()
         }
         #: The installation's enabled engines by profile_key, its default first (#1341):
         #: what the reader may choose to run a session's AI on.
@@ -237,101 +276,45 @@ class ApplicationAI:
         ]
         logger.debug("application %s has AI tasks %s in installation %s",
                      application, keys, installation)
-        destinations = {
-            str(task.get("task_key") or ""): task.get("destination_key")
-            for task in (declared.get("tasks") or [])
-            if str(task.get("task_key") or "") in keys
-        }
+        # WHAT EACH TASK PRODUCES (#1931): what its configured instruction's contract
+        # declares -- the same declaration hydration reads -- never a seat binding.
+        instructions = {str(one.get("instruction_key") or ""): one
+                        for one in control.ai_instructions()}
+        artifacts = {}
+        for row in configured:
+            key = str(row.get("task_key") or "")
+            if key in keys:
+                instruction = instructions.get(str(row.get("instruction_key") or "")) or {}
+                artifacts[key] = declared_artifact_types(
+                    AIInstructionKind(str(instruction.get("kind") or "none")),
+                    str(instruction.get("body") or ""))
         return cls(keys, transports if transports is not None else AppTransports(),
-                   application_id, _engines(configured), declared.get("destinations") or {},
-                   destinations)
+                   application_id, _engines(configured), artifacts)
 
     def task_keys(self) -> tuple[str, ...]:
         """The governed tasks this application may run, in declared order."""
         return self._task_keys
 
     def applicable_tasks(self, subject: "ApplicationAISubject | None" = None) -> tuple[str, ...]:
-        """The available tasks that can deliver their answer to ``subject`` (#1789).
+        """The available tasks whose result ``subject`` can receive (#1789, #1931).
 
         The one applicability rule, used alike for the seat's projection, for task
-        selection and for a task named explicitly: a task applies when its governed
-        destination is none (presentation only) or one the subject supports
-        (``supported_destinations``). With no subject, every available task, in
-        declared order. Tool availability stays AIToolSet's.
+        selection and for a task named explicitly: a task applies when its contract
+        declares no artifact (its answer is presented only), or when the subject
+        accepts the media type of an artifact it declares (``accepted_media_types``).
+        No destination is named here: the subject resolves its own. With no subject,
+        every available task, in declared order. Tool availability stays AIToolSet's.
         """
         if subject is None:
             return self._task_keys
-        supported = {str(one) for one in subject.supported_destinations()}
+        accepted = {str(one) for one in subject.accepted_media_types()}
         return tuple(key for key in self._task_keys
-                     if (destination := self.destination_of(key)) is None
-                     or destination in supported)
+                     if not (kinds := self._task_artifacts.get(key, ()))
+                     or any(ARTIFACT_MEDIA_TYPES.get(kind) in accepted for kind in kinds))
 
-    def destination_of(self, task_key: str) -> str | None:
-        """Where this application applies ``task_key``'s answer; None is presentation only.
-
-        Its governed declaration, and nothing else: which task ran never grants
-        anything by itself.
-        """
-        return self._task_destinations.get(str(task_key or ""))
-
-    def permitted_types(self, task_key: str) -> tuple[str, ...]:
-        """The artifact types ``task_key``'s answer may be, from its destination.
-
-        Empty for a presentation-only task: every type rey_lib defines stays open.
-
-        Raises:
-            AIRequestError: When the task names a destination this application
-                declares no media type for, or none an AI artifact can be --
-                refused before any model runs.
-        """
-        destination = self.destination_of(task_key)
-        if destination is None:
-            return ()
-        accepts = self._destinations.get(destination)
-        if not accepts:
-            raise AIRequestError(
-                f"AI task {task_key!r} answers to {destination}, which this application "
-                "declares no media type for.")
-        kinds = permitted_artifact_types(accepts)
-        if not kinds:
-            raise AIRequestError(
-                f"AI task {task_key!r} answers to {destination}, which accepts "
-                f"{', '.join(sorted(accepts))}: no artifact an AI can produce.")
-        return kinds
-
-    def acceptance(self, destination: str, answer: Any) -> AIAcceptance:
-        """Whether a completed task's artifact may be given to ``destination``.
-
-        The answer is the artifact the AI produced and validated -- its media type
-        the one its model declared. It is accepted when this application's
-        governed declaration says ``destination`` accepts that media type; a
-        destination declared nowhere accepts nothing. Its content is not judged
-        here: empty may be what its contract asked for. Nothing is applied here --
-        the owning application alone applies an accepted artifact -- and a refusal
-        changes nothing about the task, which completed.
-        """
-        accepts = self._destinations.get(str(destination or ""))
-        if not accepts:
-            return AIAcceptance(False, reason=(
-                f"{destination or '(no destination)'} accepts no AI artifact: this "
-                "application declares no media type for it."))
-        if not isinstance(answer, Mapping):
-            return AIAcceptance(False, reason="The task's answer is no artifact.")
-        undelivered = undelivered_reason_from_notes(answer.get("notes") or ())
-        if undelivered is not None:
-            # Shown to the reader, never applied (#1714): the destination is unchanged.
-            return AIAcceptance(False, reason=(
-                f"The answer was not delivered to {destination}: {undelivered}"))
-        media_type = str(answer.get("media_type") or "")
-        if media_type not in accepts:
-            return AIAcceptance(False, reason=(
-                f"{media_type or 'an undeclared type'} is not accepted for {destination} "
-                f"(accepts {', '.join(sorted(accepts))})."))
-        text = answer.get("text")
-        if not isinstance(text, str):
-            value = answer.get("value")
-            text = "" if value is None else json.dumps(value, default=str)
-        return AIAcceptance(True, text=text)
+    def produces(self, task_key: str) -> tuple[str, ...]:
+        """The artifact types ``task_key``'s contract declares; () where it declares none."""
+        return self._task_artifacts.get(str(task_key or ""), ())
 
     def engines(self) -> tuple[str, ...]:
         """The engines a session's AI may run on, by profile_key, the default first."""
@@ -421,8 +404,8 @@ class ApplicationAI:
         applicable = self.applicable_tasks(subject)
         if key and key not in applicable:
             raise AIRequestError(
-                f"AI task {key!r} answers to {self.destination_of(key)}, which this "
-                "subject does not apply an answer to."
+                f"AI task {key!r} produces {', '.join(self.produces(key))}, which this "
+                "subject does not accept."
             )
         if not key and not applicable:
             raise AIRequestError("This application has no AI tasks available.")
@@ -434,11 +417,8 @@ class ApplicationAI:
             )
         if coordinates is not None and not subject_reference:
             raise AIRequestError("Hosted coordinates require a governed subject reference.")
-        # WHAT EACH TASK'S ANSWER MAY BE, resolved before any model runs: the task
-        # named, or every candidate select_task may choose. A refusal here stops
-        # the call before ai_app is asked anything.
-        permitted = {one: list(kinds) for one in ((key,) if key else applicable)
-                     if (kinds := self.permitted_types(one))}
+        # What each task's answer may be is its own contract's (#1931): ai_app
+        # hydrates the task with the artifact types its contract declares.
         transport = self._ai_app(runtime)
         # A task named runs as named; with none, ai_app chooses among this
         # application's tasks applicable to the subject (#1341, #1789). The engine
@@ -449,9 +429,6 @@ class ApplicationAI:
                   "object": self._ai_object})
         if chosen:
             request["profile_key"] = chosen
-        if permitted:
-            # By task: ai_app constrains the task that runs, never select_task.
-            request["artifact_types"] = permitted
         if self.application_id is not None:
             # Who is asking (#1338): the AI's conversation about the subject is the
             # one this application owns -- projected with the task, so any AI seat
@@ -668,12 +645,12 @@ class ApplicationAI:
         if not isinstance(projection, Mapping) or projection.get("status") != "completed":
             return
         ran = str(projection.get("task_key") or task_key)
-        destination = self.destination_of(ran)
-        if destination is None:
+        if not self.produces(ran):
             return
-        delivered = self.acceptance(destination, projection.get("answer"))
-        if delivered.accepted:
-            delivered = subject.accept(destination, delivered.text)
+        # The subject receives the result as what it is -- its media type and text --
+        # and resolves where it goes itself (#1931); nothing here names a destination.
+        result = _result(projection.get("answer"))
+        delivered = (subject.accept(*result) if isinstance(result, tuple) else result)
         with self._guard:
             self._disposition = {"task_key": ran, "run_id": projection.get("run_id"),
                                  "applied": delivered.accepted,
