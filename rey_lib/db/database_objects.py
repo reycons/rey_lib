@@ -431,6 +431,18 @@ class DatabaseObject:
         """Every object of this type the database holds, unread, from its inventory (backlog 723)."""
         return _listed(cls, conn, connection, database, adapter)
 
+    def subject_reference(self) -> dict[str, Any] | None:
+        """This object as a subject: its kind and its identity alone (#1955).
+
+        The one construction of a database object's subject reference, so the same
+        object has the same reference whichever application holds it. Never its
+        columns, keys or DDL, which change; None for an object with no identity.
+        """
+        identity = getattr(self, "identity", None)
+        if identity is None:
+            return None
+        return {"kind": self.KIND, **identity.to_dict()}
+
 
 @dataclass(frozen=True)
 class DatabaseColumn:
