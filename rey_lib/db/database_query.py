@@ -56,7 +56,13 @@ _LIVE_PROPERTIES = frozenset({
     "statement", "connection", "pageable", "rows_per_page", "current_page", "order_by",
     "filters", "current_result", "selection",
     "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect", "applied",
+    # The name the next Save gives it (#1868): working state, as the metadata above is.
+    "name",
 })
+
+#: The Saved Query settings a change may propose before the first Save (#1868).
+_SAVED_SETTINGS = frozenset({"name", "description", "plan", "saved_query_collection_id",
+                             "backlog_ids"})
 
 #: The changes that make a script's retained results stale: they are released.
 _REPLACING = frozenset({"statement", "connection", "selection"})
@@ -356,6 +362,8 @@ class DatabaseQuery:
     _save_control: Any = field(default=None, init=False, repr=False, compare=False)
     _save_signed_in: bool = field(default=False, init=False, repr=False, compare=False)
     _save_name: str = field(default="Adhoc query", init=False, repr=False, compare=False)
+    # Saved Query settings proposed before the first Save (#1868): shown for review.
+    _proposed: bool = field(default=False, init=False, repr=False, compare=False)
     _saved_state: Optional[tuple[Any, ...]] = field(default=None, init=False, repr=False, compare=False)
     _save_error: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     _saved_definition: dict[str, Any] = field(default_factory=dict, init=False, repr=False,
@@ -451,6 +459,9 @@ class DatabaseQuery:
         for key in ("description", "plan", "sql_dialect"):
             if key in changes and changes[key] is not None and not isinstance(changes[key], str):
                 raise DatabaseError(f"Saved SQL {key} must be text.")
+        if "name" in changes and (not isinstance(changes["name"], str)
+                                  or not changes["name"].strip()):
+            raise DatabaseError("A saved SQL name must be non-blank text.")
         if "saved_query_collection_id" in changes:
             identity = changes["saved_query_collection_id"]
             if identity is not None and (type(identity) is not int or identity <= 0):
@@ -474,6 +485,11 @@ class DatabaseQuery:
                 self._applied_edited = False
             elif "applied" in changes:
                 self._applied_edited = changes["applied"] is not None
+            if _SAVED_SETTINGS & set(changes):
+                # Proposed settings are shown before the first Save, never saved by it.
+                self._proposed = True
+            if "name" in changes:
+                self._save_name = changes.pop("name").strip()
             for name, value in changes.items():
                 setattr(self, name, value)
             if "statement" in changes:
@@ -565,6 +581,9 @@ class DatabaseQuery:
                                   self.description, self.plan, self.saved_query_collection_id,
                                   tuple(self.backlog_ids or []), self.applied) != self._saved_state)
             modified = modified or self._save_error is not None
+            # Proposed settings on a query never saved are unsaved work (#1868).
+            modified = modified or (self._proposed and self.saved_query_id is None)
+            settings_shown = self._save_control is not None or self._proposed
             return {
                 **({"execution": self._execution_projection()} if self._execution_id else {}),
                 "statement": self.text(),
@@ -589,7 +608,7 @@ class DatabaseQuery:
                     "description": self.description, "plan": self.plan, "applied": self.applied,
                     "backlog_ids": self.backlog_ids,
                     "saved_query_collection_id": self.saved_query_collection_id,
-                }} if self._save_control is not None else {}),
+                }} if settings_shown else {}),
                 **({"result": self._result} if self._result is not None else {}),
             }
 
