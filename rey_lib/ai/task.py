@@ -143,7 +143,7 @@ class AITask:
     #: unstated, hydration derives it again at every rehydration.
     CHOICES: ClassVar[tuple[str, ...]] = (
         "profile_key", "instruction_key", "temperature", "representation", "connection", "max_turns",
-        "output", "artifact_types",
+        "output",
     )
 
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -282,7 +282,6 @@ class AITask:
         connection: str = "",
         input: AIInput | None = None,  # noqa: A002 -- the fact's own name
         output: AIOutputSpec | None = None,
-        artifact_types: Sequence[str] = (),
         subject: str = "",
         subject_reference: Mapping[str, Any] | None = None,
         application_id: int | None = None,
@@ -321,7 +320,6 @@ class AITask:
             profile_key=profile_key, instruction_key=instruction_key,
             temperature=temperature, max_turns=max_turns, representation=representation,
             connection=connection, input=input, output=output,
-            artifact_types=artifact_types,
             subject=subject, subject_reference=subject_reference,
             origin_id=origin_id, requested_by_task_run_id=requested_by_task_run_id,
             task_id=task_id,
@@ -346,7 +344,6 @@ class AITask:
         connection: str = "",
         input: AIInput | None = None,  # noqa: A002 -- the fact's own name
         output: AIOutputSpec | None = None,
-        artifact_types: Sequence[str] = (),
         subject: str = "",
         subject_reference: Mapping[str, Any] | None = None,
         origin_id: str = "",
@@ -488,8 +485,6 @@ class AITask:
             "profile_key": profile_key, "instruction_key": instruction_key,
             "temperature": temperature, "representation": representation,
             "connection": connection, "output": output, "max_turns": max_turns,
-            # No permitted types is no choice: every defined type stays open.
-            "artifact_types": tuple(str(one) for one in (artifact_types or ())) or None,
         }
         return cls(
             **identity,
@@ -528,10 +523,9 @@ class AITask:
             connection=chosen(connection, "connection_name"),
             input=input if input is not None else AIInput(),
             output=required,
-            # What the task produces is its contract's to declare (#1931): the
-            # caller's choice where it states one, else the contract's artifact_type.
-            artifact_types=(tuple(str(one) for one in (artifact_types or ()))
-                            or declared_artifact_types(kind, str(instruction.get("body") or ""))),
+            # What the task produces is its contract's to declare, and its alone
+            # (#1931): no caller states or overrides it.
+            artifact_types=declared_artifact_types(kind, str(instruction.get("body") or "")),
             subject=subject,
             # Copied as given and held read-only; its meaning is the host's.
             subject_reference=MappingProxyType(dict(subject_reference or {})),
