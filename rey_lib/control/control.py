@@ -1983,6 +1983,23 @@ class Control:
             }, required=required) or [])
         ]
 
+    def ai_conversation_list(self, installation_id: int, owner_user_id: int, *,
+                             status: Optional[str] = None,
+                             required: bool = True) -> list[dict[str, Any]]:
+        """The conversations one config.user owns in an installation (#2058).
+
+        Newest first, each with its first user prompt in full, as
+        ``ai.f_ai_conversation_list`` answers them; ``status`` narrows to one. Only
+        that owner's: an unowned conversation is never answered.
+        """
+        return [
+            dict(row) for row in (self._call_rows("get_ai_conversation_list", {
+                "installation_id": int(installation_id),
+                "owner_user_id": int(owner_user_id),
+                "status": status,
+            }, required=required) or [])
+        ]
+
     def ai_experiences(self, installation_id: int, application_id: int,
                        subject_identity: dict[str, Any],
                        required: bool = True) -> list[dict[str, Any]]:
