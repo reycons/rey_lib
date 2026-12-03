@@ -363,8 +363,9 @@ class AIConversation:
         The whole original history stays as it is whatever is chosen; the whole of it is
         offered when it fits and the limit permits.
 
-        Where ``budget`` or ``measure`` cannot be stated, no budget is applied here (an
-        unset capacity is refused by AI before any model call, #2079).
+        Without a budget or a measure nothing is prepared -- never read as unlimited
+        (#2079); AI refuses such a request, naming what its engine profile leaves unset,
+        before it asks.
 
         Args:
             installation: The installation whose AI configuration is read.
@@ -376,7 +377,8 @@ class AIConversation:
                 AI owns how it is delivered and counted; this owns what is chosen.
 
         Raises:
-            AIRequestError: When not even the references to the omitted history fit
+            AIRequestError: When no budget or measure is given, or a candidate cannot
+                be measured, or not even the references to the omitted history fit
                 within ``budget`` -- reported, never truncated.
         """
         limit = self._message_limit(installation, task_key)
@@ -390,7 +392,8 @@ class AIConversation:
             return self._offered(history, exchanges, allowed, count, limit)
 
         if budget is None or measure is None or measure(offered(0)) is None:
-            return offered(allowed)
+            raise AIRequestError("A conversation context is prepared within a stated budget, "
+                                 "measured as delivered; none was given (#2079).")
 
         def fits(count: int) -> bool:
             """Whether the context offering ``count`` exchanges fits, references included."""

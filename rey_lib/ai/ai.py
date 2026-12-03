@@ -730,7 +730,7 @@ class AI:
         holds -- tool traffic included -- with the whole next request no longer fits the
         budget (#2078), or the held context is unknown, so it cannot be shown to fit. A
         replaced conversation (New, Select) releases its sessions itself (#2060, #2061).
-        An unset capacity decides nothing here (#2079).
+        An unset capacity never reaches here: the request was refused (#2079).
         """
         if held["engine"] != engine:
             return "engine"
@@ -880,6 +880,18 @@ class AI:
             task, toolset, parts, prompt,
             conversing=task.execution_mechanism == "claude_agent_sdk" and not session["stateless"])
         supplied["budget"] = budget
+        # REQUIRED CAPACITY (#2079): a conversation request is never run on a capacity
+        # it cannot state -- never read as unlimited, never a default. What the profile
+        # leaves unset, as the budget states it, is named; the compaction threshold is
+        # optional. Refused before any history is chosen or any model call is made; the
+        # caller keeps the exchange as a failed one, so the conversation keeps it.
+        missing = [*budget["capacity"].get("unavailable", ()),
+                   *budget["non_conversation"].get("unavailable", ())]
+        if missing:
+            raise AIConfigurationError(
+                f"Engine profile '{task.profile_key}' states no {', '.join(missing)}; a "
+                "conversation request is not run without its engine capacity (AI Settings, "
+                "ai.ai_engine_profile).")
         remaining = budget["conversation_budget_tokens"]
         if remaining is not None and remaining < 0:
             # THE REQUEST ALONE DOES NOT FIT (#2076): reported, never sent truncated.
