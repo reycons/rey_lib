@@ -302,29 +302,25 @@ _PART_COMPONENT = {
 }
 
 
-def _pydantic_calls(messages: Sequence[Any], history: Sequence[Any]) -> list[dict[str, Any]]:
+def _pydantic_calls(messages: Sequence[Any]) -> list[dict[str, Any]]:
     """Each Pydantic AI model call of a run: what it resubmitted and what it used (#2043).
 
-    Stateless: every call submits the instructions, the tool definitions and the whole
-    message list before it -- the replayed ``history`` first, then this run's request,
-    tool calls, tool results and corrections -- measured here in characters, beside
-    the token counts the engine reported for that call.
+    Stateless: every call of the run submits the instructions, the tool definitions and
+    the run's own message list before it -- its request (with the conversation context
+    Rey prepared, #2077), tool calls, tool results and corrections -- measured here in
+    characters, beside the token counts the engine reported for that call. Nothing of
+    an earlier run is replayed.
     """
     from pydantic_ai.messages import ModelRequest, ModelResponse
 
     listed = list(messages)
-    # The run's captured list starts with the replayed history where it carries it.
-    offset = len(history) if history and listed and listed[0] is history[0] else 0
-    replayed = sum(_characters(getattr(part, "content", getattr(part, "args", None)))
-                   for message in history for part in getattr(message, "parts", ()))
     calls: list[dict[str, Any]] = []
     for index, message in enumerate(listed):
-        if index < offset or not isinstance(message, ModelResponse):
+        if not isinstance(message, ModelResponse):
             continue
-        before = listed[offset:index]
+        before = listed[:index]
         submitted = dict.fromkeys(("instructions", "request", "tool_calls", "tool_results",
                                    "corrections", "model_text"), 0)
-        submitted["replayed_history"] = replayed
         asked = next((one for one in reversed(before) if isinstance(one, ModelRequest)), None)
         submitted["instructions"] += len(getattr(asked, "instructions", None) or "")
         for earlier in before:
@@ -457,7 +453,7 @@ class AI:
         # EACH CONVERSATION'S ENGINE SESSION (#1725), by the conversation it continues --
         # or, for a retained stateless execution (task selection), by the name its
         # caller gave it. What the engine itself keeps is the engine's: a connected
-        # Claude client and its session id, or Pydantic AI's message history. Held here
+        # Claude client and its session id; Pydantic AI keeps nothing (#2077). Held here
         # only to be continued: on which engine, the instructions last carried, the
         # last conversation sequence the session has, and the runs it served.
         # Released when the engine changes, a request on it fails, its caller releases
@@ -708,7 +704,6 @@ class AI:
                     "runs": set(),
                     # The instructions last carried in the session; None before any.
                     "instructions": None,
-                    "history": [],
                     "client": None,
                     "session_id": "",
                     "connected": None,
@@ -730,6 +725,12 @@ class AI:
         engine; #1847 C6 adds the budget and the conversation's own reasons.
         """
         return "engine" if held["engine"] != engine else None
+
+    @staticmethod
+    def _keeps_session(task: AITask) -> bool:
+        """Whether the task's engine keeps what it was sent between requests (#2077): the
+        Claude CLI's held session does; Pydantic AI keeps nothing between runs."""
+        return task.execution_mechanism == "claude_agent_sdk"
 
     @staticmethod
     def _capacity(task: AITask) -> dict[str, Any]:
@@ -848,7 +849,10 @@ class AI:
                 f"(estimated) before any conversation history, more than the "
                 f"{budget['capacity'].get('budget_tokens')} tokens engine profile "
                 f"'{task.profile_key}' allows a request; it is not sent truncated.")
-        if session["seen"] is None:
+        # A NEW SESSION, OR AN ENGINE THAT KEEPS NOTHING BETWEEN REQUESTS (#2077), is given
+        # the context Rey prepares -- every request, for a stateless engine -- never an
+        # update relying on what an engine kept.
+        if session["seen"] is None or not AI._keeps_session(task):
             if history:
                 # Rey chooses what the session is given (#1847): AIConversation.prepare,
                 # within the conversation budget, each candidate measured as delivered.
@@ -907,8 +911,7 @@ class AI:
         self._disconnect(session)
 
     def _disconnect(self, session: dict[str, Any]) -> None:
-        """End a held Claude client, on the loop it lives on; drop a kept history."""
-        session["history"] = []
+        """End a held Claude client, on the loop it lives on."""
         client, session["client"] = session.get("client"), None
         if client is None or self._loop is None:
             return
@@ -1108,14 +1111,14 @@ class AI:
     ) -> AIResult:
         """Perform one hydrated unit of work (backlog 1020).
 
-        WITH ``conversation`` THE ENGINE KEEPS ITS SESSION (#1725). Rey's conversation
-        stays the record; the engine continues its own session of it, by its own
-        means, across requests and task changes: the Claude Agent SDK's connected
-        client (resumed where its connection settings or tools change), Pydantic AI's
-        message history. A new session -- the first request, another engine, a session
-        lost to a failure, a conversation reopened -- is given Rey's history once
-        (``AIConversation.context``); a held one is given only what Rey recorded that
-        it has not seen, and never the history again. The current task's saved
+        WITH ``conversation`` Rey's conversation stays the record (#1725, #2077). An
+        engine that keeps a session -- the Claude Agent SDK's connected client, resumed
+        where its connection settings or tools change -- continues it across requests
+        and task changes: a new one (the first request, another engine, a session lost
+        to a failure, a conversation reopened) is given the context Rey prepares
+        (``AIConversation.prepare``), a held one only what Rey recorded that it has not
+        seen. An engine that keeps nothing (Pydantic AI) is given the prepared context
+        with every request, and nothing of an earlier run. The current task's saved
         instructions govern each request: on the SDK, whose session keeps a fixed
         task-neutral system prompt, they are carried whole whenever they differ from
         the last carried, and the latest supersede every earlier one; Pydantic AI
@@ -1632,10 +1635,14 @@ class AI:
     ) -> tuple[AIOutput, AIUsage, tuple[tuple[AIToolCall, ...], tuple[AIToolResult, ...]]]:
         """Run one execution through Pydantic AI: :meth:`execute_task`'s step.
 
-        WITH ``session`` THE RUN CONTINUES ITS MESSAGE HISTORY (#1725): Pydantic AI's
-        own ``message_history`` -- the session's earlier runs, as the library kept
-        them -- and the run's messages become the session's. Instructions, tools and
-        output belong to this run's agent, as always: the current task's alone.
+        NOTHING IS CARRIED BETWEEN RUNS (#2077): a stateless engine is given, with each
+        request, the conversation context Rey prepared (AIConversation.prepare, through
+        ``_continuing``) and no message list of an earlier run -- so history Rey omitted
+        is never brought back by the engine. Within the run, its own tool calls, tool
+        results and corrections continue as the library runs them. ``session`` is the
+        conversation's execution lock and bookkeeping (``execute_task``); nothing of the
+        engine's is kept in it. Instructions, tools and output belong to this run's
+        agent, as always: the current task's alone.
 
         Builds the task's model, runs it once and returns the validated output,
         what it used, and its tool exchange -- each function tool call and its
@@ -1694,9 +1701,6 @@ class AI:
                     tell(translated)
 
         exchanged: Any = ()
-        # The held message list this run replays (#1725), as it stands before the run:
-        # what every model call of the run resubmits ahead of the request (#2043).
-        replayed = list(session["history"] or []) if session is not None else []
 
         def consumed() -> AIUsage:
             """What the responses kept so far measured (#1754, #1748 S2): their token
@@ -1751,8 +1755,7 @@ class AI:
             with asyncio.Runner() as runtime, capture_run_messages() as exchanged:
                 runtime.get_loop()
                 run = agent.run_sync(
-                    prompt, message_history=(session["history"] or None)
-                    if session is not None else None,
+                    prompt,
                     model_settings=settings or None,
                     usage_limits=UsageLimits(request_limit=task.max_turns),
                     # Streamed only where asked (#1849): ``tell`` alone never streams.
@@ -1772,7 +1775,7 @@ class AI:
             # correction (ModelRetry). An output correction answers no tool call.
             calls: list[AIToolCall] = []
             results: list[AIToolResult] = []
-            # This run's own messages: a continued session's history is earlier runs'.
+            # This run's own messages.
             for message in run.new_messages():
                 for part in getattr(message, "parts", ()):
                     if isinstance(part, ToolCallPart):
@@ -1790,9 +1793,6 @@ class AI:
                             message=str(part.content) if failed else "",
                         ))
             exchange = (tuple(calls), tuple(results))
-            if session is not None:
-                # What the session continues from next: this run's whole exchange.
-                session["history"] = list(run.all_messages())
         except RunCancelled as withdrawn:
             cancelled = AICancelled(f"AI task '{key}' was cancelled.", cause=withdrawn)
             # What was consumed before the withdrawal goes with it (#1748 S2).
@@ -1844,12 +1844,12 @@ class AI:
             if tell is not None:
                 # Each model call, answered or not (#2043): measurements only.
                 tell(AIEvent.engine_session(execution_id, {
-                    "state": "replayed" if replayed else "fresh",
-                    "engine_retains": "nothing between calls: each call is sent the "
-                                      "instructions, the tools and the whole message list",
-                    "replayed_messages": len(replayed),
-                    "model_calls": _measured(
-                        lambda: _pydantic_calls(list(exchanged or ()), replayed)),
+                    "state": "fresh",
+                    "engine_retains": "nothing between runs: each run is sent the request "
+                                      "with the context Rey prepared; within the run each "
+                                      "call is sent the instructions, the tools and the "
+                                      "run's own message list",
+                    "model_calls": _measured(lambda: _pydantic_calls(list(exchanged or ()))),
                 }))
         return output, used, exchange
 
