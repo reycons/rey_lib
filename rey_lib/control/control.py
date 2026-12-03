@@ -1480,6 +1480,36 @@ class Control:
                 raise ConfigError(f"The saved-query procedure did not retain its stated {key}.")
         return dict(saved)
 
+    def saved_query_collections(self) -> list[dict[str, Any]]:
+        """The collections a saved query may be saved into here, each with its path (#1982).
+
+        Read through the owned procedure map on the signed-in configuration connection,
+        as ``get_saved_query`` is; the database applies the save's destination rule.
+        """
+        connection = connection_owner().configuration_connection(self._ctx)
+        if connection is None:
+            raise ConfigError("Saved SQL requires the signed-in owner's configuration connection.")
+        return self._signed_in_rows(connection, "list_query_collections", {})
+
+    def save_query_collection(self, name: str,
+                              parent_collection_id: Optional[int] = None) -> dict[str, Any]:
+        """Create a saved-query collection, at the root or beneath a parent (#1982).
+
+        Returns the created collection as ``saved_query_collections`` lists it.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError("A saved-query collection requires a name.")
+        if parent_collection_id is not None and (type(parent_collection_id) is not int
+                                                 or parent_collection_id <= 0):
+            raise ConfigError("A saved-query collection parent requires a positive identity.")
+        _logger.debug("control: create saved-query collection parent=%s", parent_collection_id)
+        connection = connection_owner().configuration_connection(self._ctx)
+        if connection is None:
+            raise ConfigError("Saved SQL requires the signed-in owner's configuration connection.")
+        return self._signed_in_stored(connection, "save_query_collection", {
+            "name": name.strip(), "parent_collection_id": parent_collection_id,
+        }, "saved_query_collection_id")
+
     def update_transform_columns(self, transform_id: int, columns: list[dict[str, Any]],
                                  required: bool = True) -> list[int]:
         """Save a transform's working column mapping; answer the saved ids in order.

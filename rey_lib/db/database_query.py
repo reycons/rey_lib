@@ -404,6 +404,10 @@ class DatabaseQuery:
                                              compare=False)
     # Whether Edit is on for a saved query (#1982); an ad hoc query is always editable.
     _editing: bool = field(default=False, init=False, repr=False, compare=False)
+    # The collections this query may be saved into, each with its path (#1982): read when
+    # Edit is turned on and after a collection is created; None where none were read.
+    _collections: Optional[list[dict[str, Any]]] = field(default=None, init=False, repr=False,
+                                                         compare=False)
     #: The name a query not yet saved holds from the start -- a file's query is
     #: named after its file -- and its first Save stores (#1982). Not an edit.
     saved_name: InitVar[Optional[str]] = field(default=None, kw_only=True)
@@ -629,6 +633,62 @@ class DatabaseQuery:
             if self.saved_query_id is None:
                 raise DatabaseError("An ad hoc query is always editable.")
             self._editing = enabled
+            if enabled:
+                self._read_collections()
+
+    def _read_collections(self) -> None:
+        """Read the collections this query may be saved into, where its Control maps the read."""
+        control = self._save_control
+        binds = getattr(control, "binds", None)
+        if control is None or not callable(binds) or not binds("list_query_collections"):
+            self._collections = None
+            return
+        self._collections = [
+            {"saved_query_collection_id": int(row["saved_query_collection_id"]),
+             "installation_id": row.get("installation_id"), "path": str(row["path"])}
+            for row in control.saved_query_collections()]
+
+    def _collection_options(self) -> list[dict[str, str]]:
+        """The Collection choices by path; the current collection always among them.
+
+        A query may be held in a collection this session may not save into: it is shown
+        as it is stored, so the choice reads what the query holds.
+        """
+        options = [{"value": str(row["saved_query_collection_id"]), "label": row["path"]}
+                   for row in self._collections or []]
+        current = self.saved_query_collection_id
+        if current is not None and str(current) not in {option["value"] for option in options}:
+            options.insert(0, {"value": str(current),
+                               "label": str(self._saved_definition.get("collection_name") or current)})
+        return options
+
+    def create_collection(self, name: Any, parent_collection_id: Any = None) -> None:
+        """Create a collection and choose it for this query (#1982); Save stores the choice.
+
+        The collection is created through Control at once; choosing it is an edit like
+        any other, so the query is saved into it only by :meth:`save`.
+
+        Raises:
+            DatabaseError: If the query is not editable now, or the input is not a name
+                and an optional parent identity.
+        """
+        with self._acting:
+            if not self._editable():
+                raise DatabaseError("Turn on Edit before changing this saved query.")
+            if self._save_control is None:
+                raise DatabaseError("A collection is created through the query's Control.")
+            if not isinstance(name, str) or not name.strip():
+                raise DatabaseError("A new collection requires a name.")
+            # A form reports every value as text; the parent is an identity or none.
+            if isinstance(parent_collection_id, str):
+                parent_collection_id = parent_collection_id.strip() or None
+                if parent_collection_id is not None and not parent_collection_id.isdigit():
+                    raise DatabaseError("A collection parent requires a positive identity.")
+                parent_collection_id = (int(parent_collection_id)
+                                        if parent_collection_id is not None else None)
+            created = self._save_control.save_query_collection(name.strip(), parent_collection_id)
+            self._read_collections()
+            self.update(saved_query_collection_id=int(created["saved_query_collection_id"]))
 
     def edit(self, **changes: Any) -> None:
         """Change the query's editable properties in this live object only.
@@ -675,6 +735,23 @@ class DatabaseQuery:
             actions.extend({"role": {"act": "edit", "on": "query_edit", "field": key},
                             "command": {"command": "edit_query", "changes": {}},
                             "inputs": {key: ["changes", key]}} for key in _EDITABLE)
+        if editable and self._collections is not None:
+            # Create a collection beside the Collection field (#1982): the input it asks
+            # for is declared here; a new collection is a root or a child of one of this
+            # installation's collections (a global root holds no children).
+            parents = [{"value": str(row["saved_query_collection_id"]), "label": row["path"]}
+                       for row in self._collections if row["installation_id"] is not None]
+            actions.append({
+                "role": {"act": "create", "on": "query_edit", "field": "saved_query_collection_id"},
+                "command": {"command": "create_query_collection"},
+                "inputs": {"name": ["name"], "parent_collection_id": ["parent_collection_id"]},
+                "request": {"title": "New collection", "fields": [
+                    {"id": "name", "label": "Name", "kind": "text", "value": ""},
+                    {"id": "parent_collection_id", "label": "Parent", "kind": "select", "value": "",
+                     "options": [{"value": "", "label": "Top level"}, *parents]},
+                ], "actions": [{"id": "submit", "label": "Create"},
+                               {"id": "cancel", "label": "Cancel"}]},
+            })
         if modified and self.statement.strip():
             actions.append({"role": {"act": "save", "on": "query_edit"},
                             "command": {"command": "save_query"}})
@@ -728,6 +805,9 @@ class DatabaseQuery:
                     "description": self.description, "plan": self.plan, "applied": self.applied,
                     "backlog_ids": self.backlog_ids,
                     "saved_query_collection_id": self.saved_query_collection_id,
+                    # The collections it may be saved into, by path (#1982), once read.
+                    **({"collection_options": self._collection_options()}
+                       if self._collections is not None else {}),
                 }} if settings_shown else {}),
                 **({"result": self._result} if self._result is not None else {}),
             }
