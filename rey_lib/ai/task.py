@@ -195,6 +195,11 @@ class AITask:
     max_turns: int | None = None
     representation: str = ""
     connection: str = ""
+    #: The condensation sizes this task's row states (#2088): original tokens per
+    #: conversation segment, and tokens of one condensation. Set on the condensation
+    #: task only; None on every other task, and never a default.
+    condensation_segment_tokens: int | None = None
+    condensation_output_tokens: int | None = None
 
     input: AIInput = field(default_factory=AIInput)
     output: AIOutputSpec = field(default_factory=AIOutputSpec)
@@ -541,6 +546,13 @@ class AITask:
                                                group.get("max_turns")) if value is not None), None),
             representation=chosen(representation, "representation"),
             connection=chosen(connection, "connection_name"),
+            # The task's own condensation sizes (#2088): its row's, never inherited.
+            condensation_segment_tokens=(
+                None if (row or {}).get("condensation_segment_tokens") is None
+                else int(row["condensation_segment_tokens"])),
+            condensation_output_tokens=(
+                None if (row or {}).get("condensation_output_tokens") is None
+                else int(row["condensation_output_tokens"])),
             input=input if input is not None else AIInput(),
             output=required,
             # What the task produces is its contract's to declare, and its alone
