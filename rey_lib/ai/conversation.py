@@ -80,11 +80,16 @@ class AIConversation:
     def __init__(self, control: Any, installation_id: int, application_id: int,
                  subject_identity: Mapping[str, Any], *,
                  conversation_id: Optional[int] = None,
-                 messages: Optional[list[Mapping[str, Any]]] = None) -> None:
+                 messages: Optional[list[Mapping[str, Any]]] = None,
+                 owner_user_id: Optional[int] = None) -> None:
         self._control = control
         self.installation_id = int(installation_id)
         self.application_id = int(application_id)
         self.subject_identity: dict[str, Any] = dict(subject_identity)
+        # The config.user who owns this conversation (#1847 C4); None until ownership
+        # is established -- today no conversation states one.
+        self.owner_user_id: Optional[int] = (
+            None if owner_user_id is None else int(owner_user_id))
         self.conversation_id: Optional[int] = (
             None if conversation_id is None else int(conversation_id))
         self._messages: list[dict[str, Any]] = [dict(one) for one in (messages or [])]
@@ -250,6 +255,45 @@ class AIConversation:
             "omitted": len(history) - len(offered),
             "messages": messages,
         }
+
+    def prepare(self, installation: str, task_key: str,
+                budget: Optional[int] = None) -> dict[str, Any]:
+        """The conversation context one model request carries, as Rey selects it (#1847).
+
+        THE ONE PLACE the conversation part of a request is chosen: complete original
+        messages, condensed ranges (:meth:`condensations`) and references to originals
+        that can be retrieved (:meth:`retrieve`), within ``budget`` tokens (#1847 C6).
+        Until then it is exactly what :meth:`context` offers, and ``budget`` is not yet
+        applied.
+
+        Args:
+            installation: The installation whose AI configuration is read.
+            task_key: The AI task the context is prepared for.
+            budget: The tokens the conversation part may take, as AI computes them
+                from the task's engine profile; None where none is stated.
+        """
+        del budget  # Applied by #1847 C6.
+        return self.context(installation, task_key)
+
+    def condensations(self) -> list[dict[str, Any]]:
+        """The condensed representations of ranges of this history (#1847 C8).
+
+        Derived from the originals, never replacing them; none yet.
+        """
+        return []
+
+    def retrieve(self, first_sequence: int,
+                 last_sequence: Optional[int] = None) -> list[dict[str, Any]]:
+        """The original messages from ``first_sequence`` through ``last_sequence``.
+
+        Read from the intact history, as copies (#1847 C7 serves it to the model);
+        ``last_sequence`` None reads to the end.
+        """
+        last = None if last_sequence is None else int(last_sequence)
+        with self._guard:
+            return [dict(one) for one in self._messages
+                    if int(one.get("sequence") or 0) >= int(first_sequence)
+                    and (last is None or int(one.get("sequence") or 0) <= last)]
 
     def _message_limit(self, installation: str, task_key: str) -> Optional[int]:
         """The task's configured history limit, or None for no explicit limit."""

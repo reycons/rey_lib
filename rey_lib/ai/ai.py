@@ -592,7 +592,7 @@ class AI:
         stale = None
         with self._sessions_lock:
             held = self._sessions.get(key)
-            if held is not None and held["engine"] != engine:
+            if held is not None and self._session_replacement(held, engine) is not None:
                 stale = self._sessions.pop(key)
                 held = None
             if held is None:
@@ -619,6 +619,28 @@ class AI:
         return held
 
     @staticmethod
+    def _session_replacement(held: Mapping[str, Any], engine: Any) -> str | None:
+        """Why a held engine session is replaced rather than continued; None to keep it.
+
+        THE ONE DECISION (#1847): an engine session is disposable -- Rey owns the
+        conversation and recreates the session from Rey-prepared context whenever its
+        retained context is no longer what Rey would give. Today the reason is another
+        engine; #1847 C6 adds the budget and the conversation's own reasons.
+        """
+        return "engine" if held["engine"] != engine else None
+
+    @staticmethod
+    def _budget(task: AITask) -> int | None:
+        """The tokens one request of ``task`` may give its conversation context (#1847).
+
+        From the task's engine profile: its served window less its output reserve and
+        what the request carries besides the conversation (#1847 C3, C6). None until
+        the profile states its capacity.
+        """
+        del task  # Read from the profile by #1847 C3.
+        return None
+
+    @staticmethod
     def _continuing(task: AITask, conversation: AIConversation, session: dict[str, Any],
                     prompt: str) -> tuple[str, int, dict[str, Any]]:
         """The request a conversation's session is sent, the sequence it brings it to,
@@ -640,7 +662,9 @@ class AI:
                 parts.append(_GOVERNING.format(instructions or "(none)"))
         if session["seen"] is None:
             if history:
-                offered = conversation.context(task.installation, task.task_key)
+                # Rey chooses what the session is given (#1847): AIConversation.prepare.
+                offered = conversation.prepare(task.installation, task.task_key,
+                                               AI._budget(task))
                 parts.append(_HISTORY.format(json.dumps(offered, indent=2, default=str)))
                 supplied.update(supplied="whole", messages=len(offered["messages"]),
                                 omitted=offered["omitted"],
