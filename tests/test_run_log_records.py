@@ -658,11 +658,12 @@ def test_the_marked_record_is_written_whole(tmp_path: Path) -> None:
     assert "salary" in json.dumps(record)
 
 
-def test_an_unmarked_record_type_says_nothing(tmp_path: Path) -> None:
+def test_an_unmarked_record_type_is_written_as_sensitive(tmp_path: Path) -> None:
     """A second record type, and the absence that matters.
 
-    Unclassified is not "not sensitive": a record that never said carries no
-    flag at all, and a reader must treat that conservatively.
+    Unclassified is not "not sensitive" (#1938, owner 2026-12-02): the producing
+    application declares sensitivity, and the writer treats a missing declaration as
+    sensitive, for every record type.
     """
     from rey_lib.logs.jsonl_handler import SENSITIVE_FIELD
 
@@ -675,7 +676,7 @@ def test_an_unmarked_record_type_says_nothing(tmp_path: Path) -> None:
 
     plan = [r for r in _read(run_log)
             if r["record_type"] == "EXECUTION_PLAN"][0]
-    assert SENSITIVE_FIELD not in plan
+    assert plan[SENSITIVE_FIELD] is True
 
 
 def test_the_flag_is_a_shared_fact_not_a_payload_key(tmp_path: Path) -> None:

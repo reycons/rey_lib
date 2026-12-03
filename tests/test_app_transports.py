@@ -337,8 +337,10 @@ def test_a_routed_request_reaches_its_destination_and_the_answer_returns_under_i
             "request_id": "r-1"})
 
     _until(lambda: a.sent)
-    # B was sent the payload under A's own request_id ...
-    assert b.sent == [{"command": "projection", "request_id": "r-1"}]
+    # B was sent the payload under A's own request_id, naming who asked as routing
+    # established it (#1929) ...
+    assert b.sent == [{"command": "projection", "request_id": "r-1",
+                       "request_sender": {"application": "", "run_id": 1}}]
     # ... and A was sent B's answer, as B emitted it, under that same id.
     assert a.sent == [{"answer": {"projection": {"panel_type": "file"}, "request_id": "r-1"},
                        "request_id": "r-1"}]
@@ -419,7 +421,8 @@ def test_an_asker_that_has_ended_is_not_answered(monkeypatch) -> None:
 
         assert forwarded.wait(WAIT), "the late answer was not processed"
         assert transport_a.ended()
-        assert b.sent == [{"command": "projection", "request_id": "r-5"}]
+        assert b.sent == [{"command": "projection", "request_id": "r-5",
+                           "request_sender": {"application": "", "run_id": 1}}]
         assert a.sent == []
     finally:
         transports.close_all()
@@ -494,8 +497,11 @@ def test_a_request_routed_to_the_holder_is_answered_by_it_and_names_its_sender()
             "request_id": "r-7"})
 
     _until(lambda: a.sent)
+    # The routed command names who asked as routing established it (#1929); the
+    # caller the payload stated is not who asked.
     assert asked == [({"command": "invoke", "capability": "x.y", "inputs": {},
-                       "caller": {"application": "someone_else"}, "request_id": "r-7"},
+                       "caller": {"application": "someone_else"}, "request_id": "r-7",
+                       "request_sender": {"application": "ai_app", "run_id": 1}},
                       {"application": "ai_app", "run_id": 1})]
     assert a.sent == [{"answer": {"result": "done"}, "request_id": "r-7"}]
     a.end()
