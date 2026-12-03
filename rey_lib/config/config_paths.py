@@ -24,15 +24,12 @@ from rey_lib.errors.error_utils import ConfigError
 _PATH_KEYS = frozenset({
     "app_path", "artifacts_path", "config_path",
     "converted_path", "env_file", "failed_path",
-    "inbox_path", "jsonl_path", "jsonl_root", "output_root",
+    "inbox_path", "output_root",
     "processing_path", "raw_output_path",
-    "readable_root", "records_path", "rejected_path", "repo_root",
+    "records_path", "rejected_path", "repo_root",
     "results_path", "script_path", "sql_path", "success_path", "venv_path",
     "working_dir",
 })
-
-# Keys whose string values are log path templates — placeholders must survive resolution.
-_LOG_PATH_KEYS = ("log_path",)
 
 _TOKEN_PATTERN = re.compile(r"{([^{}]+)}")
 _RUNTIME_PATH_PLACEHOLDERS = frozenset(
@@ -252,9 +249,6 @@ def _is_path_key(key: str) -> bool:
     """Return True only for keys explicitly declared as filesystem paths."""
     return key in _PATH_KEYS
 
-def _is_log_path_key(key: str) -> bool:
-    return key in _LOG_PATH_KEYS
-
 def _resolve_path_value(value: str, base: Path) -> Path:
     if "{" in value:
         return Path(value)  # logical path template — substituted after PathResolver is built
@@ -262,14 +256,6 @@ def _resolve_path_value(value: str, base: Path) -> Path:
         return Path(value).expanduser().resolve()
     p = Path(value)
     return p if p.is_absolute() else (base / p).resolve()
-
-def _resolve_log_path_value(value: str, base: Path) -> str:
-    if "{" in value:
-        return value  # logical path template — substituted after PathResolver is built
-    if value.startswith("~"):
-        return str(Path(value).expanduser())
-    p = Path(value)
-    return str(p) if p.is_absolute() else str((base / p).resolve())
 
 def _resolve_paths(data: dict[str, Any], base: Path, parent_key: str) -> dict[str, Any]:
     """Recursively walk a config dict and resolve path-like string values."""
@@ -284,8 +270,6 @@ def _resolve_paths(data: dict[str, Any], base: Path, parent_key: str) -> dict[st
                 _resolve_paths(item, base, parent_key) if isinstance(item, dict) else item
                 for item in value
             ]
-        elif isinstance(value, str) and _is_log_path_key(key):
-            result[key] = _resolve_log_path_value(value, base)
         elif isinstance(value, str) and _is_path_key(key) and not value.startswith("ctx."):
             result[key] = _resolve_path_value(value, base)
         else:
