@@ -872,10 +872,15 @@ class DatabaseQuery:
                         "rows": rows, "row_count": len(rows), "at_row_limit": False,
                     }], "row_limit": len(rows)}
             except AppError as failure:
+                diagnostic = (failure.display_message if isinstance(failure, DatabaseError)
+                              else str(failure))
                 self._result = {
-                    "pageable": False, "results": [],
-                    "output": Content("Output", (failure.display_message if isinstance(failure, DatabaseError)
-                                           else str(failure)), "text").projection()["content"],
+                    "pageable": False, "results": [{
+                        "columns": [], "rows": [], "row_count": None,
+                        "at_row_limit": False, "error": diagnostic,
+                        "tab": {"status": "error"},
+                    }],
+                    "output": Content("Output", diagnostic, "text").projection()["content"],
                     "statistics": [Content("Execution", (
                         f"Execution failed.\nElapsed time: {(time.monotonic() - started) * 1000:.3f} ms"
                     ), "text").projection()["content"]],

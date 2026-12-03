@@ -499,7 +499,11 @@ class TestTheLiveQuery:
 
         assert raised.value is failure
         result = query.projection()["result"]
-        assert result["results"] == []
+        assert result["results"] == [{
+            "columns": [], "rows": [], "row_count": None,
+            "at_row_limit": False, "error": failure.display_message,
+            "tab": {"status": "error"},
+        }]
         assert result["output"]["text"] == str(failure)
         assert "Execution failed." in result["statistics"][0]["text"]
         assert len(executor.asked) == 2
