@@ -212,8 +212,14 @@ class ApplicationAI:
 
     def __init__(self, task_keys: Sequence[str], transports: AppTransports,
                  application_id: int | None = None, engines: Sequence[str] = (),
-                 task_artifacts: Mapping[str, Sequence[str]] | None = None) -> None:
+                 task_artifacts: Mapping[str, Sequence[str]] | None = None,
+                 selectable: Sequence[str] | None = None) -> None:
         self._task_keys = tuple(str(key) for key in task_keys)
+        #: Which available tasks are offered for discovery and selection (#2093), as
+        #: their definitions state; None where none was read: every available task.
+        #: Selectability never limits a task named explicitly.
+        self._selectable = None if selectable is None else frozenset(str(key)
+                                                                       for key in selectable)
         #: What each task produces, as its contract declares it (#1931): its artifact
         #: types, or none -- an answer presented, never delivered to a subject.
         self._task_artifacts = {
@@ -295,8 +301,12 @@ class ApplicationAI:
                 artifacts[key] = declared_artifact_types(
                     AIInstructionKind(str(instruction.get("kind") or "none")),
                     str(instruction.get("body") or ""))
+        # WHICH ARE OFFERED FOR SELECTION (#2093): the task definition says so.
+        selectable = [key for key in keys
+                      if any(str(row.get("task_key") or "") == key
+                             and row.get("is_selectable") is not False for row in configured)]
         return cls(keys, transports if transports is not None else AppTransports(),
-                   application_id, _engines(configured), artifacts)
+                   application_id, _engines(configured), artifacts, selectable)
 
     def task_keys(self) -> tuple[str, ...]:
         """The governed tasks this application may run, in declared order."""
@@ -318,6 +328,16 @@ class ApplicationAI:
         return tuple(key for key in self._task_keys
                      if not (kinds := self._task_artifacts.get(key, ()))
                      or any(ARTIFACT_MEDIA_TYPES.get(kind) in accepted for kind in kinds))
+
+    def selectable_tasks(self, subject: "ApplicationAISubject | None" = None) -> tuple[str, ...]:
+        """The applicable tasks offered for discovery and selection (#2093).
+
+        ``applicable_tasks`` narrowed to those whose definition makes them selectable:
+        what the seat offers and what select_task chooses among. A task named
+        explicitly is checked against ``applicable_tasks`` alone.
+        """
+        return tuple(key for key in self.applicable_tasks(subject)
+                     if self._selectable is None or key in self._selectable)
 
     def produces(self, task_key: str) -> tuple[str, ...]:
         """The artifact types ``task_key``'s contract declares; () where it declares none."""
@@ -387,7 +407,9 @@ class ApplicationAI:
                 f"AI task {key!r} produces {', '.join(self.produces(key))}, which this "
                 "subject does not accept."
             )
-        if not key and not applicable:
+        # With none named, select_task chooses among the selectable ones only (#2093).
+        offered = self.selectable_tasks(subject)
+        if not key and not offered:
             raise AIRequestError("This application has no AI tasks available.")
         chosen = str(engine or "")
         if chosen and chosen not in self._engines:
@@ -405,7 +427,7 @@ class ApplicationAI:
         # chosen for the session, where one is, runs both the choice and the task.
         request: dict[str, Any] = (
             {"command": "task", "task_key": key, "object": self._ai_object} if key
-            else {"command": "task", "candidates": list(applicable),
+            else {"command": "task", "candidates": list(offered),
                   "object": self._ai_object})
         if chosen:
             request["profile_key"] = chosen
@@ -453,7 +475,8 @@ class ApplicationAI:
         reference = subject.subject_reference() if subject is not None else None
         if reference:
             seat["subject_reference"] = dict(reference)
-        applicable = self.applicable_tasks(subject)
+        # What is offered for selection (#2093): never an internal task.
+        applicable = self.selectable_tasks(subject)
         if applicable:
             seat["ai_tasks"] = list(applicable)
             # The engines the reader may choose to run this session's AI on, the

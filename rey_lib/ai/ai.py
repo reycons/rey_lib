@@ -489,7 +489,8 @@ class AI:
                 "composed_first": bool(row.get("composed_first") or False),
             }
             for row in configuration
-            if row.get("is_enabled") is not False
+            # Offered for selection only where the task definition says so (#2093).
+            if row.get("is_enabled") is not False and row.get("is_selectable") is not False
         ]
         return {
             "workbench": {
@@ -633,10 +634,18 @@ class AI:
     # -- the installation's AI settings (#1191) -----------------------------
 
     def select_workbench_task(self, control: Any, installation: str, scope: str = "") -> None:
-        """Select the configured task for this AI's Workbench; unset means Default."""
+        """Select the configured task for this AI's Workbench; unset means Default.
+
+        Only a selectable task (#2093: its definition says so) may be selected; an
+        internal one still runs when named explicitly, never by this selection.
+        """
         scope = scope or _DEFAULT_SCOPE
         if scope not in self._settings_of(control, installation):
             raise AISelectionError(f"This installation's AI settings hold no scope {scope!r}.")
+        if scope != _DEFAULT_SCOPE and any(
+                str(row.get("task_key") or "") == scope and row.get("is_selectable") is False
+                for row in control.ai_configuration(installation)):
+            raise AISelectionError(f"AI task {scope!r} is not offered for selection.")
         self._workbench_selection[installation] = scope
 
     # -- engine sessions (#1725, #1737) ----------------------------------------
