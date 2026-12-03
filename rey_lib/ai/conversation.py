@@ -100,6 +100,15 @@ def _omission(exchanges: list[list[dict[str, Any]]], reason: str) -> Optional[di
             "reason": reason}
 
 
+def _page(messages: list[dict[str, Any]], limit: Optional[int]) -> dict[str, Any]:
+    """Whole messages, at most ``limit`` of them, and where the rest continues (#2082)."""
+    shown = messages if limit is None else messages[:max(int(limit), 1)]
+    rest = messages[len(shown):]
+    return {"messages": [{key: one.get(key) for key in ("sequence", "role", "content",
+                                                          "run_id")} for one in shown],
+            "next_sequence": rest[0].get("sequence") if rest else None}
+
+
 class AIConversation:
     """One AI conversation: its history, held and persisted.
 
@@ -447,18 +456,45 @@ class AIConversation:
         """
         return []
 
-    def retrieve(self, first_sequence: int,
-                 last_sequence: Optional[int] = None) -> list[dict[str, Any]]:
-        """The original messages from ``first_sequence`` through ``last_sequence``.
+    def retrieve(self, first_sequence: int, last_sequence: Optional[int] = None,
+                 limit: Optional[int] = None) -> dict[str, Any]:
+        """One page of the original messages from ``first_sequence`` (#2082).
 
-        Read from the intact history, as copies (#1847 C7 serves it to the model);
-        ``last_sequence`` None reads to the end.
+        Read from the authoritative history (:meth:`refresh` first), whole and in
+        order, through ``last_sequence`` (None: to the end), at most ``limit`` of them;
+        ``next_sequence`` is where the rest continues, None when nothing is left. A
+        message is never shortened.
+
+        Raises:
+            AppError: As Control raises, when the history cannot be read.
         """
         last = None if last_sequence is None else int(last_sequence)
+        self.refresh()
         with self._guard:
-            return [dict(one) for one in self._messages
-                    if int(one.get("sequence") or 0) >= int(first_sequence)
-                    and (last is None or int(one.get("sequence") or 0) <= last)]
+            chosen = [one for one in self._messages
+                      if int(one.get("sequence") or 0) >= int(first_sequence)
+                      and (last is None or int(one.get("sequence") or 0) <= last)]
+        return _page(chosen, limit)
+
+    def search(self, text: str, first_sequence: Optional[int] = None,
+               limit: Optional[int] = None) -> dict[str, Any]:
+        """One page of the original messages whose content contains ``text`` (#2082).
+
+        Case-insensitive, over the authoritative history (:meth:`refresh` first), from
+        ``first_sequence`` on, whole and in order, at most ``limit`` of them;
+        ``next_sequence`` is where the rest of the matches continues.
+
+        Raises:
+            AppError: As Control raises, when the history cannot be read.
+        """
+        wanted = str(text or "").casefold()
+        start = 0 if first_sequence is None else int(first_sequence)
+        self.refresh()
+        with self._guard:
+            chosen = [one for one in self._messages
+                      if int(one.get("sequence") or 0) >= start
+                      and wanted in str(one.get("content") or "").casefold()]
+        return _page(chosen, limit)
 
     def _message_limit(self, installation: str, task_key: str) -> Optional[int]:
         """The task's configured history limit, or None for no explicit limit."""
