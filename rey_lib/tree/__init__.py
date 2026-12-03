@@ -33,7 +33,6 @@ from rey_lib.tree.declarations import (
     offered_actions,
 )
 from rey_lib.tree.folder import FileDataObject, folder_children
-from rey_lib.tree.jsonl import JsonlDataObject
 from rey_lib.tree.persisted import (
     TREE_CONNECTION,
     TREE_SCHEMA,
@@ -49,7 +48,6 @@ from rey_lib.tree.sources import (
     DATABASE_SOURCE,
     DECLARED_SOURCES,
     FOLDER_SOURCE,
-    JSONL_SOURCE,
     TOOL_SOURCE,
 )
 from rey_lib.tree.traversal import TreeTraversal
@@ -68,7 +66,6 @@ def rey_lib_sources(source_request: Callable[[dict[str, Any]], dict[str, Any]] |
         LIVE_OBJECTS_SOURCE: LiveObjectsDataObject(source_request),
         FOLDER_SOURCE: FileDataObject(),
         DATABASE_SOURCE: DatabaseDataObject(),
-        JSONL_SOURCE: JsonlDataObject(),
         # One object under two names: which collection to read is the
         # configuration's (backlog 1059).
         APPLICATION_SOURCE: collections,
@@ -87,8 +84,6 @@ __all__ = [
     "EXPLAIN_INTERACTION",
     "FOLDER_SOURCE",
     "FileDataObject",
-    "JSONL_SOURCE",
-    "JsonlDataObject",
     "NODE_TYPE_ACTION_VIEW_NAME",
     "NodeTypeActionDataObject",
     "PUBLIC_NODE_FIELDS",

@@ -26,7 +26,6 @@ from rey_lib.tree import (
     APPLICATION_SOURCE,
     DATABASE_SOURCE,
     FOLDER_SOURCE,
-    JSONL_SOURCE,
     TOOL_SOURCE,
     FileDataObject,
     folder_children,
@@ -272,10 +271,10 @@ def test_rey_lib_implements_the_folder_source() -> None:
     sources = rey_lib_sources()
 
     # The exact set: a source rey_lib starts implementing must be added here on
-    # purpose, never appear unnoticed (folder #1056, database #1057, jsonl #1058,
-    # applications and tools #1059).
+    # purpose, never appear unnoticed (folder #1056, database #1057,
+    # applications and tools #1059; jsonl #1058 retired by #1948).
     assert set(sources) == {
-        FOLDER_SOURCE, DATABASE_SOURCE, JSONL_SOURCE, APPLICATION_SOURCE, TOOL_SOURCE,
+        FOLDER_SOURCE, DATABASE_SOURCE, APPLICATION_SOURCE, TOOL_SOURCE,
         LIVE_OBJECTS_SOURCE,
     }
     assert isinstance(sources[FOLDER_SOURCE], FileDataObject)
