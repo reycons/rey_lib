@@ -82,7 +82,8 @@ class ScanContext:
     """
 
     def __init__(
-        self, repo_root: Path, rules: ScanRules, publication_roots: tuple[Path, ...] = ()
+        self, repo_root: Path, rules: ScanRules, publication_roots: tuple[Path, ...] = (),
+        scope: tuple[str, ...] = (),
     ) -> None:
         """Initialize the context.
 
@@ -91,15 +92,19 @@ class ScanContext:
             rules: That repository's scan rules.
             publication_roots: Every repository checkout in the same
                 publication; empty outside one.
+            scope: The repository-relative paths a Codebase owns (#2036); empty is
+                the whole repository. Every emitter reads :attr:`files`, so the
+                scope applies to every fact acquired here.
         """
         self.repo_root = repo_root
         self.rules = rules
         self.publication_roots = publication_roots
+        self.scope = scope
 
     @cached_property
     def files(self) -> list[Any]:
-        """Return the inventoried files."""
-        return inventory_files(self.repo_root, self.rules)
+        """Return the inventoried files, within the scope."""
+        return inventory_files(self.repo_root, self.rules, self.scope)
 
     @cached_property
     def _extraction(self) -> tuple[

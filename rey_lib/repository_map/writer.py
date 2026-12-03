@@ -121,6 +121,10 @@ def build_repository_map(
     rules: ScanRules,
     rules_path: Path | None,
     publication_roots: tuple[Path, ...] = (),
+    *,
+    scope: tuple[str, ...] = (),
+    repository: str | None = None,
+    git_state: tuple[str, str, str] | None = None,
 ) -> RepositoryMap:
     """Collect every generated fact for a repository.
 
@@ -135,17 +139,24 @@ def build_repository_map(
             repository declares none.
         publication_roots: Every repository checkout in the publication this
             map belongs to; empty outside one.
+        scope: The repository-relative paths a Codebase owns (#2036); empty is
+            the whole repository, as before.
+        repository: The Codebase's stable key (#2036); None is the checkout's
+            directory name, as before.
+        git_state: Branch, HEAD and working-tree status a Codebase already
+            observed (#2036); None reads them here, as before.
 
     Returns:
         The map, with records in emission order.
     """
-    context = ScanContext(repo_root, rules, publication_roots)
+    context = ScanContext(repo_root, rules, publication_roots, scope)
 
     records: list[dict[str, Any]] = []
     for emitter in RECORD_EMITTERS:
         records.extend(sorted(emitter.acquire(context), key=emitter.order_by))
 
-    header = _header(repo_root, rules_path, records, _policy_status(rules))
+    header = _header(repo_root, rules_path, records, _policy_status(rules),
+                     repository=repository, git_state=git_state)
     return RepositoryMap(header=header, records=records)
 
 
@@ -174,6 +185,9 @@ def _header(
     rules_path: Path | None,
     records: list[dict[str, Any]],
     policy_status: str,
+    *,
+    repository: str | None = None,
+    git_state: tuple[str, str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the repository_map header record.
 
@@ -182,18 +196,23 @@ def _header(
         rules_path: Path the rules were loaded from.
         records: Every fact record, for the content hash.
         policy_status: Whether architectural policy was evaluated.
+        repository: The Codebase's stable key (#2036); None is the checkout's
+            directory name.
+        git_state: Branch, HEAD and working-tree status already observed by the
+            Codebase (#2036); None reads them here.
 
     Returns:
         The header record. Header fields are excluded from content_hash by
         construction, so adding one changes no fact and no existing baseline
         body.
     """
-    branch, head_commit, working_tree_status = _git_state(repo_root)
+    branch, head_commit, working_tree_status = (
+        git_state if git_state is not None else _git_state(repo_root))
     return {
         "record_type": RECORD_TYPE_REPOSITORY_MAP,
         "record_id": RECORD_TYPE_REPOSITORY_MAP,
         "schema_version": 1,
-        "repository": repo_root.name,
+        "repository": repository or repo_root.name,
         "repository_root": str(repo_root),
         "branch": branch,
         "head_commit": head_commit,

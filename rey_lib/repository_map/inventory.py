@@ -60,7 +60,17 @@ def load_scan_rules(rules_path: Path) -> ScanRules:
         raise ConfigError(f"Invalid scan rules in {rules_path}: {exc}") from exc
 
 
-def inventory_files(repo_root: Path, rules: ScanRules) -> list[FileRecord]:
+def in_scope(path: str, scope: tuple[str, ...]) -> bool:
+    """Whether a repository-relative path is inside ``scope``; an empty scope is everything.
+
+    A scope entry is a repository-relative path: it owns itself and everything
+    beneath it (#2036).
+    """
+    return not scope or any(path == owned or path.startswith(f"{owned}/") for owned in scope)
+
+
+def inventory_files(repo_root: Path, rules: ScanRules,
+                    scope: tuple[str, ...] = ()) -> list[FileRecord]:
     """Inventory every scannable source file under a repository root.
 
     Hidden entries are excluded before stat and are never opened, listed or
@@ -72,9 +82,11 @@ def inventory_files(repo_root: Path, rules: ScanRules) -> list[FileRecord]:
     Args:
         repo_root: Repository root to scan.
         rules: The scanned repository's own scan rules.
+        scope: The repository-relative paths a Codebase owns (#2036); empty is the
+            whole repository, exactly as before.
 
     Returns:
-        File records sorted by repository-relative path.
+        File records sorted by repository-relative path, only those in scope.
 
     Raises:
         NotADirectoryError: If repo_root is not an existing directory.
@@ -98,7 +110,7 @@ def inventory_files(repo_root: Path, rules: ScanRules) -> list[FileRecord]:
             if is_hidden_path(current_dir / file_name, repo_root):
                 continue
             record = _build_file_record(current_dir / file_name, repo_root, rules)
-            if record is not None:
+            if record is not None and in_scope(record.path, scope):
                 records.append(record)
 
     records.sort(key=lambda record: record.path)
