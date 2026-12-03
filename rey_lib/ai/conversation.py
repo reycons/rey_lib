@@ -366,7 +366,8 @@ class AIConversation:
     def prepare(self, installation: str, task_key: str,
                 budget: Optional[int] = None,
                 measure: Optional[Callable[[Mapping[str, Any]], Optional[int]]] = None,
-                retrieve_with: Optional[str] = None) -> dict[str, Any]:
+                retrieve_with: Optional[str] = None,
+                condensations: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
         """The conversation context one model request carries, as Rey selects it (#1847).
 
         THE ONE PLACE the conversation part of a request is chosen (#2075, #2076). The
@@ -395,12 +396,15 @@ class AIConversation:
             retrieve_with: The tool this request's model is offered to read originals
                 (RETRIEVAL_CAPABILITY, #2085), named in every omission entry; None
                 where it is not offered, and the entries name none.
+            condensations: The stored condensations this request may include in place
+                of omitted segments (K5, #2092); until then not applied.
 
         Raises:
             AIRequestError: When no budget or measure is given, or a candidate cannot
                 be measured, or not even the references to the omitted history fit
                 within ``budget`` -- reported, never truncated.
         """
+        del condensations  # Allocated by #2092 (K5).
         limit = self._message_limit(installation, task_key)
         with self._guard:
             history = [dict(one) for one in self._messages]
@@ -461,12 +465,46 @@ class AIConversation:
             "messages": messages,
         }
 
-    def condensations(self) -> list[dict[str, Any]]:
-        """The condensed representations of ranges of this history (#1847 C8).
+    def segments(self) -> list[dict[str, Any]]:
+        """The established segments of this history, oldest first (#2086, #2090).
 
-        Derived from the originals, never replacing them; none yet.
+        Each a stable range of whole exchanges (first and last sequence), stored when
+        first established and never changed, whatever later settings or profile;
+        with its condensation where one is stored (#2087). None stored yet (shell).
         """
         return []
+
+    def condensations(self) -> list[dict[str, Any]]:
+        """The stored condensations of established segments, oldest first (#2086).
+
+        Derived from the originals, never replacing them; each references its range.
+        None yet (shell).
+        """
+        return [segment for segment in self.segments() if segment.get("content")]
+
+    def wanted_condensations(self, budget: Optional[int],
+                             measure: Optional[Callable[[Mapping[str, Any]], Optional[int]]],
+                             output_tokens: Optional[int]) -> list[dict[str, Any]]:
+        """The established segments the reserve would hold that have no condensation (#2086).
+
+        K5 steps 1-2: the complete segments wholly inside the history ``budget`` would
+        omit, newest first, as many as their reserve (``output_tokens`` each) allows.
+        None yet (shell): nothing is reserved and nothing condensed (C6.2 behaviour).
+        """
+        del budget, measure, output_tokens  # Applied by #2090 and #2092.
+        return []
+
+    def record_condensation(self, segment: Mapping[str, Any], content: str,
+                            run_id: int) -> None:
+        """Store one segment's condensation, whole or not at all (#2086, #2087).
+
+        Derived from the segment's originals, which stay as they are.
+
+        Raises:
+            AIRequestError: Always, until its storage exists (#2087).
+        """
+        del segment, content, run_id
+        raise AIRequestError("A conversation condensation cannot be stored yet (#2087).")
 
     def retrieve(self, first_sequence: int, last_sequence: Optional[int] = None,
                  limit: Optional[int] = None) -> dict[str, Any]:

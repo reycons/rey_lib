@@ -843,8 +843,33 @@ class AI:
                                                else budget - other["tokens"]),
                 "applied": False}
 
-    @staticmethod
-    def _continuing(task: AITask, conversation: AIConversation, session: dict[str, Any],
+    def _condensation_task(self, installation: str) -> AITask | None:
+        """The installation's condensation task, as configured (#2086, #2089).
+
+        Hydrated through the existing path on its own configured profile, with its
+        segment and output sizes (#2088); None where none is configured -- then nothing
+        is reserved or condensed (C6.2 behaviour). None yet (shell).
+        """
+        del installation  # Resolved by #2089.
+        return None
+
+    def _condense(self, condenser: AITask, conversation: AIConversation,
+                  segment: Mapping[str, Any]) -> dict[str, Any]:
+        """Produce one segment's condensation through the existing execution (#2086, #2091).
+
+        The condensation task is given the segment's ORIGINAL messages only
+        (AIConversation.retrieve over its range) -- never the prepared history of the
+        active conversation -- and runs with no conversation, so it can never itself
+        prepare or condense: no recursion. Run by AI.execute_recorded, stored whole or
+        not at all (AIConversation.record_condensation), timed on its own.
+
+        Raises:
+            AIConfigurationError: Always, until it is produced (#2091).
+        """
+        del condenser, conversation, segment
+        raise AIConfigurationError("A conversation condensation is not produced yet (#2091).")
+
+    def _continuing(self, task: AITask, conversation: AIConversation, session: dict[str, Any],
                     prompt: str, toolset: AIToolSet) -> tuple[str, int, dict[str, Any]]:
         """The request a conversation's session is sent, the sequence it brings it to,
         and what of Rey's history it carries (#1849).
@@ -900,6 +925,20 @@ class AI:
                 f"(estimated) before any conversation history, more than the "
                 f"{budget['capacity'].get('budget_tokens')} tokens engine profile "
                 f"'{task.profile_key}' allows a request; it is not sent truncated.")
+        # CONDENSATION (#2086): the segments the reserve would hold that have none are
+        # produced first, each timed on its own, the total overhead beside them (owner
+        # K5 correction d). No condensation task configured: nothing (C6.2 behaviour).
+        condenser = self._condensation_task(task.installation)
+        produced: list[dict[str, Any]] = []
+        if condenser is not None and (session["seen"] is None
+                                      or not AI._keeps_session(task)):
+            for segment in conversation.wanted_condensations(
+                    remaining, None, getattr(condenser, "condensation_output_tokens", None)):
+                produced.append(self._condense(condenser, conversation, segment))
+        supplied["condensation"] = {
+            "task": None if condenser is None else condenser.task_key,
+            "productions": produced,
+            "overhead_ms": round(sum(float(one.get("duration_ms") or 0) for one in produced), 1)}
         # A NEW SESSION, OR AN ENGINE THAT KEEPS NOTHING BETWEEN REQUESTS (#2077), is given
         # the context Rey prepares -- every request, for a stateless engine -- never an
         # update relying on what an engine kept.
@@ -914,7 +953,8 @@ class AI:
                     lambda candidate: AI._estimate(
                         task, len(AI._history_part(candidate)) + len("\n\n"))["tokens"],
                     next((tool.name for tool in toolset.tools()
-                          if tool.capability_key == RETRIEVAL_CAPABILITY), None))
+                          if tool.capability_key == RETRIEVAL_CAPABILITY), None),
+                    condensations=conversation.condensations())
                 parts.append(AI._history_part(offered))
                 chosen = offered["messages"]
                 supplied.update(supplied="whole", messages=len(chosen),
