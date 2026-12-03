@@ -61,6 +61,45 @@ def supported_conversation_statuses() -> list[str]:
     return list(_STATUSES)
 
 
+def _exchanges(history: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """The history as exchanges, in order: consecutive messages of one run together; a
+    message with no run is an exchange of its own (#2076)."""
+    exchanges: list[list[dict[str, Any]]] = []
+    for message in history:
+        run_id = message.get("run_id")
+        if exchanges and run_id is not None and exchanges[-1][-1].get("run_id") == run_id:
+            exchanges[-1].append(message)
+        else:
+            exchanges.append([message])
+    return exchanges
+
+
+def _within_limit(exchanges: list[list[dict[str, Any]]], limit: int) -> int:
+    """How many of the newest exchanges the task's message limit holds, none split (#2076)."""
+    held = count = 0
+    for exchange in reversed(exchanges):
+        if held + len(exchange) > int(limit):
+            break
+        held += len(exchange)
+        count += 1
+    return count
+
+
+def _omission(exchanges: list[list[dict[str, Any]]], reason: str) -> Optional[dict[str, Any]]:
+    """One omitted, contiguous range of the history, as the context states it (#2076).
+
+    What C7 retrieves by its sequences and C8 condenses: the range, how much of the
+    history it is, and why it was left out. None for an empty range.
+    """
+    if not exchanges:
+        return None
+    return {"first_sequence": exchanges[0][0].get("sequence"),
+            "last_sequence": exchanges[-1][-1].get("sequence"),
+            "messages": sum(len(one) for one in exchanges),
+            "exchanges": len(exchanges),
+            "reason": reason}
+
+
 class AIConversation:
     """One AI conversation: its history, held and persisted.
 
@@ -313,11 +352,19 @@ class AIConversation:
                 ) -> dict[str, Any]:
         """The conversation context one model request carries, as Rey selects it (#1847).
 
-        THE ONE PLACE the conversation part of a request is chosen (#2075): complete
-        original messages, condensed ranges (:meth:`condensations`) and references to
-        originals that can be retrieved (:meth:`retrieve`), within ``budget`` tokens.
-        The whole original history stays as it is whatever is chosen. Until #2076 it
-        is exactly what :meth:`context` offers, and ``budget`` is not yet applied.
+        THE ONE PLACE the conversation part of a request is chosen (#2075, #2076). The
+        history is taken as exchanges -- the messages of one run together, never split
+        -- and the newest complete exchanges are offered, in chronological order, as
+        many as the task's configured message limit permits and as fit within
+        ``budget`` tokens as ``measure`` counts the whole candidate -- the omission
+        references included. Every exchange left out is stated in ``omissions`` as a
+        sequence range with its reason (``message_limit`` or ``budget``): the entries
+        C7 makes retrievable (:meth:`retrieve`) and C8 condenses (:meth:`condensations`).
+        The whole original history stays as it is whatever is chosen; the whole of it is
+        offered when it fits and the limit permits.
+
+        Where ``budget`` or ``measure`` cannot be stated, no budget is applied here (an
+        unset capacity is refused by AI before any model call, #2079).
 
         Args:
             installation: The installation whose AI configuration is read.
@@ -327,9 +374,68 @@ class AIConversation:
             measure: The tokens a candidate context takes as AI would deliver it --
                 rendering and separators included; None where it cannot be measured.
                 AI owns how it is delivered and counted; this owns what is chosen.
+
+        Raises:
+            AIRequestError: When not even the references to the omitted history fit
+                within ``budget`` -- reported, never truncated.
         """
-        del budget, measure  # Applied by #2076 (C6.2).
-        return self.context(installation, task_key)
+        limit = self._message_limit(installation, task_key)
+        with self._guard:
+            history = [dict(one) for one in self._messages]
+        exchanges = _exchanges(history)
+        # THE LIMIT (governed per task): the newest exchanges whose messages it holds.
+        allowed = len(exchanges) if limit is None else _within_limit(exchanges, limit)
+
+        def offered(count: int) -> dict[str, Any]:
+            return self._offered(history, exchanges, allowed, count, limit)
+
+        if budget is None or measure is None or measure(offered(0)) is None:
+            return offered(allowed)
+
+        def fits(count: int) -> bool:
+            """Whether the context offering ``count`` exchanges fits, references included."""
+            size = measure(offered(count))
+            return size is not None and size <= budget
+
+        if not fits(0):
+            raise AIRequestError(
+                f"Not even the references to this conversation's history fit within the "
+                f"{budget} tokens this request leaves for it; nothing is sent truncated.")
+        # The most newest exchanges that fit: a larger selection is never smaller.
+        low, high = 0, allowed
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fits(middle):
+                low = middle
+            else:
+                high = middle - 1
+        return offered(low)
+
+    def _offered(self, history: list[dict[str, Any]], exchanges: list[list[dict[str, Any]]],
+                 allowed: int, count: int, limit: Optional[int]) -> dict[str, Any]:
+        """The context offering the newest ``count`` exchanges, the rest stated as omitted."""
+        total = len(exchanges)
+        selected = exchanges[total - count:] if count else []
+        messages = []
+        for exchange in selected:
+            for message in exchange:
+                entry = {key: message.get(key) for key in ("sequence", "role", "content",
+                                                            "run_id")}
+                if message.get("role") == _USER:
+                    entry["outcome"] = self._outcome(message, history)
+                messages.append(entry)
+        omissions = [omitted for omitted in (
+            _omission(exchanges[:total - allowed], "message_limit"),
+            _omission(exchanges[total - allowed:total - count], "budget"),
+        ) if omitted is not None]
+        return {
+            "conversation_id": self.conversation_id,
+            "message_count": len(history),
+            "message_limit": limit,
+            "omitted": sum(one["messages"] for one in omissions),
+            "omissions": omissions,
+            "messages": messages,
+        }
 
     def condensations(self) -> list[dict[str, Any]]:
         """The condensed representations of ranges of this history (#1847 C8).

@@ -789,7 +789,9 @@ class AI:
         system prompt and tool definitions as the measurement computes them
         (``_system_text``, ``_tool_characters``), and the request text it is composed of
         so far -- governing block, request, envelope -- with its separators. One path with
-        the measurement (_rey_submission). Recorded only (C6.1): nothing is withheld yet.
+        the measurement (_rey_submission). ``applied`` says whether the conversation part
+        was chosen within it (AIConversation.prepare, #2076): a newly established session
+        or, from C6.3, a stateless request; a held session's update is C6.4's.
         """
         capacity = AI._capacity(task)
         delivered = (len(_system_text(task, conversing)) + _tool_characters(toolset)
@@ -838,6 +840,14 @@ class AI:
             task, toolset, parts, prompt,
             conversing=task.execution_mechanism == "claude_agent_sdk" and not session["stateless"])
         supplied["budget"] = budget
+        remaining = budget["conversation_budget_tokens"]
+        if remaining is not None and remaining < 0:
+            # THE REQUEST ALONE DOES NOT FIT (#2076): reported, never sent truncated.
+            raise AIRequestError(
+                f"This request needs about {budget['non_conversation']['tokens']} tokens "
+                f"(estimated) before any conversation history, more than the "
+                f"{budget['capacity'].get('budget_tokens')} tokens engine profile "
+                f"'{task.profile_key}' allows a request; it is not sent truncated.")
         if session["seen"] is None:
             if history:
                 # Rey chooses what the session is given (#1847): AIConversation.prepare,
@@ -847,10 +857,19 @@ class AI:
                     lambda candidate: AI._estimate(
                         task, len(AI._history_part(candidate)) + len("\n\n"))["tokens"])
                 parts.append(AI._history_part(offered))
-                supplied.update(supplied="whole", messages=len(offered["messages"]),
+                chosen = offered["messages"]
+                supplied.update(supplied="whole", messages=len(chosen),
                                 omitted=offered["omitted"],
                                 message_limit=offered["message_limit"],
-                                characters=len(parts[-1]))
+                                characters=len(parts[-1]),
+                                # WHAT WAS CHOSEN AND WHY THE REST WAS NOT (#2076): the
+                                # selected block by its sequences, each omitted range with
+                                # its reason, as AIConversation.prepare stated them.
+                                selection={
+                                    "first_sequence": chosen[0]["sequence"] if chosen else None,
+                                    "last_sequence": chosen[-1]["sequence"] if chosen else None,
+                                    "omissions": offered.get("omissions") or []})
+                budget["applied"] = remaining is not None
         else:
             unseen = [{key: one.get(key) for key in ("sequence", "role", "content", "run_id")}
                       for one in history
