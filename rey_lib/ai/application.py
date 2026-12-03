@@ -410,11 +410,11 @@ class ApplicationAI:
         if chosen:
             request["profile_key"] = chosen
         if self.application_id is not None:
-            # Who is asking (#1338): the AI's conversation about the subject is the
-            # one this application owns -- projected with the task, so any AI seat
-            # attached to this application presents that conversation, the AI's own.
+            # Who is asking: what the task's verified experience is recalled for (#1344).
+            # No present_conversation (#2065): this is the automated and headless path,
+            # which takes no part in a user's conversation; its execution, inputs,
+            # outputs and errors stay in its run's records.
             request["application_id"] = self.application_id
-            request["present_conversation"] = True
         if subject_reference is not None:
             request["subject_reference"] = dict(subject_reference)
         if origin is not None:
