@@ -44,7 +44,7 @@ from rey_lib.run.app_channel import IO_REQUEST_SECONDS
 from rey_lib.run.app_transports import AppTransport, AppTransports
 
 __all__ = ["AIAcceptance", "ApplicationAI", "ApplicationAISubject", "Relay",
-           "resolved_destination"]
+           "resolved_destination", "subject_task_input"]
 
 logger = AppLogger(__name__)
 
@@ -95,6 +95,38 @@ def resolved_destination(declared: Mapping[str, Sequence[str]],
             f"{media_type} is accepted by several destinations ({', '.join(accepting)}); "
             "the result is ambiguous and was not applied."))
     return accepting[0]
+
+
+def subject_task_input(subject: "ApplicationAISubject | None",
+                       inputs: Mapping[str, Any]) -> dict[str, Any]:
+    """What ``subject`` supplies for one AI task: its ``subject.task_input`` answer (#1932).
+
+    The subject's own input, as it holds it when asked, in distinct parts:
+    ``context`` (``subject.context()``) where it has one, and ``default_input``
+    (``subject.default_input(task_key)``) where it provides one -- for SQL, the
+    statement as it now stands. A subject that provides no default input says so by
+    refusing it (the protocol's AppError); that is no failure and the part is left
+    out. Anything else the subject raises is the invocation's failure.
+
+    Raises:
+        AIRequestError: When no subject is held, or the inputs name another subject
+            than the one it states.
+    """
+    stated = subject.subject_reference() if subject is not None else None
+    if not stated:
+        raise AIRequestError("No subject is held here to supply an AI task's input.")
+    if dict(inputs.get("subject_reference") or {}) != dict(stated):
+        raise AIRequestError("The task input was asked of another subject; none was given.")
+    supplied: dict[str, Any] = {}
+    context = subject.context()
+    if context is not None:
+        supplied["context"] = dict(context)
+    try:
+        supplied["default_input"] = str(subject.default_input(str(inputs.get("task_key") or "")))
+    except AppError as none:
+        # The subject provides no default input for this task: not a failure (#1932).
+        logger.debug("ApplicationAI: the subject gives no default input: %s", none)
+    return supplied
 
 
 def _engines(configured: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
