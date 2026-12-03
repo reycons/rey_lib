@@ -202,17 +202,18 @@ class CodeIndexDatabaseWriter:
         published: the published index stays as it was.
 
         Args:
-            repository_keys: The staged repositories to publish; distinct, not empty.
+            repository_keys: The staged repositories to publish. Whether they are
+                distinct, not empty and staged is code.p_publish_staging_check's to
+                refuse (#2071): its refusal is raised here unchanged.
             parent_batch_step_id: The run's batch step. **Required** (#270).
 
         Raises:
-            StateError: No parent step, or no distinct keys, was supplied.
-            DatabaseError: When the publication fails; nothing was published.
+            StateError: No parent step was supplied.
+            DatabaseError: When the publication fails or its keys are refused;
+                nothing was published.
         """
         require_parent_batch_step(parent_batch_step_id, "publishing staged repositories")
         keys = [str(key) for key in repository_keys or []]
-        if not keys or any(not key for key in keys) or len(set(keys)) != len(keys):
-            raise StateError("publishing staged repositories needs distinct, non-empty keys.")
         logger.info("Publishing staged repositories %s", ", ".join(keys))
         self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id,
                               "repository_keys": keys})
