@@ -5,8 +5,9 @@ Three things are kept apart:
 - **the conversation** -- this object: its identity, its whole message history,
   its persistence through Control, its status, and the history it offers an AI
   task as context;
-- **the session** -- which conversation is active, held by the application that
-  owns the subject (the Workflow);
+- **the session** -- which conversation is active: held by the serving session
+  that began it (ai_app, #2045), never found again by its subject -- a new session
+  begins a new conversation, owned by the session's signed-in config.user;
 - **the run** -- one AI task execution, recorded by the run log under its own
   run. A message references its run by ``run_id``; nothing of the run -- its
   package, tool calls, tool results -- is copied here.
@@ -61,20 +62,23 @@ def supported_conversation_statuses() -> list[str]:
 
 
 class AIConversation:
-    """One AI conversation about one subject: its history, held and persisted.
+    """One AI conversation: its history, held and persisted.
 
-    Not saved until its first exchange is recorded: a conversation restored for
-    a subject that has none yet is empty and has no id, and the first recorded
-    exchange begins it in the database.
+    Not saved until its first exchange is recorded: a new conversation is empty
+    and has no id, and the first recorded exchange begins it in the database,
+    owned by ``owner_user_id``. Its application and subject are where it began;
+    the subjects, tasks and engines of later exchanges do not change it (#2045).
 
     Args:
         control: The Control its persistence goes through.
         installation_id: The installation it belongs to.
-        application_id: The application that owns it (code.application).
-        subject_identity: The subject's canonical identity.
+        application_id: The application where it began (code.application).
+        subject_identity: The canonical identity of the subject where it began.
         conversation_id: Its id once saved; None before.
         messages: Its history in order, as ``f_ai_conversation_message_get``
             returns it.
+        owner_user_id: The config.user who owns it (#2045); None where no owner
+            was established -- never guessed.
     """
 
     def __init__(self, control: Any, installation_id: int, application_id: int,
@@ -86,8 +90,8 @@ class AIConversation:
         self.installation_id = int(installation_id)
         self.application_id = int(application_id)
         self.subject_identity: dict[str, Any] = dict(subject_identity)
-        # The config.user who owns this conversation (#1847 C4); None until ownership
-        # is established -- today no conversation states one.
+        # The config.user who owns this conversation (#2045); None where no owner was
+        # established -- the conversation is then saved with none.
         self.owner_user_id: Optional[int] = (
             None if owner_user_id is None else int(owner_user_id))
         self.conversation_id: Optional[int] = (
@@ -101,30 +105,6 @@ class AIConversation:
         # Typed answer projections supplied by the live task. Stored messages
         # remain unchanged; restored text without a supplied type stays text.
         self._presentations: dict[int, dict[str, Any]] = {}
-
-    @classmethod
-    def restore(cls, control: Any, installation_id: int, application_id: int,
-                subject_identity: Mapping[str, Any]) -> "AIConversation":
-        """The subject's most recently updated active conversation, or a new one.
-
-        Several conversations per subject are allowed; the one restored is the
-        newest active one of this installation, application and subject. With
-        none, the conversation returned is empty and unsaved.
-
-        Raises:
-            AppError: As Control raises, when the conversation cannot be read.
-        """
-        rows = control.ai_conversations(
-            installation_id=int(installation_id), application_id=int(application_id),
-            subject_identity=dict(subject_identity), status=_ACTIVE,
-        )
-        if not rows:
-            return cls(control, installation_id, application_id, subject_identity)
-        chosen = rows[0]
-        conversation_id = int(chosen["conversation_id"])
-        return cls(control, installation_id, application_id, subject_identity,
-                   conversation_id=conversation_id,
-                   messages=control.ai_conversation_messages(conversation_id))
 
     def messages(self) -> list[dict[str, Any]]:
         """The whole history in order, as copies."""
@@ -189,8 +169,9 @@ class AIConversation:
         The prompt is always recorded with its run; the answer only when there
         is one -- a failed run's exchange has none, and none is made up. A run
         already recorded is not recorded again. The first exchange begins the
-        conversation in the database. The answer names the engine profile and the
-        task whose execution gave it (#1725); the prompt names neither.
+        conversation in the database, under its owner (#2045). The answer names
+        the engine profile and the task whose execution gave it (#1725); the
+        prompt names neither.
 
         Raises:
             AIRequestError: When there is no run to record the exchange against.
@@ -205,7 +186,8 @@ class AIConversation:
                 return False
             if self.conversation_id is None:
                 self.conversation_id = int(self._control.create_ai_conversation(
-                    self.installation_id, self.application_id, self.subject_identity))
+                    self.installation_id, self.application_id, self.subject_identity,
+                    owner_user_id=self.owner_user_id))
             self._control.append_ai_conversation_message(
                 self.conversation_id, run_id=run, role=_USER, content=str(prompt or ""))
             if answer is not None:

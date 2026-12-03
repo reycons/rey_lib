@@ -800,6 +800,23 @@ class ConnectionOwner:
         row = control.connection_owner_for_identity(credential.issuer, credential.subject)
         return row.get("user_id") if row else None
 
+    def user_id(self, ctx: Any) -> Optional[int]:
+        """The config.user the context's signed-in user is (#2045), or None.
+
+        Resolved exactly as a private connection's owner is (``_owner_id``): the
+        credential presented for the context's database identity, its issuer and
+        subject, through config.f_user_find to the one Rey user who holds that
+        identity. None where the context names no signed-in user, no credential is
+        presented for it, or the identity belongs to no Rey user -- never guessed.
+        """
+        identity = _database_identity(ctx)
+        control = getattr(ctx, "shared_control", None)
+        if not identity or control is None:
+            return None
+        with self._guard:
+            presented = identity in self._credentials
+        return self._owner_id(control, identity) if presented else None
+
     def _visible_definitions(self, ctx: Any, identity: str) -> list[dict[str, Any]]:
         """The user-managed definitions this context may use, as rows of config.connection_vw.
 

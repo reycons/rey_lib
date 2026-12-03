@@ -1911,16 +1911,19 @@ class Control:
     def create_ai_conversation(self, installation_id: int, application_id: int,
                                subject_identity: dict[str, Any], *,
                                title: Optional[str] = None,
+                               owner_user_id: Optional[int] = None,
                                required: bool = True) -> Optional[int]:
         """Begin one AI conversation about one subject; return its id.
 
-        The routine owns the row: it begins active and empty.
+        The routine owns the row: it begins active and empty, owned by
+        ``owner_user_id`` (config.user, #2045), or by no one where none is given.
         """
         return self._call("insert_ai_conversation", {
             "installation_id": int(installation_id),
             "application_id": int(application_id),
             "subject_identity": dict(subject_identity),
             "title": title,
+            "owner_user_id": None if owner_user_id is None else int(owner_user_id),
         }, required=required)
 
     def append_ai_conversation_message(self, conversation_id: int, *, run_id: Optional[int],

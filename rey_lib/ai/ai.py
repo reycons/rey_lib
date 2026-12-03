@@ -440,11 +440,6 @@ class AI:
         self._workbench_tasks: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         self._governed_settings: dict[str, dict[str, dict[str, Any]]] = {}
         self._setting_edits: dict[str, dict[str, dict[str, Any]]] = {}
-        # THE AI'S CONVERSATIONS, one per subject it is asked about (#1338): each
-        # keyed as it is persisted -- installation, owning application, subject
-        # identity -- restored when the subject is first named, then held here.
-        self._conversations: dict[tuple[int, int, str], AIConversation] = {}
-        self._conversations_lock = threading.Lock()
         # EACH CONVERSATION'S ENGINE SESSION (#1725), by the conversation it continues --
         # or, for a retained stateless execution (task selection), by the name its
         # caller gave it. What the engine itself keeps is the engine's: a connected
@@ -633,45 +628,6 @@ class AI:
         if scope not in self._settings_of(control, installation):
             raise AISelectionError(f"This installation's AI settings hold no scope {scope!r}.")
         self._workbench_selection[installation] = scope
-
-    def conversation(self, control: Any, installation_id: int, application_id: int,
-                     subject: Mapping[str, Any]) -> AIConversation:
-        """This AI's conversation about one subject: held, or restored when first named.
-
-        Keyed as it is persisted (#1338) -- the installation, the application that
-        owns it, the subject's identity -- so an existing conversation is restored,
-        not begun again, and two subjects never share one.
-
-        Raises:
-            AppError: As Control raises, when the conversation cannot be read.
-        """
-        key = (int(installation_id), int(application_id),
-               json.dumps(dict(subject), sort_keys=True, default=str))
-        with self._conversations_lock:
-            held = self._conversations.get(key)
-            if held is None:
-                held = AIConversation.restore(control, installation_id, application_id,
-                                              subject)
-                self._conversations[key] = held
-            return held
-
-    def record_exchange(self, control: Any, installation_id: int, application_id: int,
-                        subject: Mapping[str, Any], *, prompt: str, run_id: int | None,
-                        answer: str | None, profile_key: str | None = None,
-                        task_key: str | None = None) -> bool:
-        """Record one exchange that reached a run on the subject's conversation (#1338).
-
-        The answer names the engine profile and task that gave it (#1725).
-
-        Raises:
-            AIRequestError: When there is no run to record the exchange against.
-            AppError: As Control raises, when it cannot be read or written.
-        """
-        return self.conversation(control, installation_id, application_id,
-                                 subject).record_exchange(prompt=prompt, run_id=run_id,
-                                                          answer=answer,
-                                                          profile_key=profile_key,
-                                                          task_key=task_key)
 
     # -- engine sessions (#1725, #1737) ----------------------------------------
 
