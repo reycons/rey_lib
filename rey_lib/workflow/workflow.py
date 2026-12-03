@@ -66,7 +66,7 @@ from rey_lib.workflow.workflow_step import (
     RUNNING, WorkflowStep, definition_section, fixed_field, form_fields, setting_form,
 )
 
-__all__ = ["Workflow"]
+__all__ = ["Workflow", "WorkflowStepGroup"]
 
 _logger = AppLogger(__name__)
 
@@ -78,8 +78,82 @@ IDLE = "IDLE"
 _STEP_OUTCOMES = frozenset({SUCCEEDED, FAILED, SKIPPED, NOT_RUN})
 
 
+class WorkflowStepGroup:
+    """A Workflow's ordered configured Application instances, not another runner.
+
+    Applications keep their existing WorkflowProcess, configuration and Steps.
+    This object owns group membership; Workflow owns the enclosing definition
+    and its execution. The legacy ungrouped definition has one implicit group.
+    """
+
+    def __init__(self, workflow: "Workflow", name: str, ordinal: int,
+                 applications: Sequence[WorkflowProcess]) -> None:
+        if not isinstance(name, str) or not name.strip():
+            raise AppError("A Workflow step group requires a name.")
+        if len({id(one) for one in applications}) != len(applications):
+            raise AppError(f"step group '{name}' contains an application more than once.")
+        self.workflow = workflow
+        self.name = name
+        self.ordinal = ordinal
+        self.applications = tuple(applications)
+
+    def add_application(self, application: WorkflowProcess, at: int) -> None:
+        """Adopt one existing configured Application, without copying its state."""
+        self.workflow.refuse_edit_while_directing()
+        if application.workflow is not None and application.workflow is not self.workflow:
+            raise AppError(f"step group '{self.name}': application belongs to another Workflow.")
+        origin = next((group for group in self.workflow.groups
+                       if application in group.applications), None)
+        if origin is self:
+            raise AppError(f"step group '{self.name}': application is already held here.")
+        if origin is None and application.steps:
+            raise AppError("An application with existing steps must be hydrated by its Workflow.")
+        if isinstance(at, bool) or not isinstance(at, int) or not 0 <= at <= len(self.applications):
+            raise AppError(f"step group '{self.name}': invalid application position {at!r}.")
+        if origin is not None:
+            origin._remove_application(application)
+        ordered = list(self.applications)
+        ordered.insert(at, application)
+        self.applications = tuple(ordered)
+        application.workflow = self.workflow
+        self.workflow.renumber()
+
+    def remove_application(self, application: WorkflowProcess) -> None:
+        """Remove this group's instance through its existing Workflow owner."""
+        if application not in self.applications:
+            raise AppError(f"step group '{self.name}' holds no such application.")
+        self.workflow.remove_process(application)
+
+    def _remove_application(self, application: WorkflowProcess) -> None:
+        """Release membership while Workflow settles focus and global order."""
+        self.applications = tuple(one for one in self.applications if one is not application)
+
+    def move_application(self, application: WorkflowProcess, to: int) -> None:
+        """Move an instance inside this group; its Steps stay with it."""
+        self.workflow.refuse_edit_while_directing()
+        position = position_at(to, len(self.applications), f"step group '{self.name}': application")
+        if application not in self.applications:
+            raise AppError(f"step group '{self.name}' holds no such application.")
+        ordered = [one for one in self.applications if one is not application]
+        ordered.insert(position, application)
+        self.applications = tuple(ordered)
+        self.workflow.renumber()
+
+    def configured_definition(self) -> dict[str, Any]:
+        """Group membership only; application configuration stays on its owner."""
+        return {"name": self.name,
+                "applications": [one.name for one in self.applications]}
+
+    def projection(self) -> dict[str, Any]:
+        """References to the same Application instances the Workflow presents."""
+        return {"name": self.name, "ordinal": self.ordinal,
+                "applications": [{"ordinal": one.ordinal, "name": one.name,
+                                  "application": one.application.name}
+                                 for one in self.applications]}
+
+
 class Workflow:
-    """A fully hydrated workflow: its governed state, processes and steps.
+    """A fully hydrated workflow: its governed state, groups, applications and steps.
 
     Attributes
     ----------
@@ -94,7 +168,9 @@ class Workflow:
     control : Any
         The Control the child Runs are created through (``Run.start``).
     processes : tuple[WorkflowProcess, ...]
-        The workflow's processes, as hydration gives them.
+        The configured Application instances, derived from the held groups.
+    groups : tuple[WorkflowStepGroup, ...]
+        The ordered groups, each holding its existing Application instances.
     steps : dict[str, WorkflowStep]
         The steps of every process, keyed by ``WorkflowStep.id``, in
         workflow-wide ordinal order.
@@ -202,7 +278,10 @@ class Workflow:
                     f"workflow '{name}': process '{process.name}' already belongs to "
                     f"workflow '{process.workflow.name}'."
                 )
-        self.processes: tuple[WorkflowProcess, ...] = tuple(processes)
+        execution = (self.config or {}).get("execution") or {}
+        self._explicit_groups = "groups" in execution
+        self.groups: tuple[WorkflowStepGroup, ...] = self._hydrate_groups(
+            execution.get("groups"), processes)
         steps = [step for process in self.processes for step in process.steps]
         seen: dict[int, str] = {}
         for step in steps:
@@ -248,6 +327,86 @@ class Workflow:
         self._saved = self.configured_definition()
         self._map_layout_enabled = False
         self._map_layout_state: Optional[dict[str, Any]] = None
+
+    @property
+    def processes(self) -> tuple[WorkflowProcess, ...]:
+        """The existing application-instance view, derived from group ownership."""
+        return tuple(one for group in self.groups for one in group.applications)
+
+    def _hydrate_groups(self, configured: Any,
+                        processes: Sequence[WorkflowProcess]) -> tuple[WorkflowStepGroup, ...]:
+        """Resolve declared membership to the existing Application instances."""
+        if not self._explicit_groups:
+            return (WorkflowStepGroup(self, self.name, 1, processes),)
+        if not isinstance(configured, list):
+            raise AppError(f"workflow '{self.name}': execution.groups must be a list.")
+        groups: list[WorkflowStepGroup] = []
+        assigned: set[int] = set()
+        names: set[str] = set()
+        for at, entry in enumerate(configured, start=1):
+            if not isinstance(entry, Mapping) or set(entry) != {"name", "applications"}:
+                raise AppError(f"workflow '{self.name}': a group states name and applications.")
+            name = entry["name"]
+            if not isinstance(name, str) or not name.strip() or name in names:
+                raise AppError(f"workflow '{self.name}': group names must be nonblank and unique.")
+            members = entry["applications"]
+            if not isinstance(members, list) or any(not isinstance(one, str) for one in members):
+                raise AppError(f"step group '{name}': applications must name existing instances.")
+            held: list[WorkflowProcess] = []
+            for member in members:
+                matches = [one for one in processes if one.name == member]
+                if len(matches) != 1 or id(matches[0]) in assigned:
+                    raise AppError(f"step group '{name}': application '{member}' is missing, "
+                                   "ambiguous or already grouped.")
+                assigned.add(id(matches[0]))
+                held.append(matches[0])
+            groups.append(WorkflowStepGroup(self, name, at, held))
+            names.add(name)
+        if len(assigned) != len(processes):
+            raise AppError(f"workflow '{self.name}': every application must belong to one group.")
+        if tuple(one for group in groups for one in group.applications) != tuple(processes):
+            raise AppError(f"workflow '{self.name}': group membership must preserve "
+                           "the configured application order.")
+        return tuple(groups)
+
+    def group(self, name: str) -> WorkflowStepGroup:
+        """The held group of this name, without constructing another object."""
+        found = next((one for one in self.groups if one.name == name), None)
+        if found is None:
+            raise AppError(f"workflow '{self.name}' holds no step group '{name}'.")
+        return found
+
+    def add_group(self, name: str) -> WorkflowStepGroup:
+        """Add an empty working group; the existing Workflow Save persists it."""
+        self.refuse_edit_while_directing()
+        if any(one.name == name for one in self.groups):
+            raise AppError(f"workflow '{self.name}' already has step group '{name}'.")
+        group = WorkflowStepGroup(self, name, len(self.groups) + 1, ())
+        self.groups += (group,)
+        self._explicit_groups = True
+        self._changed()
+        return group
+
+    def remove_group(self, name: str) -> None:
+        """Remove an empty group without implicitly deleting its applications."""
+        self.refuse_edit_while_directing()
+        group = self.group(name)
+        if group.applications or len(self.groups) == 1:
+            raise AppError(f"step group '{name}' must be empty and not the last group.")
+        self.groups = tuple(one for one in self.groups if one is not group)
+        self._explicit_groups = True
+        self.renumber()
+
+    def move_group(self, name: str, to: int) -> None:
+        """Move a group with its existing application instances and steps."""
+        self.refuse_edit_while_directing()
+        group = self.group(name)
+        position = position_at(to, len(self.groups), f"workflow '{self.name}': group")
+        ordered = [one for one in self.groups if one is not group]
+        ordered.insert(position, group)
+        self.groups = tuple(ordered)
+        self._explicit_groups = True
+        self.renumber()
 
     def bind_map_layout(self) -> None:
         """Enable the Workflow's saved map geometry through its existing Control."""
@@ -561,7 +720,7 @@ class Workflow:
     # -- editing its definition (#1325) --------------------------------------
 
     def add_process(self, application: str, name: str,
-                    after: Optional[str] = None) -> WorkflowProcess:
+                    after: Optional[str] = None, group: Optional[str] = None) -> WorkflowProcess:
         """Add a process instantiating one of the Workflow's applications.
 
         Only the working definition changes; it is written when the Workflow is
@@ -588,8 +747,14 @@ class Workflow:
             raise AppError(f"workflow '{self.name}': a new process needs a name.")
         if any(one.name == name for one in self.processes):
             raise AppError(f"workflow '{self.name}' already has a process '{name}'.")
-        landed = (len(self.processes) if after is None
-                  else self.processes.index(self._process_named(after)) + 1)
+        if group is None and len(self.groups) != 1:
+            raise AppError(f"workflow '{self.name}': select a group for the new application.")
+        held = self.groups[0] if group is None else self.group(group)
+        previous = None if after is None else self._process_named(after)
+        if previous is not None and previous not in held.applications:
+            raise AppError(f"step group '{held.name}' does not hold application '{after}'.")
+        landed = (len(held.applications) if previous is None
+                  else held.applications.index(previous) + 1)
         instantiated = self._applications.get(application)
         if instantiated is None:
             raise AppError(
@@ -597,11 +762,7 @@ class Workflow:
                 f"for this workflow.")
         process = WorkflowProcess(name=name, ordinal=0, application=instantiated,
                                   config=None, steps=())
-        process.workflow = self
-        processes = list(self.processes)
-        processes.insert(landed, process)
-        self.processes = tuple(processes)
-        self.renumber()
+        held.add_application(process, landed)
         return process
 
     def remove_process(self, name: str | WorkflowProcess) -> None:
@@ -627,7 +788,8 @@ class Workflow:
                     f"workflow '{self.name}' holds no such process '{process.name}'.")
         else:
             process = self._process_named(name)
-        self.processes = tuple(one for one in self.processes if one is not process)
+        group = next(one for one in self.groups if process in one.applications)
+        group._remove_application(process)
         process.workflow = None
         if self.focused_process is process:
             self.focused_process, self.focused_step = None, None
@@ -648,10 +810,12 @@ class Workflow:
         position = position_at(to, len(self.processes), f"workflow '{self.name}': process")
         if self.processes.index(process) == position:
             return
-        ordered = [one for one in self.processes if one is not process]
-        ordered.insert(position, process)
-        self.processes = tuple(ordered)
-        self.renumber()
+        group = next(one for one in self.groups if process in one.applications)
+        target = self.processes[position]
+        if target not in group.applications:
+            raise AppError(f"workflow '{self.name}': moving between step groups "
+                           "requires an explicit group selection.")
+        group.move_application(process, group.applications.index(target))
 
     def move_step_to_process(self, step: str, source: WorkflowProcess,
                              destination: WorkflowProcess, to: int) -> None:
@@ -748,6 +912,8 @@ class Workflow:
         Processes are numbered 1.. in their order; steps 1.. Workflow-wide, each
         process's steps together and in their own order. ``steps`` follows.
         """
+        for at, group in enumerate(self.groups, start=1):
+            group.ordinal = at
         ordered = []
         for at, process in enumerate(self.processes, start=1):
             process.ordinal = at
@@ -775,6 +941,8 @@ class Workflow:
             step.id: {"apply_only": step.apply_only, "always_run": step.always_run}
             for step in self.steps.values()
         }
+        if self._explicit_groups:
+            execution["groups"] = [one.configured_definition() for one in self.groups]
         config["execution"] = execution
         return {"config": config, "processes": [
             {
@@ -1018,6 +1186,7 @@ class Workflow:
                 "form": self.form(),
                 "actions": self.actions(),
                 "relationships": self.relationships(),
+                "groups": [group.projection() for group in self.groups],
                 "state": self.state,
                 # On the selected path (#1735): it holds a step Run will release.
                 "on_path": bool(self._direction_steps),
@@ -1090,6 +1259,7 @@ class Workflow:
                 "name": self.name,
                 "enabled": self.enabled,
                 "state": self.state,
+                "groups": [group.projection() for group in self.groups],
                 "released": None if self.released is None else {
                     "step": self.released.id,
                     "run_id": (self.released.current_run.run_id
