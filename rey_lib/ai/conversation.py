@@ -30,6 +30,7 @@ import threading
 from typing import Any, Callable, Mapping, Optional
 
 from rey_lib.ai.errors import AIRequestError
+from rey_lib.errors.error_utils import AppError
 from rey_lib.artifacts import ARTIFACT_MEDIA_TYPES
 from rey_lib.formatting import markdown_to_html
 
@@ -79,6 +80,31 @@ def _exchanges(history: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return exchanges
 
 
+def _complete_segments(exchanges: list[list[dict[str, Any]]], segment_tokens: int,
+                       measure: Callable[[list[dict[str, Any]]], Optional[int]],
+                       ) -> list[dict[str, Any]]:
+    """The complete segments among ``exchanges``, oldest first (#2090).
+
+    Whole exchanges gathered until the next would pass ``segment_tokens`` as ``measure``
+    counts the gathered originals (``_original``); an exchange larger than the size alone
+    is a segment by itself; the last, incomplete gathering is not a segment. A size that
+    cannot be measured ends the gathering.
+    """
+    complete: list[dict[str, Any]] = []
+    current: list[dict[str, Any]] = []
+    for exchange in exchanges:
+        size = measure([_original(one) for one in current + exchange])
+        if size is None:
+            break
+        if current and size > segment_tokens:
+            complete.append({"first_sequence": current[0].get("sequence"),
+                             "last_sequence": current[-1].get("sequence")})
+            current = list(exchange)
+        else:
+            current = current + exchange
+    return complete
+
+
 def _within_limit(exchanges: list[list[dict[str, Any]]], limit: int) -> int:
     """How many of the newest exchanges the task's message limit holds, none split (#2076)."""
     held = count = 0
@@ -108,12 +134,17 @@ def _omission(exchanges: list[list[dict[str, Any]]], reason: str,
             **({"retrieve_with": retrieve_with} if retrieve_with else {})}
 
 
+def _original(message: Mapping[str, Any]) -> dict[str, Any]:
+    """One original message as it is read out (#2082) and measured (#2091): its sequence,
+    role, content and run -- the one projection, so what is measured is what is given."""
+    return {key: message.get(key) for key in ("sequence", "role", "content", "run_id")}
+
+
 def _page(messages: list[dict[str, Any]], limit: Optional[int]) -> dict[str, Any]:
     """Whole messages, at most ``limit`` of them, and where the rest continues (#2082)."""
     shown = messages if limit is None else messages[:max(int(limit), 1)]
     rest = messages[len(shown):]
-    return {"messages": [{key: one.get(key) for key in ("sequence", "role", "content",
-                                                          "run_id")} for one in shown],
+    return {"messages": [_original(one) for one in shown],
             "next_sequence": rest[0].get("sequence") if rest else None}
 
 
@@ -493,7 +524,14 @@ class AIConversation:
         its own is a segment by itself: an exchange is never split. The newest, not yet
         complete segment is not established. Boundaries already stored are never
         recomputed, whatever the size or the measure now; nothing of the history is
-        changed. Answers the segments established now.
+        changed. ``measure`` is given the segment's original messages in their one
+        projection (``_original``). Answers the segments established now.
+
+        THE STORED BOUNDARIES ARE AUTHORITATIVE (#2091): a range another session stored
+        first, identical, adds nothing; one it stored differently makes the store refuse
+        these -- the stored segments are then read again and segmenting continues from the
+        latest established boundary. A refusal with no newer boundary stored is a genuine
+        failure, and is raised.
 
         Raises:
             AIRequestError: When no segment size is configured.
@@ -504,27 +542,26 @@ class AIConversation:
                                  "segment size; none is configured.")
         if self.conversation_id is None or measure is None:
             return []
-        stored = self.segments()
-        after = max((int(one.get("last_sequence") or 0) for one in stored), default=0)
         with self._guard:
             history = [dict(one) for one in self._messages]
-        pending = [exchange for exchange in _exchanges(history)
-                   if int(exchange[0].get("sequence") or 0) > after]
-        established: list[dict[str, Any]] = []
-        current: list[dict[str, Any]] = []
-        for exchange in pending:
-            size = measure(current + exchange)
-            if size is None:
-                break
-            if current and size > int(segment_tokens):
-                established.append({"first_sequence": current[0].get("sequence"),
-                                    "last_sequence": current[-1].get("sequence")})
-                current = list(exchange)
-            else:
-                current = current + exchange
-        if established:
-            self._control.add_ai_conversation_segments(self.conversation_id, established)
-        return established
+        exchanges = _exchanges(history)
+        while True:
+            after = max((int(one.get("last_sequence") or 0) for one in self.segments()),
+                        default=0)
+            established = _complete_segments(
+                [exchange for exchange in exchanges
+                 if int(exchange[0].get("sequence") or 0) > after],
+                int(segment_tokens), measure)
+            if not established:
+                return []
+            try:
+                self._control.add_ai_conversation_segments(self.conversation_id, established)
+                return established
+            except AppError:
+                latest = max((int(one.get("last_sequence") or 0) for one in self.segments()),
+                             default=0)
+                if latest <= after:
+                    raise
 
     def condensations(self) -> list[dict[str, Any]]:
         """The stored condensations of established segments, oldest first (#2086).
@@ -547,7 +584,7 @@ class AIConversation:
         return []
 
     def record_condensation(self, segment: Mapping[str, Any], content: str,
-                            run_id: int) -> None:
+                            run_id: Optional[int]) -> None:
         """Store one segment's condensation, whole or not at all (#2086, #2087).
 
         Derived from the segment's originals, which stay as they are; a segment that
@@ -559,8 +596,8 @@ class AIConversation:
         """
         if segment.get("segment_id") is None:
             raise AIRequestError("A condensation is stored for an established segment.")
-        self._control.set_ai_conversation_condensation(int(segment["segment_id"]),
-                                                       str(content), int(run_id))
+        self._control.set_ai_conversation_condensation(
+            int(segment["segment_id"]), str(content), None if run_id is None else int(run_id))
 
     def retrieve(self, first_sequence: int, last_sequence: Optional[int] = None,
                  limit: Optional[int] = None) -> dict[str, Any]:

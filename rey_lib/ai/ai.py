@@ -23,7 +23,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Sequence
 
-from rey_lib.ai.content import AIContentKind
+from rey_lib.ai.content import AIContentKind, AIInput, structured, text
 from rey_lib.ai.conversation import RETRIEVAL_CAPABILITY, AIConversation
 from rey_lib.ai.errors import (
     AICancelled,
@@ -459,6 +459,9 @@ class AI:
         # Released when the engine changes, a request on it fails, its caller releases
         # it, or serving ends (release_sessions).
         self._sessions: dict[Any, dict[str, Any]] = {}
+        # THE CONDENSATION TASK HELD PER INSTALLATION (#2091): one held task, rehydrated
+        # against the saved configuration for each segment it condenses.
+        self._condensers: dict[str, str] = {}
         self._sessions_lock = threading.Lock()
         # The event loop held Claude sessions live on (rey_lib.run.async_runtime): a
         # connected client is driven on the loop it was connected on. Made when the
@@ -852,34 +855,92 @@ class AI:
                                                else budget - other["tokens"]),
                 "applied": False}
 
-    def _condensation_task(self, installation: str) -> AITask | None:
-        """The installation's condensation task, as configured (#2086, #2089).
+    def _condensation_task(self, installation: str, runtime: Any = None) -> AITask | None:
+        """The installation's condensation task, as configured (#2086, #2089, #2091).
 
-        Hydrated through the existing path on its own configured profile, with its
-        segment and output sizes (#2088); None where none is configured -- then nothing
-        is reserved or condensed (C6.2 behaviour). None yet (shell).
-        """
-        del installation  # Resolved by #2089.
-        return None
-
-    def _condense(self, condenser: AITask, conversation: AIConversation,
-                  segment: Mapping[str, Any]) -> dict[str, Any]:
-        """Produce one segment's condensation through the existing execution (#2086, #2091).
-
-        The condensation task is given the segment's ORIGINAL messages only
-        (AIConversation.retrieve over its range) -- never the prepared history of the
-        active conversation -- and runs with no conversation, so it can never itself
-        prepare or condense: no recursion. Run by AI.execute_recorded, stored whole or
-        not at all (AIConversation.record_condensation), timed on its own.
+        The enabled task whose row states the condensation sizes (#2088: set on the
+        condensation task, NULL on every other) -- known from the governed
+        configuration, never by its name. Hydrated through the live AI and held, one per
+        installation, rehydrated against the saved configuration each request. None
+        where none is configured or there is no runtime to run it in -- then nothing is
+        reserved or condensed (C6.2 behaviour).
 
         Raises:
-            AIConfigurationError: Always, until it is produced (#2091).
+            AIConfigurationError: When more than one task states condensation sizes.
         """
-        del condenser, conversation, segment
-        raise AIConfigurationError("A conversation condensation is not produced yet (#2091).")
+        control = getattr(runtime, "shared_control", None) if runtime is not None else None
+        if control is None:
+            return None
+        rows = [row for row in control.ai_configuration(installation)
+                if row.get("is_enabled") and row.get("condensation_segment_tokens") is not None
+                and row.get("condensation_output_tokens") is not None]
+        if not rows:
+            return None
+        if len(rows) > 1:
+            raise AIConfigurationError(
+                "More than one AI task states condensation sizes ("
+                + ", ".join(str(row.get("task_key") or "") for row in rows)
+                + "); none is chosen.")
+        key = str(rows[0].get("task_key") or "")
+        held = self.task(self._condensers.get(installation, ""))
+        if held is not None and held.task_key == key:
+            return self.rehydrate_task(control, held.id, {})
+        held = self.hydrate_task(control, installation, task_key=key)
+        self._condensers[installation] = held.id
+        return held
+
+    def _condense(self, condenser: AITask, conversation: AIConversation,
+                  segment: Mapping[str, Any], requesting: AITask, runtime: Any,
+                  run_log: Any, served: str) -> dict[str, Any]:
+        """Produce one segment's condensation through the existing execution (#2091).
+
+        The condensation task is given the segment's ORIGINAL messages only
+        (AIConversation.retrieve over its range) in the one history rendering they were
+        measured in (``_history_part``), with its configured output size -- never the
+        prepared history of the active conversation -- and runs with no conversation, so
+        it can never itself prepare or condense: no recursion. Run by
+        AI.execute_recorded under the requesting task's origin, stored whole or not at
+        all (AIConversation.record_condensation) against the requesting run, and timed
+        on its own. A failed production is answered with its reason and stored nowhere
+        -- the segment stays a reference, tried again on a later request, never again in
+        this one. A failed store raises.
+
+        Raises:
+            AppError: As Control raises, when a produced condensation cannot be stored.
+        """
+        started = time.monotonic()
+        first, last = int(segment["first_sequence"]), int(segment["last_sequence"])
+        originals = conversation.retrieve(first, last)["messages"]
+        rendering = AI._history_part({"messages": originals})
+        produced: dict[str, Any] = {"first_sequence": first, "last_sequence": last,
+                                    "characters": len(rendering)}
+        content = ""
+        try:
+            self.rehydrate_task(runtime.shared_control, condenser.id, {
+                "input": AIInput.of(text(rendering), structured(
+                    {"condensation_output_tokens": condenser.condensation_output_tokens})),
+                "origin_id": requesting.origin_id})
+            result = self.execute_recorded(
+                self.task(condenser.id), None, run_log,
+                source={"segment": {"first_sequence": first, "last_sequence": last},
+                        "characters": len(rendering)},
+                source_record_type="condensation_input", runtime=runtime)
+            content = str(getattr(result.output, "text", "") or "").strip()
+            if not content:
+                produced.update(outcome="failed", reason="the condensation task answered nothing")
+        except AIError as failed:
+            produced.update(outcome="failed", reason=str(failed))
+        if content and "outcome" not in produced:
+            conversation.record_condensation(segment, content,
+                                             int(served) if served.isdigit() else None)
+            produced["outcome"] = "stored"
+        produced["duration_ms"] = round((time.monotonic() - started) * 1000, 1)
+        return produced
 
     def _continuing(self, task: AITask, conversation: AIConversation, session: dict[str, Any],
-                    prompt: str, toolset: AIToolSet) -> tuple[str, int, dict[str, Any]]:
+                    prompt: str, toolset: AIToolSet, runtime: Any = None,
+                    run_log: Any = None, served: str = "",
+                    ) -> tuple[str, int, dict[str, Any]]:
         """The request a conversation's session is sent, the sequence it brings it to,
         and what of Rey's history it carries (#1849).
 
@@ -937,7 +998,7 @@ class AI:
         # CONDENSATION (#2086): the segments the reserve would hold that have none are
         # produced first, each timed on its own, the total overhead beside them (owner
         # K5 correction d). No condensation task configured: nothing (C6.2 behaviour).
-        condenser = self._condensation_task(task.installation)
+        condenser = self._condensation_task(task.installation, runtime)
         produced: list[dict[str, Any]] = []
         if condenser is not None and (session["seen"] is None
                                       or not AI._keeps_session(task)):
@@ -950,7 +1011,8 @@ class AI:
                     condenser, len(AI._history_part({"messages": messages})))["tokens"])
             for segment in conversation.wanted_condensations(
                     remaining, None, getattr(condenser, "condensation_output_tokens", None)):
-                produced.append(self._condense(condenser, conversation, segment))
+                produced.append(self._condense(condenser, conversation, segment, task,
+                                               runtime, run_log, served))
         supplied["condensation"] = {
             "task": None if condenser is None else condenser.task_key,
             "productions": produced,
@@ -1219,6 +1281,8 @@ class AI:
         conversation: AIConversation | None = None,
         retained: str = "",
         evidence: Callable[[AIEvent], None] | None = None,
+        runtime: Any = None,
+        run_log: Any = None,
     ) -> AIResult:
         """Perform one hydrated unit of work (backlog 1020).
 
@@ -1385,7 +1449,8 @@ class AI:
                         asked = prompt
                         was_held = session["seen"] is not None
                         prompt, seen, supplied = self._continuing(
-                            task, conversation, session, asked, toolset)
+                            task, conversation, session, asked, toolset, runtime, run_log,
+                            served)
                         if AI._keeps_session(task):
                             # RETAINED WHILE IT FITS (#2078): the context the engine holds
                             # and the whole next request, against the budget; otherwise the
@@ -1396,7 +1461,8 @@ class AI:
                             if reason is not None:
                                 self._renew(session)
                                 prompt, seen, supplied = self._continuing(
-                                    task, conversation, session, asked, toolset)
+                                    task, conversation, session, asked, toolset, runtime,
+                                    run_log, served)
                             supplied["session"] = {
                                 "decision": ("renewed" if reason is not None
                                              else "retained" if was_held else "established"),
@@ -1725,7 +1791,8 @@ class AI:
                                        **({"contextual": contextual} if contextual else {}),
                                        **({"conversation": conversation}
                                           if conversation is not None else {}),
-                                       **({"retained": retained} if retained else {}))
+                                       **({"retained": retained} if retained else {}),
+                                       runtime=runtime, run_log=evidence)
         except AICancelled as withdrawn:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "cancelled", str(withdrawn),
