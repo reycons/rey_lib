@@ -60,11 +60,16 @@ class RoutineCall:
     arguments : dict[str, Any]
         DB parameter name -> value. Names are the contract: a provider states
         them in its own dialect and never relies on their order.
+    parameter_types : dict[str, str]
+        DB parameter name -> the type the routine declares for it, as its
+        provider listed it; empty where the routine's parameters are not known.
+        A provider may need it to hand a value over in the declared form.
     """
 
     routine: str
     shape: InvocationShape
     arguments: dict[str, Any] = field(default_factory=dict)
+    parameter_types: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not str(self.routine or "").strip():

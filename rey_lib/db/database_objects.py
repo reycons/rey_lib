@@ -3056,8 +3056,12 @@ def _called(routine: Any, conn: Any, arguments: dict[str, Any], shape: Any, adap
     _check_arguments(routine, arguments)
     qualified = f"{routine.identity.schema}.{routine.identity.name}"
     _logger.debug("database_objects: calling %s as %s", qualified, shape.value)
+    # The routine's own declared types travel with the call, so a provider can
+    # hand each value over in the form its parameter takes (an array as an array).
+    declared = {p.name: p.type for p in (routine.parameters or ())}
     statement, params = adapter.call_routine(
-        conn, RoutineCall(routine=qualified, shape=shape, arguments=dict(arguments)),
+        conn, RoutineCall(routine=qualified, shape=shape, arguments=dict(arguments),
+                          parameter_types=declared),
     )
     try:
         # Executed through the canonical entry point (#1689): every row of a

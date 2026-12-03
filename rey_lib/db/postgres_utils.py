@@ -285,7 +285,7 @@ def render_call(conn: Any, call: RoutineCall) -> tuple[Any, dict[str, Any]]:
     """
     from sqlalchemy import text
 
-    serialised = _adapt_parameters(call.arguments)
+    serialised = _adapt_parameters(call.arguments, call.parameter_types)
     arguments = ", ".join(f"{key} => :{key}" for key in serialised)
     sql = _STATEMENT[call.shape].format(routine=call.routine, arguments=arguments)
     return text(sql), serialised
@@ -1534,7 +1534,8 @@ def get_routine_definition(
 # ---------------------------------------------------------------------------
 
 
-def _adapt_parameters(params: dict[str, Any]) -> dict[str, Any]:
+def _adapt_parameters(params: dict[str, Any],
+                      declared: dict[str, str] | None = None) -> dict[str, Any]:
     """
     Return a copy of params in types a stored routine can actually be matched on.
 
@@ -1543,7 +1544,9 @@ def _adapt_parameters(params: dict[str, Any]) -> dict[str, Any]:
     dict and list become JSON TEXT. A jsonb parameter is handed over as text
     rather than as the Python value, so the driver never adapts it. Under
     Psycopg 3 a list would otherwise be sent as a PostgreSQL *array* and a dict
-    refused outright.
+    refused outright. The one exception is a list for a parameter the routine
+    DECLARES as an array (``declared`` gives its type, e.g. ``bigint[]``): it is
+    left a list, which is exactly the array the driver sends for it (#1982).
 
     float becomes Decimal. Psycopg sends a Python float as ``double
     precision``, and PostgreSQL resolves a routine call using IMPLICIT casts
@@ -1559,7 +1562,9 @@ def _adapt_parameters(params: dict[str, Any]) -> dict[str, Any]:
     """
     result: dict[str, Any] = {}
     for k, v in params.items():
-        if isinstance(v, (dict, list)):
+        if isinstance(v, list) and str((declared or {}).get(k, "")).endswith("[]"):
+            result[k] = list(v)
+        elif isinstance(v, (dict, list)):
             result[k] = json.dumps(v)
         elif isinstance(v, float) and math.isfinite(v):
             # str() first: Decimal(float) would carry the binary

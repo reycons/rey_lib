@@ -67,9 +67,11 @@ _SAVED_SETTINGS = frozenset({"name", "description", "plan", "saved_query_collect
 #: The changes that make a script's retained results stale: they are released.
 _REPLACING = frozenset({"statement", "connection", "selection"})
 
-#: The properties Edit opens to change (#1982), in the order they are declared. The
-#: collection is Move's; applied and backlog links are not edited here.
-_EDITABLE = ("name", "statement", "sql_dialect", "description", "plan")
+#: The properties Edit opens to change (#1982), in the order they are declared:
+#: every property p_saved_query_save takes from the reader. Applied and backlog
+#: links are not edited here.
+_EDITABLE = ("name", "statement", "sql_dialect", "description", "plan",
+             "saved_query_collection_id")
 
 
 @dataclass(frozen=True)
@@ -628,6 +630,12 @@ class DatabaseQuery:
                 raise DatabaseError(f"DatabaseQuery does not edit {unknown}.")
             if not self._editable():
                 raise DatabaseError("Turn on Edit before changing this saved query.")
+            # A form reports every value as text; the collection is an identity.
+            collection = changes.get("saved_query_collection_id")
+            if isinstance(collection, str):
+                if not collection.strip().isdigit():
+                    raise DatabaseError("A saved SQL collection requires a positive identity.")
+                changes["saved_query_collection_id"] = int(collection.strip())
             self.update(**changes)
 
     def _editable(self) -> bool:
