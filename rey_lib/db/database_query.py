@@ -683,7 +683,8 @@ class DatabaseQuery:
                    if self._save_control is not None else {}),
                 **({"settings": {
                     "name": self._save_name,
-                    "sql_dialect": (self._saved_state[1] if self._saved_state is not None
+                    # The live dialect, so an edit shows before Save (#1982).
+                    "sql_dialect": (self.sql_dialect if self.sql_dialect is not None
                                     else str(getattr(self.connection, "provider", None) or "sql")),
                     **{key: self._saved_definition.get(key) for key in (
                         "collection_name", "owner_login", "is_public",
