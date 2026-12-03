@@ -89,6 +89,9 @@ class WorkflowStep:
     governed_id : Any
         The governed row this step was hydrated from (control.workflow_step id),
         None for a step built otherwise (backlog 1126).
+    configured_object : Any
+        The operation's configured object, made once at hydration where the
+        application approves a class for the operation (#2035); None otherwise.
     """
 
     def __init__(
@@ -174,6 +177,16 @@ class WorkflowStep:
         self._references: Optional[dict[str, dict[str, Any]]] = None
         # The field its editor selected, whose reference it projects (#1330).
         self._selected: Optional[str] = None
+        # THE CONFIGURED OBJECT (#2035). Where the application approves a class for
+        # this operation, that class is the operation's configured object: made once
+        # here, with this step, during the Workflow's hydration, and kept for the
+        # hydrated Workflow's lifetime. Run reaches it through the existing execution
+        # path (AppExecute.execute calls step.implementation). A function is bound
+        # exactly as before, and has no configured object.
+        self.configured_object: Any = None
+        if isinstance(self.implementation, type):
+            self.configured_object = self.implementation(self)
+            self.implementation = self.configured_object.run
 
     @classmethod
     def hydrate(
