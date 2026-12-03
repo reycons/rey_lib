@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from rey_lib.ai.errors import AIRequestError
 from rey_lib.artifacts import ARTIFACT_MEDIA_TYPES
@@ -308,22 +308,27 @@ class AIConversation:
         }
 
     def prepare(self, installation: str, task_key: str,
-                budget: Optional[int] = None) -> dict[str, Any]:
+                budget: Optional[int] = None,
+                measure: Optional[Callable[[Mapping[str, Any]], Optional[int]]] = None,
+                ) -> dict[str, Any]:
         """The conversation context one model request carries, as Rey selects it (#1847).
 
-        THE ONE PLACE the conversation part of a request is chosen: complete original
-        messages, condensed ranges (:meth:`condensations`) and references to originals
-        that can be retrieved (:meth:`retrieve`), within ``budget`` tokens (#1847 C6).
-        Until then it is exactly what :meth:`context` offers, and ``budget`` is not yet
-        applied.
+        THE ONE PLACE the conversation part of a request is chosen (#2075): complete
+        original messages, condensed ranges (:meth:`condensations`) and references to
+        originals that can be retrieved (:meth:`retrieve`), within ``budget`` tokens.
+        The whole original history stays as it is whatever is chosen. Until #2076 it
+        is exactly what :meth:`context` offers, and ``budget`` is not yet applied.
 
         Args:
             installation: The installation whose AI configuration is read.
             task_key: The AI task the context is prepared for.
-            budget: The tokens the conversation part may take, as AI computes them
-                from the task's engine profile; None where none is stated.
+            budget: The tokens the conversation part may take, as AI computes them for
+                this request (AI._request_budget); None where it cannot be stated.
+            measure: The tokens a candidate context takes as AI would deliver it --
+                rendering and separators included; None where it cannot be measured.
+                AI owns how it is delivered and counted; this owns what is chosen.
         """
-        del budget  # Applied by #1847 C6.
+        del budget, measure  # Applied by #2076 (C6.2).
         return self.context(installation, task_key)
 
     def condensations(self) -> list[dict[str, Any]]:

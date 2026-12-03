@@ -228,6 +228,22 @@ def _characters(value: Any) -> int:
     return len(json.dumps(value, default=str))
 
 
+def _system_text(task: AITask, conversing: bool) -> str:
+    """The system prompt as it is delivered (#2043, #2075): on a Claude session held for a
+    conversation, Rey's session prompt and the system-wide instructions; otherwise the
+    task's own system instructions."""
+    if conversing:
+        return "\n\n".join(part for part in (_SESSION_SYSTEM_PROMPT,
+                                              task.system_wide_instructions()) if part)
+    return task.system_instructions() or ""
+
+
+def _tool_characters(toolset: AIToolSet) -> int:
+    """The characters the offered tool definitions take as they are submitted (#2043)."""
+    return _characters([[tool.name, tool.description, tool.input_schema]
+                        for tool in toolset.tools()])
+
+
 def _rey_submission(task: AITask, toolset: AIToolSet, prompt: str, envelope: str,
                     supplied: Mapping[str, Any], conversing: bool) -> dict[str, Any]:
     """What Rey submits for one execution, by component, in characters (#2043).
@@ -250,9 +266,7 @@ def _rey_submission(task: AITask, toolset: AIToolSet, prompt: str, envelope: str
     subject_context, default_input = keyed("context"), keyed("default_input")
     other = [one for one in structured
              if not any(one is seen for seen in (*subject_context, *default_input))]
-    system = ("\n\n".join(part for part in (_SESSION_SYSTEM_PROMPT,
-                                             task.system_wide_instructions()) if part)
-              if conversing else task.system_instructions())
+    system = _system_text(task, conversing)
     components = {
         "system_instructions": len(system or ""),
         "governing_instructions": int(supplied.get("governing_characters") or 0),
@@ -265,8 +279,7 @@ def _rey_submission(task: AITask, toolset: AIToolSet, prompt: str, envelope: str
         "request": sum(len(str(part.value)) for part in task.input.content
                        if part.kind is AIContentKind.TEXT),
         "envelope_instruction": len(envelope),
-        "tool_definitions": _characters([[tool.name, tool.description, tool.input_schema]
-                                         for tool in toolset.tools()]),
+        "tool_definitions": _tool_characters(toolset),
     }
     return {
         "unit": "characters",
@@ -719,21 +732,78 @@ class AI:
         return "engine" if held["engine"] != engine else None
 
     @staticmethod
-    def _budget(task: AITask) -> int | None:
-        """The tokens one request of ``task`` may give its conversation context (#1847).
+    def _capacity(task: AITask) -> dict[str, Any]:
+        """What the task's engine can be given, from its profile as hydrated (#2044, #2075).
 
-        From the task's engine profile (#1847 C3): its verified window less its output
-        reserve. None where the profile leaves either unset -- never unlimited. What the
-        request carries besides the conversation is subtracted by #1847 C6, which also
-        decides what a request does under None.
+        The ceiling is the configured context window, or the engine's own compaction
+        threshold where it states a lower one (owner D2): Rey stays below it so the engine
+        never compacts on its own. Less the output reserve, the budget for the whole
+        request. A window or reserve left unset is stated unavailable -- never unlimited.
         """
-        if task.context_window_tokens is None or task.output_reserve_tokens is None:
-            return None
-        return task.context_window_tokens - task.output_reserve_tokens
+        stated = {"profile_key": task.profile_key}
+        missing = [name for name, value in (
+            ("context_window_tokens", task.context_window_tokens),
+            ("output_reserve_tokens", task.output_reserve_tokens)) if value is None]
+        if missing:
+            return {**stated, "unavailable": missing}
+        ceiling, basis = int(task.context_window_tokens), "context_window_tokens"
+        if (task.compaction_threshold_tokens is not None
+                and int(task.compaction_threshold_tokens) < ceiling):
+            ceiling, basis = int(task.compaction_threshold_tokens), "compaction_threshold_tokens"
+        return {**stated, "ceiling_tokens": ceiling, "basis": basis,
+                "output_reserve_tokens": int(task.output_reserve_tokens),
+                "budget_tokens": ceiling - int(task.output_reserve_tokens)}
+
+    @staticmethod
+    def _budget(task: AITask) -> int | None:
+        """The tokens one whole request of ``task`` may take (``_capacity``); None where unset."""
+        return AI._capacity(task).get("budget_tokens")
+
+    @staticmethod
+    def _estimate(task: AITask, characters: int) -> dict[str, Any]:
+        """``characters`` of delivered text as tokens, estimated (owner D5, the fallback).
+
+        Divided by the profile's characters_per_token and rounded up, and stated as an
+        estimate -- never as a count the engine reported. Without a factor the tokens
+        are unavailable.
+        """
+        factor = task.characters_per_token
+        estimated: dict[str, Any] = {"characters": int(characters), "count": "estimated"}
+        if factor is None or factor <= 0:
+            return {**estimated, "tokens": None, "unavailable": ["characters_per_token"]}
+        return {**estimated, "tokens": int(-(-int(characters) // float(factor))),
+                "characters_per_token": float(factor)}
+
+    @staticmethod
+    def _history_part(offered: Mapping[str, Any]) -> str:
+        """Rey's history as a new session is given it: the one rendering, delivered and
+        measured alike (#2075)."""
+        return _HISTORY.format(json.dumps(offered, indent=2, default=str))
+
+    @staticmethod
+    def _request_budget(task: AITask, toolset: AIToolSet, parts: Sequence[str], prompt: str,
+                        conversing: bool) -> dict[str, Any]:
+        """What the conversation part of one request may take, as delivered (#2075).
+
+        The capacity budget (``_capacity``) less everything else the request delivers: the
+        system prompt and tool definitions as the measurement computes them
+        (``_system_text``, ``_tool_characters``), and the request text it is composed of
+        so far -- governing block, request, envelope -- with its separators. One path with
+        the measurement (_rey_submission). Recorded only (C6.1): nothing is withheld yet.
+        """
+        capacity = AI._capacity(task)
+        delivered = (len(_system_text(task, conversing)) + _tool_characters(toolset)
+                     + len("\n\n".join([*parts, prompt])))
+        other = AI._estimate(task, delivered)
+        budget = capacity.get("budget_tokens")
+        return {"capacity": capacity, "non_conversation": other,
+                "conversation_budget_tokens": (None if budget is None or other["tokens"] is None
+                                               else budget - other["tokens"]),
+                "applied": False}
 
     @staticmethod
     def _continuing(task: AITask, conversation: AIConversation, session: dict[str, Any],
-                    prompt: str) -> tuple[str, int, dict[str, Any]]:
+                    prompt: str, toolset: AIToolSet) -> tuple[str, int, dict[str, Any]]:
         """The request a conversation's session is sent, the sequence it brings it to,
         and what of Rey's history it carries (#1849).
 
@@ -762,12 +832,21 @@ class AI:
                 parts.append(_GOVERNING.format(instructions or "(none)"))
                 # Measured, not changed (#2043): what the governing block took.
                 supplied["governing_characters"] = len(parts[-1])
+        # THE REQUEST'S BUDGET (#2075), before its conversation part is chosen: what the
+        # rest of the request takes, as delivered, and what remains for the conversation.
+        budget = AI._request_budget(
+            task, toolset, parts, prompt,
+            conversing=task.execution_mechanism == "claude_agent_sdk" and not session["stateless"])
+        supplied["budget"] = budget
         if session["seen"] is None:
             if history:
-                # Rey chooses what the session is given (#1847): AIConversation.prepare.
-                offered = conversation.prepare(task.installation, task.task_key,
-                                               AI._budget(task))
-                parts.append(_HISTORY.format(json.dumps(offered, indent=2, default=str)))
+                # Rey chooses what the session is given (#1847): AIConversation.prepare,
+                # within the conversation budget, each candidate measured as delivered.
+                offered = conversation.prepare(
+                    task.installation, task.task_key, budget["conversation_budget_tokens"],
+                    lambda candidate: AI._estimate(
+                        task, len(AI._history_part(candidate)) + len("\n\n"))["tokens"])
+                parts.append(AI._history_part(offered))
                 supplied.update(supplied="whole", messages=len(offered["messages"]),
                                 omitted=offered["omitted"],
                                 message_limit=offered["message_limit"],
@@ -781,6 +860,9 @@ class AI:
                 parts.append(_UPDATE.format(json.dumps(unseen, indent=2, default=str)))
                 supplied.update(supplied="update", messages=len(unseen),
                                 characters=len(parts[-1]))
+        if supplied["supplied"] in ("whole", "update"):
+            # The conversation part as delivered, with its separator, estimated (#2075).
+            budget["conversation"] = AI._estimate(task, len(parts[-1]) + len("\n\n"))
         parts.append(prompt)
         return "\n\n".join(parts), seen, supplied
 
@@ -1168,7 +1250,7 @@ class AI:
                     seen = None
                     if session is not None and conversation is not None:
                         prompt, seen, supplied = self._continuing(
-                            task, conversation, session, prompt)
+                            task, conversation, session, prompt, toolset)
                     try:
                         # The engine's events always reach the sinks (#1849); only an
                         # observer or record streams the run.
