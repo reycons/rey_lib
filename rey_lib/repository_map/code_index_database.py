@@ -31,7 +31,7 @@ from typing import Any
 from rey_lib.db.database_objects import DatabaseObjectIdentity, DatabaseTable
 from rey_lib.db.db_adapter import DBAdapter
 from rey_lib.db.procedure_map import ProcedureMap, get_procedure_map
-from rey_lib.errors.error_utils import StateError
+from rey_lib.errors.error_utils import DatabaseError, StateError
 from rey_lib.logs.app_logger import AppLogger
 from rey_lib.repository_map.code_index import IndexedRepository
 
@@ -46,6 +46,8 @@ SCHEMA = "code"
 _MAP = "code"
 _PUBLISH = "publish_code_index"
 _CLEAR = "clear_code_index"
+#: Staging clearance is code.p_publish_staging_clear's (#2070): all, or some keys.
+_STAGING_CLEAR = "publish_staging_clear"
 
 #: Where the scan is staged before code.p_publish admits it (backlog 855).
 STAGE_SCHEMA = "code_stage"
@@ -131,21 +133,6 @@ _FLOW_COLUMNS = {
 }
 
 
-#: The code-fact staging tables this writer fills, in the order they are cleared;
-#: every one carries repository_key (#2037).
-_STAGE_TABLES = (
-    "control_flow_edge_stage", "control_flow_node_stage",
-    "control_flow_coverage_stage", "reference_evidence_stage", "definition_evidence_stage",
-    "semantic_coverage_stage", "call_argument_stage",
-    "raise_site_stage", "return_site_stage",
-    "class_attribute_stage",
-    "access_stage",
-    "assignment_stage", "parameter_stage",
-    "edge_stage", "symbol_stage", "file_stage",
-    "repository_stage",
-)
-
-
 class CodeIndexDatabaseWriter:
     """Writes one snapshot through the code schema's own write API."""
 
@@ -183,7 +170,7 @@ class CodeIndexDatabaseWriter:
             StateError: No parent step was supplied; nothing is staged.
         """
         require_parent_batch_step(parent_batch_step_id, "publishing the code index")
-        self._clear_staging()
+        self._clear_staging(parent_batch_step_id)
         self.stage(indexed)
         # The scan only. Nothing authored is staged or resolved here: a
         # declaration cannot refuse the publication of current facts. No keys:
@@ -219,27 +206,29 @@ class CodeIndexDatabaseWriter:
                               "repository_keys": keys})
         logger.info("Completed keyed publication of %d repositories", len(keys))
 
-    def clear_staged(self, repository_key: str) -> int:
-        """Remove one repository's staged facts, and nothing else (#2037).
+    def clear_staged(self, repository_key: str, parent_batch_step_id: Any) -> int:
+        """Remove one repository's staged facts, and nothing else (#2037, #2070).
 
         Every code-fact staging table carries ``repository_key``, so one Codebase's
         staging is cleared by its key alone: another Codebase's staged rows are not
-        touched, and no staging table is emptied.
+        touched, and no staging table is emptied. code.p_publish_staging_clear does
+        it, as one step beneath the parent.
+
+        Args:
+            repository_key: The repository whose staged facts are removed.
+            parent_batch_step_id: The run's batch step. **Required** (#270).
 
         Returns:
-            Rows removed across the staging tables.
+            Rows removed across the staging tables, as the procedure counted them.
+
+        Raises:
+            StateError: No key, or no parent step, was supplied.
+            DatabaseError: The procedure answered a failure; nothing was cleared.
         """
         if not repository_key:
             raise StateError("clearing staged facts needs the repository_key they belong to.")
-        return sum(
-            DatabaseTable.delete(
-                self._connection,
-                DatabaseObjectIdentity(connection="", catalog="", schema=STAGE_SCHEMA, name=table),
-                {"repository_key": repository_key},
-                self._adapter,
-            )
-            for table in _STAGE_TABLES
-        )
+        require_parent_batch_step(parent_batch_step_id, "clearing staged facts")
+        return self._clear_staging(parent_batch_step_id, [repository_key])
 
     def stage(self, indexed: list[IndexedRepository]) -> dict[str, int]:
         """Stage these repositories' rows into the staging tables; publish nothing.
@@ -399,19 +388,35 @@ class CodeIndexDatabaseWriter:
         require_parent_batch_step(parent_batch_step_id, "clearing the code index")
         self._call(_CLEAR, {"batch_step_id": parent_batch_step_id})
 
-    def _clear_staging(self) -> None:
-        """Empty staging before filling it.
+    def _clear_staging(self, parent_batch_step_id: Any,
+                       repository_keys: list[str] | None = None) -> int:
+        """Clear staging through code.p_publish_staging_clear (#2070).
 
-        A promotion empties staging itself, so this only matters after a run
-        that staged and then failed to promote. Leaving those rows would let
-        the next scan promote a mixture of two.
+        Without keys, all staging is emptied before it is filled: a promotion
+        empties staging itself, so this only matters after a run that staged and
+        then failed to promote. Leaving those rows would let the next scan
+        promote a mixture of two. With keys, only those repositories' rows.
+
+        The procedure owns the clearance, as one atomic statement, and its own
+        step: it answers a failure in ``o_failure`` rather than raising, and the
+        rows it removed in ``o_rows_cleared``.
+
+        Args:
+            parent_batch_step_id: The run's batch step the procedure's step is beneath.
+            repository_keys: The repositories to clear; None clears all staging.
+
+        Returns:
+            Rows removed, as the procedure counted them.
+
+        Raises:
+            DatabaseError: The procedure answered a failure; nothing was cleared.
         """
-        for table in _STAGE_TABLES:
-            DatabaseTable.delete_all_rows(
-                self._connection,
-                DatabaseObjectIdentity(connection="", catalog="", schema=STAGE_SCHEMA, name=table),
-                self._adapter,
-            )
+        result = self._call(_STAGING_CLEAR, {"batch_step_id": parent_batch_step_id,
+                                             "repository_keys": repository_keys})
+        answered = (result.get("rows") or [{}])[0]
+        if answered.get("o_failure"):
+            raise DatabaseError(f"code.p_publish_staging_clear: {answered['o_failure']}")
+        return int(answered.get("o_rows_cleared") or 0)
 
     def _stage(
         self,
@@ -437,7 +442,7 @@ class CodeIndexDatabaseWriter:
             self._adapter,
         )
 
-    def _call(self, binding: str, values: dict[str, Any]) -> None:
+    def _call(self, binding: str, values: dict[str, Any]) -> dict[str, Any]:
         """Invoke one of the index's governed write routines through the ``code`` map (#541).
 
         Not a built ``CALL`` string: the map is what makes this a governed operation,
@@ -446,8 +451,12 @@ class CodeIndexDatabaseWriter:
         Args:
             binding: The binding's name in the ``code`` map.
             values: The values its mapped parameters take.
+
+        Returns:
+            The map's call result; ``rows`` holds a procedure's outputs where the
+            binding is ``dataset_result`` (#2070).
         """
-        ProcedureMap.resolve(
+        return ProcedureMap.resolve(
             self._connection, get_procedure_map(self._ctx, _MAP), _MAP, binding,
         ).call(self._connection, values, self._run_log)
 
