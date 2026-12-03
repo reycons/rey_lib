@@ -186,9 +186,37 @@ class CodeIndexDatabaseWriter:
         self._clear_staging()
         self.stage(indexed)
         # The scan only. Nothing authored is staged or resolved here: a
-        # declaration cannot refuse the publication of current facts.
-        self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id})
+        # declaration cannot refuse the publication of current facts. No keys:
+        # the whole estate, exactly as before (#2038).
+        self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id,
+                              "repository_keys": None})
         logger.info("Completed staged scan publication")
+
+    def publish(self, repository_keys: list[str], parent_batch_step_id: Any) -> None:
+        """Publish only these staged repositories, as one transaction (#2038).
+
+        code.p_publish with keys: their staged facts replace only theirs; the
+        shared derived records are cleared and rebuilt over the whole published
+        index; their staging is cleared on success; nothing commits until the
+        whole publication has. Any failure is raised here and nothing is
+        published: the published index stays as it was.
+
+        Args:
+            repository_keys: The staged repositories to publish; distinct, not empty.
+            parent_batch_step_id: The run's batch step. **Required** (#270).
+
+        Raises:
+            StateError: No parent step, or no distinct keys, was supplied.
+            DatabaseError: When the publication fails; nothing was published.
+        """
+        require_parent_batch_step(parent_batch_step_id, "publishing staged repositories")
+        keys = [str(key) for key in repository_keys or []]
+        if not keys or any(not key for key in keys) or len(set(keys)) != len(keys):
+            raise StateError("publishing staged repositories needs distinct, non-empty keys.")
+        logger.info("Publishing staged repositories %s", ", ".join(keys))
+        self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id,
+                              "repository_keys": keys})
+        logger.info("Completed keyed publication of %d repositories", len(keys))
 
     def clear_staged(self, repository_key: str) -> int:
         """Remove one repository's staged facts, and nothing else (#2037).
