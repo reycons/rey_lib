@@ -34,7 +34,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
@@ -393,9 +393,16 @@ class DatabaseQuery:
                                              compare=False)
     # Whether Edit is on for a saved query (#1982); an ad hoc query is always editable.
     _editing: bool = field(default=False, init=False, repr=False, compare=False)
+    #: The name a query not yet saved holds from the start -- a file's query is
+    #: named after its file -- and its first Save stores (#1982). Not an edit.
+    saved_name: InitVar[Optional[str]] = field(default=None, kw_only=True)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, saved_name: Optional[str]) -> None:
         self._opened_statement = self.text()
+        if saved_name is not None:
+            if not isinstance(saved_name, str) or not saved_name.strip():
+                raise DatabaseError("A saved SQL name must be non-blank text.")
+            self._save_name = saved_name.strip()
 
     @classmethod
     def from_saved(cls, control: Any, saved_query_id: int) -> "DatabaseQuery":
