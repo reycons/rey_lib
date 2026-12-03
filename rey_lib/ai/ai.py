@@ -704,6 +704,9 @@ class AI:
                     "runs": set(),
                     # The instructions last carried in the session; None before any.
                     "instructions": None,
+                    # The context the engine reported holding after its last model call
+                    # (#2078); None until it has reported.
+                    "context_tokens": None,
                     "client": None,
                     "session_id": "",
                     "connected": None,
@@ -716,15 +719,51 @@ class AI:
         return held
 
     @staticmethod
-    def _session_replacement(held: Mapping[str, Any], engine: Any) -> str | None:
+    def _session_replacement(held: Mapping[str, Any], engine: Any,
+                             need: Mapping[str, Any] | None = None) -> str | None:
         """Why a held engine session is replaced rather than continued; None to keep it.
 
         THE ONE DECISION (#1847): an engine session is disposable -- Rey owns the
         conversation and recreates the session from Rey-prepared context whenever its
-        retained context is no longer what Rey would give. Today the reason is another
-        engine; #1847 C6 adds the budget and the conversation's own reasons.
+        retained context is no longer what Rey would give. Another engine; or, for a
+        session in use, ``need`` (``_held_need``): the context the engine reports it
+        holds -- tool traffic included -- with the whole next request no longer fits the
+        budget (#2078), or the held context is unknown, so it cannot be shown to fit. A
+        replaced conversation (New, Select) releases its sessions itself (#2060, #2061).
+        An unset capacity decides nothing here (#2079).
         """
-        return "engine" if held["engine"] != engine else None
+        if held["engine"] != engine:
+            return "engine"
+        if need is None or held["seen"] is None:
+            return None
+        if need["budget_tokens"] is None or need["request"]["tokens"] is None:
+            return None
+        if need["held_context"] is None:
+            return "context unknown"
+        return "budget" if need["needed_tokens"] > need["budget_tokens"] else None
+
+    @staticmethod
+    def _held_need(task: AITask, session: Mapping[str, Any], request: str) -> dict[str, Any]:
+        """What continuing a held session takes (#2078): the context the engine reported it
+        holds after its last model call, and the whole next request as delivered,
+        estimated through the one path (``_estimate``), against the request budget
+        (``_budget``). The engine's count and Rey's estimate are stated as each."""
+        held = session.get("context_tokens")
+        asked = AI._estimate(task, len(request))
+        budget = AI._budget(task)
+        return {"held_context": (None if held is None
+                                 else {"tokens": int(held), "count": "engine-reported"}),
+                "request": asked, "budget_tokens": budget,
+                "needed_tokens": (None if held is None or asked["tokens"] is None
+                                  else int(held) + asked["tokens"])}
+
+    def _renew(self, session: dict[str, Any]) -> None:
+        """Replace a held engine session in place (#2078): its client ended, nothing of it
+        resumed, the next request establishing it again from Rey's prepared context. The
+        conversation and the session's lock are untouched. The caller holds the lock."""
+        self._disconnect(session)
+        session.update(seen=None, runs=set(), instructions=None, session_id="",
+                       connected=None, context_tokens=None)
 
     @staticmethod
     def _keeps_session(task: AITask) -> bool:
@@ -1271,8 +1310,25 @@ class AI:
                 try:
                     seen = None
                     if session is not None and conversation is not None:
+                        asked = prompt
+                        was_held = session["seen"] is not None
                         prompt, seen, supplied = self._continuing(
-                            task, conversation, session, prompt, toolset)
+                            task, conversation, session, asked, toolset)
+                        if AI._keeps_session(task):
+                            # RETAINED WHILE IT FITS (#2078): the context the engine holds
+                            # and the whole next request, against the budget; otherwise the
+                            # session is replaced and established again from the context
+                            # Rey prepares -- never history resent into a held session.
+                            need = AI._held_need(task, session, prompt)
+                            reason = AI._session_replacement(session, session["engine"], need)
+                            if reason is not None:
+                                self._renew(session)
+                                prompt, seen, supplied = self._continuing(
+                                    task, conversation, session, asked, toolset)
+                            supplied["session"] = {
+                                "decision": ("renewed" if reason is not None
+                                             else "retained" if was_held else "established"),
+                                "reason": reason, **need}
                     try:
                         # The engine's events always reach the sinks (#1849); only an
                         # observer or record streams the run.
@@ -2128,6 +2184,14 @@ class AI:
                                      ("output_tokens", "output_tokens")):
                     if theirs in reported:
                         call[ours] = reported[theirs]
+                if conversing:
+                    # WHAT THE SESSION NOW HOLDS (#2078), as the engine reports it: this
+                    # call's whole input -- uncached, read and written cache -- and its
+                    # output; the latest call's, tool traffic included.
+                    held = [call.get(name) for name in ("input_tokens", "cache_read_tokens",
+                                                         "cache_write_tokens", "output_tokens")]
+                    if None not in held:
+                        session["context_tokens"] = sum(int(one) for one in held)
                 for block in item.content or ():
                     if isinstance(block, ToolUseBlock):
                         call["tool_requests"] += 1
