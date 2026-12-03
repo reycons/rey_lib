@@ -201,6 +201,138 @@ def _accumulated(parts: Sequence[AIUsage]) -> AIUsage:
         "effective_input_tokens")})
 
 
+# -- what was submitted, measured (#2043, #1847 C2) ---------------------------------
+# MEASUREMENTS ONLY: sizes and counts, never what was said. Characters are measured
+# exactly where Rey assembles them; tokens only as an engine reports them. What no
+# engine exposes is named unavailable, never estimated.
+
+def _measured(measure: Callable[[], Any]) -> Any:
+    """A measurement, or why it could not be taken: never the execution's outcome.
+
+    Measuring reads what was already submitted; one that cannot be read is reported
+    unavailable rather than changing how the execution ends.
+    """
+    try:
+        return measure()
+    except (TypeError, ValueError, AttributeError, KeyError) as unmeasured:
+        return {"unavailable": [f"measurement failed: {type(unmeasured).__name__}"]}
+
+
+def _characters(value: Any) -> int:
+    """The characters ``value`` takes as it is submitted: its text, else its JSON."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return len(value)
+    return len(json.dumps(value, default=str))
+
+
+def _rey_submission(task: AITask, toolset: AIToolSet, prompt: str, envelope: str,
+                    supplied: Mapping[str, Any], conversing: bool) -> dict[str, Any]:
+    """What Rey submits for one execution, by component, in characters (#2043).
+
+    ``prompt`` is the request text exactly as it goes to the engine; its parts are
+    measured as ``_prompt_of`` and ``_continuing`` compose them. On a Claude session
+    held for a conversation (``conversing``) the system prompt goes once, when the
+    session is established; every other engine takes it on every model call.
+    """
+    structured = [part.value for part in task.input.content
+                  if part.kind is AIContentKind.STRUCTURED]
+
+    def rendered(values: Sequence[Any]) -> int:
+        # As _prompt_of renders a structured part.
+        return sum(len(json.dumps(one, indent=2, default=str)) for one in values)
+
+    def keyed(name: str) -> list[Any]:
+        return [one for one in structured if isinstance(one, Mapping) and set(one) == {name}]
+
+    subject_context, default_input = keyed("context"), keyed("default_input")
+    other = [one for one in structured
+             if not any(one is seen for seen in (*subject_context, *default_input))]
+    system = ("\n\n".join(part for part in (_SESSION_SYSTEM_PROMPT,
+                                             task.system_wide_instructions()) if part)
+              if conversing else task.system_instructions())
+    components = {
+        "system_instructions": len(system or ""),
+        "governing_instructions": int(supplied.get("governing_characters") or 0),
+        "conversation_history": (int(supplied.get("characters") or 0)
+                                 if supplied.get("supplied") in ("whole", "update") else 0),
+        "subject": len(task.subject or ""),
+        "subject_context": rendered(subject_context),
+        "default_input": rendered(default_input),
+        "other_context": rendered(other),
+        "request": sum(len(str(part.value)) for part in task.input.content
+                       if part.kind is AIContentKind.TEXT),
+        "envelope_instruction": len(envelope),
+        "tool_definitions": _characters([[tool.name, tool.description, tool.input_schema]
+                                         for tool in toolset.tools()]),
+    }
+    return {
+        "unit": "characters",
+        "components": components,
+        # The request text and the system prompt exactly as submitted, and the tools.
+        "request_text": len(prompt),
+        "total": len(prompt) + components["system_instructions"]
+        + components["tool_definitions"],
+        "system_instructions_sent": ("once, at session establishment" if conversing
+                                     else "with every model call"),
+        "unavailable": ["tokens by component (no engine reports them)"],
+    }
+
+
+#: Where each Pydantic AI message part is counted, by its ``part_kind``.
+_PART_COMPONENT = {
+    "system-prompt": "instructions", "user-prompt": "request",
+    "tool-call": "tool_calls", "tool-return": "tool_results",
+    "retry-prompt": "corrections", "text": "model_text", "thinking": "model_text",
+}
+
+
+def _pydantic_calls(messages: Sequence[Any], history: Sequence[Any]) -> list[dict[str, Any]]:
+    """Each Pydantic AI model call of a run: what it resubmitted and what it used (#2043).
+
+    Stateless: every call submits the instructions, the tool definitions and the whole
+    message list before it -- the replayed ``history`` first, then this run's request,
+    tool calls, tool results and corrections -- measured here in characters, beside
+    the token counts the engine reported for that call.
+    """
+    from pydantic_ai.messages import ModelRequest, ModelResponse
+
+    listed = list(messages)
+    # The run's captured list starts with the replayed history where it carries it.
+    offset = len(history) if history and listed and listed[0] is history[0] else 0
+    replayed = sum(_characters(getattr(part, "content", getattr(part, "args", None)))
+                   for message in history for part in getattr(message, "parts", ()))
+    calls: list[dict[str, Any]] = []
+    for index, message in enumerate(listed):
+        if index < offset or not isinstance(message, ModelResponse):
+            continue
+        before = listed[offset:index]
+        submitted = dict.fromkeys(("instructions", "request", "tool_calls", "tool_results",
+                                   "corrections", "model_text"), 0)
+        submitted["replayed_history"] = replayed
+        asked = next((one for one in reversed(before) if isinstance(one, ModelRequest)), None)
+        submitted["instructions"] += len(getattr(asked, "instructions", None) or "")
+        for earlier in before:
+            for part in getattr(earlier, "parts", ()):
+                component = _PART_COMPONENT.get(getattr(part, "part_kind", ""), "request")
+                submitted[component] += _characters(
+                    getattr(part, "content", getattr(part, "args", None)))
+        used = message.usage
+        call: dict[str, Any] = {
+            "call": len(calls) + 1,
+            "input_tokens": used.input_tokens, "cache_read_tokens": used.cache_read_tokens,
+            "cache_write_tokens": used.cache_write_tokens, "output_tokens": used.output_tokens,
+            "submitted_characters": submitted,
+            "submitted_total": sum(submitted.values()),
+        }
+        asked_at, answered_at = getattr(asked, "timestamp", None), message.timestamp
+        if asked_at is not None and answered_at is not None:
+            call["duration_ms"] = int((answered_at - asked_at).total_seconds() * 1000)
+        calls.append(call)
+    return calls
+
+
 def _undelivered(task: AITask, attempt: AIAttempt) -> AIOutput:
     """The model's last answer for the conversation, when its artifact cannot be delivered.
 
@@ -660,6 +792,8 @@ class AI:
             instructions = task.task_instructions()
             if instructions != session["instructions"]:
                 parts.append(_GOVERNING.format(instructions or "(none)"))
+                # Measured, not changed (#2043): what the governing block took.
+                supplied["governing_characters"] = len(parts[-1])
         if session["seen"] is None:
             if history:
                 # Rey chooses what the session is given (#1847): AIConversation.prepare.
@@ -993,8 +1127,8 @@ class AI:
         # WITH NO STRUCTURED OUTPUT THE MODEL DECLARES WHAT IT PRODUCES (the artifact
         # envelope): asked for here, read back by _parse_task_output, whatever runs it.
         enveloped = not task.output.is_structured()
-        if enveloped:
-            prompt += build_envelope_instruction(permitted=task.artifact_types)
+        envelope = build_envelope_instruction(permitted=task.artifact_types) if enveloped else ""
+        prompt += envelope
         schema = (
             task.output.schema if task.output.schema is not None
             else task.output_schema if task.output.kind is AIOutputKind.CONTRACT
@@ -1078,6 +1212,13 @@ class AI:
                         tell(AIEvent.engine_session(execution_id, {
                             "history": supplied,
                             "tools_offered": [tool.name for tool in toolset.tools()],
+                            # What Rey submitted, by component (#2043): measured only.
+                            "submitted": _measured(lambda: _rey_submission(
+                                task, toolset, prompt, envelope, supplied,
+                                conversing=(task.execution_mechanism == "claude_agent_sdk"
+                                            and session is not None
+                                            and conversation is not None
+                                            and not session["stateless"]))),
                         }))
                 except BaseException:
                     # A FAILED REQUEST ENDS ITS SESSION ONLY WHERE THE SESSION IS GONE
@@ -1484,6 +1625,9 @@ class AI:
                     tell(translated)
 
         exchanged: Any = ()
+        # The held message list this run replays (#1725), as it stands before the run:
+        # what every model call of the run resubmits ahead of the request (#2043).
+        replayed = list(session["history"] or []) if session is not None else []
 
         def consumed() -> AIUsage:
             """What the responses kept so far measured (#1754, #1748 S2): their token
@@ -1627,6 +1771,17 @@ class AI:
             if getattr(unexpected, "usage", None) is None:
                 unexpected.usage = consumed()
             raise
+        finally:
+            if tell is not None:
+                # Each model call, answered or not (#2043): measurements only.
+                tell(AIEvent.engine_session(execution_id, {
+                    "state": "replayed" if replayed else "fresh",
+                    "engine_retains": "nothing between calls: each call is sent the "
+                                      "instructions, the tools and the whole message list",
+                    "replayed_messages": len(replayed),
+                    "model_calls": _measured(
+                        lambda: _pydantic_calls(list(exchanged or ()), replayed)),
+                }))
         return output, used, exchange
 
     def _run_claude_agent_sdk(
@@ -1686,6 +1841,7 @@ class AI:
         key = task.task_key or "(default)"
         try:
             from claude_agent_sdk import (
+                AssistantMessage,
                 ClaudeAgentOptions,
                 ClaudeSDKClient,
                 ClaudeSDKError,
@@ -1693,6 +1849,9 @@ class AI:
                 CLINotFoundError,
                 ProcessError,
                 ResultMessage,
+                ToolResultBlock,
+                ToolUseBlock,
+                UserMessage,
                 create_sdk_mcp_server,
             )
         except ImportError as missing:
@@ -1771,7 +1930,9 @@ class AI:
                 async for item in client.receive_response():
                     if isinstance(item, ResultMessage):
                         outcome = item
+                        _measured(lambda: per_query(item))
                         continue
+                    _measured(lambda: per_call(item))
                     for event in self._sdk_translated(execution_id, item):
                         # Kept for the result; told only to an observer.
                         if event.tool_call is not None:
@@ -1854,14 +2015,71 @@ class AI:
             try:
                 return await converse(client)
             finally:
-                # Answered or not (#1849): a failed request keeps both readings.
-                tell(AIEvent.engine_session(execution_id, dict(engine_session)))
+                # Answered or not (#1849): a failed request keeps both readings. With
+                # each model call and query the CLI reported (#2043): measurements only.
+                tell(AIEvent.engine_session(execution_id, {
+                    **engine_session,
+                    "model_calls": [dict(one) for one in model_calls],
+                    "queries": list(queries_reported),
+                    "engine_retains": "the CLI session keeps everything it has been sent "
+                                      "and its own tool traffic; its size is the engine "
+                                      "context reading before and after",
+                    "payload_unavailable": [
+                        "the CLI system prompt and tool definitions (added by the CLI)",
+                        "characters each model call was sent", "per-call duration",
+                    ],
+                }))
                 tell(AIEvent.context_measured(
                     execution_id, {"before": before, "after": await reading(client)}))
 
         calls: list[AIToolCall] = []
         results: list[AIToolResult] = []
         measured: list[AIUsage] = []
+        # Each model call and query the CLI reports (#2043): sizes and counts only.
+        model_calls: list[dict[str, Any]] = []
+        responses: dict[str, dict[str, Any]] = {}
+        queries_reported: list[dict[str, Any]] = []
+
+        def per_call(item: Any) -> None:
+            """One model call's usage, by its response id, and the tool requests in it and
+            the tool results sent back after it -- in characters, never their content."""
+            if isinstance(item, AssistantMessage):
+                ident = str(item.message_id or item.uuid or len(model_calls))
+                call = responses.get(ident)
+                if call is None:
+                    call = {"call": len(model_calls) + 1, "tool_requests": 0,
+                            "tool_request_characters": 0, "tool_results": 0,
+                            "tool_result_characters": 0}
+                    responses[ident] = call
+                    model_calls.append(call)
+                reported = dict(item.usage or {})
+                for theirs, ours in (("input_tokens", "input_tokens"),
+                                     ("cache_read_input_tokens", "cache_read_tokens"),
+                                     ("cache_creation_input_tokens", "cache_write_tokens"),
+                                     ("output_tokens", "output_tokens")):
+                    if theirs in reported:
+                        call[ours] = reported[theirs]
+                for block in item.content or ():
+                    if isinstance(block, ToolUseBlock):
+                        call["tool_requests"] += 1
+                        call["tool_request_characters"] += _characters(block.input)
+            elif isinstance(item, UserMessage) and model_calls:
+                for block in item.content if isinstance(item.content, list) else ():
+                    if isinstance(block, ToolResultBlock):
+                        model_calls[-1]["tool_results"] += 1
+                        model_calls[-1]["tool_result_characters"] += _characters(block.content)
+
+        def per_query(outcome: Any) -> None:
+            """One query's totals as the CLI reported them, with its own durations."""
+            reported = dict(outcome.usage or {})
+            queries_reported.append({
+                "input_tokens": reported.get("input_tokens"),
+                "cache_read_tokens": reported.get("cache_read_input_tokens"),
+                "cache_write_tokens": reported.get("cache_creation_input_tokens"),
+                "output_tokens": reported.get("output_tokens"),
+                "num_turns": outcome.num_turns, "duration_ms": outcome.duration_ms,
+                "duration_api_ms": outcome.duration_api_ms,
+            })
         # The engine session this execution ran on (#1849): how it came to be, and the
         # identity the engine gave it.
         engine_session: dict[str, Any] = {}
