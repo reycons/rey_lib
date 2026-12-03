@@ -40,9 +40,8 @@ from rey_lib.ai.task import declared_artifact_types
 from rey_lib.artifacts.envelope import ARTIFACT_MEDIA_TYPES
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
-from rey_lib.run.app_channel import IO_REQUEST_SECONDS, REQUEST_END, on_request_cancel
-from rey_lib.run.async_runtime import CLOSED_ERRORS
-from rey_lib.run.app_transports import Answerer, AppTransport, AppTransports
+from rey_lib.run.app_channel import IO_REQUEST_SECONDS
+from rey_lib.run.app_transports import AppTransport, AppTransports
 
 __all__ = ["AIAcceptance", "ApplicationAI", "ApplicationAISubject", "Relay",
            "resolved_destination"]
@@ -67,8 +66,8 @@ def _task_ended(message: Mapping[str, Any]) -> bool:
     """Whether one message ai_app emitted about a task is that task's ending.
 
     A refusal ai_app answered (an error with no projection), or the task's own
-    projection once its status is past idle and running. The one test both a wait
-    for a task (``run_to_end``) and a routed request's end (``answer``) use.
+    projection once its status is past idle and running. The test a wait for a
+    task (``run_to_end``) uses.
     """
     if "error" in message and "projection" not in message:
         return True
@@ -133,7 +132,7 @@ class ApplicationAISubject(Protocol):
     and its handling of accepted output (#1369).
 
     The application implements it over its own live object. It owns none of the AI
-    lifecycle: ``ApplicationAI.answer`` runs that, asking the application only these.
+    lifecycle: its tasks run on the page AI (#1932), which asks it only these.
     """
 
     def subject_reference(self) -> Optional[Mapping[str, Any]]:
@@ -296,33 +295,6 @@ class ApplicationAI:
         """The engines a session's AI may run on, by profile_key, the default first."""
         return self._engines
 
-    def conversation(self, runtime: Any,
-                     subject_reference: Mapping[str, Any]) -> dict[str, Any]:
-        """The AI's conversation about this application's subject, as ai_app presents it.
-
-        Read over this application's own ai_app (the one ``call`` uses, launched if
-        it is not yet running): the conversation ai_app holds or restores for this
-        application and subject. No task is opened and no model runs -- what an AI
-        seat attached to this application shows before anything is asked.
-
-        Raises:
-            AIRequestError: When this application has no id to own a conversation by,
-                no subject is named, or ai_app refuses.
-            AIUnavailableError: When ai_app cannot be launched or does not attach.
-        """
-        if self.application_id is None:
-            raise AIRequestError("This application's AI declaration carries no application "
-                                 "id; it owns no AI conversation to read.")
-        if not subject_reference:
-            raise AIRequestError("An AI conversation is read for a named subject.")
-        answered = self._ai_app(runtime).request({
-            "command": "conversation", "object": self._ai_object,
-            "application_id": self.application_id,
-            "subject_reference": dict(subject_reference)})
-        if "error" in answered:
-            raise AIRequestError(str(answered["error"]))
-        return dict(answered.get("conversation") or {})
-
     def call(self, runtime: Any, task_key: str, text: str, relay: Relay,
              context: Mapping[str, Any] | None = None,
              origin: Mapping[str, Any] | None = None, *,
@@ -457,103 +429,6 @@ class ApplicationAI:
             seat["ai_engines"] = list(self._engines)
         return seat
 
-    def answer(self, runtime: Any, command: Mapping[str, Any], emit: Relay,
-               subject: ApplicationAISubject, publish: Callable[[], None],
-               run_log: Any = None, coordinates: Mapping[str, Any] | None = None) -> None:
-        """Answer one ``ai`` or ``ai_conversation`` command the application received.
-
-        ``ai``: the task's input is the command's ``text``, else the subject's
-        ``default_input``; beside it go the subject's ``context``, its
-        ``subject_reference`` -- with ``coordinates``, the route back to it, where it
-        names one -- and this run's ``origin``. Every message ai_app emits about the
-        task goes to ``emit`` as ``{"ai": <the message>, "request_id"}``. The AI that
-        runs the task returns its result to the subject itself, through the subject's
-        own ``subject.accept_result`` at ``coordinates`` (#1931): nothing here applies
-        it, and the subject publishes itself.
-
-        With a ``request_id`` each message is marked ``request_end`` (#1884): false
-        until the task's ending, which is sent last.
-
-        ``ai_conversation``: the AI's conversation about the subject, read
-        (``conversation``), as ``{"ai_conversation", "request_id"}``.
-
-        A refusal is reported once and answered ``{"error", "command",
-        "request_id"}``. Blocks only for the opening; call it off the thread reading
-        commands.
-        """
-        name = str(command.get("command") or "")
-        request_id = command.get("request_id")
-        try:
-            if name == "ai_conversation":
-                reference = subject.subject_reference()
-                if not reference:
-                    raise AIRequestError("This application has no AI conversation to read.")
-                emit({"ai_conversation": self.conversation(runtime, reference),
-                      "request_id": request_id})
-                return
-            if name != "ai":
-                raise AIRequestError(f"An application's AI answers ai and ai_conversation, "
-                                     f"not {name!r}.")
-            task_key = str(command.get("task_key") or "")
-            text = str(command.get("text") or "") or subject.default_input(task_key)
-            reference = subject.subject_reference()
-            # The request's cancellation, while it is outstanding (#1897): withdrawn
-            # once the request ends, whichever comes first.
-            cancellation: dict[str, Any] = {"ended": False, "withdraw": lambda: None}
-
-            def relay(message: dict[str, Any]) -> None:
-                # The request is this task's run: answered by every message about it,
-                # and ended by the task's ending (#1884) -- this application's to say.
-                ended = bool(request_id) and _task_ended(message)
-                if not ended:
-                    emit({"ai": message, "request_id": request_id,
-                          **({REQUEST_END: False} if request_id else {})})
-                    return
-                cancellation["ended"] = True
-                cancellation["withdraw"]()
-                emit({"ai": message, "request_id": request_id, REQUEST_END: True})
-
-            # The engine the reader chose for the session, where one is; with no task
-            # named, the application's AI chooses among the tasks applicable to the
-            # subject (#1341, #1789).
-            object_id = self.call(runtime, task_key, text, relay, context=subject.context(),
-                                  origin=self.origin(run_log),
-                                  engine=str(command.get("engine") or "") or None,
-                                  subject=subject,
-                                  **({"subject_reference": dict(reference)} if reference else {}),
-                                  **({"coordinates": dict(coordinates)}
-                                     if reference and coordinates is not None else {}))
-            if request_id:
-                # Its asker may cancel it (#1897): this application cancels its own task
-                # with ai_app's existing per-task cancel; nothing else is touched.
-                cancellation["withdraw"] = on_request_cancel(
-                    str(request_id), lambda: self._cancel_task(object_id))
-                if cancellation["ended"]:
-                    cancellation["withdraw"]()
-        except AppError as refusal:
-            # Answered to the application's launcher, so reported here (rule 79).
-            refusal.report(f"ApplicationAI: {name}", source=__name__)
-            emit({"error": str(refusal), "command": name, "request_id": request_id,
-                  **({REQUEST_END: True} if request_id and name == "ai" else {})})
-
-    def _cancel_task(self, object_id: str) -> None:
-        """Withdraw one task this application runs, by ai_app's own cancel (#1897).
-
-        The ``cancel`` command ai_app answers on that task's object -- its existing
-        per-task cancellation (AI.cancel_task) -- and nothing else: the task then ends
-        as a cancelled task ends, and what it already changed stays as the
-        application holds it, unsaved. Nothing where this AI's ai_app has ended.
-        """
-        with self._guard:
-            transport = self._transport
-        if transport is None or transport.ended():
-            return
-        try:
-            transport.send({"command": "cancel", "object": object_id})
-        except (AppError, *CLOSED_ERRORS) as failure:
-            # The ai_app ended meanwhile: the task ends with it (#1896).
-            logger.info("ApplicationAI: the cancel found its ai_app ended: %s", failure)
-
     @staticmethod
     def origin(run_log: Any) -> dict[str, Any] | None:
         """This run's place for the task's evidence (#1305), or None where it has none.
@@ -612,18 +487,6 @@ class ApplicationAI:
                 return None
         return dict(outcome)
 
-    def answer_requests(self, answer: Answerer) -> str:
-        """Answer, as this application, what the ai_app it launches asks of its live object.
-
-        The application holds its live object and launches ai_app through this
-        ApplicationAI's own transports (#1325): a task's granted hosted tool reaches
-        that object by routing to the ref answered here -- the ``connection`` of the
-        coordinates the application passes to :meth:`call`. Each request is given to
-        ``answer`` with its sender as routing establishes it. Nothing else is
-        launched, attached or looked up.
-        """
-        return self._transports.answer_requests(answer)
-
     def ended(self) -> bool:
         """Whether this invocation's already-open AI application has ended."""
         with self._guard:
@@ -680,7 +543,7 @@ class ApplicationAI:
         The transports' own running list (``AppTransports.watch``) says when the
         launched ai_app has ended. No task it held can end by itself any more, so
         each one still relayed is told so, once, as an ai_app refusal is -- an error
-        with no projection, the ending ``answer`` and ``run_to_end`` both read
+        with no projection, the ending ``run_to_end`` reads
         (``_task_ended``). A requester never waits on an execution that has ended.
         """
         with self._guard:
@@ -694,9 +557,8 @@ class ApplicationAI:
     def _ended_relays(ended: Mapping[str, Relay]) -> None:
         """Tell each relayed task, once, that its AI ended before it did (#1896, #1900).
 
-        As an ai_app refusal is -- an error with no projection, the ending ``answer``
-        and ``run_to_end`` both read (``_task_ended``) -- so each routed request ends
-        and releases its cancellation registration.
+        As an ai_app refusal is -- an error with no projection, the ending ``run_to_end``
+        reads (``_task_ended``) -- so each wait ends.
         """
         for object_id, relay in ended.items():
             relay({"error": "The AI ended before this task ended.", "object": object_id})
