@@ -765,12 +765,14 @@ class AI:
     def _budget(task: AITask) -> int | None:
         """The tokens one request of ``task`` may give its conversation context (#1847).
 
-        From the task's engine profile: its served window less its output reserve and
-        what the request carries besides the conversation (#1847 C3, C6). None until
-        the profile states its capacity.
+        From the task's engine profile (#1847 C3): its verified window less its output
+        reserve. None where the profile leaves either unset -- never unlimited. What the
+        request carries besides the conversation is subtracted by #1847 C6, which also
+        decides what a request does under None.
         """
-        del task  # Read from the profile by #1847 C3.
-        return None
+        if task.context_window_tokens is None or task.output_reserve_tokens is None:
+            return None
+        return task.context_window_tokens - task.output_reserve_tokens
 
     @staticmethod
     def _continuing(task: AITask, conversation: AIConversation, session: dict[str, Any],

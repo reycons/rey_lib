@@ -97,6 +97,12 @@ class AITask:
         timeout_seconds: How long one call may take; ``None`` is the default.
         access_allowed, access_default: Which representations the engine may
             receive, as its governed row states them.
+        context_window_tokens, output_reserve_tokens, compaction_threshold_tokens,
+            characters_per_token: The engine's capacity as its governed profile
+            states it (#1847 C3): the verified window it serves, the tokens Rey
+            keeps for the answer, where the engine compacts its own session, and
+            the token estimate factor. ``None`` where the profile leaves one
+            unset -- never read as unlimited.
         instruction_key, instruction_kind: The instruction this task follows.
         contract_key, contract_version, contract_body: The contract that
             instruction binds, and its text.
@@ -162,6 +168,10 @@ class AITask:
     timeout_seconds: float | None = None
     access_allowed: tuple[str, ...] = ()
     access_default: str = ""
+    context_window_tokens: int | None = None
+    output_reserve_tokens: int | None = None
+    compaction_threshold_tokens: int | None = None
+    characters_per_token: float | None = None
 
     instruction_key: str = ""
     instruction_kind: AIInstructionKind = AIInstructionKind.NONE
@@ -505,6 +515,16 @@ class AITask:
             timeout_seconds=None if timeout is None else float(timeout),
             access_allowed=tuple(str(one) for one in (engine.get("access_allowed") or ())),
             access_default=str(engine.get("access_default") or ""),
+            # THE ENGINE'S CAPACITY (#1847 C3), as its profile states it; an unset
+            # value stays None -- no fallback is supplied here.
+            context_window_tokens=(None if engine.get("context_window_tokens") is None
+                                   else int(engine["context_window_tokens"])),
+            output_reserve_tokens=(None if engine.get("output_reserve_tokens") is None
+                                   else int(engine["output_reserve_tokens"])),
+            compaction_threshold_tokens=(None if engine.get("compaction_threshold_tokens") is None
+                                         else int(engine["compaction_threshold_tokens"])),
+            characters_per_token=(None if engine.get("characters_per_token") is None
+                                  else float(engine["characters_per_token"])),
             instruction_key=str(instruction.get("instruction_key") or ""),
             instruction_kind=kind,
             contract_key=str(instruction.get("contract_key") or ""),
