@@ -128,6 +128,8 @@ def test_results_summary_payload_is_unchanged_apart_from_hierarchy(
     emitted = dict(summary)
     for field in ("run_log_id", "parent_run_log_id", "nest_level", "app"):
         emitted.pop(field)
+    # A record that declares no sensitivity is written as sensitive (#1938): stamped too.
+    assert emitted.pop("contains_sensitive_data") is True
     assert emitted == captured["built"]
     assert summary in _records(log)
 
