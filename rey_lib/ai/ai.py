@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from rey_lib.ai.content import AIContentKind
-from rey_lib.ai.conversation import AIConversation
+from rey_lib.ai.conversation import RETRIEVAL_CAPABILITY, AIConversation
 from rey_lib.ai.errors import (
     AICancelled,
     AIConfigurationError,
@@ -907,10 +907,14 @@ class AI:
             if history:
                 # Rey chooses what the session is given (#1847): AIConversation.prepare,
                 # within the conversation budget, each candidate measured as delivered.
+                # Each omitted range names the tool that retrieves it, where this run
+                # offers the model one (#2085).
                 offered = conversation.prepare(
                     task.installation, task.task_key, budget["conversation_budget_tokens"],
                     lambda candidate: AI._estimate(
-                        task, len(AI._history_part(candidate)) + len("\n\n"))["tokens"])
+                        task, len(AI._history_part(candidate)) + len("\n\n"))["tokens"],
+                    next((tool.name for tool in toolset.tools()
+                          if tool.capability_key == RETRIEVAL_CAPABILITY), None))
                 parts.append(AI._history_part(offered))
                 chosen = offered["messages"]
                 supplied.update(supplied="whole", messages=len(chosen),

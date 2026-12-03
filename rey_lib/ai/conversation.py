@@ -33,7 +33,12 @@ from rey_lib.ai.errors import AIRequestError
 from rey_lib.artifacts import ARTIFACT_MEDIA_TYPES
 from rey_lib.formatting import markdown_to_html
 
-__all__ = ["AIConversation", "supported_conversation_roles", "supported_conversation_statuses"]
+__all__ = ["AIConversation", "RETRIEVAL_CAPABILITY", "supported_conversation_roles",
+           "supported_conversation_statuses"]
+
+#: The capability that reads a conversation's originals (#2083): what a tool names to
+#: reach :meth:`AIConversation.retrieve` and :meth:`AIConversation.search`.
+RETRIEVAL_CAPABILITY = "conversation.retrieve"
 
 #: Who a message is from, as ai.ai_conversation_message.role constrains it.
 _ROLES = ("user", "assistant")
@@ -85,11 +90,13 @@ def _within_limit(exchanges: list[list[dict[str, Any]]], limit: int) -> int:
     return count
 
 
-def _omission(exchanges: list[list[dict[str, Any]]], reason: str) -> Optional[dict[str, Any]]:
+def _omission(exchanges: list[list[dict[str, Any]]], reason: str,
+              retrieve_with: Optional[str] = None) -> Optional[dict[str, Any]]:
     """One omitted, contiguous range of the history, as the context states it (#2076).
 
     What C7 retrieves by its sequences and C8 condenses: the range, how much of the
-    history it is, and why it was left out. None for an empty range.
+    history it is, why it was left out, and -- where the model is offered it (#2085) --
+    the tool that retrieves it. None for an empty range.
     """
     if not exchanges:
         return None
@@ -97,7 +104,8 @@ def _omission(exchanges: list[list[dict[str, Any]]], reason: str) -> Optional[di
             "last_sequence": exchanges[-1][-1].get("sequence"),
             "messages": sum(len(one) for one in exchanges),
             "exchanges": len(exchanges),
-            "reason": reason}
+            "reason": reason,
+            **({"retrieve_with": retrieve_with} if retrieve_with else {})}
 
 
 def _page(messages: list[dict[str, Any]], limit: Optional[int]) -> dict[str, Any]:
@@ -358,7 +366,7 @@ class AIConversation:
     def prepare(self, installation: str, task_key: str,
                 budget: Optional[int] = None,
                 measure: Optional[Callable[[Mapping[str, Any]], Optional[int]]] = None,
-                ) -> dict[str, Any]:
+                retrieve_with: Optional[str] = None) -> dict[str, Any]:
         """The conversation context one model request carries, as Rey selects it (#1847).
 
         THE ONE PLACE the conversation part of a request is chosen (#2075, #2076). The
@@ -384,6 +392,9 @@ class AIConversation:
             measure: The tokens a candidate context takes as AI would deliver it --
                 rendering and separators included; None where it cannot be measured.
                 AI owns how it is delivered and counted; this owns what is chosen.
+            retrieve_with: The tool this request's model is offered to read originals
+                (RETRIEVAL_CAPABILITY, #2085), named in every omission entry; None
+                where it is not offered, and the entries name none.
 
         Raises:
             AIRequestError: When no budget or measure is given, or a candidate cannot
@@ -398,7 +409,7 @@ class AIConversation:
         allowed = len(exchanges) if limit is None else _within_limit(exchanges, limit)
 
         def offered(count: int) -> dict[str, Any]:
-            return self._offered(history, exchanges, allowed, count, limit)
+            return self._offered(history, exchanges, allowed, count, limit, retrieve_with)
 
         if budget is None or measure is None or measure(offered(0)) is None:
             raise AIRequestError("A conversation context is prepared within a stated budget, "
@@ -424,7 +435,8 @@ class AIConversation:
         return offered(low)
 
     def _offered(self, history: list[dict[str, Any]], exchanges: list[list[dict[str, Any]]],
-                 allowed: int, count: int, limit: Optional[int]) -> dict[str, Any]:
+                 allowed: int, count: int, limit: Optional[int],
+                 retrieve_with: Optional[str] = None) -> dict[str, Any]:
         """The context offering the newest ``count`` exchanges, the rest stated as omitted."""
         total = len(exchanges)
         selected = exchanges[total - count:] if count else []
@@ -437,8 +449,8 @@ class AIConversation:
                     entry["outcome"] = self._outcome(message, history)
                 messages.append(entry)
         omissions = [omitted for omitted in (
-            _omission(exchanges[:total - allowed], "message_limit"),
-            _omission(exchanges[total - allowed:total - count], "budget"),
+            _omission(exchanges[:total - allowed], "message_limit", retrieve_with),
+            _omission(exchanges[total - allowed:total - count], "budget", retrieve_with),
         ) if omitted is not None]
         return {
             "conversation_id": self.conversation_id,
