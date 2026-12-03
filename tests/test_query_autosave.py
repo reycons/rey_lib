@@ -255,7 +255,7 @@ def test_saved_definition_opens_clean_and_edits_keep_its_identity_and_classifica
         "name": "Customer query", "description": "Customers with orders",
         "sql_statement": "SELECT * FROM customers", "sql_dialect": "postgres",
         "installation_id": 7, "collection_name": "Reporting",
-        "owner_login": "query_owner", "is_public": False,
+        "owner_login": "query_owner", "visibility": "private",
     }
     query = DatabaseQuery.from_saved(store, 42)
     assert query.save(store) == 42  # an unchanged explicit Save is a no-op
@@ -267,7 +267,9 @@ def test_saved_definition_opens_clean_and_edits_keep_its_identity_and_classifica
     assert shown["settings"] == {
         "name": "Customer query", "description": "Customers with orders",
         "sql_dialect": "postgres", "saved_query_collection_id": 18,
-        "collection_name": "Reporting", "owner_login": "query_owner", "is_public": False,
+        "collection_name": "Reporting", "owner_login": "query_owner", "visibility": "private",
+        "visibility_options": [{"value": "private", "label": "Private"},
+                               {"value": "shared", "label": "Shared"}],
         "plan": None, "backlog_ids": [], "applied": None,
     }
     assert shown["navigation"] == {"modified": False, "can_close": True, "label": "Customer query"}
@@ -340,7 +342,7 @@ def test_global_saved_sql_opens_unbound_with_tracking_and_keeps_its_identity() -
                      "sql_statement": "\\set ON_ERROR_STOP on\nSELECT 1;\n", "sql_dialect": "postgres",
                      "saved_query_collection_id": 50, "installation_id": None,
                      "description": "Documented purpose", "plan": "Application unknown",
-                     "backlog_ids": [1757], "owner_login": "llm_developer", "is_public": True}
+                     "backlog_ids": [1757], "owner_login": "llm_developer", "visibility": "shared"}
     query = DatabaseQuery.from_saved(store, 7)
     assert query.connection is None
     assert query.plan == "Application unknown" and query.backlog_ids == [1757]
