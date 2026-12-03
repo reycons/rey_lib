@@ -622,8 +622,16 @@ class AttachedApp:
             setattr(ctx, DATABASE_IDENTITY_ATTR, identity)
 
     def _waiter(self, message: Any) -> Optional[queue.Queue[Optional[dict[str, Any]]]]:
-        """The request waiting for this message, or None when it is a command."""
-        if not isinstance(message, dict):
+        """The request waiting for this message, or None when it is a command.
+
+        A command routed to this application always carries the sender routing
+        established (``REQUEST_SENDER``, set by ``AppTransports._forward``) and an answer
+        never does. Routing keeps the asker's request_id end to end, so a request this
+        application sends to an object it hosts itself arrives here as a command under
+        the id of its own pending request (#1927): it is a command to answer, never that
+        request's answer.
+        """
+        if not isinstance(message, dict) or REQUEST_SENDER in message:
             return None
         with self._waiting:
             return self._pending.get(str(message.get("request_id") or ""))
