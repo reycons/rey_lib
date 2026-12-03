@@ -67,6 +67,10 @@ _SAVED_SETTINGS = frozenset({"name", "description", "plan", "saved_query_collect
 #: The changes that make a script's retained results stale: they are released.
 _REPLACING = frozenset({"statement", "connection", "selection"})
 
+#: The properties Edit opens to change (#1982), in the order they are declared. The
+#: collection is Move's; applied and backlog links are not edited here.
+_EDITABLE = ("name", "statement", "sql_dialect", "description", "plan")
+
 
 @dataclass(frozen=True)
 class PageResult:
@@ -387,6 +391,8 @@ class DatabaseQuery:
     _save_error: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     _saved_definition: dict[str, Any] = field(default_factory=dict, init=False, repr=False,
                                              compare=False)
+    # Whether Edit is on for a saved query (#1982); an ad hoc query is always editable.
+    _editing: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._opened_statement = self.text()
@@ -424,7 +430,7 @@ class DatabaseQuery:
         query.applied = saved.get("applied")
         query._saved_state = (query.statement, query.sql_dialect,
                               query.description, query.plan, query.saved_query_collection_id,
-                              tuple(query.backlog_ids), query.applied)
+                              tuple(query.backlog_ids), query.applied, query._save_name)
         query._saved_definition = dict(saved)
         query._save_signed_in = "installation_id" in saved and saved["installation_id"] is None
         return query
@@ -545,23 +551,18 @@ class DatabaseQuery:
                        else self._saved_state[1] if self._saved_state is not None
                        else str(getattr(self.connection, "provider", None) or "sql"))
             state = (self.statement, dialect, self.description, self.plan,
-                     self.saved_query_collection_id, tuple(self.backlog_ids or []), self.applied)
+                     self.saved_query_collection_id, tuple(self.backlog_ids or []), self.applied,
+                     self._save_name)
             if state == self._saved_state:
                 self._applied_edited = False
                 self._save_error = None
                 return self.saved_query_id
             try:
-                # A Run saving SQL must leave unrelated tracking/classification alone.
-                # Only explicitly changed metadata is stated to the governed operation.
-                metadata = {key: getattr(self, key) for key, index in (
-                    ("description", 2), ("plan", 3),
-                    ("saved_query_collection_id", 4), ("backlog_ids", 5), ("applied", 6)
-                ) if getattr(self, key) is not None and (
-                    self._saved_state is None or
-                    (tuple(self.backlog_ids or []) if key == "backlog_ids" else getattr(self, key))
-                    != self._saved_state[index])}
-                if self._applied_edited and self.applied is not None:
-                    metadata["applied"] = self.applied
+                # Save states the query's complete saved state (#1982): every
+                # property it holds goes to the governed operation together.
+                metadata = {key: getattr(self, key) for key in (
+                    "description", "plan", "saved_query_collection_id", "backlog_ids", "applied",
+                ) if getattr(self, key) is not None}
                 saved = control.save_query(self.saved_query_id, self._save_name,
                                            self.statement, dialect, **metadata,
                                            **({"signed_in": True} if self._save_signed_in or (
@@ -584,9 +585,69 @@ class DatabaseQuery:
             self.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
             self._saved_state = (self.statement, self.sql_dialect,
                                  self.description, self.plan, self.saved_query_collection_id,
-                                 tuple(self.backlog_ids), self.applied)
+                                 tuple(self.backlog_ids), self.applied, self._save_name)
             self._save_error = None
             return self.saved_query_id
+
+    def set_editing(self, enabled: bool) -> None:
+        """Turn Edit on or off for a saved query; unsaved edits are kept either way.
+
+        Nothing is written: only :meth:`save` persists. An ad hoc query has no
+        Edit to turn, because it is always editable.
+
+        Raises:
+            DatabaseError: If ``enabled`` is not a boolean, or the query is not saved.
+        """
+        with self._acting:
+            if type(enabled) is not bool:
+                raise DatabaseError("Query editing requires a boolean.")
+            if self.saved_query_id is None:
+                raise DatabaseError("An ad hoc query is always editable.")
+            self._editing = enabled
+
+    def edit(self, **changes: Any) -> None:
+        """Change the query's editable properties in this live object only.
+
+        A saved query is changed only while Edit is on; an ad hoc query always.
+        The change is working state until :meth:`save`; reading state (page,
+        filters, connection) stays :meth:`update`'s.
+
+        Raises:
+            DatabaseError: If Edit is off, or a change names a property Edit does not open.
+        """
+        with self._acting:
+            unknown = sorted(set(changes) - set(_EDITABLE))
+            if unknown:
+                raise DatabaseError(f"DatabaseQuery does not edit {unknown}.")
+            if not self._editable():
+                raise DatabaseError("Turn on Edit before changing this saved query.")
+            self.update(**changes)
+
+    def _editable(self) -> bool:
+        """Whether the editable properties may change now: Edit on, or an ad hoc query."""
+        return self.saved_query_id is None or self._editing
+
+    def _editing_projection(self, modified: bool) -> dict[str, Any]:
+        """Declare Edit, each field's edit while editable, and Save while there is one.
+
+        The shape File.editing_projection gives a document: a toggle, one edit per
+        field with the path of its input in the command, and Save only when the
+        working state differs from what is stored.
+        """
+        editable = self._editable()
+        actions: list[dict[str, Any]] = []
+        if self.saved_query_id is not None:
+            actions.append({"role": {"act": "toggle", "on": "query_edit"},
+                            "command": {"command": "set_query_editing",
+                                        "enabled": not self._editing}})
+        if editable:
+            actions.extend({"role": {"act": "edit", "on": "query_edit", "field": key},
+                            "command": {"command": "edit_query", "changes": {}},
+                            "inputs": {key: ["changes", key]}} for key in _EDITABLE)
+        if modified and self.statement.strip():
+            actions.append({"role": {"act": "save", "on": "query_edit"},
+                            "command": {"command": "save_query"}})
+        return {"enabled": editable, "actions": actions}
 
     def projection(self) -> dict[str, Any]:
         """What this query shows: its text and its reading state. Runs nothing."""
@@ -598,7 +659,8 @@ class DatabaseQuery:
                 modified = (bool(self.statement.strip()) if self._saved_state is None
                             else (self.statement, self.sql_dialect,
                                   self.description, self.plan, self.saved_query_collection_id,
-                                  tuple(self.backlog_ids or []), self.applied) != self._saved_state)
+                                  tuple(self.backlog_ids or []), self.applied,
+                                  self._save_name) != self._saved_state)
             modified = modified or self._save_error is not None
             # Proposed settings on a query never saved are unsaved work (#1868).
             modified = modified or (self._proposed and self.saved_query_id is None)
@@ -615,6 +677,8 @@ class DatabaseQuery:
                 "connection": self.connection.name if self.connection is not None else None,
                 "navigation": {"modified": modified, "can_close": not modified,
                                **({"label": self._save_name} if self.saved_query_id is not None else {})},
+                # Edit, the field edits and Save, as the document pattern declares them (#1982).
+                "query_edit": self._editing_projection(modified),
                 **({"saved_query_id": self.saved_query_id, "save_error": self._save_error}
                    if self._save_control is not None else {}),
                 **({"settings": {
