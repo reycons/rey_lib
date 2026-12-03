@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import pytest
 
-from rey_lib.ai.application import AIAcceptance, ApplicationAI
+from rey_lib.ai.application import AIAcceptance, ApplicationAI, subject_task_input
 from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailableError
 from rey_lib.errors.error_utils import ConfigError
 
@@ -337,29 +337,6 @@ def test_hosted_subject_and_coordinates_share_the_existing_call_without_persiste
         ai.call(object(),'code_investigation','Question',lambda msg:None,coordinates=coordinates)
 
 
-def test_the_application_answers_what_its_ai_app_asks_through_its_own_transports() -> None:
-    """#1325: the launching application's answer is held by the transports it launched
-    ai_app through; the ref is the connection its coordinates name."""
-    class _Answering(_Transports):
-        def __init__(self) -> None:
-            super().__init__()
-            self.answerers: list[Any] = []
-
-        def answer_requests(self, answer: Any) -> str:
-            self.answerers.append(answer)
-            return "holder-ref"
-
-    def answer(request: dict[str, Any], sender: dict[str, Any]) -> dict[str, Any]:
-        return {"result": None}
-
-    transports = _Answering()
-    ai = ApplicationAI(("build_workflow",), transports)
-
-    assert ai.answer_requests(answer) == "holder-ref"
-    assert transports.answerers == [answer]
-    assert transports.launched == []
-
-
 # -- the reader chooses the engine; ai_app chooses the task (#1341) -------------------
 
 def _with_engines(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -579,53 +556,18 @@ class TestAcceptance:
             "The answer was not delivered to source.statement: not an sql artifact")
 
 
-# -- the AI's conversation about this application's subject, read (#1343 step 4) ----
-
-def test_the_conversation_is_read_from_this_applications_ai_app_and_no_task_opens() -> None:
-    talk = {"conversation_id": 8, "messages": [{"role": "user", "content": "add comments"}]}
-    transports = _Transports(_Transport(opened={"conversation": talk}))
-    ai = ApplicationAI(("comment_code",), transports, application_id=15)
-    subject = {"kind": "file_manifest", "file_manifest_id": 1160}
-
-    assert ai.conversation(object(), subject) == talk
-    assert transports.transport.requested == [
-        {"command": "conversation", "object": "ai", "application_id": 15,
-         "subject_reference": subject}]
-    assert transports.transport.sent == []      # no task opened, edited or run
-
-
-@pytest.mark.parametrize("application_id, subject, refusal", [
-    (None, {"kind": "workflow", "workflow_id": 8}, "no application id"),
-    (15, {}, "named subject"),
-], ids=["no-application-id", "no-subject"])
-def test_a_conversation_is_read_only_for_an_owning_application_and_a_subject(
-        application_id: Any, subject: Any, refusal: str) -> None:
-    transports = _Transports()
-    ai = ApplicationAI(("comment_code",), transports, application_id=application_id)
-
-    with pytest.raises(AIRequestError, match=refusal):
-        ai.conversation(object(), subject)
-    assert transports.launched == []
-
-
 # -- the one AI lifecycle every application uses (#1369) -----------------------------
-
-#: What the subject's live object holds, as its context.
-_HELD = {"definition": "the object's own"}
-
 
 class _Lifecycle(ApplicationAI):
     """ApplicationAI with only ai_app's side standing in: what each call was given,
-    and the messages ai_app would emit about the task. ``answer``, ``seat``,
-    ``origin`` and ``run_to_end`` are the real ones."""
+    and the messages ai_app would emit about the task. ``seat``, ``origin`` and
+    ``run_to_end`` are the real ones."""
 
     def __init__(self, ends: str = "completed", answer: Any = None,
                  refuses: Exception | None = None, chose: str = "",
                  tasks: tuple[str, ...] = ("comment_code", "analyze_data")) -> None:
         super().__init__(tasks, _Watching(),  # type: ignore[arg-type]
-                         engines=("local", "remote"),
-                         destinations={"query.statement": ["text/x-sql"]},
-                         task_destinations={"comment_code": "query.statement"})
+                         engines=("local", "remote"))
         self.ends = ends
         self.answer_given = answer if answer is not None else {
             "text": "the commented statement", "media_type": "text/x-sql"}
@@ -638,8 +580,7 @@ class _Lifecycle(ApplicationAI):
              context: Any = None, origin: Any = None, *, subject_reference: Any = None,
              coordinates: Any = None, engine: Any = None,
              requested_by_task_run_id: Any = None, subject: Any = None) -> None:
-        # ``subject`` is what answer hands the real call for applicability (#1789); the
-        # real rule is exercised in TestApplicability, not by this stand-in.
+        # The real applicability rule is exercised in TestApplicability, not here.
         del subject
         self.calls.append({"task_key": task_key, "text": text, "context": context,
                            "origin": origin, "subject_reference": subject_reference,
@@ -657,8 +598,9 @@ class _Lifecycle(ApplicationAI):
                               **({"task_key": self.chose} if self.chose else {})},
                "object": "t1"})
 
-    def conversation(self, runtime: Any, subject_reference: Any) -> dict[str, Any]:
-        return {"subject": dict(subject_reference)}
+
+#: What the subject's live object holds, as its context.
+_HELD = {"definition": "the object's own"}
 
 
 class _Subject:
@@ -705,163 +647,10 @@ class _Place:
         return {"run_id": 1, "parent_run_log_id": self.parent}
 
 
-@pytest.fixture
-def _quiet(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ConfigError, "report", lambda self, *_a, **_k: None)
-    monkeypatch.setattr(AIRequestError, "report", lambda self, *_a, **_k: None)
-
-
-def _asked(ai: _Lifecycle, command: dict[str, Any], subject: _Subject | None = None,
-           run_log: Any = None, coordinates: Any = None) -> tuple[list[dict[str, Any]], int]:
-    """``answer`` once: what it emitted, and how many times it published."""
-    emitted: list[dict[str, Any]] = []
-    published = [0]
-
-    def publish() -> None:
-        published[0] += 1
-
-    ai.answer(object(), {"request_id": "r1", **command}, emitted.append,
-              subject or _Subject(), publish, run_log, coordinates)
-    return emitted, published[0]
-
-
-def test_an_ai_command_carries_its_handing_requests_run_to_the_call() -> None:
-    """#1767: the composed ai command's requested_by_task_run_id reaches call unchanged."""
-    ai = _Lifecycle()
-
-    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "add comments",
-                "requested_by_task_run_id": "10940"})
-    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "add comments"})
-
-    assert ai.calls[0]["requested_by_task_run_id"] == "10940"
-    assert "requested_by_task_run_id" not in ai.calls[1]
-
-
 def test_the_seat_carries_tasks_and_engines_and_no_disposition_before_any_run() -> None:
     assert _Lifecycle().seat() == {"ai_tasks": ["comment_code", "analyze_data"],
                                    "ai_engines": ["local", "remote"]}
     assert ApplicationAI((), _Watching()).seat() == {}  # type: ignore[arg-type]
-
-
-def test_an_accepted_answer_is_offered_to_the_subject_and_recorded_applied() -> None:
-    ai, subject = _Lifecycle(), _Subject()
-    emitted, published = _asked(ai, {"command": "ai", "task_key": "comment_code",
-                                     "text": "add comments", "engine": "remote"}, subject,
-                                _Place(), {"connection": "holder"})
-
-    # Every message relayed as ai_app emitted it, under the asking request.
-    assert [one["request_id"] for one in emitted] == ["r1"] * 3
-    assert emitted[-1]["ai"]["projection"]["status"] == "completed"
-    assert ai.calls == [{"task_key": "comment_code", "text": "add comments",
-                         "context": _HELD,
-                         "origin": {"run_id": 1, "parent_run_log_id": 9},
-                         "subject_reference": {"kind": "views", "name": "v"},
-                         "coordinates": {"connection": "holder"}, "engine": "remote"}]
-    assert subject.accepted == [("query.statement", "the commented statement")]
-    assert ai.seat()["ai_disposition"] == {"task_key": "comment_code", "run_id": 42,
-                                           "applied": True, "reason": None}
-    assert published == 1
-
-
-def test_without_text_the_subjects_default_input_is_the_tasks() -> None:
-    ai = _Lifecycle()
-    _asked(ai, {"command": "ai", "task_key": "comment_code"})
-
-    assert ai.calls[0]["text"] == "the statement, for comment_code"
-
-
-def test_an_answer_the_declaration_refuses_is_never_offered_and_is_declined() -> None:
-    ai = _Lifecycle(answer={"text": "# notes", "media_type": "text/markdown"})
-    subject = _Subject()
-    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "x"}, subject)
-
-    assert subject.accepted == []
-    assert ai.seat()["ai_disposition"] == {
-        "task_key": "comment_code", "run_id": 42, "applied": False,
-        "reason": "text/markdown is not accepted for query.statement (accepts text/x-sql)."}
-
-
-def test_the_subject_may_decline_an_accepted_answer_with_its_reason() -> None:
-    ai = _Lifecycle()
-    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "x"},
-           _Subject(applies=False))
-
-    assert ai.seat()["ai_disposition"]["applied"] is False
-    assert ai.seat()["ai_disposition"]["reason"] == "not here"
-
-
-@pytest.mark.parametrize("ends", ["failed", "cancelled"])
-def test_a_task_that_does_not_complete_records_nothing(ends: str) -> None:
-    ai, subject = _Lifecycle(ends=ends), _Subject()
-    _, published = _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "x"},
-                          subject)
-
-    assert subject.accepted == [] and "ai_disposition" not in ai.seat() and published == 0
-
-
-def test_a_task_with_no_destination_records_nothing() -> None:
-    ai, subject = _Lifecycle(), _Subject()
-    _asked(ai, {"command": "ai", "task_key": "analyze_data", "text": "how many"}, subject)
-
-    assert subject.accepted == [] and "ai_disposition" not in ai.seat()
-
-
-def test_the_task_the_ai_chose_is_the_one_disposed_of() -> None:
-    ai = _Lifecycle(chose="comment_code")
-    _asked(ai, {"command": "ai", "text": "x"})
-
-    assert ai.calls[0]["task_key"] == ""
-    assert ai.seat()["ai_disposition"]["task_key"] == "comment_code"
-
-
-def test_a_new_run_clears_the_previous_disposition_first() -> None:
-    ai = _Lifecycle()
-    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "x"})
-    ai.ends = "failed"
-
-    _, published = _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "y"})
-
-    # Cleared and published before the run, so it is never read as this run's.
-    assert "ai_disposition" not in ai.seat() and published == 1
-
-
-def test_a_refusal_is_answered_on_its_request_and_nothing_runs(_quiet: None) -> None:
-    ai = _Lifecycle()
-    emitted, published = _asked(ai, {"command": "ai", "task_key": "comment_code"},
-                                _Subject(refuses_input=True))
-
-    # The refusal is the request's one answer and its end (#1884).
-    assert emitted == [{"error": "Enter what you want.", "command": "ai", "request_id": "r1",
-                        "request_end": True}]
-    assert ai.calls == [] and published == 0
-
-
-def test_a_refused_call_is_answered_on_its_request(_quiet: None) -> None:
-    ai = _Lifecycle(refuses=AIRequestError("AI task 'x' is not available."))
-    emitted, _ = _asked(ai, {"command": "ai", "task_key": "x", "text": "y"})
-
-    # The refusal is the request's one answer and its end (#1884).
-    assert emitted == [{"error": "AI task 'x' is not available.", "command": "ai",
-                        "request_id": "r1", "request_end": True}]
-
-
-def test_a_subject_with_no_reference_is_run_without_one_or_a_route_back() -> None:
-    ai = _Lifecycle()
-    _asked(ai, {"command": "ai", "task_key": "comment_code", "text": "x"},
-           _Subject(reference={}), coordinates={"connection": "holder"})
-
-    assert ai.calls[0]["subject_reference"] is None and ai.calls[0]["coordinates"] is None
-
-
-def test_the_conversation_is_read_for_the_subject(_quiet: None) -> None:
-    ai = _Lifecycle()
-    emitted, _ = _asked(ai, {"command": "ai_conversation"})
-    assert emitted == [{"ai_conversation": {"subject": {"kind": "views", "name": "v"}},
-                        "request_id": "r1"}]
-
-    refused, _ = _asked(ai, {"command": "ai_conversation"}, _Subject(reference={}))
-    assert refused[0]["command"] == "ai_conversation"
-    assert "no AI conversation" in refused[0]["error"]
 
 
 @pytest.mark.parametrize("parent, origin", [
@@ -906,3 +695,32 @@ def test_running_to_the_end_hears_no_ending_when_the_transport_or_an_application
     ai = _Lifecycle()
     ai.silent = True
     assert ai.run_to_end(object(), "comment_code", "x", alive=lambda: False) is None
+
+
+# -- what a subject supplies for one AI task: subject.task_input (#1932) -------------
+
+def test_a_subject_supplies_its_context_and_default_input_as_distinct_parts() -> None:
+    subject = _Subject()
+
+    assert subject_task_input(subject, {"subject_reference": {"kind": "views", "name": "v"},
+                                        "task_key": "comment_code"}) == {
+        "context": _HELD, "default_input": "the statement, for comment_code"}
+
+
+def test_a_subject_giving_no_default_input_supplies_its_context_alone() -> None:
+    supplied = subject_task_input(_Subject(refuses_input=True),
+                                  {"subject_reference": {"kind": "views", "name": "v"},
+                                   "task_key": "build_workflow"})
+
+    assert supplied == {"context": _HELD}
+
+
+@pytest.mark.parametrize("subject, asked", [
+    (None, {"kind": "views", "name": "v"}),
+    (_Subject(reference={}), {}),
+    (_Subject(), {"kind": "views", "name": "another"}),
+], ids=["no-subject-held", "no-reference-stated", "another-subject-named"])
+def test_the_input_is_refused_for_no_subject_or_another(subject: Any, asked: Any) -> None:
+    with pytest.raises(AIRequestError):
+        subject_task_input(subject, {"subject_reference": asked, "task_key": "comment_code"})
+
