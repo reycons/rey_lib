@@ -297,12 +297,18 @@ class WorkflowStep:
         self._resolve = resolve
 
     def facts(self) -> list[dict[str, str]]:
-        """What this step is, as its editor states it (#1325): label and value, in order."""
+        """What this step is, as its editor states it (#1325): label and value, in order.
+
+        Then what its configured object states about itself, where it states any
+        (#1990): the object's own facts, shown as given.
+        """
+        own = getattr(self.configured_object, "facts", None)
         return [
             {"label": "Step", "value": f"{self.ordinal}  {self.id}"},
             {"label": "Operation", "value": self.operation.name},
             {"label": "Process",
              "value": self.process.name if self.process is not None else self.process_name},
+            *(own() if callable(own) else []),
         ]
 
     def fields(self) -> list[dict[str, Any]]:
