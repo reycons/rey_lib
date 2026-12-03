@@ -58,11 +58,17 @@ _LIVE_PROPERTIES = frozenset({
     "description", "plan", "saved_query_collection_id", "backlog_ids", "sql_dialect", "applied",
     # The name the next Save gives it (#1868): working state, as the metadata above is.
     "name",
+    # The query's own visibility (#2004): private or shared.
+    "visibility",
 })
 
 #: The Saved Query settings a change may propose before the first Save (#1868).
 _SAVED_SETTINGS = frozenset({"name", "description", "plan", "saved_query_collection_id",
-                             "backlog_ids"})
+                             "backlog_ids", "visibility"})
+
+#: The visibilities a saved query may hold (#2004), each with the label a reader
+#: chooses it by; the stored value is the query's own.
+_VISIBILITIES = {"private": "Private", "shared": "Shared"}
 
 #: The changes that make a script's retained results stale: they are released.
 _REPLACING = frozenset({"statement", "connection", "selection"})
@@ -71,7 +77,7 @@ _REPLACING = frozenset({"statement", "connection", "selection"})
 #: every property p_saved_query_save takes from the reader. Applied and backlog
 #: links are not edited here.
 _EDITABLE = ("name", "statement", "sql_dialect", "description", "plan",
-             "saved_query_collection_id")
+             "saved_query_collection_id", "visibility")
 
 
 @dataclass(frozen=True)
@@ -210,6 +216,9 @@ class DatabaseQuery:
     backlog_ids: Optional[list[int]] = field(default=None, kw_only=True, compare=False, repr=False)
     sql_dialect: Optional[str] = field(default=None, kw_only=True, compare=False, repr=False)
     applied: Optional[bool] = field(default=None, kw_only=True, compare=False, repr=False)
+    #: Who may read this saved query (#2004): private or shared. None until stated or
+    #: stored; a Save without one keeps the stored value, and a new query is private.
+    visibility: Optional[str] = field(default=None, kw_only=True, compare=False, repr=False)
     _applied_edited: bool = field(default=False, init=False, compare=False, repr=False)
     # One act at a time: an update, or an execution and the answer it gives.
     _acting: threading.RLock = field(
@@ -437,9 +446,11 @@ class DatabaseQuery:
         query.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
         query.sql_dialect = saved["sql_dialect"]
         query.applied = saved.get("applied")
+        query.visibility = saved.get("visibility")
         query._saved_state = (query.statement, query.sql_dialect,
                               query.description, query.plan, query.saved_query_collection_id,
-                              tuple(query.backlog_ids), query.applied, query._save_name)
+                              tuple(query.backlog_ids), query.applied, query._save_name,
+                              query.visibility)
         query._saved_definition = dict(saved)
         query._save_signed_in = "installation_id" in saved and saved["installation_id"] is None
         return query
@@ -508,6 +519,8 @@ class DatabaseQuery:
             changes["backlog_ids"] = sorted(set(identities))
         if "applied" in changes and changes["applied"] is not None and type(changes["applied"]) is not bool:
             raise DatabaseError("Saved SQL applied must be boolean or unknown.")
+        if "visibility" in changes and changes["visibility"] not in _VISIBILITIES:
+            raise DatabaseError("Saved SQL visibility must be private or shared.")
         with self._acting:
             revised = any(key in changes and changes[key] != getattr(self, key)
                           for key in ("statement", "sql_dialect"))
@@ -561,7 +574,7 @@ class DatabaseQuery:
                        else str(getattr(self.connection, "provider", None) or "sql"))
             state = (self.statement, dialect, self.description, self.plan,
                      self.saved_query_collection_id, tuple(self.backlog_ids or []), self.applied,
-                     self._save_name)
+                     self._save_name, self.visibility)
             if state == self._saved_state:
                 self._applied_edited = False
                 self._save_error = None
@@ -571,6 +584,7 @@ class DatabaseQuery:
                 # property it holds goes to the governed operation together.
                 metadata = {key: getattr(self, key) for key in (
                     "description", "plan", "saved_query_collection_id", "backlog_ids", "applied",
+                    "visibility",
                 ) if getattr(self, key) is not None}
                 saved = control.save_query(self.saved_query_id, self._save_name,
                                            self.statement, dialect, **metadata,
@@ -592,9 +606,11 @@ class DatabaseQuery:
             self.plan = saved.get("plan")
             self.saved_query_collection_id = saved.get("saved_query_collection_id")
             self.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
+            self.visibility = saved.get("visibility")
             self._saved_state = (self.statement, self.sql_dialect,
                                  self.description, self.plan, self.saved_query_collection_id,
-                                 tuple(self.backlog_ids), self.applied, self._save_name)
+                                 tuple(self.backlog_ids), self.applied, self._save_name,
+                                 self.visibility)
             self._save_error = None
             return self.saved_query_id
 
@@ -675,7 +691,7 @@ class DatabaseQuery:
                             else (self.statement, self.sql_dialect,
                                   self.description, self.plan, self.saved_query_collection_id,
                                   tuple(self.backlog_ids or []), self.applied,
-                                  self._save_name) != self._saved_state)
+                                  self._save_name, self.visibility) != self._saved_state)
             modified = modified or self._save_error is not None
             # Proposed settings on a query never saved are unsaved work (#1868).
             modified = modified or (self._proposed and self.saved_query_id is None)
@@ -702,8 +718,13 @@ class DatabaseQuery:
                     "sql_dialect": (self.sql_dialect if self.sql_dialect is not None
                                     else str(getattr(self.connection, "provider", None) or "sql")),
                     **{key: self._saved_definition.get(key) for key in (
-                        "collection_name", "owner_login", "is_public",
+                        "collection_name", "owner_login",
                     )},
+                    # The query's own visibility, live so an edit shows before Save,
+                    # and the choices it may take (#2004).
+                    "visibility": self.visibility,
+                    "visibility_options": [{"value": value, "label": label}
+                                           for value, label in _VISIBILITIES.items()],
                     "description": self.description, "plan": self.plan, "applied": self.applied,
                     "backlog_ids": self.backlog_ids,
                     "saved_query_collection_id": self.saved_query_collection_id,
