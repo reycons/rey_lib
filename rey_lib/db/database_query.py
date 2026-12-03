@@ -994,7 +994,8 @@ class DatabaseQuery:
         for held in script:
             if "error" in held:
                 results.append({"columns": [], "rows": [], "row_count": None,
-                                "at_row_limit": False, "error": held["error"]})
+                                "at_row_limit": False, "error": held["error"],
+                                "tab": {"status": "error"}})
                 continue
             offset = held["page"] * size
             retained = len(held["rows"])
