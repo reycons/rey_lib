@@ -131,6 +131,21 @@ _FLOW_COLUMNS = {
 }
 
 
+#: The code-fact staging tables this writer fills, in the order they are cleared;
+#: every one carries repository_key (#2037).
+_STAGE_TABLES = (
+    "control_flow_edge_stage", "control_flow_node_stage",
+    "control_flow_coverage_stage", "reference_evidence_stage", "definition_evidence_stage",
+    "semantic_coverage_stage", "call_argument_stage",
+    "raise_site_stage", "return_site_stage",
+    "class_attribute_stage",
+    "access_stage",
+    "assignment_stage", "parameter_stage",
+    "edge_stage", "symbol_stage", "file_stage",
+    "repository_stage",
+)
+
+
 class CodeIndexDatabaseWriter:
     """Writes one snapshot through the code schema's own write API."""
 
@@ -169,7 +184,44 @@ class CodeIndexDatabaseWriter:
         """
         require_parent_batch_step(parent_batch_step_id, "publishing the code index")
         self._clear_staging()
+        self.stage(indexed)
+        # The scan only. Nothing authored is staged or resolved here: a
+        # declaration cannot refuse the publication of current facts.
+        self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id})
+        logger.info("Completed staged scan publication")
 
+    def clear_staged(self, repository_key: str) -> int:
+        """Remove one repository's staged facts, and nothing else (#2037).
+
+        Every code-fact staging table carries ``repository_key``, so one Codebase's
+        staging is cleared by its key alone: another Codebase's staged rows are not
+        touched, and no staging table is emptied.
+
+        Returns:
+            Rows removed across the staging tables.
+        """
+        if not repository_key:
+            raise StateError("clearing staged facts needs the repository_key they belong to.")
+        return sum(
+            DatabaseTable.delete(
+                self._connection,
+                DatabaseObjectIdentity(connection="", catalog="", schema=STAGE_SCHEMA, name=table),
+                {"repository_key": repository_key},
+                self._adapter,
+            )
+            for table in _STAGE_TABLES
+        )
+
+    def stage(self, indexed: list[IndexedRepository]) -> dict[str, int]:
+        """Stage these repositories' rows into the staging tables; publish nothing.
+
+        Each row carries its repository_key. Clearing first is the caller's:
+        :meth:`replace_index` empties all staging, a Codebase clears its own key
+        (:meth:`clear_staged`, #2037).
+
+        Returns:
+            Rows staged, by kind.
+        """
         repositories = [dict(entry.header) for entry in indexed]
         files: list[dict[str, Any]] = []
         symbols: list[dict[str, Any]] = []
@@ -290,10 +342,16 @@ class CodeIndexDatabaseWriter:
             len(definition_evidence),
             len(reference_evidence),
         )
-        # The scan only. Nothing authored is staged or resolved here: a
-        # declaration cannot refuse the publication of current facts.
-        self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id})
-        logger.info("Completed staged scan publication")
+        return {
+            "repositories": len(repositories), "files": len(files), "symbols": len(symbols),
+            "edges": len(edges), "parameters": len(parameters), "writes": len(writes),
+            "accesses": len(accesses), "class_attributes": len(class_attributes),
+            "return_sites": len(return_sites), "raise_sites": len(raise_sites),
+            "call_arguments": len(call_arguments),
+            "semantic_coverage": len(semantic_coverage),
+            "definition_evidence": len(definition_evidence),
+            "reference_evidence": len(reference_evidence),
+        }
 
     def clear(self, parent_batch_step_id: Any) -> None:
         """Empty the index and its staging.
@@ -319,15 +377,7 @@ class CodeIndexDatabaseWriter:
         that staged and then failed to promote. Leaving those rows would let
         the next scan promote a mixture of two.
         """
-        for table in ("control_flow_edge_stage", "control_flow_node_stage",
-                      "control_flow_coverage_stage", "reference_evidence_stage", "definition_evidence_stage",
-                      "semantic_coverage_stage", "call_argument_stage",
-                      "raise_site_stage", "return_site_stage",
-                      "class_attribute_stage",
-                      "access_stage",
-                      "assignment_stage", "parameter_stage",
-                      "edge_stage", "symbol_stage", "file_stage",
-                      "repository_stage"):
+        for table in _STAGE_TABLES:
             DatabaseTable.delete_all_rows(
                 self._connection,
                 DatabaseObjectIdentity(connection="", catalog="", schema=STAGE_SCHEMA, name=table),
