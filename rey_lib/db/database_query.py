@@ -221,6 +221,25 @@ class DatabaseQuery:
     _execution_observer: Any = field(default=None, init=False, repr=False, compare=False)
     _cancellation_supported: bool = field(default=False, init=False, repr=False, compare=False)
     _cancel_event: Any = field(default_factory=threading.Event, init=False, repr=False, compare=False)
+    # What this query is as a subject (#1931), settled the first time it is asked and
+    # then held for its lifetime -- a later save does not change it.
+    _subject_reference: Optional[dict[str, Any]] = field(
+        default=None, init=False, repr=False, compare=False)
+
+    def subject_reference(self) -> dict[str, Any]:
+        """This query as a subject of its own (#1931): its identity, held for its lifetime.
+
+        A saved query is its governed id (``saved_query_id``), so reopening it names
+        the same subject. A query saved nowhere has no governed identity, so it is
+        given a temporary instance identifier -- never its connection, its text or a
+        transport address -- and it is held as long as the query is.
+        """
+        with self._acting:
+            if self._subject_reference is None:
+                self._subject_reference = (
+                    {"kind": "saved_query", "saved_query_id": int(self.saved_query_id)}
+                    if self.saved_query_id else {"kind": "query", "instance": uuid.uuid4().hex})
+            return dict(self._subject_reference)
 
     def _bind_wait(self, wake: Any) -> None:
         """A queued acquisition is interruptible without cancelling another SQL operation."""
