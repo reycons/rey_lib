@@ -13,19 +13,27 @@ from typing import Any, Callable
 
 import pytest
 
-from rey_lib.ai.application import AIAcceptance, ApplicationAI, subject_task_input
+from rey_lib.ai.application import (
+    AIAcceptance, ApplicationAI, resolved_destination, subject_task_input,
+)
 from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailableError
 from rey_lib.errors.error_utils import ConfigError
 
 
 class _Control:
-    """A stand-in Control: the application's declaration and the installation's tasks."""
+    """A stand-in Control: the application's declaration, the installation's tasks and
+    their instructions (whose contracts declare what each task produces, #1931)."""
 
     def __init__(self, declared: dict[str, Any] | None,
-                 installation_tasks: list[dict[str, Any]]) -> None:
+                 installation_tasks: list[dict[str, Any]],
+                 instructions: list[dict[str, Any]] | None = None) -> None:
         self.declared = declared
         self.installation_tasks = installation_tasks
+        self.instructions = list(instructions or [])
         self.asked: list[tuple[str, Any]] = []
+
+    def ai_instructions(self) -> list[dict[str, Any]]:
+        return list(self.instructions)
 
     def get_application_installations(self, installation_id: int,
                                       application: str) -> list[dict[str, Any]]:
@@ -48,6 +56,19 @@ def _declaration(*keys: str, is_enabled: bool = True,
 
 
 class TestTheTasksAreResolvedAtLoad:
+    def test_what_each_task_produces_is_read_from_its_contract_at_load(self) -> None:
+        """#1931: the artifact type the task's contract declares; none for other kinds."""
+        tasks = [{"task_key": "generate_sql", "is_enabled": True, "instruction_key": "gen"},
+                 {"task_key": "review_load", "is_enabled": True, "instruction_key": "rev"}]
+        control = _Control(_declaration("generate_sql", "review_load"), tasks, instructions=[
+            {"instruction_key": "gen", "kind": "contract",
+             "body": "contract:\n  artifact_type: sql\n"},
+            {"instruction_key": "rev", "kind": "raw", "body": "Review the load."}])
+
+        ai = ApplicationAI.at_load(control, "local", 3, "data_engine")
+
+        assert (ai.produces("generate_sql"), ai.produces("review_load")) == (("sql",), ())
+
     def test_a_task_is_available_when_declared_and_enabled_in_the_installation(self) -> None:
         control = _Control(_declaration("comment_code", "generate_sql", "create_select"),
                            _installation("comment_code", "generate_sql", "autocomplete"))
@@ -425,135 +446,80 @@ def test_a_named_task_the_application_does_not_offer_is_refused_and_none_is_chos
 
 
 
-# -- where each task's answer goes, and what it may be (AI artifact envelope) ----------
+# -- what each task produces, and which tasks apply to a subject (#1789, #1931) ------
 
-def _destined() -> ApplicationAI:
-    """A Loader's AI as its governed declaration states it: two SQL tasks applied to
-    the Source's statement, a review shown, and a task naming an undeclared place."""
-    declaration = {"is_enabled": True,
-                   "destinations": {"source.statement": ["text/x-sql"],
-                                    "source.picture": ["image/png"]},
-                   "tasks": [
-                       {"task_key": "comment_code", "destination_key": "source.statement"},
-                       {"task_key": "generate_sql", "destination_key": "source.statement"},
-                       {"task_key": "review_load", "destination_key": None},
-                       {"task_key": "draw_it", "destination_key": "source.picture"},
-                       {"task_key": "misplaced", "destination_key": "nowhere"}]}
-    control = _Control(declaration, _installation(
-        "comment_code", "generate_sql", "review_load", "draw_it", "misplaced"))
-    ai = ApplicationAI.at_load(control, "local", 3, "data_engine")
-    ai._transports = _Transports()  # noqa: SLF001
-    return ai
+def _producing() -> ApplicationAI:
+    """A Loader-like AI: two SQL tasks, as their contracts declare them, and a review
+    whose answer is presented only."""
+    return ApplicationAI(("comment_code", "generate_sql", "review_load"), _Transports(),
+                         task_artifacts={"comment_code": ("sql",), "generate_sql": ("sql",)})
 
 
-class TestDestinations:
-    def test_each_tasks_destination_is_its_declarations(self) -> None:
-        ai = _destined()
-        assert (ai.destination_of("comment_code"), ai.destination_of("review_load"),
-                ai.destination_of("unknown")) == ("source.statement", None, None)
+class TestWhatATaskProduces:
+    """What a task's answer may be is its own contract's (#1931), never a seat binding."""
 
-    def test_a_destined_task_may_answer_only_what_its_destination_accepts(self) -> None:
-        ai = _destined()
-        assert ai.permitted_types("comment_code") == ("sql",)
-        assert ai.permitted_types("review_load") == ()
+    def test_a_task_produces_the_artifact_types_its_contract_declares(self) -> None:
+        ai = _producing()
+        assert ai.produces("comment_code") == ("sql",)
 
-    @pytest.mark.parametrize("task_key, refusal", [
-        ("misplaced", "declares no media type"),
-        ("draw_it", "no artifact an AI can produce"),
-    ], ids=["undeclared-destination", "no-producible-type"])
-    def test_an_impossible_destination_is_refused_before_ai_app_is_asked(
-            self, task_key: str, refusal: str) -> None:
-        ai = _destined()
-        with pytest.raises(AIRequestError, match=refusal):
-            ai.call(object(), task_key, "go", lambda message: None)
-        assert ai._transports.launched == []  # noqa: SLF001
+    def test_a_presentation_only_or_unknown_task_produces_none(self) -> None:
+        ai = _producing()
+        assert (ai.produces("review_load"), ai.produces("unknown")) == ((), ())
 
-    def test_a_named_task_carries_its_permitted_types(self) -> None:
-        ai = _destined()
-        ai.call(object(), "comment_code", "comment it", lambda message: None)
-        assert ai._transports.transport.requested[0]["artifact_types"] == {  # noqa: SLF001
-            "comment_code": ["sql"]}
-
-    def test_a_presentation_only_task_carries_none(self) -> None:
-        ai = _destined()
-        ai.call(object(), "review_load", "review it", lambda message: None)
-        assert "artifact_types" not in ai._transports.transport.requested[0]  # noqa: SLF001
-
-
-# -- which tasks apply to a subject: its supported destinations (#1789) ----------------
 
 class TestApplicability:
     """One rule for the seat, for selection and for a named task: a task applies when its
-    governed destination is none or one the subject supports."""
+    contract declares no artifact, or one whose media type the subject accepts."""
 
-    def test_a_subject_applying_no_answer_is_offered_only_presentation_tasks(self) -> None:
-        ai, file_like = _destined(), _Subject(supports=())
+    def test_a_subject_accepting_no_result_is_offered_only_presentation_tasks(self) -> None:
+        ai, file_like = _producing(), _Subject(accepts=())
         assert ai.applicable_tasks(file_like) == ("review_load",)
         assert ai.seat(file_like)["ai_tasks"] == ["review_load"]
 
-    def test_a_subject_applying_its_statement_is_offered_the_statement_tasks(self) -> None:
-        ai, loader_like = _destined(), _Subject(supports=("source.statement",))
+    def test_a_subject_accepting_sql_is_offered_the_sql_tasks(self) -> None:
+        ai, loader_like = _producing(), _Subject(accepts=("text/x-sql",))
         assert ai.applicable_tasks(loader_like) == ("comment_code", "generate_sql", "review_load")
 
     def test_without_a_subject_every_available_task_applies(self) -> None:
-        ai = _destined()
+        ai = _producing()
         assert ai.applicable_tasks() == ai.task_keys()
         assert ai.seat()["ai_tasks"] == list(ai.task_keys())
 
     def test_selection_is_offered_only_the_applicable_tasks(self) -> None:
-        ai = _destined()
+        ai = _producing()
         ai.call(object(), "", "what is this", lambda message: None,
-                subject=_Subject(supports=()))
+                subject=_Subject(accepts=()))
         requested = ai._transports.transport.requested[0]  # noqa: SLF001
         assert requested["candidates"] == ["review_load"]
-        assert "artifact_types" not in requested
 
     def test_a_named_task_that_cannot_deliver_to_the_subject_is_refused_before_ai_app(
             self) -> None:
-        ai = _destined()
-        with pytest.raises(AIRequestError, match="source.statement, which this subject"):
+        ai = _producing()
+        with pytest.raises(AIRequestError, match="produces sql, which this subject"):
             ai.call(object(), "comment_code", "comment it", lambda message: None,
-                    subject=_Subject(supports=()))
+                    subject=_Subject(accepts=()))
         assert ai._transports.launched == []  # noqa: SLF001
 
 
-class TestAcceptance:
-    """Delivery, never execution: the answer stays the completed task's either way."""
+class TestTheSubjectResolvesItsDestination:
+    """The subject resolves, from its own declaration, where a result goes (#1931);
+    the caller never names a destination."""
 
-    def test_an_artifact_of_an_accepted_type_is_accepted_with_its_text(self) -> None:
-        accepted = _destined().acceptance(
-            "source.statement", {"text": "SELECT 1", "media_type": "text/x-sql"})
-        assert (accepted.accepted, accepted.text) == (True, "SELECT 1")
+    DECLARED = {"source.statement": ("text/x-sql",)}
 
-    def test_empty_content_of_an_accepted_type_is_still_accepted(self) -> None:
-        accepted = _destined().acceptance(
-            "source.statement", {"text": "", "media_type": "text/x-sql"})
-        assert (accepted.accepted, accepted.text) == (True, "")
+    def test_the_one_destination_accepting_the_type_receives_it(self) -> None:
+        assert resolved_destination(self.DECLARED, "text/x-sql") == "source.statement"
 
-    def test_markdown_is_refused_for_the_statement_saying_why(self) -> None:
-        refused = _destined().acceptance(
-            "source.statement", {"text": "# Notes", "media_type": "text/markdown"})
-        assert refused.accepted is False
-        assert refused.reason == (
-            "text/markdown is not accepted for source.statement (accepts text/x-sql).")
+    def test_a_type_no_destination_accepts_is_refused_saying_why(self) -> None:
+        refused = resolved_destination(self.DECLARED, "text/markdown")
+        assert isinstance(refused, AIAcceptance) and refused.accepted is False
+        assert refused.reason == "text/markdown is not accepted here (accepts text/x-sql)."
 
-    @pytest.mark.parametrize("destination", ["nowhere", ""])
-    def test_an_undeclared_destination_always_refuses(self, destination: str) -> None:
-        refused = _destined().acceptance(
-            destination, {"text": "SELECT 1", "media_type": "text/x-sql"})
-        assert refused.accepted is False and "accepts no AI artifact" in refused.reason
-
-    def test_no_artifact_is_refused(self) -> None:
-        assert _destined().acceptance("source.statement", None).accepted is False
-
-    def test_an_undelivered_answer_is_never_applied_whatever_its_type(self) -> None:
-        """Shown to the reader, never given to a destination (#1714)."""
-        refused = _destined().acceptance("source.statement", {
-            "text": "SELECT 1", "media_type": "text/x-sql",
-            "notes": ["UNDELIVERED: not an sql artifact"]})
-        assert refused.accepted is False
-        assert refused.reason == (
-            "The answer was not delivered to source.statement: not an sql artifact")
+    def test_a_type_several_destinations_accept_is_refused_as_ambiguous(self) -> None:
+        refused = resolved_destination({"a": ("text/x-sql",), "b": ("text/x-sql",)},
+                                       "text/x-sql")
+        assert isinstance(refused, AIAcceptance) and refused.accepted is False
+        assert "ambiguous" in refused.reason
 
 
 # -- the one AI lifecycle every application uses (#1369) -----------------------------
@@ -604,23 +570,23 @@ _HELD = {"definition": "the object's own"}
 
 
 class _Subject:
-    """An application's AI subject: what it supplies, what it supports, and what it was
+    """An application's AI subject: what it supplies, what it accepts, and what it was
     asked to accept.
 
-    ``supports`` is the subject's own statement of where it applies an answer (#1789):
-    by default the query's statement, the one destination these tests' subject applies.
+    ``accepts`` is the subject's own declaration of the media types it accepts a result
+    as (#1931): by default SQL, as a query's statement does.
     """
 
     def __init__(self, reference: Any = None, refuses_input: bool = False,
-                 applies: bool = True, supports: tuple[str, ...] = ("query.statement",)) -> None:
+                 applies: bool = True, accepts: tuple[str, ...] = ("text/x-sql",)) -> None:
         self.reference = reference if reference is not None else {"kind": "views", "name": "v"}
         self.refuses_input = refuses_input
         self.applies = applies
-        self.supports = supports
+        self.accepts = accepts
         self.accepted: list[tuple[str, str]] = []
 
-    def supported_destinations(self) -> tuple[str, ...]:
-        return self.supports
+    def accepted_media_types(self) -> tuple[str, ...]:
+        return self.accepts
 
     def subject_reference(self) -> Any:
         return self.reference
@@ -633,8 +599,8 @@ class _Subject:
             raise ConfigError("Enter what you want.")
         return f"the statement, for {task_key}"
 
-    def accept(self, destination: str, text: str) -> AIAcceptance:
-        self.accepted.append((destination, text))
+    def accept(self, media_type: str, text: str) -> AIAcceptance:
+        self.accepted.append((media_type, text))
         return AIAcceptance(True, text=text) if self.applies else AIAcceptance(
             False, reason="not here")
 
