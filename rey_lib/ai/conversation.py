@@ -480,6 +480,52 @@ class AIConversation:
             return []
         return [dict(one) for one in self._control.ai_conversation_segments(self.conversation_id)]
 
+    def establish_segments(
+            self, segment_tokens: Optional[int],
+            measure: Optional[Callable[[list[dict[str, Any]]], Optional[int]]],
+    ) -> list[dict[str, Any]]:
+        """Establish the segments that are now complete, after the last stored one (#2090).
+
+        Forward from the last established boundary, whole exchanges are gathered into a
+        segment until the next exchange would take it past ``segment_tokens`` -- the
+        configured segment size, as ``measure`` counts the segment's original messages;
+        then that segment is complete and stored. An exchange larger than the size on
+        its own is a segment by itself: an exchange is never split. The newest, not yet
+        complete segment is not established. Boundaries already stored are never
+        recomputed, whatever the size or the measure now; nothing of the history is
+        changed. Answers the segments established now.
+
+        Raises:
+            AIRequestError: When no segment size is configured.
+            AppError: As Control raises, when segments cannot be read or stored.
+        """
+        if segment_tokens is None or int(segment_tokens) <= 0:
+            raise AIRequestError("Conversation segments are established by a configured "
+                                 "segment size; none is configured.")
+        if self.conversation_id is None or measure is None:
+            return []
+        stored = self.segments()
+        after = max((int(one.get("last_sequence") or 0) for one in stored), default=0)
+        with self._guard:
+            history = [dict(one) for one in self._messages]
+        pending = [exchange for exchange in _exchanges(history)
+                   if int(exchange[0].get("sequence") or 0) > after]
+        established: list[dict[str, Any]] = []
+        current: list[dict[str, Any]] = []
+        for exchange in pending:
+            size = measure(current + exchange)
+            if size is None:
+                break
+            if current and size > int(segment_tokens):
+                established.append({"first_sequence": current[0].get("sequence"),
+                                    "last_sequence": current[-1].get("sequence")})
+                current = list(exchange)
+            else:
+                current = current + exchange
+        if established:
+            self._control.add_ai_conversation_segments(self.conversation_id, established)
+        return established
+
     def condensations(self) -> list[dict[str, Any]]:
         """The stored condensations of established segments, oldest first (#2086).
 

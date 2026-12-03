@@ -941,6 +941,13 @@ class AI:
         produced: list[dict[str, Any]] = []
         if condenser is not None and (session["seen"] is None
                                       or not AI._keeps_session(task)):
+            # STABLE SEGMENTS FIRST (#2090): the complete ones after the last stored
+            # boundary, at the condensation task's configured size, measured through the
+            # one estimate with its engine's factor over the one history rendering.
+            conversation.establish_segments(
+                condenser.condensation_segment_tokens,
+                lambda messages: AI._estimate(
+                    condenser, len(AI._history_part({"messages": messages})))["tokens"])
             for segment in conversation.wanted_condensations(
                     remaining, None, getattr(condenser, "condensation_output_tokens", None)):
                 produced.append(self._condense(condenser, conversation, segment))
