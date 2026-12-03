@@ -106,6 +106,38 @@ class AIConversation:
         # remain unchanged; restored text without a supplied type stays text.
         self._presentations: dict[int, dict[str, Any]] = {}
 
+    @classmethod
+    def selected(cls, control: Any, conversation_id: int, installation_id: int,
+                 owner_user_id: Optional[int]) -> "AIConversation":
+        """One of the owner's conversations, read whole by its id, to resume it (#2061).
+
+        Only a conversation of ``installation_id`` that ``owner_user_id`` owns and that
+        is active is answered, with every original message as the database holds them;
+        nothing else is restored, and an owner is never assumed.
+
+        Raises:
+            AIRequestError: When there is no owner, no such conversation, or it is
+                another installation's, another user's or unowned, or not active.
+            AppError: As Control raises, when it cannot be read.
+        """
+        if owner_user_id is None:
+            raise AIRequestError("A conversation is selected by its owner; this session has "
+                                 "no established user.")
+        rows = control.ai_conversations(conversation_id=int(conversation_id))
+        row = rows[0] if len(rows) == 1 else None
+        if row is None or int(row.get("installation_id") or 0) != int(installation_id):
+            raise AIRequestError(f"No conversation {int(conversation_id)} in this installation.")
+        if row.get("owner_user_id") is None or int(row["owner_user_id"]) != int(owner_user_id):
+            raise AIRequestError(f"Conversation {int(conversation_id)} is not yours.")
+        if str(row.get("status") or "") != _ACTIVE:
+            raise AIRequestError(f"Conversation {int(conversation_id)} is "
+                                 f"{row.get('status')}, not active.")
+        return cls(control, installation_id, int(row["application_id"]),
+                   dict(row.get("subject_identity") or {}),
+                   conversation_id=int(conversation_id),
+                   messages=control.ai_conversation_messages(int(conversation_id)),
+                   owner_user_id=int(owner_user_id))
+
     @staticmethod
     def owned(control: Any, installation_id: int,
               owner_user_id: Optional[int]) -> list[dict[str, Any]]:
