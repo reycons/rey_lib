@@ -151,10 +151,16 @@ def resolve_routine_binding(map_cfg: Any, map_name: str, routine_name: str) -> d
 
     Normalized dict:
     ``{procedure_map_name, name, execution_target, routine, routine_type,
-    result_mode, inputs, output, log_execution}``. Derives
+    result_mode, inputs, output, log_execution, failure_output}``. Derives
     ``routine_type``/``result_mode`` from a legacy ``call_type`` when present.
-    Fails closed on the usual structural problems and on a ``scalar_result``
-    binding without ``output.variable``.
+    Fails closed on the usual structural problems, on a ``scalar_result``
+    binding without ``output.variable``, and on a ``failure_output`` declared by
+    a binding that is not ``dataset_result``.
+
+    ``failure_output`` (#2081) names the output a routine reports a failure in
+    when it answers the failure rather than raising it. Only a ``dataset_result``
+    binding receives every output, so only one can declare it. Absent means none:
+    the binding behaves as before.
 
     ``log_execution: false`` suppresses **successful** ``SQL_EXECUTION`` logging
     only. Failures are invariant and always recorded. A routine called once per
@@ -195,6 +201,12 @@ def resolve_routine_binding(map_cfg: Any, map_name: str, routine_name: str) -> d
             f"procedure_map: routine '{routine_name}' in map '{map_name}' is "
             "'scalar_result' but has no 'output.variable'."
         )
+    failure_output = _get(binding, "failure_output")
+    if failure_output is not None and result_mode != "dataset_result":
+        raise ConfigError(
+            f"procedure_map: routine '{routine_name}' in map '{map_name}' declares "
+            "'failure_output' but is not 'dataset_result', so it would not receive it."
+        )
 
     return {
         "procedure_map_name": map_name,
@@ -206,6 +218,7 @@ def resolve_routine_binding(map_cfg: Any, map_name: str, routine_name: str) -> d
         "inputs": _binding_inputs(binding),
         "output": _get(binding, "output"),
         "log_execution": _log_execution(binding),
+        "failure_output": str(failure_output) if failure_output is not None else None,
     }
 
 
@@ -392,6 +405,8 @@ class ProcedureMap:
     result_mode: str
     output: Any
     log_execution: bool
+    #: The output a routine reports a failure in, as the binding declares it (#2081).
+    failure_output: str | None = None
 
     @classmethod
     def resolve(cls, conn: Any, map_cfg: Any, map_name: str, action: str) -> "ProcedureMap":
@@ -432,11 +447,22 @@ class ProcedureMap:
         # Every value a call passes comes through this mapping, so the routine's
         # own check of those names holds for every call this action makes.
         routine.check_arguments(str(param) for param, _ in _items(inputs or {}))
+        # A declared failure output is one the routine gives back (#2081).
+        failure_output = binding["failure_output"]
+        if failure_output is not None and \
+                failure_output not in {one.name for one in routine.outputs}:
+            _logger.debug("procedure_map: refusing %s.%s: failure_output %s is not an output",
+                          map_name, action, failure_output)
+            raise ConfigError(
+                f"procedure_map: binding '{action}' in map '{map_name}' declares "
+                f"failure_output '{failure_output}', which is not an output of "
+                f"{binding['routine']}."
+            )
         return cls(
             map_name=map_name, action=action, routine=routine,
             inputs=dict(_items(inputs)) if inputs is not None else None,
             result_mode=result_mode, output=binding["output"],
-            log_execution=binding["log_execution"],
+            log_execution=binding["log_execution"], failure_output=failure_output,
         )
 
     def call(
@@ -494,6 +520,14 @@ class ProcedureMap:
                 outputs = _apply_output(returned, self.output, values, run_ctx)
             elif result_mode == "dataset_result":
                 rows = returned
+            # A routine that answers its failure rather than raising it returned
+            # normally, but its work failed (#2081): the binding names the output
+            # that reports it. Raised here, before any success is recorded, so it is
+            # logged and raised by the same failure path as any DatabaseError.
+            if self.failure_output and rows:
+                reported = rows[0].get(self.failure_output)
+                if reported:
+                    raise DatabaseError(f"{routine_name}: {reported}")
         except (ConfigError, DatabaseError) as exc:
             log_sql_execution(run_log,
                 sql_label=self.action,

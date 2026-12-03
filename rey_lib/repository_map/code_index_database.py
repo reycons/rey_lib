@@ -31,7 +31,7 @@ from typing import Any
 from rey_lib.db.database_objects import DatabaseObjectIdentity, DatabaseTable
 from rey_lib.db.db_adapter import DBAdapter
 from rey_lib.db.procedure_map import ProcedureMap, get_procedure_map
-from rey_lib.errors.error_utils import DatabaseError, StateError
+from rey_lib.errors.error_utils import StateError
 from rey_lib.logs.app_logger import AppLogger
 from rey_lib.repository_map.code_index import IndexedRepository
 
@@ -398,8 +398,8 @@ class CodeIndexDatabaseWriter:
         promote a mixture of two. With keys, only those repositories' rows.
 
         The procedure owns the clearance, as one atomic statement, and its own
-        step: it answers a failure in ``o_failure`` rather than raising, and the
-        rows it removed in ``o_rows_cleared``.
+        step, and answers the rows it removed in ``o_rows_cleared``. A failure it
+        answers is raised by the binding's declared ``failure_output`` (#2081).
 
         Args:
             parent_batch_step_id: The run's batch step the procedure's step is beneath.
@@ -409,13 +409,11 @@ class CodeIndexDatabaseWriter:
             Rows removed, as the procedure counted them.
 
         Raises:
-            DatabaseError: The procedure answered a failure; nothing was cleared.
+            DatabaseError: The procedure reported a failure; nothing was cleared.
         """
         result = self._call(_STAGING_CLEAR, {"batch_step_id": parent_batch_step_id,
                                              "repository_keys": repository_keys})
         answered = (result.get("rows") or [{}])[0]
-        if answered.get("o_failure"):
-            raise DatabaseError(f"code.p_publish_staging_clear: {answered['o_failure']}")
         return int(answered.get("o_rows_cleared") or 0)
 
     def _stage(
