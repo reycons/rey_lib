@@ -1724,6 +1724,14 @@ class Control:
                                required=True)
         return dict(rows[0]) if rows else None
 
+    def published_repository(self, repository_key: str) -> dict[str, Any] | None:
+        """One published repository's facts by repository_key (#1990):
+        code.f_published_repository. None where the key was never published. A read
+        only: what the facts mean is the reader's."""
+        rows = self._call_rows("get_published_repository", {"repository_key": repository_key},
+                               required=True)
+        return dict(rows[0]) if rows else None
+
     def update_workflow(self, workflow_id: int, definition: dict[str, Any],
                         required: bool = True) -> dict[str, list[int]]:
         """Save a Workflow's complete definition; answer the saved ids in order (#1325).
