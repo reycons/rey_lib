@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import threading
+import time
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -741,11 +742,20 @@ class AI:
         another task, or a saved edit; then Rey's history where the session is new, or
         what Rey recorded that the session has not seen (an exchange it did not serve);
         then the request. Nothing the session already has is sent again.
+
+        THE CURRENT HISTORY (#2064): read again from the database before the request is
+        prepared, so an exchange another session recorded is in this request's context;
+        what is sent is still chosen as above -- the session's unseen messages, never
+        the whole history again. The read's duration is recorded with what was supplied.
         """
+        started = time.monotonic()
+        conversation.refresh()
         history = conversation.messages()
         seen = max((int(one.get("sequence") or 0) for one in history), default=0)
         parts: list[str] = []
-        supplied: dict[str, Any] = {"supplied": "none", "message_count": len(history)}
+        supplied: dict[str, Any] = {"supplied": "none", "message_count": len(history),
+                                    "history_read_ms": round(
+                                        (time.monotonic() - started) * 1000, 1)}
         if task.execution_mechanism == "claude_agent_sdk":
             instructions = task.task_instructions()
             if instructions != session["instructions"]:

@@ -111,6 +111,26 @@ class AIConversation:
         with self._guard:
             return [dict(one) for one in self._messages]
 
+    def refresh(self) -> None:
+        """Read this conversation's history again from the database (#2064).
+
+        The database is authoritative: another session holding the same conversation
+        may have recorded exchanges since this copy was last read. Read under this
+        conversation's own guard, so a concurrent record_exchange's read-back is never
+        overwritten by an older one. A conversation not yet saved has nothing to read.
+
+        Raises:
+            AppError: As Control raises, when the history cannot be read.
+        """
+        with self._guard:
+            if self.conversation_id is None:
+                return
+            self._messages = [
+                dict(one) for one in self._control.ai_conversation_messages(self.conversation_id)
+            ]
+            self._recorded |= {int(one["run_id"]) for one in self._messages
+                               if one.get("run_id") is not None}
+
     def present_answer(self, run_id: int, answer: Mapping[str, Any]) -> None:
         """Retain the live task's canonical artifact projection for its exchange."""
         artifact = {key: answer[key] for key in ("media_type", "text", "value", "content", "notes")
