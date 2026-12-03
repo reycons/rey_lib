@@ -2000,6 +2000,43 @@ class Control:
             }, required=required) or [])
         ]
 
+    def add_ai_conversation_segments(self, conversation_id: int,
+                                     segments: list[dict[str, Any]],
+                                     required: bool = True) -> Optional[int]:
+        """Establish segments of one AI conversation (#2087); how many were added.
+
+        Each segment is a range of whole exchanges ({first_sequence, last_sequence}); a
+        range already stored adds nothing; one overlapping a stored range is refused by
+        the routine -- established boundaries never change.
+        """
+        return self._call("insert_ai_conversation_segments", {
+            "conversation_id": int(conversation_id),
+            "segments": {"segments": [{"first_sequence": int(one["first_sequence"]),
+                                       "last_sequence": int(one["last_sequence"])}
+                                      for one in segments]},
+        }, required=required)
+
+    def set_ai_conversation_condensation(self, segment_id: int, content: str, run_id: int,
+                                         required: bool = True) -> Optional[bool]:
+        """Store one segment's condensation, whole, once (#2087); whether it was stored.
+
+        A segment that already has a condensation keeps it.
+        """
+        return self._call("set_ai_conversation_condensation", {
+            "segment_id": int(segment_id),
+            "content": str(content),
+            "run_id": int(run_id),
+        }, required=required)
+
+    def ai_conversation_segments(self, conversation_id: int,
+                                 required: bool = True) -> list[dict[str, Any]]:
+        """One AI conversation's segments, oldest first, with their condensations (#2087)."""
+        return [
+            dict(row) for row in (self._call_rows("get_ai_conversation_segments", {
+                "conversation_id": int(conversation_id),
+            }, required=required) or [])
+        ]
+
     def ai_experiences(self, installation_id: int, application_id: int,
                        subject_identity: dict[str, Any],
                        required: bool = True) -> list[dict[str, Any]]:

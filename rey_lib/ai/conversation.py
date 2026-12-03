@@ -470,9 +470,15 @@ class AIConversation:
 
         Each a stable range of whole exchanges (first and last sequence), stored when
         first established and never changed, whatever later settings or profile;
-        with its condensation where one is stored (#2087). None stored yet (shell).
+        with its condensation where one is stored (#2087), as the database holds them. A
+        conversation not yet saved has none.
+
+        Raises:
+            AppError: As Control raises, when they cannot be read.
         """
-        return []
+        if self.conversation_id is None:
+            return []
+        return [dict(one) for one in self._control.ai_conversation_segments(self.conversation_id)]
 
     def condensations(self) -> list[dict[str, Any]]:
         """The stored condensations of established segments, oldest first (#2086).
@@ -498,13 +504,17 @@ class AIConversation:
                             run_id: int) -> None:
         """Store one segment's condensation, whole or not at all (#2086, #2087).
 
-        Derived from the segment's originals, which stay as they are.
+        Derived from the segment's originals, which stay as they are; a segment that
+        already has a condensation keeps it.
 
         Raises:
-            AIRequestError: Always, until its storage exists (#2087).
+            AIRequestError: When the segment is not an established one.
+            AppError: As Control raises, when it cannot be stored.
         """
-        del segment, content, run_id
-        raise AIRequestError("A conversation condensation cannot be stored yet (#2087).")
+        if segment.get("segment_id") is None:
+            raise AIRequestError("A condensation is stored for an established segment.")
+        self._control.set_ai_conversation_condensation(int(segment["segment_id"]),
+                                                       str(content), int(run_id))
 
     def retrieve(self, first_sequence: int, last_sequence: Optional[int] = None,
                  limit: Optional[int] = None) -> dict[str, Any]:
