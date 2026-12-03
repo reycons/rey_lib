@@ -106,6 +106,23 @@ class AIConversation:
         # remain unchanged; restored text without a supplied type stays text.
         self._presentations: dict[int, dict[str, Any]] = {}
 
+    @staticmethod
+    def owned(control: Any, installation_id: int,
+              owner_user_id: Optional[int]) -> list[dict[str, Any]]:
+        """The active conversations one config.user owns in an installation (#2059).
+
+        Newest first, each with its id, its last update and its first user prompt in
+        full, as ``Control.ai_conversation_list`` reads them; only that owner's. None
+        for the owner -- a session whose user was not established -- owns none.
+
+        Raises:
+            AppError: As Control raises, when they cannot be read.
+        """
+        if owner_user_id is None:
+            return []
+        return control.ai_conversation_list(int(installation_id), int(owner_user_id),
+                                            status=_ACTIVE)
+
     def messages(self) -> list[dict[str, Any]]:
         """The whole history in order, as copies."""
         with self._guard:
