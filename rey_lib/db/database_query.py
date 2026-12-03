@@ -60,11 +60,13 @@ _LIVE_PROPERTIES = frozenset({
     "name",
     # The query's own visibility (#2004): private or shared.
     "visibility",
+    # Its collection by path (#1982): the save uses it, or creates what is missing.
+    "saved_query_collection_path",
 })
 
 #: The Saved Query settings a change may propose before the first Save (#1868).
 _SAVED_SETTINGS = frozenset({"name", "description", "plan", "saved_query_collection_id",
-                             "backlog_ids", "visibility"})
+                             "backlog_ids", "visibility", "saved_query_collection_path"})
 
 #: The visibilities a saved query may hold (#2004), each with the label a reader
 #: chooses it by; the stored value is the query's own.
@@ -77,7 +79,7 @@ _REPLACING = frozenset({"statement", "connection", "selection"})
 #: every property p_saved_query_save takes from the reader. Applied and backlog
 #: links are not edited here.
 _EDITABLE = ("name", "statement", "sql_dialect", "description", "plan",
-             "saved_query_collection_id", "visibility")
+             "saved_query_collection_path", "visibility")
 
 
 @dataclass(frozen=True)
@@ -219,6 +221,10 @@ class DatabaseQuery:
     #: Who may read this saved query (#2004): private or shared. None until stated or
     #: stored; a Save without one keeps the stored value, and a new query is private.
     visibility: Optional[str] = field(default=None, kw_only=True, compare=False, repr=False)
+    #: Its collection by path, /owner/collection[/child...] (#1982): what Settings shows and
+    #: edits; Save stores the query there, creating the collections that do not exist.
+    saved_query_collection_path: Optional[str] = field(default=None, kw_only=True,
+                                                       compare=False, repr=False)
     _applied_edited: bool = field(default=False, init=False, compare=False, repr=False)
     # One act at a time: an update, or an execution and the answer it gives.
     _acting: threading.RLock = field(
@@ -451,10 +457,11 @@ class DatabaseQuery:
         query.sql_dialect = saved["sql_dialect"]
         query.applied = saved.get("applied")
         query.visibility = saved.get("visibility")
+        query.saved_query_collection_path = saved.get("collection_path")
         query._saved_state = (query.statement, query.sql_dialect,
                               query.description, query.plan, query.saved_query_collection_id,
                               tuple(query.backlog_ids), query.applied, query._save_name,
-                              query.visibility)
+                              query.visibility, query.saved_query_collection_path)
         query._saved_definition = dict(saved)
         query._save_signed_in = "installation_id" in saved and saved["installation_id"] is None
         return query
@@ -525,6 +532,10 @@ class DatabaseQuery:
             raise DatabaseError("Saved SQL applied must be boolean or unknown.")
         if "visibility" in changes and changes["visibility"] not in _VISIBILITIES:
             raise DatabaseError("Saved SQL visibility must be private or shared.")
+        if "saved_query_collection_path" in changes and not isinstance(
+                changes["saved_query_collection_path"], str):
+            # Typed a character at a time; the save procedure judges the finished path.
+            raise DatabaseError("A saved SQL collection path must be text.")
         with self._acting:
             revised = any(key in changes and changes[key] != getattr(self, key)
                           for key in ("statement", "sql_dialect"))
@@ -578,7 +589,7 @@ class DatabaseQuery:
                        else str(getattr(self.connection, "provider", None) or "sql"))
             state = (self.statement, dialect, self.description, self.plan,
                      self.saved_query_collection_id, tuple(self.backlog_ids or []), self.applied,
-                     self._save_name, self.visibility)
+                     self._save_name, self.visibility, self.saved_query_collection_path)
             if state == self._saved_state:
                 self._applied_edited = False
                 self._save_error = None
@@ -588,8 +599,12 @@ class DatabaseQuery:
                 # property it holds goes to the governed operation together.
                 metadata = {key: getattr(self, key) for key in (
                     "description", "plan", "saved_query_collection_id", "backlog_ids", "applied",
-                    "visibility",
+                    "visibility", "saved_query_collection_path",
                 ) if getattr(self, key) is not None}
+                # The path names a destination only when it was changed (#1982); an
+                # unchanged one keeps the query in the collection it is in.
+                if self._saved_state is not None and self.saved_query_collection_path == self._saved_state[9]:
+                    metadata.pop("saved_query_collection_path", None)
                 saved = control.save_query(self.saved_query_id, self._save_name,
                                            self.statement, dialect, **metadata,
                                            **({"signed_in": True} if self._save_signed_in or (
@@ -611,10 +626,11 @@ class DatabaseQuery:
             self.saved_query_collection_id = saved.get("saved_query_collection_id")
             self.backlog_ids = sorted(set(saved.get("backlog_ids") or []))
             self.visibility = saved.get("visibility")
+            self.saved_query_collection_path = saved.get("collection_path")
             self._saved_state = (self.statement, self.sql_dialect,
                                  self.description, self.plan, self.saved_query_collection_id,
                                  tuple(self.backlog_ids), self.applied, self._save_name,
-                                 self.visibility)
+                                 self.visibility, self.saved_query_collection_path)
             self._save_error = None
             return self.saved_query_id
 
@@ -648,47 +664,9 @@ class DatabaseQuery:
              "installation_id": row.get("installation_id"), "path": str(row["path"])}
             for row in control.saved_query_collections()]
 
-    def _collection_options(self) -> list[dict[str, str]]:
-        """The Collection choices by path; the current collection always among them.
-
-        A query may be held in a collection this session may not save into: it is shown
-        as it is stored, so the choice reads what the query holds.
-        """
-        options = [{"value": str(row["saved_query_collection_id"]), "label": row["path"]}
-                   for row in self._collections or []]
-        current = self.saved_query_collection_id
-        if current is not None and str(current) not in {option["value"] for option in options}:
-            options.insert(0, {"value": str(current),
-                               "label": str(self._saved_definition.get("collection_name") or current)})
-        return options
-
-    def create_collection(self, name: Any, parent_collection_id: Any = None) -> None:
-        """Create a collection and choose it for this query (#1982); Save stores the choice.
-
-        The collection is created through Control at once; choosing it is an edit like
-        any other, so the query is saved into it only by :meth:`save`.
-
-        Raises:
-            DatabaseError: If the query is not editable now, or the input is not a name
-                and an optional parent identity.
-        """
-        with self._acting:
-            if not self._editable():
-                raise DatabaseError("Turn on Edit before changing this saved query.")
-            if self._save_control is None:
-                raise DatabaseError("A collection is created through the query's Control.")
-            if not isinstance(name, str) or not name.strip():
-                raise DatabaseError("A new collection requires a name.")
-            # A form reports every value as text; the parent is an identity or none.
-            if isinstance(parent_collection_id, str):
-                parent_collection_id = parent_collection_id.strip() or None
-                if parent_collection_id is not None and not parent_collection_id.isdigit():
-                    raise DatabaseError("A collection parent requires a positive identity.")
-                parent_collection_id = (int(parent_collection_id)
-                                        if parent_collection_id is not None else None)
-            created = self._save_control.save_query_collection(name.strip(), parent_collection_id)
-            self._read_collections()
-            self.update(saved_query_collection_id=int(created["saved_query_collection_id"]))
+    def _collection_options(self) -> list[str]:
+        """The existing collection paths offered beside the Collection path (#1982)."""
+        return [row["path"] for row in self._collections or []]
 
     def edit(self, **changes: Any) -> None:
         """Change the query's editable properties in this live object only.
@@ -706,12 +684,6 @@ class DatabaseQuery:
                 raise DatabaseError(f"DatabaseQuery does not edit {unknown}.")
             if not self._editable():
                 raise DatabaseError("Turn on Edit before changing this saved query.")
-            # A form reports every value as text; the collection is an identity.
-            collection = changes.get("saved_query_collection_id")
-            if isinstance(collection, str):
-                if not collection.strip().isdigit():
-                    raise DatabaseError("A saved SQL collection requires a positive identity.")
-                changes["saved_query_collection_id"] = int(collection.strip())
             self.update(**changes)
 
     def _editable(self) -> bool:
@@ -735,23 +707,6 @@ class DatabaseQuery:
             actions.extend({"role": {"act": "edit", "on": "query_edit", "field": key},
                             "command": {"command": "edit_query", "changes": {}},
                             "inputs": {key: ["changes", key]}} for key in _EDITABLE)
-        if editable and self._collections is not None:
-            # Create a collection beside the Collection field (#1982): the input it asks
-            # for is declared here; a new collection is a root or a child of one of this
-            # installation's collections (a global root holds no children).
-            parents = [{"value": str(row["saved_query_collection_id"]), "label": row["path"]}
-                       for row in self._collections if row["installation_id"] is not None]
-            actions.append({
-                "role": {"act": "create", "on": "query_edit", "field": "saved_query_collection_id"},
-                "command": {"command": "create_query_collection"},
-                "inputs": {"name": ["name"], "parent_collection_id": ["parent_collection_id"]},
-                "request": {"title": "New collection", "fields": [
-                    {"id": "name", "label": "Name", "kind": "text", "value": ""},
-                    {"id": "parent_collection_id", "label": "Parent", "kind": "select", "value": "",
-                     "options": [{"value": "", "label": "Top level"}, *parents]},
-                ], "actions": [{"id": "submit", "label": "Create"},
-                               {"id": "cancel", "label": "Cancel"}]},
-            })
         if modified and self.statement.strip():
             actions.append({"role": {"act": "save", "on": "query_edit"},
                             "command": {"command": "save_query"}})
@@ -768,7 +723,8 @@ class DatabaseQuery:
                             else (self.statement, self.sql_dialect,
                                   self.description, self.plan, self.saved_query_collection_id,
                                   tuple(self.backlog_ids or []), self.applied,
-                                  self._save_name, self.visibility) != self._saved_state)
+                                  self._save_name, self.visibility,
+                                  self.saved_query_collection_path) != self._saved_state)
             modified = modified or self._save_error is not None
             # Proposed settings on a query never saved are unsaved work (#1868).
             modified = modified or (self._proposed and self.saved_query_id is None)
@@ -805,7 +761,9 @@ class DatabaseQuery:
                     "description": self.description, "plan": self.plan, "applied": self.applied,
                     "backlog_ids": self.backlog_ids,
                     "saved_query_collection_id": self.saved_query_collection_id,
-                    # The collections it may be saved into, by path (#1982), once read.
+                    # Its collection by path, live, the same read-only and in Edit (#1982),
+                    # and the existing paths offered beside it once read.
+                    "saved_query_collection_path": self.saved_query_collection_path,
                     **({"collection_options": self._collection_options()}
                        if self._collections is not None else {}),
                 }} if settings_shown else {}),

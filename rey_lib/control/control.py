@@ -1433,7 +1433,8 @@ class Control:
                    description: Optional[str] = None, plan: Optional[str] = None,
                    backlog_ids: Optional[list[int]] = None,
                    signed_in: bool = False, applied: Optional[bool] = None,
-                   visibility: Optional[str] = None) -> dict[str, Any]:
+                   visibility: Optional[str] = None,
+                   saved_query_collection_path: Optional[str] = None) -> dict[str, Any]:
         """Save a query through the control procedure map and return its stored row.
 
         Installation/run/batch inputs come from this Control's existing map
@@ -1443,6 +1444,9 @@ class Control:
         substituting the service connection for the signed-in user's connection.
         ``visibility`` is the query's own (#2004): ``private`` or ``shared``; None
         keeps the stored value, and a new query is private unless stated shared.
+        ``saved_query_collection_path`` (#1982) names the destination collection by its
+        path (/owner/collection/...): the procedure uses it, or creates what is missing,
+        in the same call; None keeps ``saved_query_collection_id`` or the current one.
         """
         if applied is not None and type(applied) is not bool:
             raise ConfigError("Saved SQL applied must be boolean or unknown.")
@@ -1455,6 +1459,7 @@ class Control:
             "saved_query_collection_id": saved_query_collection_id,
             "description": description, "plan": plan, "backlog_ids": backlog_ids, "applied": applied,
             "visibility": visibility,
+            "saved_query_collection_path": saved_query_collection_path,
         }
         connection = connection_owner().configuration_connection(self._ctx)
         if connection is None:
@@ -1472,7 +1477,9 @@ class Control:
             raise ConfigError("The saved-query procedure did not return its stored row.")
         if saved.get("applied") is not None and type(saved["applied"]) is not bool:
             raise ConfigError("The saved-query procedure returned invalid applied metadata.")
-        for key, value in {"saved_query_collection_id": saved_query_collection_id,
+        for key, value in {"saved_query_collection_id": (saved_query_collection_id
+                                                         if saved_query_collection_path is None
+                                                         else None),
                            "description": description, "plan": plan, "applied": applied,
                            "visibility": visibility,
                            "backlog_ids": sorted(set(backlog_ids)) if backlog_ids is not None else None}.items():
@@ -1490,25 +1497,6 @@ class Control:
         if connection is None:
             raise ConfigError("Saved SQL requires the signed-in owner's configuration connection.")
         return self._signed_in_rows(connection, "list_query_collections", {})
-
-    def save_query_collection(self, name: str,
-                              parent_collection_id: Optional[int] = None) -> dict[str, Any]:
-        """Create a saved-query collection, at the root or beneath a parent (#1982).
-
-        Returns the created collection as ``saved_query_collections`` lists it.
-        """
-        if not isinstance(name, str) or not name.strip():
-            raise ConfigError("A saved-query collection requires a name.")
-        if parent_collection_id is not None and (type(parent_collection_id) is not int
-                                                 or parent_collection_id <= 0):
-            raise ConfigError("A saved-query collection parent requires a positive identity.")
-        _logger.debug("control: create saved-query collection parent=%s", parent_collection_id)
-        connection = connection_owner().configuration_connection(self._ctx)
-        if connection is None:
-            raise ConfigError("Saved SQL requires the signed-in owner's configuration connection.")
-        return self._signed_in_stored(connection, "save_query_collection", {
-            "name": name.strip(), "parent_collection_id": parent_collection_id,
-        }, "saved_query_collection_id")
 
     def update_transform_columns(self, transform_id: int, columns: list[dict[str, Any]],
                                  required: bool = True) -> list[int]:
