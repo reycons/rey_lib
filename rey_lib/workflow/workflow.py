@@ -87,7 +87,8 @@ class WorkflowStepGroup:
     """
 
     def __init__(self, workflow: "Workflow", name: str, ordinal: int,
-                 applications: Sequence[WorkflowProcess]) -> None:
+                 applications: Sequence[WorkflowProcess], *,
+                 mode: str = "sequential", max_parallel: int = 1) -> None:
         if not isinstance(name, str) or not name.strip():
             raise AppError("A Workflow step group requires a name.")
         if len({id(one) for one in applications}) != len(applications):
@@ -96,6 +97,43 @@ class WorkflowStepGroup:
         self.name = name
         self.ordinal = ordinal
         self.applications = tuple(applications)
+        if mode not in ("sequential", "parallel"):
+            raise AppError(f"step group '{name}': mode must be sequential or parallel.")
+        if isinstance(max_parallel, bool) or not isinstance(max_parallel, int) or max_parallel < 1:
+            raise AppError(f"step group '{name}': max_parallel must be a positive integer.")
+        self.mode = mode
+        self.max_parallel = max_parallel
+
+    def update(self, name: str, value: Any) -> None:
+        """Edit this group's execution settings; the Workflow's Save persists them."""
+        self.workflow.refuse_edit_while_directing()
+        if name == "mode":
+            if value not in ("sequential", "parallel"):
+                raise AppError(f"step group '{self.name}': invalid mode {value!r}.")
+            self.mode = value
+        elif name == "max_parallel":
+            if isinstance(value, str) and value.isdecimal():
+                value = int(value)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise AppError(f"step group '{self.name}': max_parallel must be a positive integer.")
+            self.max_parallel = value
+        else:
+            raise AppError(f"step group '{self.name}': no execution setting {name!r}.")
+        self.workflow._explicit_groups = True
+
+    def form(self) -> list[dict[str, Any]]:
+        """Execution controls presented through the existing object editor."""
+        fields = []
+        for name, label, value in (("mode", "Execution", self.mode),
+                                   ("max_parallel", "Parallel limit", self.max_parallel)):
+            field = fixed_field(name, label, value, "This group's execution settings.")
+            if name == "mode":
+                field.update(control="select", choices=["sequential", "parallel"])
+            field["command"] = {"command": "operate", "object": f"group:{self.ordinal}",
+                                "operation": "update", "arguments": {"name": name}}
+            field["value_input"] = "arguments.value"
+            fields.append(field)
+        return [definition_section(self.name, fields)]
 
     def add_application(self, application: WorkflowProcess, at: int) -> None:
         """Adopt one existing configured Application, without copying its state."""
@@ -140,13 +178,16 @@ class WorkflowStepGroup:
         self.workflow.renumber()
 
     def configured_definition(self) -> dict[str, Any]:
-        """Group membership only; application configuration stays on its owner."""
+        """Group membership and execution policy; application settings stay on their owner."""
         return {"name": self.name,
+                "mode": self.mode, "max_parallel": self.max_parallel,
                 "applications": [one.name for one in self.applications]}
 
     def projection(self) -> dict[str, Any]:
         """References to the same Application instances the Workflow presents."""
         return {"name": self.name, "ordinal": self.ordinal,
+                "mode": self.mode, "max_parallel": self.max_parallel,
+                "form": self.form(),
                 "applications": [{"ordinal": one.ordinal, "name": one.name,
                                   "application": one.application.name}
                                  for one in self.applications]}
@@ -344,7 +385,9 @@ class Workflow:
         assigned: set[int] = set()
         names: set[str] = set()
         for at, entry in enumerate(configured, start=1):
-            if not isinstance(entry, Mapping) or set(entry) != {"name", "applications"}:
+            if (not isinstance(entry, Mapping)
+                    or not {"name", "applications"} <= set(entry)
+                    or set(entry) - {"name", "applications", "mode", "max_parallel"}):
                 raise AppError(f"workflow '{self.name}': a group states name and applications.")
             name = entry["name"]
             if not isinstance(name, str) or not name.strip() or name in names:
@@ -360,7 +403,9 @@ class Workflow:
                                    "ambiguous or already grouped.")
                 assigned.add(id(matches[0]))
                 held.append(matches[0])
-            groups.append(WorkflowStepGroup(self, name, at, held))
+            groups.append(WorkflowStepGroup(self, name, at, held,
+                                            mode=entry.get("mode", "sequential"),
+                                            max_parallel=entry.get("max_parallel", 1)))
             names.add(name)
         if len(assigned) != len(processes):
             raise AppError(f"workflow '{self.name}': every application must belong to one group.")
@@ -694,13 +739,19 @@ class Workflow:
         return form_fields(self.form())
 
     def form(self) -> list[dict[str, Any]]:
-        """Its settings as its editor presents them (#1325): all of it the workflow's
-        own definition -- name, switch and configuration -- shown, not edited."""
+        """Its definition and owned group controls through the existing editor."""
+        selected = fixed_field("workflow.group", "Run group", self._selected.get("group", ""),
+                               "Choose one group, or clear to run the selected workflow path.")
+        selected.update(control="select", choices=["", *[one.name for one in self.groups]],
+                        command={"command": "operate", "object": "workflow",
+                                 "operation": "select", "arguments": {}},
+                        value_input="arguments.group")
         return [definition_section("Workflow", [
             fixed_field("workflow.name", "name", self.name, "The workflow's name."),
             fixed_field("workflow.enabled", "enabled", self.enabled, "Whether it may run."),
+            selected,
             *setting_form(self.configured_config, self.config),
-        ])]
+        ]), *[section for group in self.groups for section in group.form()]]
 
     @property
     def directing(self) -> bool:
@@ -938,7 +989,8 @@ class Workflow:
         config = deepcopy(self.configured_config or {})
         execution = dict(config.get("execution") or {})
         execution["steps"] = {
-            step.id: {"apply_only": step.apply_only, "always_run": step.always_run}
+            step.id: {"apply_only": step.apply_only, "always_run": step.always_run,
+                      "enabled": step.enabled}
             for step in self.steps.values()
         }
         if self._explicit_groups:
@@ -1228,6 +1280,7 @@ class Workflow:
                                 "fields": step.fields(),
                                 # The same settings as sections, as the editor presents them.
                                 "form": step.form(),
+                                "enabled": step.enabled,
                                 "apply_only": step.apply_only,
                                 "always_run": step.always_run,
                                 "state": step.state,
@@ -1275,6 +1328,7 @@ class Workflow:
                                 "ordinal": step.ordinal,
                                 "id": step.id,
                                 "operation": step.operation.name,
+                                "enabled": step.enabled,
                                 "apply_only": step.apply_only,
                                 "always_run": step.always_run,
                                 "state": step.state,
@@ -1294,6 +1348,7 @@ class Workflow:
         from_step: Optional[str] = None,
         to_step: Optional[str] = None,
         *,
+        group: Optional[str] = None,
         apply: bool = True,
         metadata: Optional[dict[str, Any]] = None,
     ) -> Optional[str]:
@@ -1317,6 +1372,8 @@ class Workflow:
         from_step, to_step : str | None
             Run the inclusive ordered range between them. A process name starts
             at its first step, or ends at its last.
+        group : str | None
+            Run this group's steps only; cannot be combined with a step path.
         metadata : dict | None
             Seeded into this direction's ``metadata``, which its Step Runs share.
 
@@ -1349,7 +1406,8 @@ class Workflow:
             self._observed_steps.clear()
             self._become(RUNNING)
             outcome = self._direct(self.runtime, apply=apply, step=step,
-                                   from_step=from_step, to_step=to_step, metadata=metadata)
+                                   from_step=from_step, to_step=to_step, group=group,
+                                   metadata=metadata)
             return outcome
         finally:
             try:
@@ -1368,6 +1426,7 @@ class Workflow:
         from_step: Optional[str],
         to_step: Optional[str],
         metadata: Optional[dict[str, Any]],
+        group: Optional[str] = None,
     ) -> Optional[str]:
         """The release itself, while this Workflow is RUNNING (see :meth:`direct`)."""
         name = self.name
@@ -1376,7 +1435,14 @@ class Workflow:
             return self._refused(ctx, apply=apply)
 
         steps = list(self.steps.values())
-        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
+        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step,
+                                group=group)
+        selected_steps = {steps[index] for index in selected}
+        if any(held.mode == "parallel" and any(
+                one in selected_steps
+                for application in held.applications for one in application.steps)
+               for held in self.groups):
+            raise AppError("Parallel group execution is not available.")
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._changed()
 
@@ -1411,9 +1477,9 @@ class Workflow:
                 # The step's indent level: workflow-step semantic level 5.
                 run_log.set_nest_level("workflow_step")
                 # A terminal run-time rule holds the step back: an earlier failure
-                # (unless always_run), or apply_only in a dry run. It is never
+                # (unless always_run), an Off toggle, or apply_only in a dry run. It is never
                 # released; the Step records its NOT RUN transition through its own Run.
-                if (first_failure is not None and not one.always_run) or (
+                if not one.enabled or (first_failure is not None and not one.always_run) or (
                     not apply and one.apply_only
                 ):
                     _logger.info("workflow '%s' step '%s' not released.", name, one.id)
@@ -1465,6 +1531,7 @@ class Workflow:
         step: Optional[str] = None,
         from_step: Optional[str] = None,
         to_step: Optional[str] = None,
+        group: Optional[str] = None,
     ) -> None:
         """Select a run path for review (#1735), executing nothing; no selector clears it.
 
@@ -1482,15 +1549,17 @@ class Workflow:
         if self.directing:
             raise AppError(f"workflow '{self.name}' is running: no path is selected meanwhile.")
         steps = list(self.steps.values())
-        if step is None and from_step is None and to_step is None:
+        if step is None and from_step is None and to_step is None and group in (None, ""):
             self._selected = {}
             self._direction_steps = ()
             self._observed_steps.clear()
             self._changed()
             return
-        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
+        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step,
+                                group=group)
         self._selected = {key: value for key, value in
-                          (("step", step), ("from_step", from_step), ("to_step", to_step))
+                          (("step", step), ("from_step", from_step), ("to_step", to_step),
+                           ("group", group))
                           if value is not None}
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._observed_steps.clear()
@@ -1503,6 +1572,7 @@ class Workflow:
         step: Optional[str],
         from_step: Optional[str],
         to_step: Optional[str],
+        group: Optional[str] = None,
     ) -> set[int]:
         """Resolve the set of step indices to execute (fail closed).
 
@@ -1517,6 +1587,11 @@ class Workflow:
         """
         name = self.name
         total = len(steps)
+        if group is not None:
+            if step is not None or from_step is not None or to_step is not None:
+                raise AppError(f"workflow '{name}': group cannot be combined with a step path.")
+            held = self.group(group)
+            return {index for index, one in enumerate(steps) if one.process in held.applications}
         if step is not None and (from_step is not None or to_step is not None):
             raise AppError(
                 f"workflow '{name}': 'step' cannot be combined with 'from_step'/'to_step'."

@@ -104,6 +104,7 @@ class WorkflowStep:
         settings: Mapping[str, Any],
         apply_only: bool = False,
         always_run: bool = False,
+        enabled: bool = True,
         governed_id: Any = None,
         configured_settings: Optional[Mapping[str, Any]] = None,
     ) -> None:
@@ -123,6 +124,8 @@ class WorkflowStep:
             The step's composed settings for this operation instance.
         apply_only, always_run : bool
             Engine flags, held for the Workflow.
+        enabled : bool
+            Whether Workflow may release this step. Defaults to On.
         governed_id : Any
             The governed row it was hydrated from, where it was.
 
@@ -156,6 +159,9 @@ class WorkflowStep:
                                          if governed_id is not None else frozenset())
         self.apply_only = apply_only
         self.always_run = always_run
+        if not isinstance(enabled, bool):
+            raise AppError(f"step '{id}': enabled must be a boolean.")
+        self.enabled = enabled
         self.process: Optional["WorkflowProcess"] = None
         self.state = PENDING
         self.current_run: Optional[Run] = None
@@ -188,6 +194,7 @@ class WorkflowStep:
         ``row.workflow_config.execution.steps[row.workflow_step_name]``. Both
         must be booleans; a missing or invalid value is refused, never filled
         from this constructor's defaults.
+        The optional ``enabled`` boolean defaults to On for existing definitions.
 
         Raises:
             AppError: Naming the step, when either control is missing or not a
@@ -214,6 +221,7 @@ class WorkflowStep:
             configured_settings=row.get("configured_step_settings"),
             apply_only=controls["apply_only"],
             always_run=controls["always_run"],
+            enabled=controls.get("enabled", True),
             governed_id=row.get("workflow_step_id"),
         )
 
@@ -299,7 +307,8 @@ class WorkflowStep:
 
         - **Workflow** -- what the workflow defines for this step: its name, label,
           position, and the engine controls (``apply_only``, ``always_run``) the
-          workflow's ``execution.steps`` states. Shown, not edited here.
+          workflow's ``execution.steps`` states. The On toggle is editable here;
+          the other authored properties remain shown.
         - **<application> · <operation>** -- the settings the application exposes to
           the workflow through this operation's contract, in the sections it
           describes (:func:`setting_form`), each editable where the contract allows.
@@ -315,6 +324,11 @@ class WorkflowStep:
         settings = setting_form(self.configured_settings, self.settings,
                                 self.operation.contract_definition, subject,
                                 references, self._selected)
+        enabled = fixed("step.enabled", "On", self.enabled,
+                        "Off steps are not released for execution.")
+        enabled["command"] = {"command": "operate", "object": subject,
+                              "operation": "set_enabled", "arguments": {}}
+        enabled["value_input"] = "arguments.enabled"
         # A feed is one of the feeds this step's own sanitization configures.
         feeds = (self.configured_settings.get("sanitization") or {}).get("feeds")
         if isinstance(feeds, Mapping):
@@ -325,6 +339,7 @@ class WorkflowStep:
 
         return [
             definition_section("Workflow", [
+                enabled,
                 fixed("step.name", "name", self.id, "The step's name in the workflow."),
                 fixed("step.label", "label", self.label, "What the step is called."),
                 fixed("step.ordinal", "ordinal", self.ordinal,
@@ -339,6 +354,15 @@ class WorkflowStep:
                 " · ".join(one for one in (application, self.operation.name) if one),
                 settings, self.operation.description),
         ]
+
+    def set_enabled(self, enabled: Any) -> None:
+        """Edit this step's execution toggle through its existing Workflow editor."""
+        if getattr(self._observer, "directing", False):
+            raise AppError(f"step '{self.id}' cannot be edited while its workflow runs.")
+        value = _from_text(self.id, "enabled", enabled, {"type": "boolean"})
+        if not isinstance(value, bool):
+            raise AppError(f"step '{self.id}': enabled must be a boolean.")
+        self.enabled = value
 
     def update(self, name: str, value: Any) -> None:
         """Edit one configured setting of this live step (#1325); nothing is written.
