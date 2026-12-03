@@ -899,41 +899,54 @@ class AI:
         measured in (``_history_part``), with its configured output size -- never the
         prepared history of the active conversation -- and runs with no conversation, so
         it can never itself prepare or condense: no recursion. Run by
-        AI.execute_recorded under the requesting task's origin, stored whole or not at
-        all (AIConversation.record_condensation) against the requesting run, and timed
-        on its own. A failed production is answered with its reason and stored nowhere
-        -- the segment stays a reference, tried again on a later request, never again in
-        this one. A failed store raises.
+        AI.execute_recorded under the requesting task's origin and run -- the served
+        run's evidence holds the production, as routing's does (#1400) -- and stored
+        whole or not at all (AIConversation.record_condensation) against that run, and
+        timed on its own. Its production is told apart from the request it served by its
+        own execution_id, recorded with it. Without a served run nothing is produced: a
+        condensation is never stored without its execution evidence. A failed
+        production is answered with its reason and stored nowhere -- the segment stays a
+        reference, tried again on a later request, never again in this one. One that a
+        concurrent request stored first is kept, and this one is not stored. A failed
+        store raises.
 
         Raises:
             AppError: As Control raises, when a produced condensation cannot be stored.
         """
         started = time.monotonic()
         first, last = int(segment["first_sequence"]), int(segment["last_sequence"])
+        produced: dict[str, Any] = {"first_sequence": first, "last_sequence": last}
+        if not served.isdigit():
+            produced.update(outcome="not_produced", reason="no run to record its production")
+            produced["duration_ms"] = round((time.monotonic() - started) * 1000, 1)
+            return produced
         originals = conversation.retrieve(first, last)["messages"]
         rendering = AI._history_part({"messages": originals})
-        produced: dict[str, Any] = {"first_sequence": first, "last_sequence": last,
-                                    "characters": len(rendering)}
+        produced["characters"] = len(rendering)
         content = ""
         try:
             self.rehydrate_task(runtime.shared_control, condenser.id, {
                 "input": AIInput.of(text(rendering), structured(
                     {"condensation_output_tokens": condenser.condensation_output_tokens})),
                 "origin_id": requesting.origin_id})
+            # Rehydrating starts the task afresh, so the run its evidence names is
+            # recorded again -- the served run (as routing's, #1400).
+            held = self.task(condenser.id)
+            held.record_run(served)
             result = self.execute_recorded(
-                self.task(condenser.id), None, run_log,
+                held, None, run_log,
                 source={"segment": {"first_sequence": first, "last_sequence": last},
                         "characters": len(rendering)},
                 source_record_type="condensation_input", runtime=runtime)
-            content = str(getattr(result.output, "text", "") or "").strip()
+            produced["execution_id"] = result.execution.execution_id
+            content = str(result.output.text or "").strip()
             if not content:
                 produced.update(outcome="failed", reason="the condensation task answered nothing")
         except AIError as failed:
             produced.update(outcome="failed", reason=str(failed))
         if content and "outcome" not in produced:
-            conversation.record_condensation(segment, content,
-                                             int(served) if served.isdigit() else None)
-            produced["outcome"] = "stored"
+            stored = conversation.record_condensation(segment, content, int(served))
+            produced["outcome"] = "stored" if stored else "kept_existing"
         produced["duration_ms"] = round((time.monotonic() - started) * 1000, 1)
         return produced
 
