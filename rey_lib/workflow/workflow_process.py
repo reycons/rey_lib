@@ -147,6 +147,60 @@ class WorkflowStepGroup:
                 "members": [_member_key(member) for member in self.members],
                 "form": self.form()}
 
+    # -- its own members (#2132), by the rules its Application path follows --------
+
+    def add_step(self, operation: str, name: str, after: Optional[str] = None) -> WorkflowStep:
+        """Add a step of its Application to its members, after ``after`` or at the end."""
+        workflow = self._editing()
+        step = self.process._new_step(workflow, operation, name)
+        _place(self, step, after)
+        workflow.adopt(step)
+        workflow.renumber()
+        return step
+
+    def remove_step(self, name: str) -> None:
+        """Remove one of its own member steps from the working definition."""
+        workflow = self._editing()
+        if isinstance(_named(self, name), WorkflowStepGroup):
+            raise AppError(f"step group '{self.name}': '{name}' is a group, not a step.")
+        _remove(self, name)
+        workflow.renumber()
+
+    def move_step(self, name: str, to: int) -> None:
+        """Move one of its own member steps to position ``to`` (0-based)."""
+        workflow = self._editing()
+        if isinstance(_named(self, name), WorkflowStepGroup):
+            raise AppError(f"step group '{self.name}': '{name}' is a group, not a step.")
+        _move(self, name, to)
+        workflow.renumber()
+
+    def add_group(self, name: str, mode: str = "sequential",
+                  after: Optional[str] = None) -> "WorkflowStepGroup":
+        """Add an empty nested Step Group to its members, after ``after`` or at the end."""
+        workflow = self._editing()
+        _free_name(workflow, name, f"step group '{self.name}': a new group")
+        group = WorkflowStepGroup(name=name, mode=mode)
+        group.process = self.process
+        _place(self, group, after)
+        workflow.renumber()
+        return group
+
+    def remove_group(self, name: str) -> None:
+        """Remove one of its own nested groups, with the members it holds."""
+        workflow = self._editing()
+        if not isinstance(_named(self, name), WorkflowStepGroup):
+            raise AppError(f"step group '{self.name}': '{name}' is a step, not a group.")
+        _remove(self, name)
+        workflow.renumber()
+
+    def move_group(self, name: str, to: int) -> None:
+        """Move one of its own nested groups to position ``to`` (0-based)."""
+        workflow = self._editing()
+        if not isinstance(_named(self, name), WorkflowStepGroup):
+            raise AppError(f"step group '{self.name}': '{name}' is a step, not a group.")
+        _move(self, name, to)
+        workflow.renumber()
+
     def execute(self, start: Callable[[Any, bool], Future], admitted: Callable[[Any], bool],
                 blocked: bool) -> Future:
         """Execute its admitted members as its mode says; a Future of whether any failed.
@@ -247,6 +301,75 @@ def _all_of(futures: Sequence[Future]) -> Future:
     for one in futures:
         one.add_done_callback(check)
     return done
+
+
+def _held(container: Any) -> tuple[Any, ...]:
+    """A container's immediate members: an Application path or a group's members."""
+    return container.path if isinstance(container, WorkflowProcess) else container.members
+
+
+def _hold(container: Any, members: Sequence[Any]) -> None:
+    """Set a container's immediate members, in order."""
+    if isinstance(container, WorkflowProcess):
+        container.path = tuple(members)
+    else:
+        container.members = tuple(members)
+
+
+def _named(container: Any, name: str) -> Any:
+    """The container's immediate member of that name, Step or Step Group.
+
+    Raises:
+        AppError: When it holds none; a nested member is its own group's to edit.
+    """
+    found = next((one for one in _held(container)
+                  if (one.name if isinstance(one, WorkflowStepGroup) else one.id) == name),
+                 None)
+    if found is None:
+        raise AppError(f"'{_label(container)}' holds no step or group '{name}'.")
+    return found
+
+
+def _label(container: Any) -> str:
+    return container.name
+
+
+def _free_name(workflow: "Workflow", name: str, what: str) -> None:
+    """Refuse a blank name, or one a step or group of the Workflow already has.
+
+    Steps and Step Groups share one namespace: a selection names either (#2132).
+    """
+    if not str(name or "").strip():
+        raise AppError(f"{what} needs a name.")
+    if name in workflow.steps or any(one.name == name for one in workflow.groups):
+        raise AppError(f"workflow '{workflow.name}' already has a step or group '{name}'.")
+
+
+def _place(container: Any, member: Any, after: Optional[str]) -> None:
+    """Put ``member`` after the immediate member ``after`` names, or at the end."""
+    held = list(_held(container))
+    landed = len(held) if after is None else held.index(_named(container, after)) + 1
+    held.insert(landed, member)
+    _hold(container, held)
+
+
+def _remove(container: Any, name: str) -> Any:
+    """Take the immediate member of that name out of the container; it is answered."""
+    member = _named(container, name)
+    _hold(container, [one for one in _held(container) if one is not member])
+    return member
+
+
+def _move(container: Any, name: str, to: int) -> None:
+    """Move the immediate member of that name to position ``to`` (0-based)."""
+    member = _named(container, name)
+    held = _held(container)
+    position = position_at(to, len(held), f"'{_label(container)}': member")
+    if held.index(member) == position:
+        return
+    reordered = [one for one in held if one is not member]
+    reordered.insert(position, member)
+    _hold(container, reordered)
 
 
 def _steps_of(member: Any) -> tuple[WorkflowStep, ...]:
@@ -408,11 +531,20 @@ class WorkflowProcess:
                 operation the application does not publish or approve.
         """
         workflow = self._editing()
-        if not str(name or "").strip():
-            raise AppError(f"process '{self.name}': a new step needs a name.")
-        if name in workflow.steps:
-            raise AppError(f"workflow '{workflow.name}' already has a step '{name}'.")
-        landed = len(self.path) if after is None else self.path.index(self._step_named(after)) + 1
+        step = self._new_step(workflow, operation, name)
+        _place(self, step, after)
+        workflow.adopt(step)
+        workflow.renumber()
+        return step
+
+    def _new_step(self, workflow: "Workflow", operation: str, name: str) -> WorkflowStep:
+        """A new step of this Application, for this path or one of its groups.
+
+        Raises:
+            AppError: For a blank name, a name a step or group already has, or an
+                operation the application does not publish or approve.
+        """
+        _free_name(workflow, name, f"process '{self.name}': a new step")
         published = next((one for one in self.application.workflow_operations
                           if one.name == operation), None)
         sample = deepcopy(dict(published.contract_sample)) if published is not None else {}
@@ -430,24 +562,56 @@ class WorkflowProcess:
             always_run=False,
         )
         step.process = self
-        path = list(self.path)
-        path.insert(landed, step)
-        self.path = tuple(path)
-        workflow.adopt(step)
-        workflow.renumber()
         return step
 
     def remove_step(self, name: str) -> None:
-        """Remove one of its steps from the working definition; nothing is written.
+        """Remove one of its own path's steps from the working definition.
+
+        A step held by a Step Group is that group's to remove (#2132). Nothing is
+        written.
 
         Raises:
-            AppError: While the Workflow runs, outside a Workflow, or when this
-                process holds no step of that name.
+            AppError: While the Workflow runs, outside a Workflow, or when its path
+                holds no step of that name.
         """
         workflow = self._editing()
-        step = self._step_named(name)
-        self.path = tuple(one for one in self.path if one is not step)
+        _remove(self, self._step_named(name).id)
         workflow.renumber()
+
+    def add_group(self, name: str, mode: str = "sequential",
+                  after: Optional[str] = None) -> WorkflowStepGroup:
+        """Add an empty Step Group to its own path, after ``after`` or at the end.
+
+        Raises:
+            AppError: While the Workflow runs, for a blank or taken name, an invalid
+                mode, or an ``after`` its path does not hold.
+        """
+        workflow = self._editing()
+        _free_name(workflow, name, f"process '{self.name}': a new group")
+        group = WorkflowStepGroup(name=name, mode=mode)
+        group.process = self
+        _place(self, group, after)
+        workflow.renumber()
+        return group
+
+    def remove_group(self, name: str) -> None:
+        """Remove one of its own path's groups, with the members it holds."""
+        workflow = self._editing()
+        _remove(self, self._group_named(name).name)
+        workflow.renumber()
+
+    def move_group(self, name: str, to: int) -> None:
+        """Move one of its own path's groups to position ``to`` (0-based)."""
+        workflow = self._editing()
+        _move(self, self._group_named(name).name, to)
+        workflow.renumber()
+
+    def _group_named(self, name: str) -> WorkflowStepGroup:
+        """The Step Group of that name among its own path members."""
+        member = _named(self, name)
+        if not isinstance(member, WorkflowStepGroup):
+            raise AppError(f"process '{self.name}': '{name}' is a step, not a group.")
+        return member
 
     def move_step(self, name: str, to: int) -> None:
         """Move one of its steps to position ``to`` (0-based) in its own path.
@@ -460,13 +624,7 @@ class WorkflowProcess:
                 process holds no step of that name, or ``to`` names no position.
         """
         workflow = self._editing()
-        step = self._step_named(name)
-        position = position_at(to, len(self.path), f"process '{self.name}': step")
-        if self.path.index(step) == position:
-            return
-        path = [one for one in self.path if one is not step]
-        path.insert(position, step)
-        self.path = tuple(path)
+        _move(self, self._step_named(name).id, to)
         workflow.renumber()
 
     def _step_named(self, name: str) -> WorkflowStep:
