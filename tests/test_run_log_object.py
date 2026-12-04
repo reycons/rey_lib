@@ -175,7 +175,9 @@ class TestTheDatabaseOutputUsesTheGovernedRoutine:
             "count_name": "a", "count": 1}
         assert payload["run_timestamp"] == run_log.run_timestamp
         assert row["payloads"]["sql_execution"] is None
-        assert "batch_step_id" not in row  # Control attaches its own open step
+        # A process-level record names no step; Control places it under the batch
+        # root. A step's record carries the batch step its Run opened (#1989).
+        assert row["batch_step_id"] is None
         assert row["required"] is True
 
     def test_without_a_control_it_is_a_write_fault_not_a_crash(self, tmp_path: Path) -> None:

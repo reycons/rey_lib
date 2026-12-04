@@ -17,8 +17,7 @@ Backlog: logging.app_logger.s8_json_output_cleanup.
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
-from typing import Any, Iterator, Optional
+from typing import Any, Optional
 
 __all__ = ["DatabaseLogWriter", "LogWriter", "build_log_writer"]
 
@@ -127,8 +126,11 @@ class DatabaseLogWriter:
             row[payload_column] = _encoded(payload)
         return {column: value for column, value in row.items() if value is not None}
 
-    def write(self, record: dict[str, Any]) -> Any:
+    def write(self, record: dict[str, Any], *, batch_step_id: Optional[int] = None) -> Any:
         """Write one record as a ``control.run_log`` row; the ``run_log_id`` it was given.
+
+        ``batch_step_id`` is the step the record's Run opened (#1989); None for a
+        process-level record.
 
         Raises:
             ConfigError: When no Control was handed to this writer.
@@ -147,6 +149,7 @@ class DatabaseLogWriter:
             contains_sensitive_data=row.get("contains_sensitive_data"),
             payloads={column: row.get(column) for column in TYPE_PAYLOAD_COLUMNS.values()},
             required=True,
+            batch_step_id=batch_step_id,
         )
 
 
@@ -160,49 +163,28 @@ class LogWriter:
 
     def __init__(self, database: DatabaseLogWriter) -> None:
         self._database = database
-        self._persisting = False
 
-    @property
-    def persisting(self) -> bool:
-        """Whether a record is being persisted now; records produced meanwhile are dropped."""
-        return self._persisting
-
-    @contextmanager
-    def persistence(self) -> Iterator[None]:
-        """Mark a block as the logging output's own persistence work.
-
-        The database output executes SQL, and SQL execution is a logged event,
-        so a call made on the output's behalf produces records while it runs.
-        Those are not run evidence -- they describe the log writing, not the
-        application working -- and persisting them would call the database to
-        record the call that was recording something, without end. A record
-        produced inside this block is not written anywhere.
-        """
-        outer = self._persisting
-        self._persisting = True
-        try:
-            yield
-        finally:
-            self._persisting = outer
-
-    def write(self, record: dict[str, Any]) -> Optional[int]:
+    def write(self, record: dict[str, Any], *,
+              batch_step_id: Optional[int] = None) -> Optional[int]:
         """Write one built record to the control database.
+
+        The write is the run log's own persistence, which Control makes without
+        a run log (#1989): it produces no record of its own, so nothing written
+        here re-enters it and no other execution's record is held back.
 
         Args:
             record: The record as built; the database keeps it whole.
+            batch_step_id: The step the record's Run opened; None for a
+                process-level record.
 
         Returns:
-            The ``run_log_id`` the database minted, or None when the record was
-            produced inside the guard.
+            The ``run_log_id`` the database minted.
 
         Raises:
             Whatever the database output raises. The caller decides how a failed
             write is reported; logging must not mask execution.
         """
-        if self._persisting:
-            return None
-        with self.persistence():
-            run_log_id = self._database.write(record)
+        run_log_id = self._database.write(record, batch_step_id=batch_step_id)
         record["run_log_id"] = run_log_id
         return run_log_id
 
@@ -213,10 +195,7 @@ class LogWriter:
         database, the one output every process shares. Unlike ``write``, the
         minted id is not stamped on the record.
         """
-        if self._persisting:
-            return None
-        with self.persistence():
-            return self._database.write(record)
+        return self._database.write(record)
 
 
 def build_log_writer(ctx: Any, operation: str = "app") -> LogWriter:

@@ -2003,14 +2003,14 @@ class DatabaseProcedure(DatabaseRoutine):
 
     @classmethod
     def resolve(
-        cls, conn: Any, routine: str, adapter: Any = None,
+        cls, conn: Any, routine: str, adapter: Any = None, *, logged: bool = True,
     ) -> "DatabaseProcedure":
         """The one procedure ``schema.name`` names, as its provider lists it (backlog 822).
 
         Raises:
             ConfigError: When no procedure has that name, or several overloads do.
         """
-        return _resolved_routine(cls, conn, routine, adapter or _adapter())
+        return _resolved_routine(cls, conn, routine, adapter or _adapter(), logged=logged)
 
     @classmethod
     def read(
@@ -2023,17 +2023,20 @@ class DatabaseProcedure(DatabaseRoutine):
         """
         return _read_routine(cls, "procedures", conn, identity, adapter)
 
-    def call(self, conn: Any, arguments: dict[str, Any], adapter: Any = None) -> Any:
+    def call(self, conn: Any, arguments: dict[str, Any], adapter: Any = None, *,
+             logged: bool = True) -> Any:
         """Call this procedure with these named arguments (backlog 822).
 
         A procedure is CALLed whatever it returns; what comes back is its OUT
         row, or None. The arguments are checked against its parameters first.
+        ``logged`` False: the caller does not record this call (#1989).
 
         Raises:
             ConfigError: When an argument names no input parameter, or a
                 required input is missing.
         """
-        return _called(self, conn, arguments, _procedure_shape(), adapter or _adapter())
+        return _called(self, conn, arguments, _procedure_shape(), adapter or _adapter(),
+                       logged=logged)
 
     def check_arguments(self, names: Iterable[str]) -> None:
         """Refuse argument names this routine cannot take, or a required input left out (822).
@@ -2124,14 +2127,16 @@ class DatabaseFunction(DatabaseRoutine):
 
     @classmethod
     def resolve(
-        cls, conn: Any, routine: str, adapter: Any = None,
+        cls, conn: Any, routine: str, adapter: Any = None, *, logged: bool = True,
     ) -> "DatabaseFunction":
         """The one function ``schema.name`` names, as its provider lists it (backlog 822).
+
+        ``logged`` False: the caller does not record this resolution (#1989).
 
         Raises:
             ConfigError: When no function has that name, or several overloads do.
         """
-        return _resolved_routine(cls, conn, routine, adapter or _adapter())
+        return _resolved_routine(cls, conn, routine, adapter or _adapter(), logged=logged)
 
     @classmethod
     def read(
@@ -2144,18 +2149,21 @@ class DatabaseFunction(DatabaseRoutine):
         """
         return _read_routine(cls, "functions", conn, identity, adapter)
 
-    def call(self, conn: Any, arguments: dict[str, Any], adapter: Any = None) -> Any:
+    def call(self, conn: Any, arguments: dict[str, Any], adapter: Any = None, *,
+             logged: bool = True) -> Any:
         """Call this function with these named arguments (backlog 822).
 
         Its own return characteristic decides the invocation: a function that
         returns rows answers its rows, any other its one value. The arguments
-        are checked against its parameters first.
+        are checked against its parameters first. ``logged`` False: the caller
+        does not record this call (#1989).
 
         Raises:
             ConfigError: When an argument names no input parameter, a required
                 input is missing, or no source said whether it returns rows.
         """
-        return _called(self, conn, arguments, _function_shape(self), adapter or _adapter())
+        return _called(self, conn, arguments, _function_shape(self), adapter or _adapter(),
+                       logged=logged)
 
     def check_arguments(self, names: Iterable[str]) -> None:
         """Refuse argument names this routine cannot take, or a required input left out (822).
@@ -2953,7 +2961,8 @@ def _return_characteristics(build: Any, entry: dict[str, Any]) -> dict[str, Any]
     return {"returns_rows": None if returns_rows is None else bool(returns_rows)}
 
 
-def _resolved_routine(owner: type, conn: Any, routine: str, adapter: Any) -> Any:
+def _resolved_routine(owner: type, conn: Any, routine: str, adapter: Any, *,
+                      logged: bool = True) -> Any:
     """The one routine of ``owner``'s kind that ``schema.name`` names (backlog 822).
 
     Read from the provider's listing -- the same source that fills the Database
@@ -2967,19 +2976,25 @@ def _resolved_routine(owner: type, conn: Any, routine: str, adapter: Any) -> Any
     kind = "procedure" if owner is DatabaseProcedure else "function"
     schema, dot, name = str(routine or "").strip().partition(".")
     if not (dot and schema and name):
-        _logger.debug("database_objects: refusing %s '%s': not schema-qualified", kind, routine)
+        if logged:
+            _logger.debug("database_objects: refusing %s '%s': not schema-qualified",
+                          kind, routine)
         raise ConfigError(
             f"database_objects: '{routine}' is not a schema-qualified routine name."
         )
     lister = adapter.list_procedures if owner is DatabaseProcedure else adapter.list_functions
-    _logger.debug("database_objects: resolving %s %s.%s from the catalog", kind, schema, name)
+    if logged:
+        _logger.debug("database_objects: resolving %s %s.%s from the catalog",
+                      kind, schema, name)
     matches = [entry for entry in (lister(conn, schema) or []) if entry.get("name") == name]
     if not matches:
-        _logger.debug("database_objects: refusing %s %s.%s: not listed", kind, schema, name)
+        if logged:
+            _logger.debug("database_objects: refusing %s %s.%s: not listed", kind, schema, name)
         raise ConfigError(f"database_objects: no {kind} {schema}.{name} exists.")
     if len(matches) > 1:
-        _logger.debug("database_objects: refusing %s %s.%s: %d overloads",
-                      kind, schema, name, len(matches))
+        if logged:
+            _logger.debug("database_objects: refusing %s %s.%s: %d overloads",
+                          kind, schema, name, len(matches))
         signatures = ", ".join(f"({m.get('signature') or ''})" for m in matches)
         raise ConfigError(
             f"database_objects: {kind} {schema}.{name} is overloaded -- {signatures} -- "
@@ -3045,17 +3060,20 @@ def _check_arguments(routine: Any, names: Iterable[str]) -> None:
         )
 
 
-def _called(routine: Any, conn: Any, arguments: dict[str, Any], shape: Any, adapter: Any) -> Any:
+def _called(routine: Any, conn: Any, arguments: dict[str, Any], shape: Any, adapter: Any, *,
+            logged: bool = True) -> Any:
     """Check the arguments against the routine's parameters, then call it once (822).
 
     A required input is one the provider says has no default; an unknown
-    default is not treated as required.
+    default is not treated as required. ``logged`` False is a call its caller
+    does not record (#1989): it emits no diagnostic record either.
     """
     from rey_lib.db.routine_call import InvocationShape, RoutineCall  # noqa: PLC0415
 
     _check_arguments(routine, arguments)
     qualified = f"{routine.identity.schema}.{routine.identity.name}"
-    _logger.debug("database_objects: calling %s as %s", qualified, shape.value)
+    if logged:
+        _logger.debug("database_objects: calling %s as %s", qualified, shape.value)
     # The routine's own declared types travel with the call, so a provider can
     # hand each value over in the form its parameter takes (an array as an array).
     declared = {p.name: p.type for p in (routine.parameters or ())}

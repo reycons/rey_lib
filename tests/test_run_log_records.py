@@ -111,8 +111,8 @@ def test_records_carry_run_id_and_group(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
     run_log = _log(ctx, tmp_path)
     log_run_start(run_log)
-    log_step_start(run_log, "load_data", 1, step_type="loader")
-    log_step_end(run_log, "load_data", "success")
+    _, batch_step_id = log_step_start(run_log, "load_data", 1, step_type="loader")
+    log_step_end(run_log, "load_data", "success", batch_step_id=batch_step_id)
     log_run_summary(run_log, {"steps": 1, "status": "success"})
     log_run_complete(run_log, "success")
 

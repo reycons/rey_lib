@@ -103,7 +103,7 @@ def _ctx(tmp_path: Path, **extra: Any):
             super().__init__(control=None)
             self._minted = 0
 
-        def write(self, record):
+        def write(self, record, *, batch_step_id=None):
             _CONTROL_CALLS.append(("insert_run_log_row", {
                 **self.row(record), "batch_id": control.batch_id,
             }, True))
@@ -157,8 +157,8 @@ class TestDbMode:
         run_log = _ctx(tmp_path)
 
         log_run_start(run_log, operation="scan")
-        log_step_start(run_log, "extract", 1)
-        log_step_end(run_log, "extract", "success")
+        _, batch_step_id = log_step_start(run_log, "extract", 1)
+        log_step_end(run_log, "extract", "success", batch_step_id=batch_step_id)
         log_run_complete(run_log, "success")
 
         # Neither start_batch nor end_batch: the batch lifecycle belongs to

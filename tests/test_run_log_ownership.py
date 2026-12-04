@@ -575,37 +575,28 @@ class TestTheControlLifecycleOwnsTheBatch:
             "it to the context and fail the teardown of every DB-logging run"
         )
 
-    def test_a_record_raised_by_persistence_is_not_written(self, tmp_path) -> None:
-        """The DB sink runs SQL, and SQL execution is a logged event.
+    def test_the_run_logs_own_persistence_is_not_recorded(self) -> None:
+        """Logging persistence produces no record that would need persisting (#1989).
 
-        Without this the run log would record its own writes as run evidence,
-        and persisting those would call the database to record the call that
-        was recording something.
+        Control writes a record, opens a step and closes it without a run log, so
+        none of those calls records an SQL_EXECUTION or a diagnostic record, and
+        nothing re-enters the writer. No shared guard drops other records.
         """
-        from tests.conftest import MintingDatabaseWriter, make_run_log, written_records
-        from rey_lib.logs.sql_records import log_sql_execution
+        from rey_lib.control.control import Control
 
-        events: list = []
-        holder: dict = {}
+        calls: list = []
+        control = Control.__new__(Control)
+        control._ctx = None
+        control.batch_id = None
+        control.batch_root_step_id = 1
+        control._call = lambda name, values, required=False, logged=True: (
+            calls.append((name, logged)))
 
-        class _Database(MintingDatabaseWriter):
-            def write(self, record) -> int:
-                events.append(record["record_type"])
-                # What every real database write does: run SQL, a logged event.
-                log_sql_execution(holder["run_log"], operation="insert run_log row",
-                                  status="success")
-                return super().write(record)
+        control.write_run_log_record(run_id=1, parent_run_log_id=None, nest_level=1,
+                                     record_type="ROW_COUNT", record_group="execution",
+                                     record_schema_version=1)
+        control.start_step(step_name="s")
+        control.end_step(status="ok", batch_step_id=2)
 
-        run_log = make_run_log(tmp_path)
-        run_log.writer._database = _Database()
-        holder["run_log"] = run_log
-
-        run_log.append("ROW_COUNT", count_name="c", count=1)
-
-        assert events == ["ROW_COUNT"], (
-            f"persistence recursed or recorded itself: {events}"
-        )
-        written = written_records(run_log)
-        assert [r["record_type"] for r in written] == ["ROW_COUNT"], (
-            "the run log recorded its own persistence as run evidence"
-        )
+        assert calls == [("write_run_log_record", False), ("start_step", False),
+                         ("end_step", False)]

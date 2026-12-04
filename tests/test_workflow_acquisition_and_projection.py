@@ -133,7 +133,6 @@ def test_the_projection_is_the_hydrated_hierarchy_and_reads_nothing() -> None:
         "state": "IDLE",
         # No path selected (#1735): nothing on it.
         "on_path": False,
-        "released": None,
         "focus": None,
         "processes": [
             {
@@ -211,7 +210,7 @@ def test_a_selected_path_is_lit_for_review_and_run_directs_it() -> None:
     workflow.select(to_step="s1")
 
     # Nothing ran: no step was released, every step keeps its state.
-    assert workflow.released is None
+    assert all(step.current_run is None for step in workflow.steps.values())
     assert [step.state for step in workflow.steps.values()] == [
         step["state"] for process in projection["processes"] for step in process["steps"]]
     # The path is lit through the existing relationships: its entry, PENDING.
@@ -386,7 +385,6 @@ def test_the_definition_is_what_the_workflow_is_and_where_it_stands() -> None:
         "name": "code_index",
         "enabled": True,
         "state": "IDLE",
-        "released": None,
         "processes": [
             {
                 "ordinal": 1,

@@ -90,9 +90,10 @@ class MintingDatabaseWriter(DatabaseLogWriter):
         super().__init__(control=None)
         self.rows: list[dict[str, Any]] = []
 
-    def write(self, record: dict[str, Any]) -> int:
+    def write(self, record: dict[str, Any], *, batch_step_id: Any = None) -> int:
         run_log_id = len(self.rows) + 1
-        self.rows.append({"run_log_id": run_log_id, **self.row(record)})
+        self.rows.append({"run_log_id": run_log_id, "batch_step_id": batch_step_id,
+                          **self.row(record)})
         return run_log_id
 
 

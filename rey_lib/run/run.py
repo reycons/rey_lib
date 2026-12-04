@@ -73,8 +73,6 @@ from typing import Any, Callable, Iterator, Optional
 
 from rey_lib.errors.error_utils import AppError, build_safe_error_payload
 from rey_lib.logs import (
-    bind_step,
-    clear_step,
     log_step_end,
     log_step_failure,
     log_step_start,
@@ -164,6 +162,14 @@ class AppExecute:
         self.artifacts: list[Any] = []
         #: The STEP_FAILURE record id when the step failed in execution.
         self.failure_record_id: Any = None
+        #: The batch step this Run's step opened, and closes (#1989). This Run's
+        #: own: steps of a parallel group are open at once on one Control.
+        self.batch_step_id: Optional[int] = None
+        #: Where this Run's step stands (#1989): its sequence in the direction,
+        #: and the nest level and parent record its records are written at.
+        self.step_sequence: Optional[int] = None
+        self.log_nest_level: int = 0
+        self.log_parent_run_log_id: Optional[int] = None
         #: This run's own stdout (#1311): what the application's objects wrote to
         #: it, in order. A child run's is its own and is never its parent's, so it
         #: is not shared by ``start(parent=...)``. Guarded, because the objects
@@ -350,86 +356,92 @@ class AppExecute:
         """
         run_log = self.log
         step_name = step.label or step.id
-        bind_step(
-            step_id=step.id,
-            step_name=step_name,
-            step_sequence=sequence,
-            workflow_name=workflow_name,
-        )
         # One monotonic mark, read again at whichever STEP_END the step reaches.
         step_started = time.monotonic()
         status = SUCCEEDED
+        # Handler, lifecycle, file and result evidence sits beneath STEP_START, at
+        # this Run's own position (#1989).
+        self._open_step(run_log, step, step_name, sequence)
         try:
-            log_step_start(
-                run_log, step_name, sequence, step_type=step.process_name, step_id=step.id
-            )
-            # Handler, lifecycle, file and result evidence sits beneath STEP_START.
-            run_log.enter()
-            try:
-                try:
-                    # The canonical step itself goes too: what its operation needs
-                    # of its application's configuration is its parent process's
-                    # (step.process.config), already hydrated (backlog 947).
-                    from rey_lib.db.connection import workflow_connections
+            # The canonical step itself goes too: what its operation needs
+            # of its application's configuration is its parent process's
+            # (step.process.config), already hydrated (backlog 947).
+            from rey_lib.db.connection import workflow_connections
 
-                    with workflow_connections(ctx, step):
-                        result = step.implementation(ctx, run_log, step.settings, self, step)
-                except Exception as exc:  # noqa: BLE001 — canonical execution boundary
-                    error_payload = build_safe_error_payload(
-                        exc,
-                        message=f"workflow '{workflow_name}' step '{step.id}' failed",
-                        failed_step_id=step.id,
-                        failed_step_name=step_name,
-                        failed_step_sequence=sequence,
-                    )
-                    failure_message = str(error_payload["message"])
-                    # Handled -- recorded, and settled as a failed Run rather
-                    # than raised -- so reported here (rule 79).
-                    error = exc if isinstance(exc, AppError) else AppError(
-                        f"workflow '{workflow_name}' step '{step.id}' failed")
-                    if error is not exc:
-                        error.__cause__ = exc
-                    error.report(
-                        f"workflow '{workflow_name}' step '{step.id}'", source=__name__
-                    )
-                    self.failure_record_id = log_step_failure(run_log, **error_payload)
-                    log_step_end(run_log, step_name, "failed", message=failure_message,
-                                 duration_ms=monotonic_ms(step_started))
-                    self.error = failure_message
-                    status = FAILED
-                else:
-                    returned = (
-                        str(getattr(result, "status", "ok")) if result is not None else "ok"
-                    )
-                    self.detail = (
-                        str(getattr(result, "detail", "")) if result is not None else ""
-                    )
-                    self.artifacts = (
-                        list(getattr(result, "artifacts", []) or [])
-                        if result is not None else []
-                    )
-                    log_step_end(run_log, step_name, returned, message=self.detail,
-                                 duration_ms=monotonic_ms(step_started))
-                    if returned == "failed":
-                        failure_message = self.detail or f"workflow step '{step.id}' failed."
-                        self.failure_record_id = log_step_failure(run_log,
-                            failed_step_id=step.id,
-                            failed_step_name=step_name,
-                            message=failure_message,
-                            error_type="WorkflowStepFailed",
-                            error_message=failure_message,
-                            sanitized_exception=failure_message,
-                            failed_step_sequence=sequence,
-                        )
-                        status = FAILED
-                    elif returned == "skipped":
-                        status = SKIPPED
-            finally:
-                # The depth entered beneath STEP_START is left again.
-                run_log.exit()
-        finally:
-            clear_step()
+            with workflow_connections(ctx, step):
+                result = step.implementation(ctx, run_log, step.settings, self, step)
+        except Exception as exc:  # noqa: BLE001 — canonical execution boundary
+            error_payload = build_safe_error_payload(
+                exc,
+                message=f"workflow '{workflow_name}' step '{step.id}' failed",
+                failed_step_id=step.id,
+                failed_step_name=step_name,
+                failed_step_sequence=sequence,
+            )
+            failure_message = str(error_payload["message"])
+            # Handled -- recorded, and settled as a failed Run rather
+            # than raised -- so reported here (rule 79).
+            error = exc if isinstance(exc, AppError) else AppError(
+                f"workflow '{workflow_name}' step '{step.id}' failed")
+            if error is not exc:
+                error.__cause__ = exc
+            error.report(
+                f"workflow '{workflow_name}' step '{step.id}'", source=__name__
+            )
+            self.failure_record_id = log_step_failure(run_log, run=self, **error_payload)
+            log_step_end(run_log, step_name, "failed", message=failure_message,
+                         batch_step_id=self.batch_step_id, run=self,
+                         duration_ms=monotonic_ms(step_started))
+            self.error = failure_message
+            status = FAILED
+        else:
+            returned = (
+                str(getattr(result, "status", "ok")) if result is not None else "ok"
+            )
+            self.detail = (
+                str(getattr(result, "detail", "")) if result is not None else ""
+            )
+            self.artifacts = (
+                list(getattr(result, "artifacts", []) or [])
+                if result is not None else []
+            )
+            log_step_end(run_log, step_name, returned, message=self.detail,
+                         batch_step_id=self.batch_step_id, run=self,
+                         duration_ms=monotonic_ms(step_started))
+            if returned == "failed":
+                failure_message = self.detail or f"workflow step '{step.id}' failed."
+                self.failure_record_id = log_step_failure(run_log,
+                    failed_step_id=step.id,
+                    failed_step_name=step_name,
+                    message=failure_message,
+                    error_type="WorkflowStepFailed",
+                    error_message=failure_message,
+                    sanitized_exception=failure_message,
+                    failed_step_sequence=sequence,
+                    run=self,
+                )
+                status = FAILED
+            elif returned == "skipped":
+                status = SKIPPED
         self.finish(status)
+
+    def _open_step(self, run_log: Any, step: Any, step_name: str, sequence: int) -> None:
+        """Write this Run's STEP_START and open its batch step, at its own position (#1989).
+
+        The Run starts where the Workflow placed its steps and, from its STEP_START
+        on, writes one level beneath it. Its sequence, logging position and batch
+        step are its own, so a step of a parallel group never moves another's.
+        """
+        self.step_sequence = sequence
+        place = run_log.parent_context()
+        self.log_nest_level = int(place["nest_level"])
+        self.log_parent_run_log_id = place["parent_run_log_id"]
+        started, self.batch_step_id = log_step_start(
+            run_log, step_name, sequence, step_type=step.process_name, step_id=step.id,
+            run=self,
+        )
+        self.log_nest_level += 1
+        self.log_parent_run_log_id = started
 
     def skip(
         self,
@@ -449,26 +461,11 @@ class AppExecute:
         run_log = self.log
         if run_log is not None and step is not None and sequence is not None:
             step_name = step.label or step.id
-            bind_step(
-                step_id=step.id,
-                step_name=step_name,
-                step_sequence=sequence,
-                workflow_name=workflow_name,
-            )
             step_started = time.monotonic()
-            try:
-                log_step_start(
-                    run_log, step_name, sequence, step_type=step.process_name,
-                    step_id=step.id,
-                )
-                run_log.enter()
-                try:
-                    log_step_end(run_log, step_name, "skipped", message=detail,
-                                 duration_ms=monotonic_ms(step_started))
-                finally:
-                    run_log.exit()
-            finally:
-                clear_step()
+            self._open_step(run_log, step, step_name, sequence)
+            log_step_end(run_log, step_name, "skipped", message=detail,
+                         batch_step_id=self.batch_step_id, run=self,
+                         duration_ms=monotonic_ms(step_started))
         self.finish(SKIPPED)
 
     def not_released(
@@ -489,26 +486,11 @@ class AppExecute:
         self.detail = NOT_RELEASED
         run_log = self.log
         step_name = step.label or step.id
-        bind_step(
-            step_id=step.id,
-            step_name=step_name,
-            step_sequence=sequence,
-            workflow_name=workflow_name,
-        )
         step_started = time.monotonic()
-        try:
-            log_step_start(
-                run_log, step_name, sequence, step_type=step.process_name,
-                step_id=step.id,
-            )
-            run_log.enter()
-            try:
-                log_step_end(run_log, step_name, "not run", message=NOT_RELEASED,
-                             duration_ms=monotonic_ms(step_started))
-            finally:
-                run_log.exit()
-        finally:
-            clear_step()
+        self._open_step(run_log, step, step_name, sequence)
+        log_step_end(run_log, step_name, "not run", message=NOT_RELEASED,
+                     batch_step_id=self.batch_step_id, run=self,
+                     duration_ms=monotonic_ms(step_started))
         self.finish(NOT_RUN)
 
     # -- completion ---------------------------------------------------------

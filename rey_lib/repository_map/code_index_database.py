@@ -142,7 +142,7 @@ class CodeIndexDatabaseWriter:
     """Writes one snapshot through the code schema's own write API."""
 
     def __init__(self, adapter: DBAdapter, connection: Any, ctx: Any,
-                 run_log: Any = None) -> None:
+                 run_log: Any = None, run: Any = None) -> None:
         """Hold what was already resolved.
 
         Neither is opened here. The application bootstraps, resolves the
@@ -155,11 +155,14 @@ class CodeIndexDatabaseWriter:
             ctx: The run's context, which holds the ``code`` procedure map the
                 promotions are bound in (#541).
             run_log: The run's evidence recorder, which each promotion is logged to.
+            run: The step Run the promotions are made for (#1989); their records
+                are that Run's. None records them at the process level.
         """
         self._adapter = adapter
         self._connection = connection
         self._ctx = ctx
         self._run_log = run_log
+        self._run = run
 
     def publish_codebase(self, repository_key: str, parent_batch_step_id: Any) -> None:
         """Publish one staged Codebase's own facts, atomically (#2096).
@@ -473,7 +476,7 @@ class CodeIndexDatabaseWriter:
         """
         return ProcedureMap.resolve(
             self._connection, get_procedure_map(self._ctx, _MAP), _MAP, binding,
-        ).call(self._connection, values, self._run_log)
+        ).call(self._connection, values, self._run_log, run=self._run)
 
 
 def require_parent_batch_step(parent_batch_step_id: Any, publication: str) -> None:

@@ -37,14 +37,21 @@ def log_execution_plan(run_log: 'RunLog', *, total_steps: int,
 
 
 def log_step_start(run_log: 'RunLog', step_name: str, step_sequence: int,
-                   step_type: str = "", step_id: str = "", **fields: Any) -> None:
-    """Append a STEP_START execution record for one step."""
-    run_log.append("STEP_START",
+                   step_type: str = "", step_id: str = "", *, run: Any = None,
+                   **fields: Any) -> tuple[int | None, int | None]:
+    """Append a STEP_START record for one step and open its batch step.
+
+    ``run`` is the step's own Run (#1989): the record is written at its position.
+    Returns the STEP_START record's id and the batch step id opened; both are the
+    Run's, which places its later records beneath the one and closes the other
+    through ``log_step_end``.
+    """
+    started = run_log.append("STEP_START", run=run,
         step_name=step_name, step_sequence=step_sequence, step_type=step_type,
         step_id=step_id or fields.pop("step_id", ""),
         **fields,
     )
-    run_log.open_step(step_name, step_sequence, step_type)
+    return started, run_log.open_step(step_name, step_sequence, step_type)
 
 
 def monotonic_ms(started: float) -> int:
@@ -69,12 +76,17 @@ def monotonic_ms(started: float) -> int:
 
 
 def log_step_end(run_log: 'RunLog', step_name: str, status: str, *,
-                 message: str = "", **fields: Any) -> None:
-    """Append a STEP_END execution record with the step status (success/failure/skipped)."""
-    run_log.append("STEP_END",
+                 batch_step_id: int | None, run: Any = None, message: str = "",
+                 **fields: Any) -> None:
+    """Append a STEP_END execution record with the step status (success/failure/skipped).
+
+    ``batch_step_id`` is what ``log_step_start`` returned to the caller's Run: the
+    step closed is the one that Run opened (#1989). ``run`` is that Run.
+    """
+    run_log.append("STEP_END", run=run,
         step_name=step_name, status=status, message=message, **fields,
     )
-    run_log.close_step(status, message)
+    run_log.close_step(status, message, batch_step_id=batch_step_id)
 
 
 def log_run_complete(run_log: 'RunLog', status: str, *, message: str = "", **fields: Any) -> None:
@@ -105,9 +117,14 @@ def log_step_failure(
     related_path: str = "",
     related_artifact_id: str = "",
     traceback_summary: str = "",
+    run: Any = None,
     **fields: Any,
 ) -> str:
-    """Append STEP_FAILURE evidence and return its failure record id."""
+    """Append STEP_FAILURE evidence and return its failure record id.
+
+    ``run`` is the failed step's own Run (#1989); the record is written at its
+    position.
+    """
     failure_record_id = str(fields.pop("failure_record_id", "") or uuid.uuid4())
     payload: dict[str, Any] = {
         "failure_record_id": failure_record_id,
@@ -129,7 +146,7 @@ def log_step_failure(
     # The whole failure, in the column that is about failures. Spreading it
     # put half a failure in `fields` and a sentence in `error_message`, so
     # querying one meant reading two shapes.
-    run_log.append("STEP_FAILURE", message=message, error_message=payload)
+    run_log.append("STEP_FAILURE", run=run, message=message, error_message=payload)
     return failure_record_id
 
 

@@ -198,7 +198,7 @@ class TestDestructionClosesTheBatchItOwns:
         for key, value in outcome.items():
             setattr(control, key, value)
         control.calls = []
-        control._call = lambda name, values, required=False: (
+        control._call = lambda name, values, required=False, logged=True: (
             control.calls.append((name, values.get("status"))))
         return control
 
@@ -304,7 +304,7 @@ class TestObjectDestructionClosesTheBatch:
         control.batch_step_id = 77          # a child is still open
         control.owns_batch = True
         control.run_outcome = "success"
-        control._call = lambda name, values, required=False: (
+        control._call = lambda name, values, required=False, logged=True: (
             calls.append((name, values.get("status"))))
 
         del control
@@ -320,7 +320,7 @@ class TestObjectDestructionClosesTheBatch:
         control.batch_step_id = 50
         control.owns_batch = True
         control.run_outcome = "success"
-        control._call = lambda name, values, required=False: (
+        control._call = lambda name, values, required=False, logged=True: (
             calls.append((name, values.get("status"))))
 
         control.close()

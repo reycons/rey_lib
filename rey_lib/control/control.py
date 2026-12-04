@@ -634,7 +634,7 @@ class Control:
         return self._handle(required=required)
 
     def _call(self, action_name: str, variables: dict[str, Any],
-              required: bool = False) -> Optional[Any]:
+              required: bool = False, *, logged: bool = True) -> Optional[Any]:
         """Execute one control routine through the owned map.
 
         Two failure contracts, chosen by the caller. ``required=False`` is the
@@ -648,6 +648,10 @@ class Control:
 
         Result placement belongs to the map. ``run_ctx=self`` makes this object
         the binding target, so ``output.load_to_ctx`` writes onto Control.
+
+        ``logged`` False is the run log's own persistence (#1989): the call is
+        made with no run log, so it produces no record that would itself need
+        persisting.
         """
         if not required and not self._is_available():
             return None
@@ -657,8 +661,9 @@ class Control:
             return None
 
         try:
-            result = self._procedure(action_name, conn).call(
-                conn, variables, self.run_log, run_ctx=self,
+            result = self._procedure(action_name, conn, logged=logged).call(
+                conn, variables, self.run_log if logged else None, run_ctx=self,
+                logged=logged,
             )
             outputs = result.get("outputs") or {}
             return next(iter(outputs.values()), None)
@@ -679,16 +684,18 @@ class Control:
         # No close: the Connection is shared and outlives this call. Its
         # lifetime belongs to runtime shutdown, not to one control routine.
 
-    def _procedure(self, action_name: str, conn: Any) -> ProcedureMap:
+    def _procedure(self, action_name: str, conn: Any, *, logged: bool = True) -> ProcedureMap:
         """The resolved action, from the map this object owns (backlog 822).
 
         Resolved once, on first use, and held for this object's lifetime: the
         map is never read again to call it. Nothing is cached when resolution
-        fails, so the next call tries again.
+        fails, so the next call tries again. ``logged`` False resolves without
+        diagnostic records, as the call it serves is made (#1989).
         """
         procedure = self._procedures.get(action_name)
         if procedure is None:
-            procedure = ProcedureMap.resolve(conn, self._map, self._map_name, action_name)
+            procedure = ProcedureMap.resolve(conn, self._map, self._map_name, action_name,
+                                             logged=logged)
             self._procedures[action_name] = procedure
         return procedure
 
@@ -805,10 +812,12 @@ class Control:
         if self.batch_id is None or not self.owns_batch:
             return
         if self.batch_step_id is not None and self.batch_step_id != self.batch_root_step_id:
-            self.end_step(status=status, message=message, required=True)
+            self.end_step(status=status, message=message, required=True,
+                          batch_step_id=self.batch_step_id)
         if self.batch_root_step_id is not None:
             self.batch_step_id = self.batch_root_step_id
-            self.end_step(status=status, message=message, required=True)
+            self.end_step(status=status, message=message, required=True,
+                          batch_step_id=self.batch_root_step_id)
         self.end_batch(
             status=status,
             error_message=None if status == "success" else (message or status),
@@ -871,21 +880,25 @@ class Control:
                                      else self.batch_root_step_id),
             "context_jsonb":        context_jsonb,
             "call_text":            call_text,
-        }, required=required)
+        }, required=required, logged=False)
 
     def end_step(self, status: str, message: Optional[str] = None,
                  metrics_jsonb: Optional[dict[str, Any]] = None,
                  context_jsonb: Optional[dict[str, Any]] = None,
-                 required: bool = False) -> None:
-        """Mark the current step complete."""
+                 required: bool = False, *, batch_step_id: Optional[int]) -> None:
+        """Mark the step ``batch_step_id`` complete.
+
+        The caller names the step it opened (#1989): steps of a parallel group are
+        open at once, so the one this Control opened last is not the one ending.
+        """
         self._call("end_step", {
             "batch_id":      self.batch_id,
-            "batch_step_id": self.batch_step_id,
+            "batch_step_id": batch_step_id,
             "status":        status,
             "message":       message,
             "metrics_jsonb": metrics_jsonb,
             "context_jsonb": context_jsonb,
-        }, required=required)
+        }, required=required, logged=False)
 
     # -- events -------------------------------------------------------------
 
@@ -928,6 +941,7 @@ class Control:
         contains_sensitive_data: Optional[bool] = None,
         payloads: Optional[dict[str, Any]] = None,
         required: bool = False,
+        batch_step_id: Optional[int] = None,
     ) -> Optional[int]:
         """Write one run-log record, and return the row's id.
 
@@ -956,6 +970,10 @@ class Control:
 
         The row's id is returned because a governed record points at it: the
         log record is written first, and the file mutation carries its id.
+
+        ``batch_step_id`` is the step the record's Run opened (#1989), supplied by
+        the writer; a process-level record has none and belongs to the batch root.
+        The write is the run log's own persistence, so it is not itself recorded.
         """
         return self._call("write_run_log_record", {
             "run_id":                run_id,
@@ -991,9 +1009,10 @@ class Control:
             # None is unclassified, and is written as NULL. A record that never
             # said is not a record that said no.
             "contains_sensitive_data": contains_sensitive_data,
-            "batch_step_id":         self.batch_step_id,
+            "batch_step_id":         (batch_step_id if batch_step_id is not None
+                                      else self.batch_root_step_id),
             **dict(payloads or {}),
-        }, required=required)
+        }, required=required, logged=False)
 
     # -- config snapshots ---------------------------------------------------
 

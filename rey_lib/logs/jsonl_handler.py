@@ -75,11 +75,9 @@ class JsonlHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         """Build the record once and hand it to the writer.
 
-        A record produced while the writer is persisting is dropped from every
-        output, as the writer's guard requires.
+        The writer's persistence produces no record of its own (#1989), so every
+        record that reaches here is written.
         """
-        if self._writer.persisting:
-            return
         try:
             from rey_lib.logs.record_enrichment import bound_run_log
 

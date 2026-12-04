@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import threading
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
@@ -220,8 +221,6 @@ class Workflow:
         ``RUNNING`` while ``direct`` executes; then the direction's outcome,
         ``SUCCEEDED`` or ``FAILED``, until the next one. ``IDLE`` before the first
         direction and after a refused one.
-    released : WorkflowStep | None
-        The step this Workflow last released -- the one running while it directs.
     run_id : int | None
         The Application Run of the application that created this Workflow: its
         link to its live application execution. None where no application did.
@@ -341,7 +340,6 @@ class Workflow:
             process.workflow = self
         self.state = IDLE
         #: The step this Workflow last released, None before it has released one.
-        self.released: Optional[WorkflowStep] = None
         #: The held process, and step, this Workflow is opened at (backlog 1126):
         #: owner state naming one of its own parts, None where it is opened whole.
         self.focused_process: Optional[WorkflowProcess] = None
@@ -1264,12 +1262,6 @@ class Workflow:
                 "state": self.state,
                 # On the selected path (#1735): it holds a step Run will release.
                 "on_path": bool(self._direction_steps),
-                # The step this Workflow released, and the Run that step created.
-                "released": None if self.released is None else {
-                    "step": self.released.id,
-                    "run_id": (self.released.current_run.run_id
-                               if self.released.current_run is not None else None),
-                },
                 # The part this Workflow is opened at (backlog 1126), None when whole.
                 "focus": None if self.focused_process is None else {
                     "process": self.focused_process.ordinal,
@@ -1335,11 +1327,6 @@ class Workflow:
                 "enabled": self.enabled,
                 "state": self.state,
                 "groups": [group.projection() for group in self.groups],
-                "released": None if self.released is None else {
-                    "step": self.released.id,
-                    "run_id": (self.released.current_run.run_id
-                               if self.released.current_run is not None else None),
-                },
                 "processes": [
                     {
                         "ordinal": process.ordinal,
@@ -1459,12 +1446,6 @@ class Workflow:
         steps = list(self.steps.values())
         selected = self._select(steps, step=step, from_step=from_step, to_step=to_step,
                                 group=group)
-        selected_steps = {steps[index] for index in selected}
-        if any(held.mode == "parallel" and any(
-                one in selected_steps
-                for application in held.applications for one in application.steps)
-               for held in self.groups):
-            raise AppError("Parallel group execution is not available.")
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._changed()
 
@@ -1491,17 +1472,22 @@ class Workflow:
             run_log.enter_phase("steps")
 
             # The first failure, captured once: the reason ordinary steps stopped.
-            # A later always_run failure records itself without replacing it.
+            # A later always_run failure records itself without replacing it. In a
+            # parallel group several steps settle at once, so it is set under a lock.
             first_failure: dict[str, Any] | None = None
-            for index, one in enumerate(steps):
-                if index not in selected:
-                    continue
+            failure_guard = threading.Lock()
+
+            def release(one: WorkflowStep) -> None:
+                """Release one step, or hold it back, exactly as the ordered walk does."""
+                nonlocal first_failure
                 # The step's indent level: workflow-step semantic level 5.
                 run_log.set_nest_level("workflow_step")
+                with failure_guard:
+                    failed_before = first_failure is not None
                 # A terminal run-time rule holds the step back: an earlier failure
                 # (unless always_run), an Off toggle, or apply_only in a dry run. It is never
                 # released; the Step records its NOT RUN transition through its own Run.
-                if not one.enabled or (first_failure is not None and not one.always_run) or (
+                if not one.enabled or (failed_before and not one.always_run) or (
                     not apply and one.apply_only
                 ):
                     _logger.info("workflow '%s' step '%s' not released.", name, one.id)
@@ -1509,9 +1495,8 @@ class Workflow:
                         control=self.control, parent_run_id=self.run_id, log=run_log,
                         apply=apply, data=data, metadata=shared_metadata, workflow_name=name,
                     )
-                    continue
+                    return
 
-                self.released = one
                 # Released: the step checks its own contract, creates its own Run and
                 # executes through it. A refusal raises before any Step Run exists.
                 try:
@@ -1523,17 +1508,45 @@ class Workflow:
                     # records the consequence for its direction.
                     self._pre_execution_failure(one, refusal)
                     raise
-                if child.status == FAILED and first_failure is None:
+                if child.status == FAILED:
                     failure_message = (
                         child.error or child.detail or f"workflow step '{one.id}' failed."
                     )
-                    first_failure = {
-                        "message": failure_message,
-                        "failure_record_id": child.failure_record_id,
-                        "failed_step_id": one.id,
-                        "failed_step_name": one.label,
-                        "failure_message": failure_message,
-                    }
+                    with failure_guard:
+                        if first_failure is None:
+                            first_failure = {
+                                "message": failure_message,
+                                "failure_record_id": child.failure_record_id,
+                                "failed_step_id": one.id,
+                                "failed_step_name": one.label,
+                                "failure_message": failure_message,
+                            }
+
+            def release_member(member: Sequence[WorkflowStep]) -> None:
+                """One application of a parallel group: its steps in order."""
+                for one in member:
+                    release(one)
+
+            # Which parallel group each step belongs to (#1989). A group's
+            # applications keep the configured order, so its steps are contiguous
+            # in the ordered walk and the group is released where its first step is.
+            parallel_group = {
+                id(one): held
+                for held in self.groups if held.mode == "parallel"
+                for application in held.applications for one in application.steps
+            }
+            released_groups: set[int] = set()
+            for index, one in enumerate(steps):
+                if index not in selected:
+                    continue
+                held = parallel_group.get(id(one))
+                if held is None:
+                    release(one)
+                    continue
+                if id(held) in released_groups:
+                    continue
+                released_groups.add(id(held))
+                self._release_parallel(held, steps, selected, release_member)
 
             # One completion, after the whole declared order has been walked.
             run_log.set_nest_level("workflow")
@@ -1545,6 +1558,53 @@ class Workflow:
             return SUCCEEDED if first_failure is None else FAILED
         finally:
             clear_run()
+
+    def _release_parallel(
+        self,
+        held: WorkflowStepGroup,
+        steps: Sequence[WorkflowStep],
+        selected: Iterable[int],
+        release_member: Callable[[Sequence[WorkflowStep]], None],
+    ) -> None:
+        """Release one parallel group: its applications at once, up to ``max_parallel``.
+
+        Each application of the group runs its own selected steps in order, on its
+        own thread, through the same
+        release rules as the ordered walk. The walk continues only when every
+        application has finished, so a later step (resolution) starts after all of
+        them. A step that refused before running is raised once every application
+        has finished.
+
+        Parameters
+        ----------
+        held : WorkflowStepGroup
+            The parallel group, with its applications and ``max_parallel``.
+        steps : Sequence[WorkflowStep]
+            The Workflow's steps in their declared order.
+        selected : Iterable[int]
+            Indexes of the steps this direction selected.
+        release_member : Callable
+            Releases one application's selected steps, in order.
+        """
+        chosen = {id(steps[index]) for index in selected}
+        members = [
+            member for member in (
+                tuple(one for one in application.steps if id(one) in chosen)
+                for application in held.applications
+            ) if member
+        ]
+        if not members:
+            return
+        _logger.info(
+            "workflow '%s' group '%s' releases %d applications, at most %d at once.",
+            self.name, held.name, len(members), held.max_parallel,
+        )
+        with ThreadPoolExecutor(max_workers=held.max_parallel,
+                                thread_name_prefix=f"workflow-{held.name}") as pool:
+            futures = [pool.submit(release_member, member) for member in members]
+        raised = [future.exception() for future in futures if future.exception() is not None]
+        if raised:
+            raise raised[0]
 
     # -- selection ------------------------------------------------------------
 

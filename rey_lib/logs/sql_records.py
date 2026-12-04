@@ -8,7 +8,8 @@ from rey_lib.logs.jsonl_handler import SENSITIVE_FIELD
 from rey_lib.logs.record_enrichment import log_run_record
 
 
-def log_sql_execution(run_log: 'RunLog', *, connection_name: str = "", database: str = "",
+def log_sql_execution(run_log: 'RunLog', *, run: Any = None,
+                      connection_name: str = "", database: str = "",
                       schema: str = "", sql_path: str = "", sql_label: str = "",
                       operation: str = "", status: str = "",
                       duration_ms: int | None = None,
@@ -21,6 +22,9 @@ def log_sql_execution(run_log: 'RunLog', *, connection_name: str = "", database:
     against -- Control's optional capabilities, which predate run-log
     persistence and are not part of it. SQL with no owner is not recorded
     rather than recorded somewhere invented for it.
+
+    ``run`` is the step Run the SQL was executed for (#1989); None records it
+    at the process level.
     """
     if run_log is None:
         return
@@ -53,4 +57,4 @@ def log_sql_execution(run_log: 'RunLog', *, connection_name: str = "", database:
     payload[SENSITIVE_FIELD] = True
     if safe_to_preview is not None:
         payload["safe_to_preview"] = bool(safe_to_preview)
-    run_log.append("SQL_EXECUTION", **payload)
+    run_log.append("SQL_EXECUTION", run=run, **payload)

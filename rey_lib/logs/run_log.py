@@ -601,15 +601,22 @@ class RunLog:
     # -- the log itself ------------------------------------------------------
 
 
-    def run_fields(self) -> dict[str, Any]:
-        """This run's context for a record built now: identity, names, lineage, nesting."""
+    def run_fields(self, run: Any = None) -> dict[str, Any]:
+        """This run's context for a record built now: identity, names, lineage, nesting.
+
+        ``run`` is the step Run the record belongs to (#1989): its own logging
+        position is used, not this log's process-level one. None for a
+        process-level record.
+        """
         fields: dict[str, Any] = {
             "run_id": self.run_id,
             "run_timestamp": self.run_timestamp,
             "lineage": {key: self._lineage.get(key)
                         for key in (*LINEAGE_FIELDS, *DOMAIN_FIELDS)},
-            "nest_level": self._current_nest_level,
-            "parent_run_log_id": self._current_parent_run_log_id,
+            "nest_level": (self._current_nest_level if run is None
+                           else run.log_nest_level),
+            "parent_run_log_id": (self._current_parent_run_log_id if run is None
+                                  else run.log_parent_run_log_id),
         }
         if self.app:
             fields["app"] = self.app
@@ -781,7 +788,7 @@ class RunLog:
 
     # -- writing -------------------------------------------------------------
 
-    def append(self, record_type: str, *, message: str = "",
+    def append(self, record_type: str, *, message: str = "", run: Any = None,
                **fields: Any) -> int | None:
         """Build one typed record and hand it to the logging writer.
 
@@ -789,20 +796,28 @@ class RunLog:
         for "what run-log record did I just write", which a governed record may
         point at -- or None when the database is not a selected output.
 
+        ``run`` is the step Run the record belongs to (#1989). Its identity,
+        logging position and batch step are the record's, given by the Run and
+        not read from shared state; the Run's position is the Run's to move. None
+        writes a process-level record at this log's own position.
+
         Never raises: logging must not mask application execution. A record
         that could not be committed to every selected output returns ``None``.
         """
         from rey_lib.logs.record_validation import _validate_run_record_fields
 
-        if self.writer.persisting:
-            # Raised by the logging output's own persistence. Not run evidence.
-            return None
         _validate_run_record_fields(record_type, fields)
         try:
-            run = self.run_fields()
-            record = self._builder.run_record(record_type, message, fields, run=run)
-            run_log_id = self.writer.write(record)
-            self.recorded(run["nest_level"], run_log_id)
+            context = self.run_fields(run)
+            if run is not None:
+                fields = {"step_id": run.subject_id, "step_name": run.subject_name,
+                          "step_sequence": run.step_sequence, **fields}
+            record = self._builder.run_record(record_type, message, fields, run=context)
+            if run is None:
+                run_log_id = self.writer.write(record)
+                self.recorded(context["nest_level"], run_log_id)
+            else:
+                run_log_id = self.writer.write(record, batch_step_id=run.batch_step_id)
             return run_log_id
         except Exception as exc:  # noqa: BLE001 — logging must never mask execution.
             from rey_lib.logs.app_logger import AppLogger
@@ -865,8 +880,6 @@ class RunLog:
                 "A record written under a supplied parent needs that parent's run_id "
                 f"and parent_run_log_id; got {parent!r}."
             ) from missing
-        if self.writer.persisting:
-            return None
         _validate_run_record_fields(record_type, fields)
         run: dict[str, Any] = {
             "run_id": run_id, "run_timestamp": "", "lineage": {},
@@ -919,33 +932,38 @@ class RunLog:
         del status, message
 
     def open_step(self, step_name: str, step_sequence: int,
-                  step_type: str = "") -> None:
-        """Forward the step-start event to Control.
+                  step_type: str = "") -> Optional[int]:
+        """Forward the step-start event to Control; the batch step id it opened.
 
         Not gated on the destination. A step is opened because there is a
         Control to open it on, not because this log writes its records to the
         database -- those are different questions, and conflating them is what
         left work unattributed.
+
+        The id is returned to the step's Run, which owns it and names it again
+        when the step closes (#1989). None when there is no Control.
         """
         if self.control is None:
-            return
-        with self.writer.persistence():
-            self.control.start_step(
-                step_name=step_name, step_sequence=step_sequence,
-                step_type=step_type or None, required=True,
-            )
+            return None
+        return self.control.start_step(
+            step_name=step_name, step_sequence=step_sequence,
+            step_type=step_type or None, required=True,
+        )
 
-    def close_step(self, status: str, message: str = "") -> None:
-        """Forward the step-end event to Control; later events belong to the run.
+    def close_step(self, status: str, message: str = "", *,
+                   batch_step_id: Optional[int]) -> None:
+        """Forward the step-end event for ``batch_step_id`` to Control.
 
         Gated on having a Control, not on the destination, for the same reason
-        as :meth:`open_step`.
+        as :meth:`open_step`. ``batch_step_id`` is the id :meth:`open_step`
+        returned to the step's Run (#1989); a step that was never opened has
+        nothing to close.
         """
-        if self.control is None:
+        if self.control is None or batch_step_id is None:
             return
         control = self.control
-        with self.writer.persistence():
-            control.end_step(status=status, message=message or None, required=True)
+        control.end_step(status=status, message=message or None, required=True,
+                         batch_step_id=batch_step_id)
         # REALIGN TO THE ROOT, do not blank it. batch_root_step_id is the
         # permanent anchor for the life of the batch; between steps, work still
         # has somewhere to hang. Nulling it left governed routines called

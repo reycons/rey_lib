@@ -46,13 +46,14 @@ def _completed_run(
     run_log = _ctx(tmp_path)
     run_log.set_nest_level(semantic_level)
     log_run_start(run_log, run_started_at="2026-07-11T12:00:00+00:00")
-    log_step_start(run_log, "one", 1, step_id="one")
+    _, batch_step_id = log_step_start(run_log, "one", 1, step_id="one")
     if status == "failed":
         log_step_failure(run_log, failed_step_id="one", failed_step_name="one", message="boom",
             error_type="RuntimeError", error_message="boom",
             failure_record_id="error-1",
         )
-    log_step_end(run_log, "one", status, step_id="one", duration_ms=1200)
+    log_step_end(run_log, "one", status, step_id="one", duration_ms=1200,
+                 batch_step_id=batch_step_id)
     if complete:
         complete_fields = {}
         if status == "failed":
@@ -154,8 +155,8 @@ def test_results_summary_uses_active_workflow_parentage(tmp_path: Path) -> None:
     log_run_start(run_log, run_started_at="2026-07-11T12:00:00+00:00")
     app_record_id = _records(run_log)[0]["run_log_id"]
     run_log.set_nest_level("workflow")
-    log_step_start(run_log, "one", 1, step_id="one")
-    log_step_end(run_log, "one", "success", step_id="one")
+    _, batch_step_id = log_step_start(run_log, "one", 1, step_id="one")
+    log_step_end(run_log, "one", "success", step_id="one", batch_step_id=batch_step_id)
     log_run_complete(run_log, "success")
 
     run_log.close()

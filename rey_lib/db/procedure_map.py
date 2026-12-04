@@ -409,13 +409,17 @@ class ProcedureMap:
     failure_output: str | None = None
 
     @classmethod
-    def resolve(cls, conn: Any, map_cfg: Any, map_name: str, action: str) -> "ProcedureMap":
+    def resolve(cls, conn: Any, map_cfg: Any, map_name: str, action: str, *,
+                logged: bool = True) -> "ProcedureMap":
         """Read one action from a procedure map and resolve its routine (backlog 822).
 
         The routine is the canonical object its provider lists. What the map
         states about the routine is checked against it here, once: its kind, a
         function's result against whether it returns rows, and the mapped
         parameters through the routine's own argument check.
+
+        ``logged`` False is a resolution its caller does not record (#1989): the
+        run log's own persistence, which must not produce records to persist.
 
         Raises:
             ConfigError: When the binding is malformed, the routine does not
@@ -424,21 +428,25 @@ class ProcedureMap:
         binding = resolve_routine_binding(map_cfg, map_name, action)
         inputs = binding["inputs"]
         if inputs is not None and not _is_mapping(inputs):
-            _logger.debug("procedure_map: refusing %s.%s: input is not a mapping",
-                          map_name, action)
+            if logged:
+                _logger.debug("procedure_map: refusing %s.%s: input is not a mapping",
+                              map_name, action)
             raise ConfigError(
                 f"procedure_map: binding '{action}' in map '{map_name}' has a "
                 "non-mapping 'input'."
             )
         # An undeclared kind has always been called as a function.
         owner = DatabaseProcedure if binding["routine_type"] == "procedure" else DatabaseFunction
-        _logger.debug("procedure_map: resolving %s.%s -> %s", map_name, action, binding["routine"])
-        routine = owner.resolve(conn, binding["routine"], _db)
+        if logged:
+            _logger.debug("procedure_map: resolving %s.%s -> %s",
+                          map_name, action, binding["routine"])
+        routine = owner.resolve(conn, binding["routine"], _db, logged=logged)
         result_mode = binding["result_mode"]
         if owner is DatabaseFunction and routine.returns_rows is not None and \
                 routine.returns_rows != (result_mode == "dataset_result"):
-            _logger.debug("procedure_map: refusing %s.%s: result_mode %s disagrees with the routine",
-                          map_name, action, result_mode)
+            if logged:
+                _logger.debug("procedure_map: refusing %s.%s: result_mode %s disagrees "
+                              "with the routine", map_name, action, result_mode)
             raise ConfigError(
                 f"procedure_map: binding '{action}' in map '{map_name}' declares "
                 f"'{result_mode}', but {binding['routine']} "
@@ -451,8 +459,9 @@ class ProcedureMap:
         failure_output = binding["failure_output"]
         if failure_output is not None and \
                 failure_output not in {one.name for one in routine.outputs}:
-            _logger.debug("procedure_map: refusing %s.%s: failure_output %s is not an output",
-                          map_name, action, failure_output)
+            if logged:
+                _logger.debug("procedure_map: refusing %s.%s: failure_output %s is not "
+                              "an output", map_name, action, failure_output)
             raise ConfigError(
                 f"procedure_map: binding '{action}' in map '{map_name}' declares "
                 f"failure_output '{failure_output}', which is not an output of "
@@ -466,7 +475,8 @@ class ProcedureMap:
         )
 
     def call(
-        self, conn: Any, values: dict[str, Any], run_log: Any, run_ctx: Any = None,
+        self, conn: Any, values: dict[str, Any], run_log: Any, run_ctx: Any = None, *,
+        run: Any = None, logged: bool = True,
     ) -> dict[str, Any]:
         """Call the routine with this action's policy applied, and capture its output.
 
@@ -481,28 +491,37 @@ class ProcedureMap:
         ``run_ctx`` is the binding target -- the object ``input`` reads
         unsupplied values from and ``output.load_to_ctx`` writes results onto.
         It is not required to be the application context.
+
+        ``logged`` False is the run log's own persistence (#1989), and only that:
+        the caller passes no run log and the call emits no diagnostic record, so
+        writing a record produces no record to write. Every other call keeps its
+        diagnostics whether or not it has a run log. ``run`` is the step Run the
+        call belongs to; its SQL_EXECUTION record is that Run's (#1989).
         """
         # TEMPORARY timing (user, 2026-11-04): step the 30 s before a routine runs.
         t_bind = time.monotonic()
         named_params = _bind_inputs(self.inputs, values, run_ctx, self.map_name, self.action)
-        _logger.debug("procedure_map timing: %s bind inputs %.3fs",
-                     self.action, time.monotonic() - t_bind)
+        if logged:
+            _logger.debug("procedure_map timing: %s bind inputs %.3fs",
+                          self.action, time.monotonic() - t_bind)
         routine_name = f"{self.routine.identity.schema}.{self.routine.identity.name}"
         routine_type = "procedure" if isinstance(self.routine, DatabaseProcedure) else "function"
         result_mode = self.result_mode
 
-        _logger.debug(
-            "procedure_map: %s.%s -> %s(%s) [%s]",
-            self.map_name, self.action, routine_name, list(named_params), result_mode,
-        )
+        if logged:
+            _logger.debug(
+                "procedure_map: %s.%s -> %s(%s) [%s]",
+                self.map_name, self.action, routine_name, list(named_params), result_mode,
+            )
 
         t0 = time.monotonic()
         outputs: dict[str, Any] = {}
         rows: Optional[list[dict[str, Any]]] = None
         try:
-            returned = self.routine.call(conn, named_params, _db)
-            _logger.debug("procedure_map timing: %s routine %.3fs",
-                         self.action, time.monotonic() - t0)
+            returned = self.routine.call(conn, named_params, _db, logged=logged)
+            if logged:
+                _logger.debug("procedure_map timing: %s routine %.3fs",
+                              self.action, time.monotonic() - t0)
             # What the answer means is map semantics, and stays here.
             if routine_type == "procedure":
                 # A procedure returns through OUT parameters, so what it gives
@@ -529,7 +548,7 @@ class ProcedureMap:
                 if reported:
                     raise DatabaseError(f"{routine_name}: {reported}")
         except (ConfigError, DatabaseError) as exc:
-            log_sql_execution(run_log,
+            log_sql_execution(run_log, run=run,
                 sql_label=self.action,
                 operation="routine",
                 status="cancelled" if getattr(exc, "cancelled", False) else "failed",
@@ -549,7 +568,7 @@ class ProcedureMap:
         # skipped: what the call returns is the caller's contract and never
         # varies with it.
         if self.log_execution:
-            log_sql_execution(run_log,
+            log_sql_execution(run_log, run=run,
                 sql_label=self.action,
                 operation="routine",
                 status="success",
