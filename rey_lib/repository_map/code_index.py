@@ -27,7 +27,7 @@ a rebuild from source be the recovery path and lets the export prove the model.
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
 from rey_lib.logs.app_logger import AppLogger
 from rey_lib.repository_map.records import (
@@ -45,33 +45,11 @@ from rey_lib.repository_map.records import (
     RECORD_TYPE_REFERENCE_EVIDENCE,
     RECORD_TYPE_SEMANTIC_COVERAGE,
 )
-from rey_lib.repository_map.snapshot import CodeIndexSnapshot
 from rey_lib.repository_map.writer import RepositoryMap
 
-__all__ = ["CodeIndexWriter", "IndexedRepository", "index"]
+__all__ = ["IndexedRepository"]
 
 logger = AppLogger(__name__)
-
-
-@runtime_checkable
-class CodeIndexWriter(Protocol):
-    """What indexing needs a destination to be able to do.
-
-    One method, taking one repository's whole indexed state. Everything a
-    provider decides -- how the replacement is performed, what a transaction
-    is, which driver is underneath -- is behind it.
-    """
-
-    def replace_index(self, indexed: list["IndexedRepository"],
-                      parent_batch_step_id: Any) -> None:
-        """Replace the whole index, all or nothing.
-
-        Args:
-            indexed: Every repository the scan observed. Not a delta and not a
-                subset: what is absent here is absent from the index.
-            parent_batch_step_id: The run's batch step the publication records
-                its own step beneath (#270).
-        """
 
 
 class IndexedRepository:
@@ -168,26 +146,6 @@ class IndexedRepository:
         self.reference_evidence = reference_evidence if reference_evidence is not None else []
 
 
-def index(snapshot: CodeIndexSnapshot, writer: CodeIndexWriter,
-          parent_batch_step_id: Any) -> int:
-    """Write one snapshot to one destination, as one replacement.
-
-    Args:
-        snapshot: What to write.
-        writer: Where to write it.
-        parent_batch_step_id: The run's batch step the publication records its
-            own step beneath (#270).
-
-    Returns:
-        How many repositories were handed over.
-    """
-    indexed = [
-        _indexed(repository, repository_map)
-        for repository, repository_map in snapshot.maps.items()
-    ]
-    writer.replace_index(indexed, parent_batch_step_id)
-    logger.info("Indexed %d repositories", len(indexed))
-    return len(indexed)
 
 
 #: The fields each owned fact carries into its staging row, beside the

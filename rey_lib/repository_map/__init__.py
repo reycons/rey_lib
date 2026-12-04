@@ -14,11 +14,7 @@ line, every record carrying record_type and record_id.
 from __future__ import annotations
 
 from rey_lib.repository_map.boundaries import check_architecture_boundaries
-from rey_lib.repository_map.code_index import (
-    CodeIndexWriter,
-    IndexedRepository,
-    index,
-)
+from rey_lib.repository_map.code_index import IndexedRepository
 from rey_lib.repository_map.code_index_database import CodeIndexDatabaseWriter
 from rey_lib.repository_map.snapshot import (
     CodeIndexSnapshot,
@@ -151,10 +147,8 @@ __all__ = [
     "build_agent_handoff",
     "check_architecture_boundaries",
     "CodeIndexSnapshot",
-    "CodeIndexWriter",
     "CodeIndexDatabaseWriter",
     "IndexedRepository",
-    "index",
     "scan",
     "diff_architecture_violations",
     "load_migration_manifest",
