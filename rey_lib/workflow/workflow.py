@@ -980,7 +980,13 @@ class Workflow:
                               "operation": "save", "arguments": {}}}]
                 if self.unsaved() else [])
 
-        def commands(name: Optional[str] = None) -> list[dict[str, Any]]:
+        # A direct member of a Parallel group has no order among its siblings, so it
+        # offers Run Only This and no range (#2132); everything else offers all three.
+        in_parallel = {id(member) for group in self.groups if group.mode == "parallel"
+                       for member in group.members}
+
+        def commands(name: Optional[str] = None,
+                     ranged: bool = True) -> list[dict[str, Any]]:
             # Run directs the selected path, or the whole Workflow where none is (#1735).
             offered = [{"id": "workflow_run",
                         "command": {"command": "direct", **self._selected}}]
@@ -988,11 +994,12 @@ class Workflow:
                 # Each part's path selections (#1735): they select and light a path for
                 # review, and execute nothing. The selected one is pressed; pressing it
                 # again clears the path, so Run directs the whole Workflow.
-                for action, selector in (
+                selections = (
                     ("workflow_run_to", "to_step"),
                     ("workflow_run_from", "from_step"),
                     ("workflow_run_only", "step"),
-                ):
+                ) if ranged else (("workflow_run_only", "step"),)
+                for action, selector in selections:
                     pressed = self._selected == {selector: name}
                     offered.append(
                         {"id": action, "role": {"act": "select", "on": "path"},
@@ -1006,7 +1013,10 @@ class Workflow:
             "workflow": commands(),
             **{f"process:{process.ordinal}": commands(process.name)
                for process in self.processes},
-            **{f"step:{step.ordinal}": commands(step.id) for step in self.steps.values()},
+            **{f"group:{group.ordinal}": commands(group.name, id(group) not in in_parallel)
+               for group in self.groups},
+            **{f"step:{step.ordinal}": commands(step.id, id(step) not in in_parallel)
+               for step in self.steps.values()},
         }
 
     def relationships(self) -> list[dict[str, Any]]:
@@ -1220,7 +1230,6 @@ class Workflow:
         from_step: Optional[str] = None,
         to_step: Optional[str] = None,
         *,
-        group: Optional[str] = None,
         apply: bool = True,
         metadata: Optional[dict[str, Any]] = None,
     ) -> Optional[str]:
@@ -1244,8 +1253,6 @@ class Workflow:
         from_step, to_step : str | None
             Run the inclusive ordered range between them. A process name starts
             at its first step, or ends at its last.
-        group : str | None
-            Run this group's steps only; cannot be combined with a step path.
         metadata : dict | None
             Seeded into this direction's ``metadata``, which its Step Runs share.
 
@@ -1278,7 +1285,7 @@ class Workflow:
             self._observed_steps.clear()
             self._become(RUNNING)
             outcome = self._direct(self.runtime, apply=apply, step=step,
-                                   from_step=from_step, to_step=to_step, group=group,
+                                   from_step=from_step, to_step=to_step,
                                    metadata=metadata)
             return outcome
         finally:
@@ -1298,7 +1305,6 @@ class Workflow:
         from_step: Optional[str],
         to_step: Optional[str],
         metadata: Optional[dict[str, Any]],
-        group: Optional[str] = None,
     ) -> Optional[str]:
         """The release itself, while this Workflow is RUNNING (see :meth:`direct`)."""
         name = self.name
@@ -1307,8 +1313,7 @@ class Workflow:
             return self._refused(ctx, apply=apply)
 
         steps = list(self.steps.values())
-        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step,
-                                group=group)
+        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._changed()
 
@@ -1434,7 +1439,6 @@ class Workflow:
         step: Optional[str] = None,
         from_step: Optional[str] = None,
         to_step: Optional[str] = None,
-        group: Optional[str] = None,
     ) -> None:
         """Select a run path for review (#1735), executing nothing; no selector clears it.
 
@@ -1452,17 +1456,15 @@ class Workflow:
         if self.directing:
             raise AppError(f"workflow '{self.name}' is running: no path is selected meanwhile.")
         steps = list(self.steps.values())
-        if step is None and from_step is None and to_step is None and group in (None, ""):
+        if step is None and from_step is None and to_step is None:
             self._selected = {}
             self._direction_steps = ()
             self._observed_steps.clear()
             self._changed()
             return
-        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step,
-                                group=group)
+        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
         self._selected = {key: value for key, value in
-                          (("step", step), ("from_step", from_step), ("to_step", to_step),
-                           ("group", group))
+                          (("step", step), ("from_step", from_step), ("to_step", to_step))
                           if value is not None}
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._observed_steps.clear()
@@ -1475,7 +1477,6 @@ class Workflow:
         step: Optional[str],
         from_step: Optional[str],
         to_step: Optional[str],
-        group: Optional[str] = None,
     ) -> set[int]:
         """Resolve the set of step indices to execute (fail closed).
 
@@ -1490,12 +1491,6 @@ class Workflow:
         """
         name = self.name
         total = len(steps)
-        if group is not None:
-            if step is not None or from_step is not None or to_step is not None:
-                raise AppError(f"workflow '{name}': group cannot be combined with a step path.")
-            held = self.group(group)
-            members = set(held.steps)
-            return {index for index, one in enumerate(steps) if one in members}
         if step is not None and (from_step is not None or to_step is not None):
             raise AppError(
                 f"workflow '{name}': 'step' cannot be combined with 'from_step'/'to_step'."
@@ -1507,6 +1502,11 @@ class Workflow:
             for process in self.processes:
                 if process.name == step and process.steps:
                     return {index for index, one in enumerate(steps) if one.process is process}
+            # A Step Group, by name: exactly the steps it holds (#2132).
+            for held in self.groups:
+                if held.name == step:
+                    members = set(held.steps)
+                    return {index for index, one in enumerate(steps) if one in members}
             return {self._resolve_index(steps, step)}
 
         start = self._resolve_span(steps, from_step)[0] if from_step is not None else 0
@@ -1529,7 +1529,25 @@ class Workflow:
             if process.name == identifier and process.steps:
                 indices = [index for index, one in enumerate(steps) if one.process is process]
                 return min(indices), max(indices)
+        # A range endpoint has an order to range over; a direct member of a Parallel
+        # group has none among its siblings (#2132).
+        parallel = {id(member) for group in self.groups if group.mode == "parallel"
+                    for member in group.members}
+        for held in self.groups:
+            if held.name == identifier:
+                if id(held) in parallel:
+                    raise AppError(f"workflow '{self.name}': group '{identifier}' runs in "
+                                   "parallel with its siblings; it has no range to run "
+                                   "to or from.")
+                members = set(held.steps)
+                indices = [index for index, one in enumerate(steps) if one in members]
+                if not indices:
+                    raise AppError(f"workflow '{self.name}': group '{identifier}' holds no step.")
+                return min(indices), max(indices)
         index = self._resolve_index(steps, identifier)
+        if id(steps[index]) in parallel:
+            raise AppError(f"workflow '{self.name}': step '{identifier}' runs in parallel "
+                           "with its siblings; it has no range to run to or from.")
         return index, index
 
     def _resolve_index(self, steps: list[WorkflowStep], identifier: str) -> int:
