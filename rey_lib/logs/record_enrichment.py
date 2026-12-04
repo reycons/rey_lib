@@ -117,6 +117,13 @@ _USAGE_COUNT_FIELDS = frozenset({
     "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
     "effective_input_tokens",
 })
+#: The request budget and engine context measurements an AI execution records
+#: (#2075, #2078, #1849): token counts and the profile's characters per token.
+_BUDGET_MEASUREMENT_FIELDS = frozenset({
+    "tokens", "budget_tokens", "ceiling_tokens", "output_reserve_tokens",
+    "conversation_budget_tokens", "needed_tokens", "characters_per_token",
+    "limit_tokens", "before_tokens", "after_tokens", "compaction_threshold_tokens",
+})
 
 
 def sanitize_log_value(value: Any) -> Any:
@@ -131,6 +138,11 @@ def sanitize_log_value(value: Any) -> Any:
             # booleans and every other secret-like key stay masked.
             count = (key_text in _USAGE_COUNT_FIELDS
                      and (item is None or (type(item) is int and item >= 0)))
+            # The budget and context measurements (#2075): only these exact fields with
+            # a non-negative number (never a boolean or text), or null, pass.
+            count = count or (key_text in _BUDGET_MEASUREMENT_FIELDS
+                              and (item is None
+                                   or (type(item) in (int, float) and item >= 0)))
             sanitized[key_text] = (
                 "[REDACTED]" if _SECRET_WRITE_KEY_RE.search(key_text) and not count
                 else sanitize_log_value(item)

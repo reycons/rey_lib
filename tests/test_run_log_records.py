@@ -750,3 +750,34 @@ def test_only_exact_numeric_usage_keys_bypass_secret_key_redaction():
     assert all(written[key] == "[REDACTED]" for key in ("token", "access_token", "api_key", "input_tokens_secret"))
     assert written["nested"] == [{"password": "[REDACTED]"}]
     assert given["token"] == "secret"
+
+
+def test_the_request_budget_and_engine_context_measurements_keep_their_numbers():
+    """#2075: what an AI execution records of its budget (#2075, #2078) and its engine
+    context (#1849) is numbers, written as numbers."""
+    given = {"budget": {
+        "capacity": {"budget_tokens": 167000, "ceiling_tokens": 200000,
+                     "output_reserve_tokens": 32000},
+        "conversation": {"characters": 377969, "tokens": 125990, "characters_per_token": 3.0},
+        "conversation_budget_tokens": 161000,
+        "session": {"budget_tokens": 167000, "needed_tokens": None,
+                    "held_context": {"tokens": 129000}}},
+        "engine_context": {"limit_tokens": 200000, "before_tokens": 0, "after_tokens": 126135,
+                           "compaction_threshold_tokens": 167000}}
+
+    assert sanitize_log_value(given) == given
+
+
+@pytest.mark.parametrize("value", ["sk-ant-secret", True, -1, "167000", {"tokens": 1}, [1]])
+def test_a_budget_measurement_that_is_not_a_number_stays_masked(value):
+    written = sanitize_log_value({key: value for key in (
+        "tokens", "budget_tokens", "characters_per_token", "limit_tokens")})
+
+    assert set(written.values()) == {"[REDACTED]"}
+
+
+def test_the_budget_exemption_never_unmasks_a_secret_key():
+    given = {"token": 5, "access_token": 5, "refresh_token": 5, "api_key": 5,
+             "budget_tokens_secret": 5, "client_secret": 5, "password": 5}
+
+    assert set(sanitize_log_value(given).values()) == {"[REDACTED]"}
