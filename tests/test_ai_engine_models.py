@@ -92,3 +92,19 @@ def test_a_literal_key_in_governed_configuration_is_refused_and_never_repeated(
 def test_an_undeclared_reference_is_a_configuration_error(ai: AI) -> None:
     with pytest.raises(AIConfigurationError, match="not declared"):
         ai._model("anthropic:claude-sonnet-4-6", credential_ref="env.NOBODY_DECLARED")
+
+
+def test_a_declared_model_profile_is_applied_and_nothing_else_changes(ai: AI) -> None:
+    """#2130: what the engine's profile declares is applied over the chosen profile."""
+    declared = {"openai_chat_supports_max_completion_tokens": False}
+
+    model = ai._model("ollama:qwen3-coder-next:latest", base_url=OLLAMA,
+                      model_profile=declared)
+    plain = ai._model("ollama:qwen3-coder-next:latest", base_url=OLLAMA)
+
+    assert model.profile["openai_chat_supports_max_completion_tokens"] is False
+    assert "openai_chat_supports_max_completion_tokens" not in plain.profile
+    assert type(model) is type(plain) and model.model_name == plain.model_name
+    assert str(model.base_url).rstrip("/") == OLLAMA.rstrip("/")
+    assert {name: value for name, value in model.profile.items()
+            if name not in declared} == dict(plain.profile)

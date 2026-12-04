@@ -165,6 +165,9 @@ class AITask:
     execution_mechanism: str = "pydantic_ai"
     base_url: str = ""
     credential_ref: str = ""
+    #: What the engine's profile declares about its Pydantic AI model (#2130): applied
+    #: as stated when the model is built; empty for every engine that states none.
+    model_profile: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     timeout_seconds: float | None = None
     access_allowed: tuple[str, ...] = ()
     access_default: str = ""
@@ -529,6 +532,7 @@ class AITask:
             execution_mechanism=str(engine.get("execution_mechanism") or "pydantic_ai"),
             base_url=str(engine.get("base_url") or ""),
             credential_ref=str(engine.get("credential_ref") or ""),
+            model_profile=cls._model_profile(engine, key),
             timeout_seconds=None if timeout is None else float(timeout),
             access_allowed=tuple(str(one) for one in (engine.get("access_allowed") or ())),
             access_default=str(engine.get("access_default") or ""),
@@ -682,6 +686,37 @@ class AITask:
                 f"{where} states effort {effort!r}; the installed SDK declares "
                 f"{', '.join(declared)}.")
         return effort
+
+    @staticmethod
+    def _model_profile(engine: Mapping[str, Any], task_key: str) -> Mapping[str, Any]:
+        """What the chosen engine's profile declares about how its model is reached (#2130).
+
+        Read for an engine run through Pydantic AI only: its profile's ``options`` may
+        state ``model_profile`` -- settings of the Pydantic AI model profile, as the
+        engine's configuration declares them (for one, how the engine takes its output
+        limit). Applied as stated, never interpreted. An engine that states none is
+        built as before; another execution mechanism's options are not read here.
+
+        Raises:
+            AIConfigurationError: when the options are not a mapping, or the stated
+                model profile is not a mapping of names to values.
+        """
+        if str(engine.get("execution_mechanism") or "pydantic_ai") != "pydantic_ai":
+            return MappingProxyType({})
+        options = engine.get("options")
+        if options is None:
+            options = {}
+        where = (f"AI task '{task_key or '(default)'}' engine "
+                 f"'{engine.get('profile_key') or ''}'")
+        if not isinstance(options, Mapping):
+            raise AIConfigurationError(f"{where} states options that are not a mapping.")
+        stated = options.get("model_profile")
+        if stated is None:
+            return MappingProxyType({})
+        if not isinstance(stated, Mapping) or not all(isinstance(name, str) for name in stated):
+            raise AIConfigurationError(
+                f"{where} states a model_profile that is not a mapping of names to values.")
+        return MappingProxyType(dict(stated))
 
     @staticmethod
     def _instruction(

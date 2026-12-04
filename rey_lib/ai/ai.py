@@ -1895,7 +1895,6 @@ class AI:
         """
         import asyncio
         import pydantic_ai
-        from httpx import TimeoutException
         from pydantic_ai.capabilities import Hooks
         from pydantic_ai import (
             Agent,
@@ -1948,7 +1947,12 @@ class AI:
                        f"{task.output_limit_tokens} tokens; its answer is incomplete.")
             self._keep_responses(task, messages, message)
             limited = AIExecutionError(message, cause=cause)
-            limited.usage = consumed()
+            # What every response measured, the cut-off one included: the hook sees it
+            # before the run's own messages hold it.
+            responses = [one for one in exchanged or () if isinstance(one, ModelResponse)]
+            responses += [one for one in messages or () if isinstance(one, ModelResponse)
+                          and not any(one is kept for kept in responses)]
+            limited.usage = _accumulated([_pydantic_usage(one.usage) for one in responses])
             return limited
 
         def stop_at_limit(_context: Any, *, request_context: Any,
@@ -1961,16 +1965,18 @@ class AI:
             return response
 
         def timed_out(error: BaseException) -> bool:
-            """Whether a transport failure was the request's timeout (#2130)."""
+            """Whether a transport failure was the request's timeout (#2130): Python's
+            own TimeoutError in its cause chain, whatever transport library raised it."""
             seen: BaseException | None = error
             while seen is not None:
-                if isinstance(seen, TimeoutException):
+                if isinstance(seen, TimeoutError):
                     return True
                 seen = seen.__cause__ or seen.__context__
             return False
 
         try:
-            model = self._model(task.model_identifier, task.base_url, task.credential_ref)
+            model = self._model(task.model_identifier, task.base_url, task.credential_ref,
+                                task.model_profile)
             output_type: Any = str
             if task.output.is_structured() and schema is not None:
                 # The answer as a tool, or as text: both validated against the schema.
@@ -2848,13 +2854,16 @@ class AI:
 
     def _model(
         self, model_identifier: str, base_url: str = "", credential_ref: str = "",
+        model_profile: Mapping[str, Any] | None = None,
     ) -> Model:
         """The Pydantic AI model for one engine's configuration.
 
         Pydantic AI interprets ``<provider>:<model>`` and chooses the model and
         provider it names; this supplies only where the engine is reached and
         the credential, resolved now and handed straight to the provider. No
-        provider or model naming is interpreted here.
+        provider or model naming is interpreted here. What the engine's profile
+        declares about its model (``model_profile``, #2130) is applied over the
+        profile Pydantic AI chose, as stated; none is applied where none is stated.
 
         Raises:
             AIConfigurationError: when Pydantic AI cannot build a model from this
@@ -2876,15 +2885,23 @@ class AI:
         except ConfigError as error:
             raise AIConfigurationError(str(error)) from error
 
+        providers: list[Any] = []
+
         def reached(provider_name: str) -> Any:
             """The provider Pydantic AI named, reached at this engine's base URL."""
-            return infer_provider_class(provider_name)(
+            providers.append(infer_provider_class(provider_name)(
                 base_url=base_url or None, api_key=api_key,
-            )
+            ))
+            return providers[-1]
 
         logger.debug("building the model for engine %s", model_identifier)
         try:
-            return infer_model(model_identifier, provider_factory=reached)
+            model = infer_model(model_identifier, provider_factory=reached)
+            if not model_profile:
+                return model
+            # The same model, built again with the engine's declared profile settings.
+            return type(model)(model.model_name, provider=providers[-1],
+                               profile={**dict(model.profile), **dict(model_profile)})
         except (UserError, ValueError, TypeError) as error:
             raise AIConfigurationError(
                 f"The engine '{model_identifier}' does not resolve to a model."

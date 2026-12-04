@@ -421,6 +421,8 @@ class TestOutputLimit:
         assert task.status == AITask.FAILED and task.answer is None
         assert [one.raw_output for one in raised.value.attempts] == [cut]
         assert all(one.failed for one in raised.value.attempts)
+        # What the cut-off response consumed is recorded with the failure.
+        assert raised.value.usage.input_tokens and raised.value.usage.output_tokens
 
     def test_a_structured_answer_cut_off_is_a_failure_kept_and_not_corrected(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -441,26 +443,68 @@ class TestOutputLimit:
         assert [one.raw_output for one in raised.value.attempts] == ['{"answer": "par']
 
 
+class TestDeclaredModelProfile:
+    """#2130: an engine's profile declares how its Pydantic AI model is reached."""
+
+    DECLARED = {"openai_chat_supports_max_completion_tokens": False}
+
+    def test_a_pydantic_engine_states_it(self) -> None:
+        engine = {"profile_key": "qwen3", "execution_mechanism": "pydantic_ai",
+                  "options": {"model_profile": self.DECLARED}}
+
+        assert dict(AITask._model_profile(engine, "condense_conversation")) == self.DECLARED
+
+    def test_none_stated_is_none_and_another_mechanism_is_not_read(self) -> None:
+        assert dict(AITask._model_profile({"options": None}, "t")) == {}
+        assert dict(AITask._model_profile({"options": {}}, "t")) == {}
+        sdk = {"execution_mechanism": "claude_agent_sdk", "options": {"effort": "low"}}
+        assert dict(AITask._model_profile(sdk, "t")) == {}
+
+    @pytest.mark.parametrize("options", [["model_profile"], {"model_profile": ["x"]},
+                                         {"model_profile": {1: True}}])
+    def test_a_malformed_declaration_is_refused(self, options: Any) -> None:
+        from rey_lib.ai.errors import AIConfigurationError  # noqa: PLC0415
+
+        with pytest.raises(AIConfigurationError):
+            AITask._model_profile({"profile_key": "p", "options": options}, "t")
+
+    def test_the_task_hands_its_engines_declaration_to_the_model(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import MappingProxyType  # noqa: PLC0415
+
+        engine = _Engine(enveloped("ready"))
+        ai = AI()
+        built: list[tuple[Any, ...]] = []
+        monkeypatch.setattr(ai, "_model", lambda *facts: built.append(facts) or engine.model)
+
+        ai.execute_task(_task(model_profile=MappingProxyType(dict(self.DECLARED))))
+
+        assert dict(built[0][3]) == self.DECLARED
+
+
 class TestTransportFailures:
     """#2130: a timeout, an HTTP status and an unreached engine are told apart."""
 
     def test_a_timeout_is_stated_as_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import httpx  # noqa: PLC0415
+        """The chain measured live: ModelAPIError <- openai.APITimeoutError <-
+        httpx2.ReadTimeout <- httpcore2.ReadTimeout <- builtins.TimeoutError."""
         from pydantic_ai.exceptions import ModelAPIError  # noqa: PLC0415
 
         failure = ModelAPIError("ollama:qwen3-coder-next:latest", "Request timed out.")
-        failure.__cause__ = httpx.ReadTimeout("timed out")
+        transport = ConnectionError("Request timed out.")    # stands in for the client's
+        transport.__cause__ = TimeoutError()
+        failure.__cause__ = transport
         engine = _Engine(fails=failure)
 
         with pytest.raises(AIProviderError, match="did not answer within its timeout of 30.0"):
             _ai(engine, monkeypatch).execute_task(_task())
 
     def test_an_unreached_engine_is_stated_as_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import httpx  # noqa: PLC0415
         from pydantic_ai.exceptions import ModelAPIError  # noqa: PLC0415
 
         failure = ModelAPIError("ollama:qwen3-coder-next:latest", "Connection error.")
-        failure.__cause__ = httpx.ConnectError("refused")
+        failure.__cause__ = ConnectionRefusedError("refused")
         engine = _Engine(fails=failure)
 
         with pytest.raises(AIProviderError, match="refused or could not be reached"):
