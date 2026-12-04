@@ -61,6 +61,7 @@ from rey_lib.logs import (
     log_run_start,
     log_step_failure,
 )
+from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_process import (
     WorkflowProcess, WorkflowStepGroup, in_order, position_at,
@@ -79,6 +80,9 @@ IDLE = "IDLE"
 
 #: Steps executing at once where a Workflow states no Processors setting (#1989).
 DEFAULT_PROCESSORS = 4
+#: The one arrangement of a Workflow's map (#1542): its reading, unfocused -- the
+#: ("workflow", {"workflow_id"}, {}) layouts it has always saved.
+_LAYOUT_SCOPE = MapLayoutScope.of("workflow", {})
 
 #: A step's states that are the outcome of its Run: what it completed as.
 _STEP_OUTCOMES = frozenset({SUCCEEDED, FAILED, SKIPPED, NOT_RUN})
@@ -252,8 +256,8 @@ class Workflow:
         # The definition as last saved -- as governed when hydrated -- against which
         # the working one is unsaved (#1325): Save is offered only while they differ.
         self._saved = self.configured_definition()
-        self._map_layout_enabled = False
-        self._map_layout_state: Optional[dict[str, Any]] = None
+        # Its map's layout (#1542): the canonical MapLayout, held once bound to a Control.
+        self._layout: Optional[MapLayout] = None
         # The Step Groups whose members its map hides (#2131): its presentation state,
         # held beside its map layout; every group shows its members until collapsed.
         self._collapsed: set[WorkflowStepGroup] = set()
@@ -307,55 +311,38 @@ class Workflow:
         return value
 
     def bind_map_layout(self) -> None:
-        """Enable the Workflow's saved map geometry through its existing Control."""
-        self._map_layout_enabled = self.control is not None
+        """Hold this Workflow's map layout, persisted through its existing Control (#1542)."""
+        if self.control is not None:
+            self._layout = MapLayout(self.control, {"workflow_id": self.workflow_id})
 
-    def _map_layout(self) -> dict[str, Any]:
-        if not self._map_layout_enabled:
+    def _map_layout(self) -> MapLayout:
+        """Its bound map layout.
+
+        Raises:
+            ConfigError: When it was bound to no Control.
+        """
+        if self._layout is None:
             raise ConfigError("This Workflow has no map persistence connection.")
-        if self._map_layout_state is None:
-            row = self.control.map_layout("workflow", {"workflow_id": self.workflow_id}, {})
-            geometry = row["geometry"] if row else None
-            self._map_layout_state = {"geometry": geometry, "saved": geometry,
-                                      "revision": int(row["revision"]) if row else 0}
-        return self._map_layout_state
+        return self._layout
 
-    def edit_map_layout(self, geometry: dict[str, Any]) -> None:
-        """Hold reported geometry independently of this Workflow's definition."""
-        if not isinstance(geometry, dict) or not {"elements", "positions", "pan", "zoom"} <= geometry.keys():
-            raise ConfigError("A Workflow map edit requires its graph geometry.")
-        # ``routes``: the reader's routing of the lines they moved (#1426), by line id.
-        if geometry.keys() - {"elements", "positions", "pan", "zoom", "viewport", "routes"}:
-            raise ConfigError("A Workflow map layout contains geometry only.")
-        self._map_layout()["geometry"] = deepcopy(geometry)
+    def edit_map_layout(self, geometry: Any, scope: Any) -> None:
+        """Hold a reported geometry edit of the arrangement ``scope`` names; only Save writes it."""
+        self._map_layout().edit(geometry, MapLayoutScope.given(scope), _LAYOUT_SCOPE)
         self._changed()
 
-    def save_map_layout(self) -> None:
-        """Persist only this Workflow's held map geometry and recover its revision."""
-        held = self._map_layout()
-        if held["geometry"] is None:
-            raise ConfigError("This Workflow has no map geometry to save.")
-        subject = {"workflow_id": self.workflow_id}
-        self.control.save_map_layout("workflow", subject, {}, held["geometry"], held["revision"])
-        row = self.control.map_layout("workflow", subject, {})
-        if row is None:
-            raise ConfigError("The saved Workflow map layout could not be recovered.")
-        held.update(geometry=row["geometry"], saved=row["geometry"], revision=int(row["revision"]))
+    def save_map_layout(self, scope: Any) -> None:
+        """Save the held geometry of the arrangement ``scope`` names."""
+        self._map_layout().save(MapLayoutScope.given(scope), _LAYOUT_SCOPE)
+        self._changed()
+
+    def load_map_layout(self, scope: Any) -> None:
+        """Hold the saved arrangement ``scope`` names again; nothing is written."""
+        self._map_layout().load(MapLayoutScope.given(scope), _LAYOUT_SCOPE)
         self._changed()
 
     def map_layout_projection(self) -> dict[str, Any]:
-        """The map edit and Save this Workflow permits, projected as commands."""
-        held = self._map_layout()
-        actions = [{"role": {"act": "set", "on": "map_layout"},
-                    "command": {"command": "operate", "object": "workflow",
-                                "operation": "edit_map_layout", "arguments": {}},
-                    "inputs": {"geometry": ["arguments", "geometry"]}}]
-        if held["geometry"] is not None and held["geometry"] != held["saved"]:
-            actions.append({"role": {"act": "save", "on": "map_layout"},
-                            "command": {"command": "operate", "object": "workflow",
-                                        "operation": "save_map_layout", "arguments": {}}})
-        return {"key": f"workflow:{self.workflow_id}", "geometry": deepcopy(held["geometry"]),
-                "revision": held["revision"], "actions": actions}
+        """Its map's geometry and the exact commands its MapLayout permits."""
+        return self._map_layout().projection(_LAYOUT_SCOPE)
 
     @classmethod
     def hydrate(
@@ -1157,7 +1144,7 @@ class Workflow:
                 # by the shared MapPanel as every map's title is.
                 "title": {"name": self.name, "map_type": "Workflow Map"},
                 "enabled": self.enabled,
-                **({"layout": self.map_layout_projection()} if self._map_layout_enabled else {}),
+                **({"layout": self.map_layout_projection()} if self._layout is not None else {}),
                 # Its live settings, as configured ({} intact) and as resolved (#1325),
                 # read from the object as every other field here is.
                 "config": _configured_and_resolved(self.configured_config, self.config),

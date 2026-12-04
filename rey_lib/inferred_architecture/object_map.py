@@ -46,7 +46,6 @@ from rey_lib.inferred_architecture.map_objects import (
     BaseMapObject, MapColumn, MapDatabaseMember, MapFile, MapFunction, MapProcedure, MapTable,
     MapViewObject,
 )
-from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
 from rey_lib.inferred_architecture.readings import (
     CLAIM_NODE_TYPE, DATA_FLOW_PROJECTION, FLOW_PROJECTION, OBJECT_PROJECTION, SCHEMA_PROJECTION,
@@ -54,6 +53,7 @@ from rey_lib.inferred_architecture.readings import (
     ObjectReading,
     ReadingCommon, _AREA, _CLAIM, _TABLE,
 )
+from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from rey_lib.repository_map.index_object import (
     CODE_SYMBOL, IndexIdentity, IndexMethod, IndexObject,
 )

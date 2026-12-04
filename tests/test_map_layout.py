@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-import rey_lib.inferred_architecture as package
+import rey_lib.presentation as package
 from rey_lib.errors.error_utils import ConfigError
-from rey_lib.inferred_architecture.map_layout import MapLayout, MapLayoutScope
 from rey_lib.inferred_architecture.object_map import ObjectMap
+from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from tests.test_object_map import _schema
 
 
