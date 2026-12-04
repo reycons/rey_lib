@@ -1895,6 +1895,8 @@ class AI:
         """
         import asyncio
         import pydantic_ai
+        from httpx import TimeoutException
+        from pydantic_ai.capabilities import Hooks
         from pydantic_ai import (
             Agent,
             ModelRetry,
@@ -1905,7 +1907,9 @@ class AI:
             capture_run_messages,
         )
         from pydantic_ai.exceptions import (
+            IncompleteToolCall,
             ModelAPIError,
+            ModelHTTPError,
             UnexpectedModelBehavior,
             UsageLimitExceeded,
             UserError,
@@ -1934,6 +1938,37 @@ class AI:
             return _accumulated([_pydantic_usage(message.usage) for message in exchanged or ()
                                  if isinstance(message, ModelResponse)])
 
+        def output_limited(messages: Any, cause: BaseException | None = None) -> AIExecutionError:
+            """The run stopped at the task's output limit (#2130): a failed execution.
+
+            The incomplete answer is kept as a failed try (``_keep_responses``); it is
+            never an answer, and it is not sent back for correction.
+            """
+            message = (f"AI task '{key}' reached its output limit of "
+                       f"{task.output_limit_tokens} tokens; its answer is incomplete.")
+            self._keep_responses(task, messages, message)
+            limited = AIExecutionError(message, cause=cause)
+            limited.usage = consumed()
+            return limited
+
+        def stop_at_limit(_context: Any, *, request_context: Any,
+                          response: ModelResponse) -> ModelResponse:
+            """Each response as the engine gave it (#2130): one it cut off at the output
+            limit ends the run here, before any validation or correction is asked for --
+            a text answer and a structured one alike."""
+            if response.finish_reason == "length":
+                raise output_limited([response])
+            return response
+
+        def timed_out(error: BaseException) -> bool:
+            """Whether a transport failure was the request's timeout (#2130)."""
+            seen: BaseException | None = error
+            while seen is not None:
+                if isinstance(seen, TimeoutException):
+                    return True
+                seen = seen.__cause__ or seen.__context__
+            return False
+
         try:
             model = self._model(task.model_identifier, task.base_url, task.credential_ref)
             output_type: Any = str
@@ -1949,6 +1984,8 @@ class AI:
                     "output": _MAX_OUTPUT_CORRECTIONS,
                     "tools": _MAX_TOOL_CORRECTIONS,
                 },
+                # The output limit is final (#2130): a response cut off at it ends the run.
+                capabilities=[Hooks(after_model_request=stop_at_limit)],
             )
 
             @agent.output_validator
@@ -1965,6 +2002,9 @@ class AI:
                 settings["temperature"] = task.temperature
             if task.timeout_seconds is not None:
                 settings["timeout"] = task.timeout_seconds
+            # The output limit the task states (#2130), enforced by the engine.
+            if task.output_limit_tokens is not None:
+                settings["max_tokens"] = task.output_limit_tokens
             # Pydantic AI's first-run banner goes to stderr only; it is kept off
             # entirely so no Rey process ever carries it.
             pydantic_ai.BANNER_ENABLED = False
@@ -2034,6 +2074,9 @@ class AI:
             )
             limited.usage = consumed()
             raise limited from error
+        except IncompleteToolCall as error:
+            # A structured answer cut off at the output limit (#2130).
+            raise output_limited(exchanged, error) from error
         except UnexpectedModelBehavior as error:
             self._keep_responses(task, exchanged, str(error))
             retry = error.__cause__
@@ -2054,10 +2097,17 @@ class AI:
             refusal.usage = consumed()
             raise refusal from error
         except ModelAPIError as error:
-            unreached = AIProviderError(
-                f"The engine for AI task '{key}' refused or could not be reached.",
-                cause=error,
-            )
+            # What the transport says happened (#2130): an HTTP status the engine
+            # answered with, the request's timeout, or the engine not reached.
+            if isinstance(error, ModelHTTPError):
+                stated = (f"The engine for AI task '{key}' answered with HTTP status "
+                          f"{error.status_code}.")
+            elif timed_out(error):
+                stated = (f"The engine for AI task '{key}' did not answer within its "
+                          f"timeout of {task.timeout_seconds} seconds.")
+            else:
+                stated = f"The engine for AI task '{key}' refused or could not be reached."
+            unreached = AIProviderError(stated, cause=error)
             unreached.usage = consumed()
             raise unreached from error
         except Exception as unexpected:

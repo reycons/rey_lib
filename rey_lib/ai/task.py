@@ -239,6 +239,18 @@ class AITask:
 
         object.__setattr__(self, "max_turns", self.turn_limit(self.max_turns))
 
+    @property
+    def output_limit_tokens(self) -> int | None:
+        """The output this task may generate, enforced by its engine (#2130).
+
+        Only a limit the task's governed configuration states explicitly: the
+        condensation size its row sets (``condensation_output_tokens``, #2088). None
+        for every other task, which runs as before. ``output_reserve_tokens`` is the
+        engine's context budgeting allowance, not an execution limit, and is never
+        used as one.
+        """
+        return self.condensation_output_tokens
+
     def system_instructions(self) -> str:
         """What the model is told before the prompt (#1337).
 

@@ -365,3 +365,111 @@ class TestEnvelopeCorrection:
             ai.execute_task(task, operations)
 
         assert engine.requests == 2
+
+
+class _Limited:
+    """A FunctionModel whose every answer the engine stopped at its output limit (#2130)."""
+
+    def __init__(self, response: ModelResponse) -> None:
+        self._response = response
+        self.requests = 0
+        self.seen: list[AgentInfo] = []
+        self.model = FunctionModel(self._answer)
+
+    def _answer(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        self.requests += 1
+        self.seen.append(info)
+        return self._response
+
+
+class TestOutputLimit:
+    """#2130: the task's own output limit is enforced by the engine, and an answer cut off
+    at it is a failed execution -- kept, never retried, never an answer."""
+
+    def test_an_explicit_limit_reaches_the_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = _Engine(enveloped("ready"))
+
+        _ai(engine, monkeypatch).execute_task(_task(condensation_output_tokens=4000))
+
+        assert engine.seen[0].model_settings["max_tokens"] == 4000
+
+    def test_an_unrelated_task_sends_no_limit_and_its_reserve_is_not_one(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        engine = _Engine(enveloped("ready"))
+        task = _task(output_reserve_tokens=8192, context_window_tokens=262144)
+
+        result = _ai(engine, monkeypatch).execute_task(task)
+
+        assert task.output_limit_tokens is None
+        assert "max_tokens" not in engine.seen[0].model_settings
+        assert result.text == "ready" and task.status == AITask.COMPLETED
+
+    def test_a_text_answer_cut_off_is_a_failure_kept_and_not_corrected(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cut = enveloped("Topic 1 ... Topic 1 ... Topic")
+        engine = _Limited(ModelResponse(parts=[TextPart(cut)], finish_reason="length"))
+        ai = AI()
+        monkeypatch.setattr(ai, "_model", lambda *engine_facts: engine.model)
+        task = _task(condensation_output_tokens=4000)
+
+        with pytest.raises(AIExecutionError, match="output limit of 4000 tokens") as raised:
+            ai.execute_task(task)
+
+        assert engine.requests == 1                       # no correction is asked for
+        assert task.status == AITask.FAILED and task.answer is None
+        assert [one.raw_output for one in raised.value.attempts] == [cut]
+        assert all(one.failed for one in raised.value.attempts)
+
+    def test_a_structured_answer_cut_off_is_a_failure_kept_and_not_corrected(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cut = ModelResponse(parts=[TextPart('{"answer": "par'),
+                                   ToolCallPart("final_result", '{"answer": "par')],
+                            finish_reason="length")
+        engine = _Limited(cut)
+        ai = AI()
+        monkeypatch.setattr(ai, "_model", lambda *engine_facts: engine.model)
+        task = _task(condensation_output_tokens=4000, output=AIOutputSpec.schema_of(SCHEMA))
+
+        with pytest.raises(AIExecutionError, match="output limit of 4000 tokens") as raised:
+            ai.execute_task(task)
+
+        assert engine.requests == 1
+        assert task.status == AITask.FAILED
+        assert [one.raw_output for one in raised.value.attempts] == ['{"answer": "par']
+
+
+class TestTransportFailures:
+    """#2130: a timeout, an HTTP status and an unreached engine are told apart."""
+
+    def test_a_timeout_is_stated_as_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import httpx  # noqa: PLC0415
+        from pydantic_ai.exceptions import ModelAPIError  # noqa: PLC0415
+
+        failure = ModelAPIError("ollama:qwen3-coder-next:latest", "Request timed out.")
+        failure.__cause__ = httpx.ReadTimeout("timed out")
+        engine = _Engine(fails=failure)
+
+        with pytest.raises(AIProviderError, match="did not answer within its timeout of 30.0"):
+            _ai(engine, monkeypatch).execute_task(_task())
+
+    def test_an_unreached_engine_is_stated_as_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import httpx  # noqa: PLC0415
+        from pydantic_ai.exceptions import ModelAPIError  # noqa: PLC0415
+
+        failure = ModelAPIError("ollama:qwen3-coder-next:latest", "Connection error.")
+        failure.__cause__ = httpx.ConnectError("refused")
+        engine = _Engine(fails=failure)
+
+        with pytest.raises(AIProviderError, match="refused or could not be reached"):
+            _ai(engine, monkeypatch).execute_task(_task())
+
+    def test_an_http_status_is_stated_with_its_status(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        engine = _Engine(fails=ModelHTTPError(503, "ollama:qwen3-coder-next:latest"))
+
+        with pytest.raises(AIProviderError, match="HTTP status 503"):
+            _ai(engine, monkeypatch).execute_task(_task())
