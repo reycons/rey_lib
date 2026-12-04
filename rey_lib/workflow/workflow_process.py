@@ -142,7 +142,7 @@ class WorkflowStepGroup:
     def projection(self) -> dict[str, Any]:
         """What it is and holds, by the keys the Workflow projects its parts under."""
         return {"name": self.name, "ordinal": self.ordinal, "mode": self.mode,
-                "enabled": self.enabled,
+                "enabled": self.enabled, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [_member_key(member) for member in self.members],
                 "form": self.form()}

@@ -254,6 +254,9 @@ class Workflow:
         self._saved = self.configured_definition()
         self._map_layout_enabled = False
         self._map_layout_state: Optional[dict[str, Any]] = None
+        # The Step Groups whose members its map hides (#2131): its presentation state,
+        # held beside its map layout; every group shows its members until collapsed.
+        self._collapsed: set[WorkflowStepGroup] = set()
 
     @property
     def groups(self) -> tuple[WorkflowStepGroup, ...]:
@@ -263,6 +266,21 @@ class Workflow:
         (#2132); this is a reading of them, not a second membership.
         """
         return tuple(group for process in self.processes for group in process.groups)
+
+    def toggle_group(self, ordinal: Any) -> None:
+        """Show or hide a Step Group's members on its map, the group's +/- (#2131).
+
+        Presentation state the Workflow holds, as it holds its map layout; nothing is
+        saved and no execution changes.
+
+        Raises:
+            AppError: When no group has that ordinal.
+        """
+        group = next((one for one in self.groups if str(one.ordinal) == str(ordinal)), None)
+        if group is None:
+            raise AppError(f"workflow '{self.name}' holds no step group {ordinal!r}.")
+        self._collapsed ^= {group}
+        self._changed()
 
     def group(self, name: str) -> WorkflowStepGroup:
         """The held group of this name, without constructing another object."""
@@ -985,6 +1003,14 @@ class Workflow:
         in_parallel = {id(member) for group in self.groups if group.mode == "parallel"
                        for member in group.members}
 
+        def switch(subject: str, enabled: bool) -> dict[str, Any]:
+            # Its own On/Off (#2131): lit while On; the press sends the opposite.
+            return {"id": "workflow_enabled", "role": {"act": "toggle", "on": "enabled"},
+                    "pressed": enabled,
+                    "command": {"command": "operate", "object": subject,
+                                "operation": "set_enabled",
+                                "arguments": {"enabled": not enabled}}}
+
         def commands(name: Optional[str] = None,
                      ranged: bool = True) -> list[dict[str, Any]]:
             # Run directs the selected path, or the whole Workflow where none is (#1735).
@@ -1013,10 +1039,20 @@ class Workflow:
             "workflow": commands(),
             **{f"process:{process.ordinal}": commands(process.name)
                for process in self.processes},
-            **{f"group:{group.ordinal}": commands(group.name, id(group) not in in_parallel)
-               for group in self.groups},
-            **{f"step:{step.ordinal}": commands(step.id, id(step) not in in_parallel)
-               for step in self.steps.values()},
+            **{f"group:{group.ordinal}": [
+                *commands(group.name, id(group) not in in_parallel),
+                switch(f"group:{group.ordinal}", group.enabled),
+                {"id": "toggle_object_columns", "kind": "toggle",
+                 "role": {"act": "toggle", "on": "members"},
+                 "pressed": group not in self._collapsed,
+                 "command": {"command": "operate", "object": "workflow",
+                             "operation": "toggle_group",
+                             "arguments": {"ordinal": group.ordinal}}},
+            ] for group in self.groups},
+            **{f"step:{step.ordinal}": [
+                *commands(step.id, id(step) not in in_parallel),
+                switch(f"step:{step.ordinal}", step.enabled),
+            ] for step in self.steps.values()},
         }
 
     def relationships(self) -> list[dict[str, Any]]:
@@ -1131,7 +1167,8 @@ class Workflow:
                 "form": self.form(),
                 "actions": self.actions(),
                 "relationships": self.relationships(),
-                "groups": [group.projection() for group in self.groups],
+                "groups": [{**group.projection(), "expanded": group not in self._collapsed}
+                           for group in self.groups],
                 "state": self.state,
                 # On the selected path (#1735): it holds a step Run will release.
                 "on_path": bool(self._direction_steps),
