@@ -48,6 +48,8 @@ _PUBLISH = "publish_code_index"
 _CLEAR = "clear_code_index"
 #: Staging clearance is code.p_publish_staging_clear's (#2070): all, or some keys.
 _STAGING_CLEAR = "publish_staging_clear"
+#: One Codebase's own facts, published atomically by code.p_publish_codebase (#2096).
+_PUBLISH_CODEBASE = "publish_codebase"
 
 #: Where the scan is staged before code.p_publish admits it (backlog 855).
 STAGE_SCHEMA = "code_stage"
@@ -205,6 +207,31 @@ class CodeIndexDatabaseWriter:
         self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id,
                               "repository_keys": keys})
         logger.info("Completed keyed publication of %d repositories", len(keys))
+
+    def publish_codebase(self, repository_key: str, parent_batch_step_id: Any) -> None:
+        """Publish one staged Codebase's own facts, atomically (#2096).
+
+        code.p_publish_codebase: its staging check, then (unless its staged
+        snapshot is unchanged) the removal of its own facts and the scoped fact
+        loaders, then its staging clear, as one transaction. It never touches
+        shared derived data. A failure the procedure answers is raised by the
+        binding's declared failure_output (#2081); the previous facts stay.
+
+        Args:
+            repository_key: The Codebase's repository key.
+            parent_batch_step_id: The run's batch step. **Required** (#270).
+
+        Raises:
+            StateError: No key, or no parent step, was supplied.
+            DatabaseError: When the publication failed; nothing was published.
+        """
+        if not repository_key:
+            raise StateError("publishing a Codebase needs its repository_key.")
+        require_parent_batch_step(parent_batch_step_id, "publishing a Codebase")
+        logger.info("Publishing Codebase %s", repository_key)
+        self._call(_PUBLISH_CODEBASE, {"batch_step_id": parent_batch_step_id,
+                                       "repository_key": repository_key})
+        logger.info("Completed publication of Codebase %s", repository_key)
 
     def clear_staged(self, repository_key: str, parent_batch_step_id: Any) -> int:
         """Remove one repository's staged facts, and nothing else (#2037, #2070).
