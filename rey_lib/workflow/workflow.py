@@ -1161,18 +1161,19 @@ class Workflow:
             **{f"step:{step.ordinal}": commands(step.id) for step in self.steps.values()},
         }
 
-    def relationships(self) -> list[dict[str, str]]:
+    def relationships(self) -> list[dict[str, Any]]:
         """The held hierarchy and execution stages, including parallel barriers.
 
         A parallel group's applications are independent branches, each retaining
         its own step order. Its external continuation leaves the group, never an
         arbitrarily chosen last branch. This describes execution; it does not run it.
         """
-        relationships: dict[tuple[str, str, str], dict[str, str]] = {}
+        relationships: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-        def link(source: str, target: str, kind: str) -> dict[str, str]:
+        def link(source: str, target: str, kind: str) -> dict[str, Any]:
             return relationships.setdefault((source, target, kind),
-                                            {"source": source, "target": target, "kind": kind})
+                                            {"source": source, "target": target, "kind": kind,
+                                             "on_path": False})
 
         for group in self.groups:
             parent = f"group:{group.ordinal}" if group.mode == "parallel" else "workflow"
@@ -1192,6 +1193,7 @@ class Workflow:
                         after: tuple[str, Sequence[WorkflowStep]]) -> None:
                 edge = link(before[0], after[0], "precedes")
                 if selected:
+                    edge["on_path"] = True
                     states = [self._path_state(one) for one in before[1]]
                     edge["state"] = ("NOT RUN" if "NOT RUN" in states
                                      else self._path_state(after[1][0]))
@@ -1217,7 +1219,9 @@ class Workflow:
             for before, after in zip(stages, stages[1:]):
                 follows(before, after)
 
-        execution(list(self.steps.values()), False)
+        # With no explicit selection Run directs the whole Workflow; display
+        # exactly that effective path without changing the selection itself.
+        execution(list(self.steps.values()), not self._direction_steps)
         if self._direction_steps:
             execution(self._direction_steps, True)
         return list(relationships.values())
