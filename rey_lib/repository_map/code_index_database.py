@@ -1,18 +1,19 @@
 """The relational destination for a code index.
 
-One implementation of :class:`CodeIndexWriter`. It fills the schema's staging
-tables and calls the schema's promotion procedure; it holds no privilege on
-storage and could not write a row there if it tried.
+It fills the schema's staging tables and calls the schema's governed procedures
+through the ``code`` procedure map; it holds no privilege on storage and could
+not write a row there if it tried (#2097).
 
-**The schema owns atomicity, not this.** ``code.p_publish`` validates, empties
-storage, repopulates it from staging and empties staging, all inside one call,
-so a failure anywhere leaves the previous index exactly as it was. Sequencing a
-wipe and a repopulate from here would put a visible half-index between two
-statements, and no amount of care in Python closes that window.
+**The schema owns atomicity, not this.** ``code.p_publish_codebase`` publishes
+one Codebase's own facts from its staging in one transaction, so a failure
+leaves that Codebase's previous facts exactly as they were. The shared derived
+data is cleared (``code.p_publish_resolution_clear``) and rebuilt
+(``code.p_publish_resolution``) by the IndexRelationshipResolver's calls; the
+Workflow decides when each runs.
 
-**It publishes facts only (backlog 639).** ``replace_index`` promotes the scan
-and nothing else. No authored declaration is staged, resolved or checked: the
-facts of the current code publish whatever any architecture document says.
+**It publishes facts only (backlog 639).** No authored declaration is staged,
+resolved or checked: the facts of the current code publish whatever any
+architecture document says.
 
 Staging is filled as ordinary inserts and deliberately needs no transaction:
 nothing reads it, and a half-filled staging table means nothing until a call
@@ -44,7 +45,6 @@ SCHEMA = "code"
 
 #: The procedure map the index's write routines are bound in, and the bindings (#541).
 _MAP = "code"
-_PUBLISH = "publish_code_index"
 _CLEAR = "clear_code_index"
 #: Staging clearance is code.p_publish_staging_clear's (#2070): all, or some keys.
 _STAGING_CLEAR = "publish_staging_clear"
@@ -54,7 +54,7 @@ _PUBLISH_CODEBASE = "publish_codebase"
 _RESOLUTION_CLEAR = "publish_resolution_clear"
 _RESOLUTION = "publish_resolution"
 
-#: Where the scan is staged before code.p_publish admits it (backlog 855).
+#: Where a Codebase is staged before code.p_publish_codebase admits it (backlog 855).
 STAGE_SCHEMA = "code_stage"
 
 #: What each staging table is filled with, in the order its columns are named.
@@ -161,56 +161,6 @@ class CodeIndexDatabaseWriter:
         self._ctx = ctx
         self._run_log = run_log
 
-    def replace_index(self, indexed: list[IndexedRepository],
-                      parent_batch_step_id: Any) -> None:
-        """Stage every repository, then promote them as one replacement.
-
-        Args:
-            indexed: Every repository the scan observed.
-            parent_batch_step_id: The run's batch step. **Required** (#270):
-                ``code.p_publish`` records its own step beneath it, and a
-                governed routine never creates a batch.
-
-        Raises:
-            StateError: No parent step was supplied; nothing is staged.
-        """
-        require_parent_batch_step(parent_batch_step_id, "publishing the code index")
-        self._clear_staging(parent_batch_step_id)
-        self.stage(indexed)
-        # The scan only. Nothing authored is staged or resolved here: a
-        # declaration cannot refuse the publication of current facts. No keys:
-        # the whole estate, exactly as before (#2038).
-        self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id,
-                              "repository_keys": None})
-        logger.info("Completed staged scan publication")
-
-    def publish(self, repository_keys: list[str], parent_batch_step_id: Any) -> None:
-        """Publish only these staged repositories, as one transaction (#2038).
-
-        code.p_publish with keys: their staged facts replace only theirs; the
-        shared derived records are cleared and rebuilt over the whole published
-        index; their staging is cleared on success; nothing commits until the
-        whole publication has. Any failure is raised here and nothing is
-        published: the published index stays as it was.
-
-        Args:
-            repository_keys: The staged repositories to publish. Whether they are
-                distinct, not empty and staged is code.p_publish_staging_check's to
-                refuse (#2071): its refusal is raised here unchanged.
-            parent_batch_step_id: The run's batch step. **Required** (#270).
-
-        Raises:
-            StateError: No parent step was supplied.
-            DatabaseError: When the publication fails or its keys are refused;
-                nothing was published.
-        """
-        require_parent_batch_step(parent_batch_step_id, "publishing staged repositories")
-        keys = [str(key) for key in repository_keys or []]
-        logger.info("Publishing staged repositories %s", ", ".join(keys))
-        self._call(_PUBLISH, {"scan": True, "batch_step_id": parent_batch_step_id,
-                              "repository_keys": keys})
-        logger.info("Completed keyed publication of %d repositories", len(keys))
-
     def publish_codebase(self, repository_key: str, parent_batch_step_id: Any) -> None:
         """Publish one staged Codebase's own facts, atomically (#2096).
 
@@ -301,7 +251,7 @@ class CodeIndexDatabaseWriter:
         """Stage these repositories' rows into the staging tables; publish nothing.
 
         Each row carries its repository_key. Clearing first is the caller's:
-        :meth:`replace_index` empties all staging, a Codebase clears its own key
+        a Codebase clears its own key
         (:meth:`clear_staged`, #2037).
 
         Returns:
@@ -446,7 +396,7 @@ class CodeIndexDatabaseWriter:
 
         Args:
             parent_batch_step_id: The run's batch step. **Required** (#270), as
-                for :meth:`replace_index`: ``code.p_index_clear`` records its own
+                for every publication: ``code.p_index_clear`` records its own
                 step beneath it.
 
         Raises:
