@@ -394,18 +394,19 @@ def test_with_no_task_named_ai_app_is_given_the_applications_tasks_to_choose_fro
 
 
 def test_the_application_and_its_subject_travel_with_the_task_without_coordinates() -> None:
-    """#1338: the AI's conversation is the asking application's, about its subject."""
+    """#1338: the asking application and its subject travel with the task. A headless
+    call takes no part in a conversation (#2065, C5.9): no present_conversation."""
     transports = _Transports()
     ai = ApplicationAI(("generate_sql",), transports, application_id=7)
 
     ai.call(object(), "generate_sql", "count", lambda message: None,
             subject_reference={"kind": "workflow", "workflow_id": 8})
 
-    # And the conversation projected with the task, so an attached seat presents it.
     assert transports.transport.requested == [
         {"command": "task", "task_key": "generate_sql", "object": "ai",
-         "application_id": 7, "present_conversation": True,
+         "application_id": 7,
          "subject_reference": {"kind": "workflow", "workflow_id": 8}}]
+    assert "present_conversation" not in transports.transport.requested[0]
     assert transports.transport.sent[-1] == {"command": "run", "object": "t1"}
 
 

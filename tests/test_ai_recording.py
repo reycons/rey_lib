@@ -553,7 +553,10 @@ def test_canonical_execution_timing_partitions_parallel_tool_wait(monkeypatch, o
                  capability_key="lookup"),))
     task.record_run("5416")
 
-    def execute(task, operations, observe=None, *, record=None):
+    def execute(task, operations, observe=None, *, record=None, runtime=None, run_log=None):
+        # What a conversation's condensation runs under (#2091): the caller's runtime and
+        # its own evidence as the run log.
+        assert (runtime, run_log) == (None, evidence)
         for instant, event in [
             (0.5, AIEvent.started("execution")),
             (1.0, AIEvent(AIEventKind.TOOL_CALL_REQUESTED, tool_call=AIToolCall(id="a", name="lookup"))),
@@ -585,6 +588,13 @@ def test_canonical_execution_timing_partitions_parallel_tool_wait(monkeypatch, o
                    {"phase": "tool_wait", "duration_ms": 3000},
                    {"phase": "model", "duration_ms": 1000}],
         "total_ms": 5000, "unattributed_ms": 0, "first_activity_ms": 1000,
+        # The engine stated nothing of its session or context (#1849): all unavailable.
+        "engine_session": {"unavailable": ["state", "session_id", "history",
+                                           "tools_offered"]},
+        "engine_context": {"compactions": [],
+                           "unavailable": ["limit_tokens", "compaction_threshold_tokens",
+                                           "compaction_enabled", "before_tokens",
+                                           "after_tokens", "compaction_tokens_consumed"]},
     }
     traces = [fields["ai_trace"] for _, kind, fields in evidence.appended if kind == "INFO"]
     assert [one["elapsed_ms"] for one in traces] == [500, 1000, 2000, 3000, 4000]

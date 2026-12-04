@@ -25,7 +25,7 @@ import pytest
 
 claude_agent_sdk = pytest.importorskip("claude_agent_sdk")
 
-from claude_agent_sdk import ResultMessage  # noqa: E402
+from claude_agent_sdk import AssistantMessage, ResultMessage  # noqa: E402
 
 from rey_lib.ai import ai as ai_module  # noqa: E402
 from rey_lib.ai.ai import AI  # noqa: E402
@@ -50,28 +50,41 @@ LIST_CHILDREN = AITool(name="list_children", description="List a node's children
 
 
 class _Control:
-    """The AI configuration a conversation's history limit is read from: none."""
+    """The AI configuration a conversation's history limit is read from (none), and the
+    conversation's stored history, which each request reads again (#2064)."""
+
+    def __init__(self, messages: list[dict[str, Any]]) -> None:
+        self.messages = messages
 
     def ai_configuration(self, installation: str) -> list[dict[str, Any]]:
         return []
 
+    def ai_conversation_messages(self, conversation_id: int) -> list[dict[str, Any]]:
+        return [dict(one) for one in self.messages]
+
 
 def _conversation(*messages: tuple[str, str, int]) -> AIConversation:
     """Rey's conversation, as restored: (role, content, run_id) in order."""
-    return AIConversation(_Control(), 1, 7, {"kind": "workbench"}, conversation_id=3, messages=[
-        {"sequence": number, "role": role, "content": content, "run_id": run_id}
-        for number, (role, content, run_id) in enumerate(messages, 1)])
+    stored = [{"sequence": number, "role": role, "content": content, "run_id": run_id}
+              for number, (role, content, run_id) in enumerate(messages, 1)]
+    return AIConversation(_Control(stored), 1, 7, {"kind": "workbench"}, conversation_id=3,
+                          messages=stored)
+
+
+def _stored(conversation: AIConversation) -> list[dict[str, Any]]:
+    """The conversation's history as the database holds it."""
+    return conversation._control.messages  # noqa: SLF001 -- the stand-in's store
 
 
 def _record(conversation: AIConversation, run_id: int, prompt: str, answer: str) -> None:
-    """An exchange recorded on the conversation, as ai_app records each ended run."""
-    history = conversation.messages()
-    base = len(history)
-    conversation._messages = [*history,  # noqa: SLF001 -- the restored history, extended
-                              {"sequence": base + 1, "role": "user", "content": prompt,
-                               "run_id": run_id},
-                              {"sequence": base + 2, "role": "assistant", "content": answer,
-                               "run_id": run_id}]
+    """An exchange recorded on the conversation, as ai_app records each ended run: in the
+    database, from which the next request reads it (#2064)."""
+    stored = _stored(conversation)
+    base = len(stored)
+    stored.extend([{"sequence": base + 1, "role": "user", "content": prompt,
+                    "run_id": run_id},
+                   {"sequence": base + 2, "role": "assistant", "content": answer,
+                    "run_id": run_id}])
 
 
 def _task(run_id: str = "", **facts: Any) -> AITask:
@@ -80,6 +93,9 @@ def _task(run_id: str = "", **facts: Any) -> AITask:
         "model_identifier": "claude-sonnet-4-6", "execution_mechanism": "claude_agent_sdk",
         "instruction_key": "explain_v1", "contract_body": "Explain it.",
         "input": AIInput.prompt("What is this?"),
+        # The engine profile's capacity (#2044, #2079): claude_subscription as configured.
+        "context_window_tokens": 200000, "output_reserve_tokens": 32000,
+        "compaction_threshold_tokens": 167000, "characters_per_token": 3.0,
     }
     given.update(facts)
     task = AITask(**given)
@@ -125,12 +141,24 @@ class _Engine:
         async def query(self, prompt: str) -> None:
             self.queries.append(prompt)
 
+        async def get_context_usage(self) -> dict[str, Any]:
+            """The CLI's reading of its context (#1849), as the SDK names it."""
+            return {"totalTokens": 1000, "maxTokens": 200000,
+                    "autoCompactThreshold": 167000, "isAutoCompactEnabled": True}
+
         async def receive_response(self) -> AsyncIterator[Any]:
             if self.queries[-1] == ai_module._CLEAR:  # noqa: SLF001 -- the reset's reply
                 return
             answer = self.engine.answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
+            # As the CLI answers (#2043, #2078): the model call with its usage -- what the
+            # session then holds -- before the query's result.
+            yield AssistantMessage(content=[], model="claude-sonnet-4-6",
+                                   message_id=f"call-{len(self.queries)}",
+                                   usage={"input_tokens": 3, "cache_read_input_tokens": 1000,
+                                          "cache_creation_input_tokens": 0,
+                                          "output_tokens": 2})
             yield answer
 
 
@@ -416,10 +444,9 @@ class TestASessionEnds:
         with pytest.raises(ai_module.AIExecutionError):
             ai.execute_task(_task("11"), conversation=conversation)
         # As ai_app records a failed run: the prompt, no answer.
-        history = conversation.messages()
-        conversation._messages = [*history, {  # noqa: SLF001
-            "sequence": len(history) + 1, "role": "user", "content": "What is this?",
-            "run_id": 11}]
+        stored = _stored(conversation)
+        stored.append({"sequence": len(stored) + 1, "role": "user", "content": "What is this?",
+                       "run_id": 11})
         ai.execute_task(_task("12"), conversation=conversation)
 
         (client,) = scripted.clients
@@ -487,11 +514,17 @@ class TestPydanticAISession:
 
     @staticmethod
     def _pydantic(run_id: str, **facts: Any) -> AITask:
+        # local_precision's capacity, as configured (#2044).
         return _task(run_id, execution_mechanism="pydantic_ai", profile_key="local_precision",
-                     model_identifier="ollama:qwen2.5-coder:32b", **facts)
+                     model_identifier="ollama:qwen2.5-coder:32b",
+                     **{"context_window_tokens": 32768, "output_reserve_tokens": 4096,
+                        "compaction_threshold_tokens": None, "characters_per_token": 3.0,
+                        **facts})
 
-    def test_the_message_history_continues_and_only_the_current_instructions_govern(
+    def test_every_request_is_given_the_prepared_context_and_only_the_current_instructions(
             self, requests: list[Any], ai: AI) -> None:
+        # A STATELESS ENGINE (#2077, C6.3): each request is given the context Rey prepares,
+        # never a replayed message list.
         conversation = _conversation(("user", "What is Rey?", 1), ("assistant", "A platform.", 1))
 
         ai.execute_task(self._pydantic("10"), conversation=conversation)
@@ -501,12 +534,13 @@ class TestPydanticAISession:
                         conversation=conversation)
 
         first, second = requests
-        # Established from Rey's history once, in the first request.
         assert "<conversation_history>" in first[-1].parts[-1].content
-        # Continued from the engine's own history: the first exchange, then the request
-        # alone -- Rey's history not resent.
-        assert len(second) == 3
-        assert "<conversation_history>" not in second[-1].parts[-1].content
+        # The second request alone, nothing replayed; its prepared context holds the whole
+        # recorded history, the first exchange included.
+        assert len(second) == 1
+        given = second[-1].parts[-1].content
+        assert "<conversation_history>" in given
+        assert "A platform." in given and "answer 1" in given
         # The current task's instructions are the run's; none are carried in the request.
         assert second[-1].instructions == "Comment it."
-        assert "<governing_instructions>" not in second[-1].parts[-1].content
+        assert "<governing_instructions>" not in given

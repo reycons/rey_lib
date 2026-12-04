@@ -78,8 +78,10 @@ class TestText:
 
         result = _ai(_says, monkeypatch).execute_task(task, observe=observer)
 
+        # The engine's session facts, then what Rey supplied it (#1849), before the ending.
         assert observer.kinds() == [
-            AIEventKind.EXECUTION_STARTED, AIEventKind.EXECUTION_COMPLETED,
+            AIEventKind.EXECUTION_STARTED, AIEventKind.ENGINE_SESSION,
+            AIEventKind.ENGINE_SESSION, AIEventKind.EXECUTION_COMPLETED,
         ]
         assert observer.events[-1].result is result
         assert (result.text, result.media_type) == ("Hello there", "text/plain")
@@ -185,7 +187,9 @@ class TestFailure:
         with pytest.raises(AIProviderError):
             _ai(refuses, monkeypatch).execute_task(task, observe=observer)
 
-        assert observer.kinds() == [AIEventKind.EXECUTION_STARTED, AIEventKind.EXECUTION_FAILED]
+        # Answered or not, the session facts are told (#1849), then the failure.
+        assert observer.kinds() == [AIEventKind.EXECUTION_STARTED, AIEventKind.ENGINE_SESSION,
+                                    AIEventKind.ENGINE_SESSION, AIEventKind.EXECUTION_FAILED]
         assert task.status == AITask.FAILED
 
 

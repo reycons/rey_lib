@@ -122,6 +122,11 @@ class _Sessions:
         async def query(self, prompt: str) -> None:
             self._sessions.queries.append(prompt)
 
+        async def get_context_usage(self) -> dict[str, Any]:
+            """The CLI's reading of its context (#1849), as the SDK names it."""
+            return {"totalTokens": 1000, "maxTokens": 200000,
+                    "autoCompactThreshold": 167000, "isAutoCompactEnabled": True}
+
         async def receive_response(self) -> AsyncIterator[Any]:
             turn = self._sessions.turns.pop(0)
             items = turn(self._sessions) if callable(turn) else turn
@@ -413,10 +418,14 @@ class TestEvents:
 
         assert sessions.options[0].include_partial_messages is True
         # Tool activity and status stream; the text arriving -- the envelope -- does not.
+        # Once the engine has answered (#1849): its session facts and its context reading,
+        # then what Rey supplied the session, then the ending.
         assert [event.kind for event in events] == [
             AIEventKind.EXECUTION_STARTED,
             AIEventKind.TOOL_CALL_REQUESTED, AIEventKind.TOOL_RESULT_ACCEPTED,
-            AIEventKind.RATE_LIMITED, AIEventKind.EXECUTION_COMPLETED,
+            AIEventKind.RATE_LIMITED, AIEventKind.ENGINE_SESSION,
+            AIEventKind.CONTEXT_MEASURED, AIEventKind.ENGINE_SESSION,
+            AIEventKind.EXECUTION_COMPLETED,
         ]
         assert events[1].tool_call.name == "run_query"
         assert events[1].tool_call.arguments == {"sql": "select 1"}
