@@ -189,7 +189,8 @@ class WorkflowStepGroup:
                 "mode": self.mode, "max_parallel": self.max_parallel,
                 "form": self.form(),
                 "applications": [{"ordinal": one.ordinal, "name": one.name,
-                                  "application": one.application.name}
+                                  "application": one.application.name,
+                                  "steps": [step.ordinal for step in one.steps]}
                                  for one in self.applications]}
 
 
@@ -1161,48 +1162,65 @@ class Workflow:
         }
 
     def relationships(self) -> list[dict[str, str]]:
-        """Display the held hierarchy and the same ordinal chain direct walks."""
-        relationships = []
-        for process in self.processes:
-            parent = f"process:{process.ordinal}"
-            relationships.append({"source": "workflow", "target": parent, "kind": "contains"})
-            relationships.extend(
-                {"source": parent, "target": f"step:{step.ordinal}", "kind": "contains"}
-                for step in process.steps
-            )
-        steps = list(self.steps.values())
-        adjacent = set(zip(steps, steps[1:]))
-        relationships.extend(
-            {"source": f"step:{before.ordinal}", "target": f"step:{after.ordinal}",
-             "kind": "precedes"}
-            for before, after in zip(steps, steps[1:])
-        )
-        # This direction's route: a selected pair that is not already adjacent
-        # (1 -> 3 past an unselected 2) is joined by its own precedes (#1050).
-        route = self._direction_steps
-        relationships.extend(
-            {"source": f"step:{before.ordinal}", "target": f"step:{after.ordinal}",
-             "kind": "precedes"}
-            for before, after in zip(route, route[1:])
-            if (before, after) not in adjacent
-        )
-        selected = {f"step:{step.ordinal}": step for step in self._direction_steps}
-        entry = self._direction_steps[0] if self._direction_steps else None
-        entry_links = set()
-        if entry is not None and entry.process is not None:
-            parent = f"process:{entry.process.ordinal}"
-            entry_links = {("workflow", parent), (parent, f"step:{entry.ordinal}")}
-        for relationship in relationships:
-            if relationship["kind"] != "precedes":
-                if (relationship["source"], relationship["target"]) in entry_links:
-                    relationship["state"] = self._path_state(entry)
-                continue
-            source, target = relationship["source"], relationship["target"]
-            if source in selected and target in selected:
-                before = self._path_state(selected[source])
-                relationship["state"] = (before if before == "NOT RUN"
-                                         else self._path_state(selected[target]))
-        return relationships
+        """The held hierarchy and execution stages, including parallel barriers.
+
+        A parallel group's applications are independent branches, each retaining
+        its own step order. Its external continuation leaves the group, never an
+        arbitrarily chosen last branch. This describes execution; it does not run it.
+        """
+        relationships: dict[tuple[str, str, str], dict[str, str]] = {}
+
+        def link(source: str, target: str, kind: str) -> dict[str, str]:
+            return relationships.setdefault((source, target, kind),
+                                            {"source": source, "target": target, "kind": kind})
+
+        for group in self.groups:
+            parent = f"group:{group.ordinal}" if group.mode == "parallel" else "workflow"
+            if parent != "workflow":
+                link("workflow", parent, "contains")
+            for process in group.applications:
+                owner = f"process:{process.ordinal}"
+                link(parent, owner, "contains")
+                for step in process.steps:
+                    link(owner, f"step:{step.ordinal}", "contains")
+
+        def execution(chosen: Sequence[WorkflowStep], selected: bool) -> None:
+            admitted = set(chosen)
+            stages: list[tuple[str, Sequence[WorkflowStep]]] = []
+
+            def follows(before: tuple[str, Sequence[WorkflowStep]],
+                        after: tuple[str, Sequence[WorkflowStep]]) -> None:
+                edge = link(before[0], after[0], "precedes")
+                if selected:
+                    states = [self._path_state(one) for one in before[1]]
+                    edge["state"] = ("NOT RUN" if "NOT RUN" in states
+                                     else self._path_state(after[1][0]))
+
+            for group in self.groups:
+                branches = [[one for one in process.steps if one in admitted]
+                            for process in group.applications]
+                branches = [branch for branch in branches if branch]
+                if not branches:
+                    continue
+                if group.mode == "parallel":
+                    stages.append((f"group:{group.ordinal}",
+                                   [one for branch in branches for one in branch]))
+                    for branch in branches:
+                        for before, after in zip(branch, branch[1:]):
+                            follows((f"step:{before.ordinal}", [before]),
+                                    (f"step:{after.ordinal}", [after]))
+                else:
+                    stages.extend((f"step:{one.ordinal}", [one])
+                                  for branch in branches for one in branch)
+            if stages:
+                follows(("workflow", []), stages[0])
+            for before, after in zip(stages, stages[1:]):
+                follows(before, after)
+
+        execution(list(self.steps.values()), False)
+        if self._direction_steps:
+            execution(self._direction_steps, True)
+        return list(relationships.values())
 
     def _path_state(self, step: WorkflowStep) -> str:
         """A release-path endpoint's state in this direction, owned by its Step."""
