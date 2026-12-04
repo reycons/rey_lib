@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from rey_lib.ai.errors import AIRequestError
 from rey_lib.errors.error_utils import AppError
@@ -114,6 +114,18 @@ def _within_limit(exchanges: list[list[dict[str, Any]]], limit: int) -> int:
         held += len(exchange)
         count += 1
     return count
+
+
+def _most(fits: Callable[[int], bool], low: int, high: int) -> int:
+    """The largest count from ``low`` to ``high`` that ``fits``; ``low`` fits, and a
+    count that does not fit is never followed by a larger one that does (#2076)."""
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
 
 
 def _omission(exchanges: list[list[dict[str, Any]]], reason: str,
@@ -398,7 +410,7 @@ class AIConversation:
                 budget: Optional[int] = None,
                 measure: Optional[Callable[[Mapping[str, Any]], Optional[int]]] = None,
                 retrieve_with: Optional[str] = None,
-                condensations: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+                output_tokens: Optional[int] = None) -> dict[str, Any]:
         """The conversation context one model request carries, as Rey selects it (#1847).
 
         THE ONE PLACE the conversation part of a request is chosen (#2075, #2076). The
@@ -416,6 +428,21 @@ class AIConversation:
         (#2079); AI refuses such a request, naming what its engine profile leaves unset,
         before it asks.
 
+        WITH ``output_tokens`` (the condensation task's configured output size, K5 #2092)
+        capacity is kept for condensed older history: (0) a history that fits is offered
+        whole; (2) of the newest exchanges C6.2 selects within ``budget``, the complete
+        established segments wholly inside what it omits reserve ``output_tokens`` each,
+        never more than the budget less the newest exchange; (3) the newest exchanges are
+        selected within the budget less that reserve -- the newest is always kept; (4)
+        stored condensations of those segments are included newest-first while the whole
+        context fits the budget; (5) what of the reserve is unused goes back to the newest
+        exchanges, never to one inside an included condensation, so no exchange is both
+        condensed and original; (7) each omitted range is presented oldest first, as its
+        condensation (with its range and ``retrieve_with``) or as a reference, then the
+        complete exchanges. Every size is the whole candidate as ``measure`` counts it,
+        and the assembled context is measured against ``budget`` last. Without it, or
+        with no condensation stored, nothing is reserved (C6.2).
+
         Args:
             installation: The installation whose AI configuration is read.
             task_key: The AI task the context is prepared for.
@@ -427,15 +454,15 @@ class AIConversation:
             retrieve_with: The tool this request's model is offered to read originals
                 (RETRIEVAL_CAPABILITY, #2085), named in every omission entry; None
                 where it is not offered, and the entries name none.
-            condensations: The stored condensations this request may include in place
-                of omitted segments (K5, #2092); until then not applied.
+            output_tokens: The condensation task's configured output size per segment
+                (K1, K5); None where no condensation task is configured -- nothing is
+                reserved or included.
 
         Raises:
             AIRequestError: When no budget or measure is given, or a candidate cannot
                 be measured, or not even the references to the omitted history fit
                 within ``budget`` -- reported, never truncated.
         """
-        del condensations  # Allocated by #2092 (K5).
         limit = self._message_limit(installation, task_key)
         with self._guard:
             history = [dict(one) for one in self._messages]
@@ -443,36 +470,94 @@ class AIConversation:
         # THE LIMIT (governed per task): the newest exchanges whose messages it holds.
         allowed = len(exchanges) if limit is None else _within_limit(exchanges, limit)
 
-        def offered(count: int) -> dict[str, Any]:
-            return self._offered(history, exchanges, allowed, count, limit, retrieve_with)
+        def offered(count: int, condensed: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+            return self._offered(history, exchanges, allowed, count, limit, retrieve_with,
+                                 condensed)
 
         if budget is None or measure is None or measure(offered(0)) is None:
             raise AIRequestError("A conversation context is prepared within a stated budget, "
                                  "measured as delivered; none was given (#2079).")
 
-        def fits(count: int) -> bool:
-            """Whether the context offering ``count`` exchanges fits, references included."""
-            size = measure(offered(count))
-            return size is not None and size <= budget
+        def size(count: int, condensed: Sequence[Mapping[str, Any]] = ()) -> Optional[int]:
+            """The context offering ``count`` exchanges, and ``condensed``, as measured whole,
+            references included."""
+            return measure(offered(count, condensed))
 
-        if not fits(0):
+        def fits(count: int, within: int,
+                 condensed: Sequence[Mapping[str, Any]] = ()) -> bool:
+            """Whether that context fits ``within`` tokens."""
+            measured = size(count, condensed)
+            return measured is not None and measured <= within
+
+        if not fits(0, budget):
             raise AIRequestError(
                 f"Not even the references to this conversation's history fit within the "
                 f"{budget} tokens this request leaves for it; nothing is sent truncated.")
-        # The most newest exchanges that fit: a larger selection is never smaller.
-        low, high = 0, allowed
-        while low < high:
-            middle = (low + high + 1) // 2
-            if fits(middle):
-                low = middle
-            else:
-                high = middle - 1
-        return offered(low)
+        # K5 STEPS 0-2: the C6.2 selection within the budget, and the reserve it leaves.
+        reserve, inside = self._reserve(exchanges, allowed, budget, size, output_tokens)
+        if not any(segment.get("content") for segment in inside):
+            return offered(_most(lambda count: fits(count, budget), 0, allowed))
+        # 3 ORIGINALS within the budget less the reserve; the newest is always kept.
+        count = _most(lambda count: fits(count, budget - reserve), 0, allowed)
+        if count == 0 and allowed and fits(1, budget):
+            count = 1
+        # 4 CONDENSATIONS newest-first, while the whole context fits the budget.
+        included: list[Mapping[str, Any]] = []
+        for segment in inside:
+            if segment.get("content") and fits(count, budget, [*included, segment]):
+                included.append(segment)
+        # 5 THE UNUSED RESERVE back to the newest exchanges -- never one an included
+        # condensation already holds (owner K5 correction a).
+        held = max((int(one["last_sequence"]) for one in included), default=0)
+        ceiling = min(allowed, sum(1 for exchange in exchanges
+                                   if int(exchange[0].get("sequence") or 0) > held))
+        count = _most(lambda more: fits(more, budget, included), count, max(count, ceiling))
+        # 7 PRESENTED CHRONOLOGICALLY, and measured whole against the budget last (b).
+        return offered(count, included)
+
+    def _reserve(self, exchanges: list[list[dict[str, Any]]], allowed: int, budget: int,
+                 size: Callable[[int], Optional[int]], output_tokens: Optional[int],
+                 ) -> tuple[int, list[dict[str, Any]]]:
+        """K5 steps 0-2 (#2092): the reserve for condensed older history, and the complete
+        established segments wholly inside what the C6.2 selection omits, newest first.
+
+        Nothing is reserved where no output size is configured, or the history fits
+        whole. The reserve is ``output_tokens`` for each of those segments, never more
+        than ``budget`` less the context holding the newest exchange alone, as ``size``
+        measures it whole.
+
+        Raises:
+            AppError: As Control raises, when the segments cannot be read.
+        """
+        total = len(exchanges)
+        if not output_tokens or int(output_tokens) <= 0 or not exchanges:
+            return 0, []
+
+        def fits(count: int) -> bool:
+            measured = size(count)
+            return measured is not None and measured <= budget
+
+        within = _most(fits, 0, allowed)
+        if within == total:
+            return 0, []
+        boundary = int(exchanges[total - within][0].get("sequence") or 0) if within else None
+        inside = [segment for segment in reversed(self.segments())
+                  if boundary is None or int(segment["last_sequence"]) < boundary]
+        lone = size(1) if allowed else None
+        if not inside or lone is None:
+            return 0, []
+        return max(0, min(len(inside) * int(output_tokens), budget - lone)), inside
 
     def _offered(self, history: list[dict[str, Any]], exchanges: list[list[dict[str, Any]]],
                  allowed: int, count: int, limit: Optional[int],
-                 retrieve_with: Optional[str] = None) -> dict[str, Any]:
-        """The context offering the newest ``count`` exchanges, the rest stated as omitted."""
+                 retrieve_with: Optional[str] = None,
+                 condensed: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+        """The context offering the newest ``count`` exchanges, the rest stated as omitted.
+
+        Omitted ranges are stated oldest first: a range ``condensed`` holds as one entry
+        carrying its condensation (#2092), every other run of omitted exchanges as a
+        reference with its reason (``message_limit`` or ``budget``).
+        """
         total = len(exchanges)
         selected = exchanges[total - count:] if count else []
         messages = []
@@ -483,10 +568,26 @@ class AIConversation:
                 if message.get("role") == _USER:
                     entry["outcome"] = self._outcome(message, history)
                 messages.append(entry)
-        omissions = [omitted for omitted in (
-            _omission(exchanges[:total - allowed], "message_limit", retrieve_with),
-            _omission(exchanges[total - allowed:total - count], "budget", retrieve_with),
-        ) if omitted is not None]
+        # Consecutive omitted exchanges with one reason, or within one condensed segment,
+        # are one range.
+        runs: list[tuple[Any, str, Optional[Mapping[str, Any]], list]] = []
+        for index, exchange in enumerate(exchanges[:total - count]):
+            first = int(exchange[0].get("sequence") or 0)
+            last = int(exchange[-1].get("sequence") or 0)
+            segment = next((one for one in condensed if int(one["first_sequence"]) <= first
+                            and last <= int(one["last_sequence"])), None)
+            reason = "message_limit" if index < total - allowed else "budget"
+            key = ("condensed", segment["first_sequence"]) if segment else (reason, None)
+            if runs and runs[-1][0] == key:
+                runs[-1][3].append(exchange)
+            else:
+                runs.append((key, reason, segment, [exchange]))
+        omissions = []
+        for _, reason, segment, run in runs:
+            omitted = _omission(run, reason, retrieve_with)
+            if segment is not None:
+                omitted["condensation"] = str(segment["content"])
+            omissions.append(omitted)
         return {
             "conversation_id": self.conversation_id,
             "message_count": len(history),
@@ -571,17 +672,35 @@ class AIConversation:
         """
         return [segment for segment in self.segments() if segment.get("content")]
 
-    def wanted_condensations(self, budget: Optional[int],
+    def wanted_condensations(self, installation: str, task_key: str, budget: Optional[int],
                              measure: Optional[Callable[[Mapping[str, Any]], Optional[int]]],
+                             retrieve_with: Optional[str],
                              output_tokens: Optional[int]) -> list[dict[str, Any]]:
         """The established segments the reserve would hold that have no condensation (#2086).
 
-        K5 steps 1-2: the complete segments wholly inside the history ``budget`` would
-        omit, newest first, as many as their reserve (``output_tokens`` each) allows.
-        None yet (shell): nothing is reserved and nothing condensed (C6.2 behaviour).
+        K5 steps 1-2 (#2092), as :meth:`prepare` computes them with the same arguments:
+        the complete segments wholly inside the history the C6.2 selection within
+        ``budget`` omits, newest first, as many as the reserve holds at ``output_tokens``
+        each -- those of them with no stored condensation. None where nothing is
+        reserved: no budget, measure or output size, or the history fits whole.
+
+        Raises:
+            AppError: As Control raises, when the segments cannot be read.
         """
-        del budget, measure, output_tokens  # Applied by #2090 and #2092.
-        return []
+        if budget is None or measure is None or not output_tokens or int(output_tokens) <= 0:
+            return []
+        limit = self._message_limit(installation, task_key)
+        with self._guard:
+            history = [dict(one) for one in self._messages]
+        exchanges = _exchanges(history)
+        allowed = len(exchanges) if limit is None else _within_limit(exchanges, limit)
+        reserve, inside = self._reserve(
+            exchanges, allowed, budget,
+            lambda count: measure(self._offered(history, exchanges, allowed, count, limit,
+                                                retrieve_with)),
+            output_tokens)
+        held = inside[:reserve // int(output_tokens)]
+        return [segment for segment in held if not segment.get("content")]
 
     def record_condensation(self, segment: Mapping[str, Any], content: str,
                             run_id: int, execution_id: str) -> bool:

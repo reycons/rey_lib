@@ -1015,6 +1015,17 @@ class AI:
         # K5 correction d). No condensation task configured: nothing (C6.2 behaviour).
         condenser = self._condensation_task(task.installation, runtime)
         produced: list[dict[str, Any]] = []
+        output_tokens = None if condenser is None else condenser.condensation_output_tokens
+
+        def measure(candidate: Mapping[str, Any]) -> int | None:
+            """A candidate context as it is delivered and counted (#2075): the one measure
+            of what is chosen, for the reserve (K5) and the selection alike."""
+            return AI._estimate(task, len(AI._history_part(candidate)) + len("\n\n"))["tokens"]
+
+        # Each omitted range names the tool that retrieves it, where this run offers the
+        # model one (#2085).
+        retrieve_with = next((tool.name for tool in toolset.tools()
+                              if tool.capability_key == RETRIEVAL_CAPABILITY), None)
         if condenser is not None and (session["seen"] is None
                                       or not AI._keeps_session(task)):
             # STABLE SEGMENTS FIRST (#2090): the complete ones after the last stored
@@ -1024,8 +1035,10 @@ class AI:
                 condenser.condensation_segment_tokens,
                 lambda messages: AI._estimate(
                     condenser, len(AI._history_part({"messages": messages})))["tokens"])
+            # K5 STEPS 1-2 (#2092): the segments the reserve holds that have none yet.
             for segment in conversation.wanted_condensations(
-                    remaining, None, getattr(condenser, "condensation_output_tokens", None)):
+                    task.installation, task.task_key, remaining, measure, retrieve_with,
+                    output_tokens):
                 produced.append(self._condense(condenser, conversation, segment, task,
                                                runtime, run_log, served))
         supplied["condensation"] = {
@@ -1038,16 +1051,11 @@ class AI:
         if session["seen"] is None or not AI._keeps_session(task):
             if history:
                 # Rey chooses what the session is given (#1847): AIConversation.prepare,
-                # within the conversation budget, each candidate measured as delivered.
-                # Each omitted range names the tool that retrieves it, where this run
-                # offers the model one (#2085).
+                # within the conversation budget, each candidate measured as delivered,
+                # with capacity kept for condensed older history (K5, #2092).
                 offered = conversation.prepare(
                     task.installation, task.task_key, budget["conversation_budget_tokens"],
-                    lambda candidate: AI._estimate(
-                        task, len(AI._history_part(candidate)) + len("\n\n"))["tokens"],
-                    next((tool.name for tool in toolset.tools()
-                          if tool.capability_key == RETRIEVAL_CAPABILITY), None),
-                    condensations=conversation.condensations())
+                    measure, retrieve_with, output_tokens=output_tokens)
                 parts.append(AI._history_part(offered))
                 chosen = offered["messages"]
                 supplied.update(supplied="whole", messages=len(chosen),
@@ -1060,7 +1068,15 @@ class AI:
                                 selection={
                                     "first_sequence": chosen[0]["sequence"] if chosen else None,
                                     "last_sequence": chosen[-1]["sequence"] if chosen else None,
-                                    "omissions": offered.get("omissions") or []})
+                                    # A condensation is recorded by its size, never its
+                                    # content: evidence never holds what was said.
+                                    "omissions": [
+                                        {**{key: value for key, value in one.items()
+                                            if key != "condensation"},
+                                         **({"condensation_characters":
+                                             len(one["condensation"])}
+                                            if "condensation" in one else {})}
+                                        for one in offered.get("omissions") or []]})
                 budget["applied"] = remaining is not None
         else:
             unseen = [{key: one.get(key) for key in ("sequence", "role", "content", "run_id")}
