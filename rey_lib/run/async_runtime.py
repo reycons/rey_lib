@@ -69,6 +69,9 @@ class Loop:
     def start(self, function: Callable[..., Awaitable[Any]], *args: Any) -> Future[Any]:
         """Run ``function(*args)`` on the loop in the background."""
         task = self._portal.start_task_soon(function, *args)
+        # Only what still runs is kept for close to cancel: every emit starts a task
+        # (#2132), so finished ones must not accumulate for the life of the process.
+        self._tasks = [one for one in self._tasks if not one.done()]
         self._tasks.append(task)
         return task
 

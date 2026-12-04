@@ -460,6 +460,14 @@ class AttachedApp:
             self._receive_credential(ctx)
         # One sender at a time: an application may emit from more than one thread.
         self._sending = threading.Lock()
+        # The writes this application has handed to the loop and not seen finish
+        # (#2132): emit never waits for them; close lets them finish first.
+        self._sends: list[Any] = []
+        # The newest projection not yet written, and whether a projection write is
+        # under way: while one is, a later projection replaces the one waiting, so an
+        # unread launcher holds the latest state, never every state (#2132).
+        self._unsent_projection: Optional[dict[str, Any]] = None
+        self._projecting = False
         # The requests this application has sent and not yet had answered, by
         # request_id: where commands() hands each answer when it arrives.
         self._pending: dict[str, queue.Queue[Optional[dict[str, Any]]]] = {}
@@ -652,13 +660,46 @@ class AttachedApp:
         interpreted.
 
         Safe from any thread: messages sent at once go one after another, each whole.
+
+        It never waits for delivery (#2132): the write is the loop's, so the object
+        emitting -- a Workflow announcing a step's outcome, say -- carries on whether
+        the launcher reads, lags or has gone. A message holding only a projection is
+        state, not an event: while a projection write is under way, a later one
+        replaces the one waiting, so the latest projection is what is published.
         """
+        value = json_value(message)
         with self._sending:
-            self._loop.call(self._channel.send, json_value(message))
+            self._sends = [one for one in self._sends if not one.done()]
+            if set(value) == {"projection"}:
+                self._unsent_projection = value
+                if self._projecting:
+                    return
+                self._projecting = True
+                self._sends.append(self._loop.start(self._send_projections))
+                return
+            self._sends.append(self._loop.start(self._channel.send, value))
+
+    async def _send_projections(self) -> None:
+        """Write the newest waiting projection until none waits (#2132)."""
+        while True:
+            with self._sending:
+                value, self._unsent_projection = self._unsent_projection, None
+                if value is None:
+                    self._projecting = False
+                    return
+            await self._channel.send(value)
 
     def close(self) -> None:
-        """Close the channel and release the loop; a request still waiting is told so."""
+        """Close the channel and release the loop; a request still waiting is told so.
+
+        What was emitted is written first (#2132): each write the loop holds is let
+        finish -- or fail, where the launcher has gone -- before the channel closes.
+        """
         self._release_waiting()
+        with self._sending:
+            sends = list(self._sends)
+        for send in sends:
+            send.exception()
         self._loop.call(self._channel.close)
         self._loop.close()
 
