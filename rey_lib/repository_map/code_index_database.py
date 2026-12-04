@@ -50,6 +50,9 @@ _CLEAR = "clear_code_index"
 _STAGING_CLEAR = "publish_staging_clear"
 #: One Codebase's own facts, published atomically by code.p_publish_codebase (#2096).
 _PUBLISH_CODEBASE = "publish_codebase"
+#: The shared derived data, cleared and rebuilt by the resolver's procedures (#2101).
+_RESOLUTION_CLEAR = "publish_resolution_clear"
+_RESOLUTION = "publish_resolution"
 
 #: Where the scan is staged before code.p_publish admits it (backlog 855).
 STAGE_SCHEMA = "code_stage"
@@ -232,6 +235,43 @@ class CodeIndexDatabaseWriter:
         self._call(_PUBLISH_CODEBASE, {"batch_step_id": parent_batch_step_id,
                                        "repository_key": repository_key})
         logger.info("Completed publication of Codebase %s", repository_key)
+
+    def clear_resolution(self, parent_batch_step_id: Any) -> None:
+        """Clear the shared derived data whole, before Codebases publish (#2101).
+
+        code.p_publish_resolution_clear, one transaction. A failure it answers is
+        raised by the binding's declared failure_output (#2081).
+
+        Args:
+            parent_batch_step_id: The run's batch step. **Required** (#270).
+
+        Raises:
+            StateError: No parent step was supplied.
+            DatabaseError: When the clear failed; nothing was cleared.
+        """
+        require_parent_batch_step(parent_batch_step_id, "clearing the shared derived data")
+        logger.info("Clearing the shared derived data")
+        self._call(_RESOLUTION_CLEAR, {"batch_step_id": parent_batch_step_id})
+        logger.info("Cleared the shared derived data")
+
+    def resolve(self, parent_batch_step_id: Any) -> None:
+        """Rebuild the shared derived data over the whole published index (#2101).
+
+        code.p_publish_resolution: the shared parts, each committed in turn
+        (#1581, shared resolution); the first failure is raised, and the parts
+        before it stay committed.
+
+        Args:
+            parent_batch_step_id: The run's batch step. **Required** (#270).
+
+        Raises:
+            StateError: No parent step was supplied.
+            DatabaseError: When a shared part failed.
+        """
+        require_parent_batch_step(parent_batch_step_id, "resolving the shared derived data")
+        logger.info("Resolving the shared derived data")
+        self._call(_RESOLUTION, {"batch_step_id": parent_batch_step_id})
+        logger.info("Resolved the shared derived data")
 
     def clear_staged(self, repository_key: str, parent_batch_step_id: Any) -> int:
         """Remove one repository's staged facts, and nothing else (#2037, #2070).
