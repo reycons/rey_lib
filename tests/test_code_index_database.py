@@ -14,17 +14,32 @@ from typing import Any
 import pytest
 
 from rey_lib.errors.error_utils import DatabaseError, StateError
-from rey_lib.repository_map.code_index import CodeIndexWriter, IndexedRepository
+from rey_lib.repository_map.code_index import IndexedRepository
 from rey_lib.repository_map import code_index_database as module
 from rey_lib.repository_map.code_index_database import CodeIndexDatabaseWriter
 
 #: The run's batch step the promotion records its own step beneath (#270).
 _PARENT = 41
 
-#: The one promotion, as the recording map below writes it (#541): through the code
-#: procedure map, by its binding, never a CALL assembled in Python -- carrying the
-#: parent step (#270).
-_PUBLISHED = "MAP code.publish_code_index [('batch_step_id', 41), ('scan', True)]"
+#: The one Codebase every test publishes.
+_KEY = "data_engine"
+
+#: The one promotion of a Codebase, as the recording map below writes it (#541, #2096):
+#: through the code procedure map, by its binding, never a CALL assembled in Python --
+#: carrying the parent step (#270) and the Codebase's key.
+_PUBLISHED = "MAP code.publish_codebase [('batch_step_id', 41), ('repository_key', 'data_engine')]"
+
+#: The Codebase's own staging cleared through its procedure (#2070), by its key alone.
+_STAGING_CLEARED = ("MAP code.publish_staging_clear [('batch_step_id', 41), "
+                    "('repository_keys', ['data_engine'])]")
+
+
+def _publish(adapter: Any) -> None:
+    """One Codebase through the writer, as IndexCodebase.stage and publish drive it (#2096)."""
+    writer = CodeIndexDatabaseWriter(adapter, adapter, object())
+    writer.clear_staged(_KEY, _PARENT)
+    writer.stage(_indexed())
+    writer.publish_codebase(_KEY, _PARENT)
 
 
 @pytest.fixture(autouse=True)
@@ -148,13 +163,10 @@ def _indexed() -> list[IndexedRepository]:
 class TestTheWriteBoundary:
     """Staging and one call, and nothing else."""
 
-    def test_it_satisfies_the_writer_contract(self) -> None:
-        assert isinstance(CodeIndexDatabaseWriter(_Adapter(), None, object()), CodeIndexWriter)
-
     def test_storage_is_never_written_to_directly(self) -> None:
         """The writer holds no privilege on storage; it must not try to use one."""
         adapter = _Adapter()
-        CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), _PARENT)
+        _publish(adapter)
 
         staged = {table for _schema, table, _count, _columns in adapter.inserts}
         assert staged <= {
@@ -171,11 +183,11 @@ class TestTheWriteBoundary:
             assert statement.endswith('_stage"')
 
     def test_the_replacement_is_one_call(self) -> None:
-        """Atomicity is the schema's, so exactly one promotion is issued."""
+        """Atomicity is the schema's, so exactly one promotion of the Codebase is issued."""
         adapter = _Adapter()
-        CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), _PARENT)
+        _publish(adapter)
 
-        calls = [s for s in adapter.statements if s.startswith("MAP")]
+        calls = [s for s in adapter.statements if s.startswith("MAP code.publish_codebase")]
         assert calls == [_PUBLISHED]
         # Never a CALL assembled in Python (#541).
         assert not [s for s in adapter.statements if s.startswith("CALL")]
@@ -183,41 +195,24 @@ class TestTheWriteBoundary:
     def test_it_promotes_the_scan_and_never_the_architecture(self) -> None:
         """Facts only (backlog 639): nothing authored is staged beside the scan."""
         adapter = _Adapter()
-        CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), _PARENT)
+        _publish(adapter)
 
         assert _PUBLISHED in adapter.statements
         staged = {table for _schema, table, _count, _columns in adapter.inserts}
         assert "concept_stage" not in staged
         assert "realization_stage" not in staged
 
-    def test_staging_is_emptied_before_it_is_filled(self) -> None:
-        """A previous run that staged and failed to promote must not survive.
+    def test_a_codebase_clears_only_its_own_staging(self) -> None:
+        """A previous run that staged and failed to promote must not survive (#2070).
 
-        Otherwise the next promotion would publish a mixture of two scans.
+        The Codebase's staging is cleared through its procedure, by its key alone,
+        so another Codebase's staged rows are never touched.
         """
         adapter = _Adapter()
-        CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), _PARENT)
+        CodeIndexDatabaseWriter(adapter, adapter, object()).clear_staged(_KEY, _PARENT)
 
-        deletes = [s for s in adapter.statements if s.startswith("DELETE")]
-        assert deletes == [
-            'DELETE FROM "code_stage"."control_flow_edge_stage"',
-            'DELETE FROM "code_stage"."control_flow_node_stage"',
-            'DELETE FROM "code_stage"."control_flow_coverage_stage"',
-            'DELETE FROM "code_stage"."reference_evidence_stage"',
-            'DELETE FROM "code_stage"."definition_evidence_stage"',
-            'DELETE FROM "code_stage"."semantic_coverage_stage"',
-            'DELETE FROM "code_stage"."call_argument_stage"',
-            'DELETE FROM "code_stage"."raise_site_stage"',
-            'DELETE FROM "code_stage"."return_site_stage"',
-            'DELETE FROM "code_stage"."class_attribute_stage"',
-            'DELETE FROM "code_stage"."access_stage"',
-            'DELETE FROM "code_stage"."assignment_stage"',
-            'DELETE FROM "code_stage"."parameter_stage"',
-            'DELETE FROM "code_stage"."edge_stage"',
-            'DELETE FROM "code_stage"."symbol_stage"',
-            'DELETE FROM "code_stage"."file_stage"',
-            'DELETE FROM "code_stage"."repository_stage"',
-        ]
+        assert adapter.statements == [_STAGING_CLEARED]
+        assert adapter.inserts == []
 
     def test_a_symbol_carries_the_keys_that_resolve_it(self) -> None:
         """Staging holds natural keys; storage identity is minted by the schema.
@@ -229,7 +224,7 @@ class TestTheWriteBoundary:
         identity for itself.
         """
         adapter = _Adapter()
-        CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), _PARENT)
+        _publish(adapter)
 
         minted = {
             "repository_id", "code_file_id", "code_symbol_id", "code_edge_id",
@@ -248,9 +243,12 @@ class TestTheParentStep:
     def test_a_publication_without_a_parent_is_refused_before_staging(self) -> None:
         """No parent, no publication: nothing is emptied, staged or called."""
         adapter = _Adapter()
+        writer = CodeIndexDatabaseWriter(adapter, adapter, object())
 
         with pytest.raises(StateError):
-            CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), None)
+            writer.clear_staged(_KEY, None)
+        with pytest.raises(StateError):
+            writer.publish_codebase(_KEY, None)
 
         assert adapter.statements == []
         assert adapter.inserts == []
@@ -308,14 +306,14 @@ class TestPublicationIsAllOrNothing:
         adapter = _FailingAdapter(fails_on)
 
         with pytest.raises(DatabaseError):
-            CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), _PARENT)
+            _publish(adapter)
 
-        assert not [s for s in adapter.statements if s.startswith("MAP")]
+        assert not [s for s in adapter.statements if s.startswith("MAP code.publish_codebase")]
 
     def test_every_staging_set_is_loaded_before_the_call(self) -> None:
         """All three, in dependency order, and the call comes last."""
         adapter = _Adapter()
-        CodeIndexDatabaseWriter(adapter, adapter, object()).replace_index(_indexed(), _PARENT)
+        _publish(adapter)
 
         assert [table for _s, table, _c, _cols in adapter.inserts] == [
             "repository_stage",

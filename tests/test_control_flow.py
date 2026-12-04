@@ -149,8 +149,11 @@ def test_flow_facts_survive_the_existing_scan_to_staging_pipeline(tmp_path, monk
     from rey_lib.repository_map.code_index import _indexed
     from rey_lib.repository_map.writer import RepositoryMap
     from tests.test_code_index import _header, _file
-    from tests.test_code_index_database import _Adapter, _PUBLISHED
+    from tests.test_code_index_database import _Adapter
     from rey_lib.repository_map.code_index_database import CodeIndexDatabaseWriter
+
+    # The Codebase's one promotion (#2096), by its binding and key.
+    published = "MAP code.publish_codebase [('batch_step_id', 41), ('repository_key', 'example')]"
 
     class _ProcedureMap:
         """The code map's promotion, recorded on the connection it is called on (#541)."""
@@ -163,6 +166,7 @@ def test_flow_facts_survive_the_existing_scan_to_staging_pipeline(tmp_path, monk
 
         def call(self, conn, values, _run_log, run_ctx=None):
             conn.statements.append(f"MAP {self.map_name}.{self.action} {sorted(values.items())}")
+            return {"outputs": {}, "rows": None}
 
     monkeypatch.setattr(code_index_database, "ProcedureMap", _ProcedureMap)
     monkeypatch.setattr(code_index_database, "get_procedure_map", lambda _ctx, name: object())
@@ -173,12 +177,15 @@ def test_flow_facts_survive_the_existing_scan_to_staging_pipeline(tmp_path, monk
     assert indexed.control_flow_nodes and indexed.control_flow_edges
     assert indexed.control_flow_coverage[0]['owner_qualified_name']=='run'
     adapter=_Adapter()
-    CodeIndexDatabaseWriter(adapter,adapter,object()).replace_index([indexed], 41)
+    writer=CodeIndexDatabaseWriter(adapter,adapter,object())
+    writer.clear_staged('example', 41)
+    writer.stage([indexed])
+    writer.publish_codebase('example', 41)
     tables={table: count for schema,table,count,cols in adapter.inserts}
     assert tables['control_flow_node_stage']==len(indexed.control_flow_nodes)
     assert tables['control_flow_edge_stage']==len(indexed.control_flow_edges)
     assert tables['control_flow_coverage_stage']==1
-    assert adapter.statements[-1]==_PUBLISHED
+    assert adapter.statements[-1]==published
 
 
 def test_javascript_plain_syntax_snapshot_handles_destructuring_and_nested_ternary(tmp_path):
