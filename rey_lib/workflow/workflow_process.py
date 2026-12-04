@@ -93,6 +93,12 @@ class WorkflowStepGroup:
         self.state = "PENDING"
 
     @property
+    def mode_hint(self) -> str:
+        """What its execution mode means (#2131), as its projection states it."""
+        return {"sequential": "Sequential: Members execute in order.",
+                "parallel": "Parallel: Members may execute concurrently."}[self.mode]
+
+    @property
     def steps(self) -> tuple[WorkflowStep, ...]:
         """Every step it holds, nested ones included, in path order."""
         return tuple(step for member in self.members for step in _steps_of(member))
@@ -142,7 +148,7 @@ class WorkflowStepGroup:
     def projection(self) -> dict[str, Any]:
         """What it is and holds, by the keys the Workflow projects its parts under."""
         return {"name": self.name, "ordinal": self.ordinal, "mode": self.mode,
-                "enabled": self.enabled, "state": self.state,
+                "mode_hint": self.mode_hint, "enabled": self.enabled, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [_member_key(member) for member in self.members],
                 "form": self.form()}
