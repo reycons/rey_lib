@@ -584,11 +584,12 @@ class AIConversation:
         return []
 
     def record_condensation(self, segment: Mapping[str, Any], content: str,
-                            run_id: int) -> bool:
+                            run_id: int, execution_id: str) -> bool:
         """Store one segment's condensation, whole or not at all; whether it was stored.
 
         Derived from the segment's originals, which stay as they are, and recorded
-        against the run whose evidence holds its production (#2086, #2087, #2091). A
+        against the run whose evidence holds its production and the execution that
+        produced it -- two identities, both kept (#2086, #2087, #2091, #2107). A
         segment that already has a condensation keeps it -- one stored first by a
         concurrent request is never overwritten, and this one is not stored (False).
 
@@ -599,7 +600,7 @@ class AIConversation:
         if segment.get("segment_id") is None:
             raise AIRequestError("A condensation is stored for an established segment.")
         return bool(self._control.set_ai_conversation_condensation(
-            int(segment["segment_id"]), str(content), int(run_id)))
+            int(segment["segment_id"]), str(content), int(run_id), str(execution_id)))
 
     def retrieve(self, first_sequence: int, last_sequence: Optional[int] = None,
                  limit: Optional[int] = None) -> dict[str, Any]:

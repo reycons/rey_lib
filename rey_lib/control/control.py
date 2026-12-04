@@ -2017,15 +2017,18 @@ class Control:
         }, required=required)
 
     def set_ai_conversation_condensation(self, segment_id: int, content: str, run_id: int,
+                                         execution_id: str,
                                          required: bool = True) -> Optional[bool]:
         """Store one segment's condensation, whole, once (#2087); whether it was stored.
 
-        A segment that already has a condensation keeps it.
+        ``run_id`` is the run it served, ``execution_id`` the execution that produced it
+        (#2107). A segment that already has a condensation keeps it.
         """
         return self._call("set_ai_conversation_condensation", {
             "segment_id": int(segment_id),
             "content": str(content),
             "run_id": int(run_id),
+            "execution_id": str(execution_id),
         }, required=required)
 
     def ai_conversation_segments(self, conversation_id: int,

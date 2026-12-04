@@ -903,7 +903,8 @@ class AI:
         run's evidence holds the production, as routing's does (#1400) -- and stored
         whole or not at all (AIConversation.record_condensation) against that run, and
         timed on its own. Its production is told apart from the request it served by its
-        own execution_id, recorded with it. Without a served run nothing is produced: a
+        own execution_id, recorded with it and stored with it (#2107). Without a served
+        run nothing is produced: a
         condensation is never stored without its execution evidence. A failed
         production is answered with its reason and stored nowhere -- the segment stays a
         reference, tried again on a later request, never again in this one. One that a
@@ -945,7 +946,8 @@ class AI:
         except AIError as failed:
             produced.update(outcome="failed", reason=str(failed))
         if content and "outcome" not in produced:
-            stored = conversation.record_condensation(segment, content, int(served))
+            stored = conversation.record_condensation(segment, content, int(served),
+                                                      produced["execution_id"])
             produced["outcome"] = "stored" if stored else "kept_existing"
         produced["duration_ms"] = round((time.monotonic() - started) * 1000, 1)
         return produced
