@@ -1,5 +1,8 @@
 """The live Application, not its panel, owns Console run settings (#1255)."""
+import threading
+from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -8,6 +11,7 @@ from rey_lib.config.applications import (
     ApplicationMode, ApplicationModeGroup,
 )
 from rey_lib.errors.error_utils import ConfigError
+from rey_lib.run.app_channel import LaunchedApp
 
 
 def configured() -> Application:
@@ -143,3 +147,83 @@ def test_application_level_parameters_are_a_root_invocation_not_an_invented_subc
     assert opened.command_line(ctx, request["command"], request["params"]) == [
         "/python", "/apps/flat/main.py", "--connection", "local"]
     assert shared.commands == ()
+
+
+class _Launched:
+    """A launched application stand-in: its hello id, its output and its ending."""
+
+    def __init__(self, chunks: list[str], release: threading.Event) -> None:
+        """Hold the output to deliver once released."""
+        self.run_id = 4242
+        self._chunks = chunks
+        self._release = release
+
+    def connected(self) -> None:
+        """The application has said hello."""
+
+    def output(self) -> Iterator[str]:
+        """Deliver the output once the test releases it."""
+        self._release.wait(5)
+        yield from self._chunks
+
+    def wait(self) -> int:
+        """The application's exit code."""
+        return 0
+
+    def close(self) -> None:
+        """Nothing to release."""
+
+
+def _launching(monkeypatch: pytest.MonkeyPatch,
+               chunks: list[str]) -> tuple[list[tuple[Any, ...]], threading.Event]:
+    """Make the existing launch answer with a stand-in, recording what it was asked."""
+    asked: list[tuple[Any, ...]] = []
+    release = threading.Event()
+
+    def launch(ctx: Any, application: str, operation: str,
+               inputs: dict[str, Any]) -> _Launched:
+        asked.append((application, operation, dict(inputs)))
+        return _Launched(chunks, release)
+
+    monkeypatch.setattr(LaunchedApp, "launch_operation", staticmethod(launch))
+    return asked, release
+
+
+def test_the_application_runs_its_validated_command_and_projects_the_run(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2027: the Application launches what prepare_run validates and holds the run."""
+    asked, release = _launching(monkeypatch, ["one\n", "two\n"])
+    live = configured().for_console(object())
+    live.update_settings({"values": {"source-name": "alpha"}})
+    ended = threading.Event()
+    changes: list[dict[str, Any]] = []
+
+    def changed() -> None:
+        changes.append(live.run_projection())
+        if not changes[-1]["running"]:
+            ended.set()
+
+    started = live.run(object(), changed)
+    assert asked == [("sample", "run", {"source_name": "alpha"})]
+    assert started == {"run_id": 4242, "command": "run", "running": True, "exit_code": None,
+                       "stdout": "", "stdout_cursor": 0, "children": []}
+    with pytest.raises(ConfigError, match="still running"):
+        live.run(object(), changed)
+    release.set()
+    assert ended.wait(5)
+    assert [one["stdout"] for one in changes] == ["one\n", "one\ntwo\n", "one\ntwo\n"]
+    assert live.run_projection() == {"run_id": 4242, "command": "run", "running": False,
+                                     "exit_code": 0, "stdout": "one\ntwo\n",
+                                     "stdout_cursor": 8, "children": []}
+    assert live.projection()["run"] == live.run_projection()
+
+
+def test_an_invalid_draft_is_never_launched(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2027: prepare_run refuses before anything is launched, and no run is held."""
+    asked, _ = _launching(monkeypatch, [])
+    live = configured().for_console(object())
+    with pytest.raises(ConfigError):
+        live.run(object(), lambda: None)
+    assert asked == []
+    assert live.run_projection() == {}
+    assert "run" not in live.projection()

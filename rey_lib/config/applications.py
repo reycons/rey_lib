@@ -527,6 +527,10 @@ class Application:
                                          repr=False, compare=False, hash=False)
     _maps: dict[str, Any] = field(default_factory=dict, init=False,
                                   repr=False, compare=False, hash=False)
+    #: The run this independently opened Application started (#2027): the launched
+    #: operation, its Application Run id, its output as it arrived and its exit code.
+    _run: dict[str, Any] = field(default_factory=dict, init=False,
+                                 repr=False, compare=False, hash=False)
 
     def application_map(self, ctx: Any) -> Any:
         """This live Application's retained, independently navigable input map."""
@@ -692,6 +696,74 @@ class Application:
         replace(command, parameters=active).arguments(params)
         return json.loads(json.dumps({"command": command.name, "params": params}, allow_nan=False))
 
+    def run(self, ctx: Any, changed: Callable[[], None]) -> dict[str, Any]:
+        """Start the command this Application is set to, and hold its run (#2027).
+
+        The Application owns its execution: the command and values ``prepare_run``
+        validates are launched as this application's published operation through the
+        existing launch (``LaunchedApp.launch_operation`` in ``ctx``, carrying the
+        signed-in user's credential). The launched application owns its own
+        Application Run (AppExecute) and says hello with its id. Its output is held
+        here as it arrives and projected (``run_projection``); ``changed`` is called
+        on each arrival and once the application has ended, so the owner pushes it.
+        One run at a time.
+
+        Returns:
+            The run as projected once the application has attached or been refused.
+
+        Raises:
+            ConfigError: When this Application's run is still in progress, and as
+                ``prepare_run`` and the launch refuse.
+        """
+        import threading  # noqa: PLC0415
+
+        from rey_lib.run.app_channel import LaunchedApp  # noqa: PLC0415 -- the existing launch
+
+        if self._run.get("exit_code", 0) is None:
+            raise ConfigError(f"Application '{self.name}' is still running its command.")
+        prepared = self.prepare_run()
+        launched = LaunchedApp.launch_operation(ctx, self.name, prepared["command"],
+                                                prepared["params"])
+        guard = threading.Lock()
+        self._run.clear()
+        self._run.update(command=prepared["command"], run_id=None, exit_code=None,
+                         output=[], guard=guard)
+
+        def follow() -> None:
+            for chunk in launched.output():
+                with guard:
+                    self._run["output"].append(chunk)
+                changed()
+            code = launched.wait()
+            launched.close()
+            with guard:
+                self._run["exit_code"] = code
+            changed()
+
+        threading.Thread(target=follow, name=f"application-run-{self.name}",
+                         daemon=True).start()
+        launched.connected()
+        with guard:
+            self._run["run_id"] = launched.run_id
+        return self.run_projection()
+
+    def run_projection(self) -> dict[str, Any]:
+        """The run this Application started, as a run projects itself (#2027).
+
+        Its Application Run id, the command, whether it is still running and its exit
+        code once ended, and its output: ``stdout`` is all of it and
+        ``stdout_cursor`` its length -- the shape a run's projection carries, so a
+        reader appends only what it has not shown. Empty before any run.
+        """
+        if not self._run:
+            return {}
+        with self._run["guard"]:
+            output = "".join(self._run["output"])
+            return {"run_id": self._run["run_id"], "command": self._run["command"],
+                    "running": self._run["exit_code"] is None,
+                    "exit_code": self._run["exit_code"],
+                    "stdout": output, "stdout_cursor": len(output), "children": []}
+
     def settings_projection(self) -> dict[str, Any]:
         """Current settings and applicability, decided here rather than by a panel."""
         command = self.command(str(self._run_settings.get("command") or ""))
@@ -733,6 +805,8 @@ class Application:
             "application_id": self.name,
             **({"map": self._maps["flow"].projection()} if "flow" in self._maps else {}),
             **({"settings": self.settings_projection()} if self._run_settings else {}),
+            # The run this Application started (#2027), as it holds it.
+            **({"run": self.run_projection()} if self._run else {}),
             "label": self.label,
             # The AI this installation gives the application, as carried (#1296).
             "ai": json.loads(json.dumps(dict(self.ai))),
