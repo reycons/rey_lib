@@ -564,9 +564,6 @@ class Application:
             return mapped.double_click(str(given.get("node") or ""))
         elif action == "context_click":
             return mapped.context_click(str(given.get("node") or ""))
-        elif action == "explain":
-            # The drawn object itself (#1925): the map's one explanation selection.
-            return mapped.explain(str(given.get("node") or ""))
         elif action == "edit_layout":
             mapped.edit_layout(given.get("geometry"), given.get("scope"))
         elif action == "save":
