@@ -1007,9 +1007,11 @@ class WorkflowStep(WorkflowPart):
         return child
 
     def _become(self, state: str) -> None:
-        """Take ``state``, and report it to its owner."""
+        """Take ``state``, and tell its Workflow this step changed."""
         self.state = state
-        self._changed()
+        workflow = self.workflow
+        if workflow is not None:
+            workflow.step_changed(self)
 
 
 
