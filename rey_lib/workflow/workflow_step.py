@@ -798,12 +798,6 @@ class WorkflowStep(WorkflowPart):
         """Its On/Off state (#2200): a step is On or Off."""
         return SWITCH_ON if self.enabled else SWITCH_OFF
 
-    @property
-    def included(self) -> bool:
-        """Whether it takes part in execution (#2165): its own On/Off, which a container's
-        switch has already set and which may since have been switched on its own."""
-        return self.enabled
-
     # -- a member of a container (#2199) ------------------------------------------
 
     #: What it is among a path's members: a step, beside groups.
@@ -920,7 +914,8 @@ class WorkflowStep(WorkflowPart):
             "form": self.form(),
             "enabled": self.enabled,
             "switch_state": self.switch_state,
-            "included": self.included,
+            # A step takes part in execution exactly when it is On (#2338).
+            "included": self.enabled,
             "apply_only": self.apply_only,
             "always_run": self.always_run,
             "state": self.state,
@@ -964,10 +959,10 @@ class WorkflowStep(WorkflowPart):
     # -- its own release in a direction (#2203) -----------------------------------
 
     def releases(self, *, apply: bool) -> bool:
-        """Whether it is released: included (#2165), not blocked -- its own derived
+        """Whether it is released: On (#2165, #2338), not blocked -- its own derived
         ``blocked`` (#2334) -- unless it always runs, and not apply_only in a dry run.
         Otherwise it is held back -- a terminal NOT RUN its own Run records."""
-        return (self.included and (not self.blocked or self.always_run)
+        return (self.enabled and (not self.blocked or self.always_run)
                 and (apply or not self.apply_only))
 
     def perform(self, direction: Any) -> Any:

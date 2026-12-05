@@ -126,8 +126,9 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     @property
     def included(self) -> bool:
-        """Whether it takes part in execution: one of its members does (#2212)."""
-        return any(member.included for member in self.contained)
+        """Whether it takes part in execution: a step it holds is On (#2212, #2338). An
+        empty container takes no part, whatever its own empty-container setting."""
+        return any(step.enabled for step in self.held_steps)
 
     def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
         """Its own controls and every member's, each by its projection key (#2204)."""

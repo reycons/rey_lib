@@ -1143,7 +1143,7 @@ class Workflow(WorkflowContainer):
         """The path's steps that take part in execution, each by its own inclusion
         (#2165, #2220): what a direction releases and the map lights; a step that is Off
         is held back and records NOT RUN."""
-        return {one for one in self._path_steps() if one.included}
+        return {one for one in self._path_steps() if one.enabled}
 
     def projection(self, ctx: Any) -> dict[str, Any]:
         """What this Workflow shows: one snapshot of the hydrated graph.
