@@ -782,32 +782,58 @@ class SequentialMode(ExecutionMode):
     name = "sequential"
     hint = "Sequential: Members execute in order."
 
+    def startable(self, container: Any) -> list[Any]:
+        """The member that may start now (see :meth:`_startable`)."""
+        return self._startable(container.participating)
+
+    def blocks(self, container: Any, member: Any) -> bool:
+        """Whether ``member`` is blocked (see :meth:`_blocks`)."""
+        return self._blocks(container.participating, member)
+
+    def _startable(self, members: Sequence[Any]) -> list[Any]:
+        """THE ORDER: none while a member runs, else the first still PENDING -- each starts
+        once the one before it has settled; a blocked member starts too, held back by its
+        own release."""
+        for member in members:
+            if member.state == RUNNING:
+                return []
+            if member.state == PENDING:
+                return [member]
+        return []
+
+    def _blocks(self, members: Sequence[Any], member: Any) -> bool:
+        """THE BLOCKING: a member before ``member`` settled FAILED."""
+        for earlier in members:
+            if earlier is member:
+                return False
+            if earlier.state == FAILED:
+                return True
+        return False
+
     def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
                 blocked: bool) -> Future:
-        """Start each member when the one before it has finished; a Future of any failure.
-
-        A member that failed blocks those after it, as the step's release reads
-        ``blocked``. A refusal a member raised ends the sequence and is the Future's
-        exception. Nothing waits: each finish starts the next.
-        """
+        """Start each member its order allows, telling it whether it is blocked; a Future of
+        whether any failed. A refusal a member raised ends the sequence and is the Future's
+        exception. Nothing waits: each finish starts the next."""
         done: Future = Future()
 
-        def advance(index: int, failed: bool) -> None:
-            if index >= len(members):
-                done.set_result(failed)
+        def advance() -> None:
+            ready = self._startable(members)
+            if not ready:
+                done.set_result(any(one.state == FAILED for one in members))
                 return
-            started = start(members[index], blocked or failed)
+            started = start(ready[0], blocked or self._blocks(members, ready[0]))
 
             def next_member(finished: Future) -> None:
                 refusal = finished.exception()
                 if refusal is not None:
                     done.set_exception(refusal)
                     return
-                advance(index + 1, failed or bool(finished.result()))
+                advance()
 
             started.add_done_callback(next_member)
 
-        advance(0, False)
+        advance()
         return done
 
     def compose(self, parts: Sequence[Contribution]) -> Contribution:
