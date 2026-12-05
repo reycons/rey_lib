@@ -40,6 +40,8 @@ def folder_children(
     ctx: Any,
     root: str,
     relative_path: str,
+    *,
+    order_by: str = "name",
 ) -> list[dict[str, str]]:
     """
     What one directory contains, one level down.
@@ -55,6 +57,8 @@ def folder_children(
         Where within that root, relative to it. Empty means the root itself.
         Whatever the browser sent, it is re-resolved and re-authorized here:
         structured identity is not authorization.
+    order_by : str
+        ``name`` by default, or ``modified_desc`` for newest modified first.
 
     Returns
     -------
@@ -73,7 +77,10 @@ def folder_children(
     if not directory.is_dir():
         raise ConfigError("Folder is not available.")
     try:
-        entries = visible_children(directory)
+        entries = (visible_children(directory) if order_by == "name"
+                   else visible_children(directory, order_by=order_by))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     except OSError as exc:
         raise ConfigError(f"Folder cannot be read: {exc}") from exc
 
@@ -133,17 +140,19 @@ class FileDataObject:
 
         Returns:
             One record per visible child, in the order the boundary returned
-            them: directories before files, then by name.
+            them: directories first, then the configured order (name by default).
         """
         configured = dict(record.get("tree_configuration") or {})
         root = str(configured.get("root") or configured.get("path") or "")
         relative = str(configured.get("relative_path") or "")
+        order_by = configured.get("order_by", "name")
+        ordering = {"order_by": order_by} if order_by != "name" else {}
         return [
-            self._record(entry, root)
-            for entry in folder_children(ctx, root, relative)
+            self._record(entry, root, **ordering)
+            for entry in folder_children(ctx, root, relative, **ordering)
         ]
 
-    def _record(self, entry: dict[str, str], root: str) -> dict[str, Any]:
+    def _record(self, entry: dict[str, str], root: str, *, order_by: str = "name") -> dict[str, Any]:
         """One discovered entry, as a node record."""
         directory = str(entry.get("kind") or "") == FOLDER_SOURCE
         return {
@@ -160,7 +169,8 @@ class FileDataObject:
             # Carried forward, so a directory opens by the rule its parent
             # opened by and nothing is worked out from a key.
             "tree_object_key": FOLDER_SOURCE if directory else None,
-            "tree_configuration": {"root": root, "relative_path": entry.get("path")},
+            "tree_configuration": {"root": root, "relative_path": entry.get("path"),
+                                   **({"order_by": order_by} if directory and order_by != "name" else {})},
             # What this entry is addressed by. The mapping names these two
             # columns; nothing here says which action they are for.
             "root": root,

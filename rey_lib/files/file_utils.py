@@ -294,17 +294,20 @@ def capture_path_variables(
     return captured
 
 
-def visible_children(folder: Path) -> list[Path]:
+def visible_children(folder: Path, *, order_by: str = "name") -> list[Path]:
     """Return the immediate non-hidden entries of one directory, ordered.
 
-    Directories sort before files, then by case-insensitive name — the same
-    ordering ``folder_children`` applies, without descending into any child.
+    Directories sort before files, then by case-insensitive name by default.
+    An explicit ``modified_desc`` order uses newest modification time first.
     Hidden entries are excluded by the shared ``is_hidden_path`` rule.
 
     Parameters
     ----------
     folder : Path
         Directory to list. One level only; no child is traversed.
+    order_by : str
+        ``name`` keeps the existing order. ``modified_desc`` keeps directories
+        first, then newest modification time first, with names breaking ties.
 
     Returns
     -------
@@ -318,6 +321,8 @@ def visible_children(folder: Path) -> list[Path]:
         When an existing directory cannot be read. Callers own the presentation
         of that failure.
     """
+    if order_by not in ("name", "modified_desc"):
+        raise ValueError("Folder order must be name or modified_desc.")
     directory = Path(folder)
     if not directory.is_dir():
         _logger.debug("visible_children: not a directory: %s", directory)
@@ -325,7 +330,9 @@ def visible_children(folder: Path) -> list[Path]:
 
     return sorted(
         (item for item in directory.iterdir() if not is_hidden_path(item, directory)),
-        key=lambda item: (item.is_file(), item.name.lower()),
+        key=(lambda item: (item.is_file(), -item.stat().st_mtime_ns,
+                           item.name.lower(), item.name)) if order_by == "modified_desc"
+        else (lambda item: (item.is_file(), item.name.lower())),
     )
 
 
