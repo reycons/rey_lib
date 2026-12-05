@@ -68,7 +68,7 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    FROM, ONLY, PENDING, RUNNING, TO, WorkflowStep, configured_and_resolved,
+    FROM, ONLY, PENDING, RUNNING, TO, WorkflowPart, WorkflowStep, configured_and_resolved,
     definition_section, fixed_field, form_fields, setting_form,
 )
 
@@ -91,8 +91,6 @@ _LAYOUT_SCOPE = MapLayoutScope.of("workflow", {})
 #: configuration.
 _RUN_OPERATION = "run"
 
-#: A step's states that are the outcome of its Run: what it completed as.
-_STEP_OUTCOMES = frozenset({SUCCEEDED, FAILED, SKIPPED, NOT_RUN})
 
 
 class Workflow(WorkflowContainer):
@@ -896,8 +894,15 @@ class Workflow(WorkflowContainer):
         """
         if step in self._direction_steps:
             self._observed_steps.add(step)
-        completed = step.state in _STEP_OUTCOMES
-        self._changed(f"Step {step.id}: {step.state}" if completed else None)
+        self._changed(f"Step {step.id}: {step.state}" if step.settled else None)
+
+    def member_changed(self, member: Any, origin: WorkflowPart) -> None:
+        """A change reached it through its immediate member (#2325): a step's event is
+        reported as that step's; any other change tells the observers it changed."""
+        if isinstance(origin, WorkflowStep):
+            self.step_changed(origin)
+        else:
+            self._changed()
 
     def definition_changed(self) -> None:
         """Its working definition changed without a change of order -- a part switched On

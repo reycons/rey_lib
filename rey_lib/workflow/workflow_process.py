@@ -33,6 +33,7 @@ from typing import (TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, O
 from rey_lib.config.applications import Application
 from rey_lib.config.config_namespace import Namespace
 from rey_lib.errors.error_utils import AppError
+from rey_lib.logs import AppLogger
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
     PENDING, RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
@@ -43,6 +44,8 @@ if TYPE_CHECKING:
     from rey_lib.workflow.workflow import Workflow
 
 __all__ = ["WorkflowProcess", "WorkflowStepGroup"]
+
+_logger = AppLogger(__name__)
 
 
 
@@ -214,9 +217,10 @@ class WorkflowContainer(WorkflowPart, ABC):
         states while it holds no member, and only then."""
         self._setting = enabled
 
-    def member_changed(self, member: Any) -> None:
-        """One of its immediate members reported its own state: it reports its own."""
-        self._changed()
+    def member_changed(self, member: Any, origin: WorkflowPart) -> None:
+        """One of its immediate members reported a change: it reports its own, passing on
+        ``origin``, the part whose event it is, unchanged (#2325)."""
+        self._changed(origin)
 
     def set_enabled(self, enabled: Any) -> None:
         """Switch it On or Off explicitly, and every member with it, recursively (#2200).
@@ -227,7 +231,7 @@ class WorkflowContainer(WorkflowPart, ABC):
         """
         self._editing()
         self._switch(self.switched_to(enabled))
-        self._changed()
+        self.member_changed(self, self)
 
     def _switch(self, enabled: bool) -> None:
         """Take ``enabled`` as its empty-container setting and switch each immediate member
@@ -767,8 +771,18 @@ class WorkflowStepGroup(PathContainer):
         done.add_done_callback(settle)
         return done
 
+    def member_changed(self, member: Any, origin: WorkflowPart) -> None:
+        """A member reported a change (#2325): passed on, and, once it is settled -- as
+        after termination settlement -- it announces its outcome."""
+        super().member_changed(member, origin)
+        if self.settled:
+            self._announce()
+
     def _announce(self) -> None:
-        """Tell its Workflow's observers this group changed."""
+        """Tell its Workflow's observers this group changed; a settled group logs its
+        outcome as its own event (#2325)."""
+        if self.settled:
+            _logger.info("Group %s: %s", self.name, self.state)
         workflow = self.workflow
         if workflow is not None:
             workflow.group_changed(self)
