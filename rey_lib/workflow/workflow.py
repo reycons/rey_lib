@@ -1109,6 +1109,11 @@ class Workflow(WorkflowContainer):
         """Its own name, which selects the whole of it (#2165)."""
         return self.name
 
+    def answers_to(self, identifier: str) -> bool:
+        """Whether a selector naming ``identifier`` names it (#2165, #2225): its own name
+        selects the whole of it, whatever it holds."""
+        return identifier == self.name
+
     def _editing(self) -> "Workflow":
         """Itself, while it may be edited."""
         self.refuse_edit_while_directing()
@@ -1446,33 +1451,29 @@ class Workflow(WorkflowContainer):
         return {index for index, one in enumerate(steps) if one in chosen}
 
     def _part_named(self, identifier: str) -> Any:
-        """The part a selector names: this Workflow by its own name, one of its
-        Applications or Step Groups by name -- an Application first -- else the one step
-        it matches (#2165). Each part answers for itself and its members
-        (``parts_named``, #2212). Fails closed on no match and on an ambiguous step
-        match; no fuzzy matching.
+        """The part a selector names (#2165, #2225): every part answers whether the
+        identifier names it (``parts_named``) and states how strongly
+        (``selector_precedence``) -- the Workflow by its own name, then an Application,
+        then a Step Group by name, then a step by id, label or authored name. The
+        strongest answer is the part; two equally strong answers are ambiguous. Fails
+        closed; no fuzzy matching.
 
         Raises:
-            AppError: When it names no part, or more than one step.
+            AppError: When it names no part, or more than one equally strongly.
         """
-        if identifier == self.name:
-            return self
-        found = [one for member in self.processes for one in member.parts_named(identifier)]
-        containers = [one for one in found if one.member_kind != WorkflowStep.member_kind]
-        named = next((one for one in containers if one in self.processes),
-                     next(iter(containers), None))
-        if named is not None:
-            return named
+        found = self.parts_named(identifier)
         if not found:
             raise AppError(
                 f"workflow '{self.name}': no step matches identifier '{identifier}'."
             )
-        if len(found) > 1:
+        strongest = min(one.selector_precedence for one in found)
+        named = [one for one in found if one.selector_precedence == strongest]
+        if len(named) > 1:
             raise AppError(
                 f"workflow '{self.name}': step identifier '{identifier}' is ambiguous "
-                f"(matches {len(found)} steps)."
+                f"(matches {len(named)} steps)."
             )
-        return found[0]
+        return named[0]
 
     # -- run-level evidence ---------------------------------------------------
 

@@ -167,15 +167,9 @@ class WorkflowContainer(WorkflowPart, ABC):
                                  for member in self.contained) if found is not None), None)
 
     def answers_to(self, identifier: str) -> bool:
-        """Whether a selector naming ``identifier`` names it (#2165, #2212): its name, while
+        """Whether a selector naming ``identifier`` names it (#2165, #2225): its name, while
         it holds a step to select."""
         return self.member_name == identifier and bool(self.held_steps)
-
-    def parts_named(self, identifier: str) -> list[Any]:
-        """Itself where ``identifier`` names it, then what each member answers for what it
-        holds, in path order (#2212)."""
-        return [*([self] if self.answers_to(identifier) else []),
-                *(found for member in self.contained for found in member.parts_named(identifier))]
 
     def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
         """Take its own saved id, then give each immediate member its own, in order --
@@ -544,6 +538,8 @@ class WorkflowStepGroup(PathContainer):
 
     #: What it is among a path's members (#2199): a group, beside steps.
     member_kind = "group"
+    #: A Step Group names after an Application instance, before a step (#2225).
+    selector_precedence = 2
     #: Its saved id is answered among the groups (#2211).
     saved_ids_key = "groups"
     #: What it answers to an operate command (#2132, #2165): its mode, its On/Off and
@@ -943,6 +939,8 @@ class WorkflowProcess(PathContainer):
 
     #: What it is among a Workflow's members (#2199).
     member_kind = "process"
+    #: An Application instance names after its Workflow, before a group or step (#2225).
+    selector_precedence = 1
     #: Its saved id is answered among the processes (#2211).
     saved_ids_key = "processes"
     #: What it answers to an operate command (#2132, #2165): its On/Off and its path.

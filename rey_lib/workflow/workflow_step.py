@@ -208,6 +208,28 @@ class WorkflowPart(ABC):
         its members."""
         return self if self.key == key else None
 
+    #: THE SELECTION CONTRACT (#2225): how strongly a selector naming it names it -- the
+    #: lower, the stronger. Each kind of part declares its own: the Workflow, then an
+    #: Application instance, then a Step Group, then a step, so a name an Application and
+    #: a step's authored name share selects the Application.
+    selector_precedence: int = 0
+
+    @abstractmethod
+    def answers_to(self, identifier: str) -> bool:
+        """Whether a selector naming ``identifier`` names it (#2225)."""
+
+    def parts_named(self, identifier: str) -> list[Any]:
+        """Itself where a selector naming ``identifier`` names it, then what its members
+        answer, in path order (#2225); a step holds no members."""
+        return [*([self] if self.answers_to(identifier) else []),
+                *(found for member in self.contained
+                  for found in member.parts_named(identifier))]
+
+    @property
+    def contained(self) -> tuple[Any, ...]:
+        """Its immediate members: none; a container states its own (#2199, #2225)."""
+        return ()
+
     def governed(self, kind: str, governed_id: Any) -> Any:
         """Itself when it is a ``kind`` persisted under ``governed_id``, else None; a
         container also asks its members (#2219)."""
@@ -675,10 +697,13 @@ class WorkflowStep(WorkflowPart):
         """What it contains: nothing."""
         return []
 
-    def parts_named(self, identifier: str) -> list[Any]:
-        """Itself where a selector naming ``identifier`` names it: its id, its label or its
-        authored process name (#2212)."""
-        return [self] if identifier in (self.id, self.label, self.process_name) else []
+    #: A step names weakest (#2225): after the Workflow, an Application and a Step Group.
+    selector_precedence = 3
+
+    def answers_to(self, identifier: str) -> bool:
+        """Whether a selector naming ``identifier`` names it (#2225): its id, its label or
+        its authored process name."""
+        return identifier in (self.id, self.label, self.process_name)
 
     # -- what it states of itself (#2204) -----------------------------------------
 
