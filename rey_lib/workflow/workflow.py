@@ -554,16 +554,15 @@ class Workflow(WorkflowContainer):
             )
         with self._acting:
             if workflow_step_id is not None:
-                step = next((one for one in self.steps.values()
-                             if str(one.governed_id) == str(workflow_step_id)), None)
+                # Each part answers for itself and its members (#2219).
+                step = self.governed(WorkflowStep.member_kind, workflow_step_id)
                 if step is None:
                     raise ConfigError(
                         f"workflow '{self.name}' holds no step {workflow_step_id}."
                     )
                 self.focused_step, self.focused_process = step, step.process
                 return
-            process = next((one for one in self.processes
-                            if str(one.governed_id) == str(workflow_process_id)), None)
+            process = self.governed(WorkflowProcess.member_kind, workflow_process_id)
             if process is None:
                 raise ConfigError(
                     f"workflow '{self.name}' holds no process {workflow_process_id}."
@@ -752,12 +751,12 @@ class Workflow(WorkflowContainer):
         """The approved implementation catalog of one application, as hydration had it."""
         return self._approved.get(application) or {}
 
-    def operation_references(self, step: WorkflowStep) -> Any:
-        """The setting references of ``step``'s operation, read through its Control where
-        it offers them (code.reference, #1330); None where it does not. A step asks."""
+    def operation_references(self, application: str, operation: str) -> Any:
+        """The setting references of one Application operation, read through its Control
+        where it offers them (code.reference, #1330); None where it does not. A step asks
+        with its own Application and operation names (#2219)."""
         read = getattr(self.control, "references", None)
-        return (read(step.process.application.name, step.operation.name)
-                if callable(read) else None)
+        return read(application, operation) if callable(read) else None
 
     def renumber(self) -> None:
         """Restate the order after a structural edit, and tell the observers.

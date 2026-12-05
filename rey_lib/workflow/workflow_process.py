@@ -158,6 +158,14 @@ class WorkflowContainer(WorkflowPart, ABC):
         """The Step Group projections its members contribute, in path order (#2218)."""
         return [one for member in self.contained for one in member.projected_groups()]
 
+    def governed(self, kind: str, governed_id: Any) -> Any:
+        """Itself, or the member at any depth, that is a ``kind`` persisted under
+        ``governed_id``; None when it holds none. Each member answers for what it holds
+        (#2219)."""
+        return super().governed(kind, governed_id) or next(
+            (found for found in (member.governed(kind, governed_id)
+                                 for member in self.contained) if found is not None), None)
+
     def answers_to(self, identifier: str) -> bool:
         """Whether a selector naming ``identifier`` names it (#2165, #2212): its name, while
         it holds a step to select."""

@@ -92,6 +92,9 @@ class WorkflowPart(ABC):
     member_kind: str = ""
     #: The container holding it -- None for the Workflow; set by the container.
     container: Any = None
+    #: Its persisted identity, where it has one: None until it is saved, and for a part
+    #: constructed from an execution configuration. The Workflow's is its workflow_id.
+    governed_id: Any = None
     ordinal: int
 
     @property
@@ -191,6 +194,13 @@ class WorkflowPart(ABC):
         """Itself when ``key`` is its projection key, else None; a container also asks
         its members."""
         return self if self.key == key else None
+
+    def governed(self, kind: str, governed_id: Any) -> Any:
+        """Itself when it is a ``kind`` persisted under ``governed_id``, else None; a
+        container also asks its members (#2219)."""
+        found = (self.member_kind == kind and self.governed_id is not None
+                 and str(self.governed_id) == str(governed_id))
+        return self if found else None
 
     def held_by(self, container: Any) -> None:
         """Be held by ``container`` (#2216): the container it now belongs to.
@@ -455,8 +465,9 @@ class WorkflowStep(WorkflowPart):
             workflow = self.workflow
             self._references = {
                 str(one.get("setting_path")): dict(one)
-                for one in (workflow.operation_references(self) if workflow is not None
-                            else None) or []}
+                for one in (workflow.operation_references(self.process.application.name,
+                                                          self.operation.name)
+                            if workflow is not None else None) or []}
         self._selected = name
 
     @staticmethod
