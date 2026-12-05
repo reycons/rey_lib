@@ -73,7 +73,12 @@ class WorkflowContainer(WorkflowPart, ABC):
         The container holding it; None for the Workflow.
     """
 
-    #: Its own setting, stated only while it holds no member (see ``switch_state``).
+    #: ITS EMPTY-CONTAINER SETTING (#2214). Its one purpose: the On/Off of a container
+    #: holding no member -- what it was governed as, or last switched to -- so that its
+    #: switch, its Settings and the definition saved for it state what was pressed. It is
+    #: read only while it holds no member; once it holds members its state is derived
+    #: from them exclusively, and this setting decides nothing. It never affects
+    #: execution: a container holding no member holds no step to release.
     _setting: bool = True
 
     @property
@@ -195,8 +200,8 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     @enabled.setter
     def enabled(self, enabled: bool) -> None:
-        """Its own setting, as governed or switched -- what it states while it holds no
-        member."""
+        """Its empty-container setting (``_setting``), as governed or switched -- what it
+        states while it holds no member, and only then."""
         self._setting = enabled
 
     def set_enabled(self, enabled: Any) -> None:

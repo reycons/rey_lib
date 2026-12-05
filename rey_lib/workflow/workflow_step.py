@@ -27,6 +27,7 @@ import csv
 import io
 import json
 import re
+from abc import ABC, abstractmethod
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 
@@ -77,7 +78,7 @@ def configured_and_resolved(
     }
 
 
-class WorkflowPart:
+class WorkflowPart(ABC):
     """What every part of a Workflow states of itself (#2199, #2204) -- the Workflow, an
     Application, a Step Group and a step: the container holding it, its projection key,
     the Workflow at its root, and its own controls.
@@ -92,6 +93,16 @@ class WorkflowPart:
     #: The container holding it -- None for the Workflow; set by the container.
     container: Any = None
     ordinal: int
+
+    @property
+    @abstractmethod
+    def member_name(self) -> str:
+        """The name its container finds it by, and a selector names it by (#2214)."""
+
+    @property
+    @abstractmethod
+    def switch_state(self) -> str:
+        """Its On/Off state (#2200, #2214): On or Off -- or, for a container, Partial."""
 
     @property
     def key(self) -> str:
