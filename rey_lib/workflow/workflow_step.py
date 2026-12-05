@@ -578,6 +578,11 @@ class WorkflowStep(WorkflowPart):
         """What it contains: nothing."""
         return []
 
+    def parts_named(self, identifier: str) -> list[Any]:
+        """Itself where a selector naming ``identifier`` names it: its id, its label or its
+        authored process name (#2212)."""
+        return [self] if identifier in (self.id, self.label, self.process_name) else []
+
     # -- what it states of itself (#2204) -----------------------------------------
 
     def persisted(self, identified: bool) -> dict[str, Any]:

@@ -664,7 +664,7 @@ class Workflow(WorkflowContainer):
                 f"workflow '{self.name}': application '{application}' is not published "
                 f"for this workflow.")
         process = WorkflowProcess(name=name, ordinal=0, application=instantiated,
-                                  config=None, steps=())
+                                  config=None)
         self.insert(process, landed)
         self.renumber()
         return process
@@ -937,6 +937,11 @@ class Workflow(WorkflowContainer):
             self._observed_steps.add(step)
         completed = step.state in _STEP_OUTCOMES
         self._changed(f"Step {step.id}: {step.state}" if completed else None)
+
+    def definition_changed(self) -> None:
+        """Its working definition changed without a change of order -- a part switched On
+        or Off, a group's mode edited (#2212): tell the observers."""
+        self._changed()
 
     def group_changed(self, group: WorkflowStepGroup) -> None:
         """One of its Step Groups changed its execution state (#2132)."""
@@ -1422,7 +1427,7 @@ class Workflow(WorkflowContainer):
             return set(range(total))
 
         if step is not None:
-            held = set(self._part_named(steps, step).held_steps)
+            held = set(self._part_named(step).held_steps)
             return {index for index, one in enumerate(steps) if one in held}
 
         # A range follows the execution dependencies the containers and their modes
@@ -1447,9 +1452,9 @@ class Workflow(WorkflowContainer):
 
         chosen = set(steps)
         if from_step is not None:
-            chosen &= reached(set(self._part_named(steps, from_step).held_steps), after)
+            chosen &= reached(set(self._part_named(from_step).held_steps), after)
         if to_step is not None:
-            chosen &= reached(set(self._part_named(steps, to_step).held_steps), before)
+            chosen &= reached(set(self._part_named(to_step).held_steps), before)
         if not chosen:
             raise AppError(
                 f"workflow '{name}': from_step '{from_step}' does not lead to to_step "
@@ -1457,39 +1462,34 @@ class Workflow(WorkflowContainer):
             )
         return {index for index, one in enumerate(steps) if one in chosen}
 
-    def _part_named(self, steps: list[WorkflowStep], identifier: str) -> Any:
+    def _part_named(self, identifier: str) -> Any:
         """The part a selector names: this Workflow by its own name, one of its
-        Applications or Step Groups by name, else the one step it matches (#2165).
+        Applications or Step Groups by name -- an Application first -- else the one step
+        it matches (#2165). Each part answers for itself and its members
+        (``parts_named``, #2212). Fails closed on no match and on an ambiguous step
+        match; no fuzzy matching.
 
         Raises:
             AppError: When it names no part, or more than one step.
         """
         if identifier == self.name:
             return self
-        named = next((one for one in (*self.processes, *self.held_groups)
-                      if one.member_name == identifier and one.held_steps), None)
-        return named if named is not None else steps[self._resolve_index(steps, identifier)]
-
-    def _resolve_index(self, steps: list[WorkflowStep], identifier: str) -> int:
-        """Return the one step index matching ``identifier`` by id, label or process.
-
-        Fails closed on no match and on an ambiguous match. No fuzzy matching.
-        """
-        matches = [
-            index
-            for index, one in enumerate(steps)
-            if identifier in (one.id, one.label, one.process_name)
-        ]
-        if not matches:
+        found = [one for member in self.processes for one in member.parts_named(identifier)]
+        containers = [one for one in found if one.member_kind != WorkflowStep.member_kind]
+        named = next((one for one in containers if one in self.processes),
+                     next(iter(containers), None))
+        if named is not None:
+            return named
+        if not found:
             raise AppError(
                 f"workflow '{self.name}': no step matches identifier '{identifier}'."
             )
-        if len(matches) > 1:
+        if len(found) > 1:
             raise AppError(
                 f"workflow '{self.name}': step identifier '{identifier}' is ambiguous "
-                f"(matches {len(matches)} steps)."
+                f"(matches {len(found)} steps)."
             )
-        return matches[0]
+        return found[0]
 
     # -- run-level evidence ---------------------------------------------------
 

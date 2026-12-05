@@ -118,8 +118,8 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     @property
     def included(self) -> bool:
-        """Whether it takes part in execution: it holds a step that does."""
-        return any(step.included for step in self.held_steps)
+        """Whether it takes part in execution: one of its members does (#2212)."""
+        return any(member.included for member in self.contained)
 
     def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
         """Its own controls and every member's, each by its projection key (#2204)."""
@@ -134,6 +134,17 @@ class WorkflowContainer(WorkflowPart, ABC):
             return self
         return next((found for found in (member.part(key) for member in self.contained)
                      if found is not None), None)
+
+    def answers_to(self, identifier: str) -> bool:
+        """Whether a selector naming ``identifier`` names it (#2165, #2212): its name, while
+        it holds a step to select."""
+        return self.member_name == identifier and bool(self.held_steps)
+
+    def parts_named(self, identifier: str) -> list[Any]:
+        """Itself where ``identifier`` names it, then what each member answers for what it
+        holds, in path order (#2212)."""
+        return [*([self] if self.answers_to(identifier) else []),
+                *(found for member in self.contained for found in member.parts_named(identifier))]
 
     def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
         """Take its own saved id, then give each immediate member its own, in order --
@@ -193,7 +204,7 @@ class WorkflowContainer(WorkflowPart, ABC):
         self.enabled = enabled
         for member in self.contained:
             member.set_enabled(enabled)
-        workflow.renumber()
+        workflow.definition_changed()
 
     # -- its execution (#2201) -----------------------------------------------------------
 
@@ -540,7 +551,7 @@ class WorkflowStepGroup(PathContainer):
         if value not in GROUP_MODES:
             raise AppError(f"step group '{self.name}': invalid mode {value!r}.")
         self.mode = value
-        workflow.renumber()
+        workflow.definition_changed()
 
     def form(self) -> list[dict[str, Any]]:
         """Its On/Off and mode, through the existing object editor."""
@@ -764,8 +775,8 @@ class WorkflowProcess(PathContainer):
     config : dict | None
         This instance's application configuration as governed; None where the
         governed value is null, kept distinct from an empty mapping.
-    steps : tuple[WorkflowStep, ...]
-        The process's steps, in the order hydration gives them.
+    path : tuple
+        Its path: its Steps and Step Groups, in order.
     workflow : Workflow | None
         The Workflow this process belongs to; set by that Workflow when it is
         constructed, None before.
@@ -784,10 +795,9 @@ class WorkflowProcess(PathContainer):
         ordinal: int,
         application: Application,
         config: Optional[Mapping[str, Any]],
-        steps: Sequence[WorkflowStep] = (),
         governed_id: Any = None,
         configured_config: Optional[Mapping[str, Any]] = None,
-        path: Optional[Sequence[Any]] = None,
+        path: Sequence[Any] = (),
         enabled: bool = True,
     ) -> None:
         """Hold the Application instance, its configuration and its steps.
@@ -806,11 +816,8 @@ class WorkflowProcess(PathContainer):
         configured_config : Mapping[str, Any] | None
             The same configuration as governed, its {} expressions intact (#1325);
             None when it was not given apart. Copied; resolution never writes to it.
-        steps : Sequence[WorkflowStep]
-            The process's steps, each already bound by hydration, when its path
-            holds steps only. Each is made this process's own.
-        path : Sequence | None
-            Its ordered path of Steps and Step Groups (#2132), instead of ``steps``.
+        path : Sequence
+            Its ordered path of Steps and Step Groups (#2132), each made its own.
         enabled : bool
             Its own On/Off as governed (#2165); On where none is stated.
 
@@ -840,7 +847,7 @@ class WorkflowProcess(PathContainer):
         # By identity: a step is bound to the operation object its Application
         # published, so an equal operation another Application publishes is not it.
         published = application.workflow_operations
-        given = tuple(steps if path is None else path)
+        given = tuple(path)
         for member in given:
             if member.container is not None:
                 raise AppError(
