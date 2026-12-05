@@ -55,6 +55,12 @@ PENDING = "PENDING"
 #: A step's state while its Run executes.
 RUNNING = "RUNNING"
 
+#: The On/Off states of a Workflow part (#2200): a step is On or Off; a container is On
+#: (every member On), Off (every member Off) or Partial (any other mix) -- derived.
+SWITCH_ON = "on"
+SWITCH_OFF = "off"
+SWITCH_PARTIAL = "partial"
+
 
 class WorkflowStep:
     """One ApplicationOperation instantiated in a workflow, with its own settings.
@@ -389,6 +395,14 @@ class WorkflowStep:
         if not isinstance(value, bool):
             raise AppError(f"step '{self.id}': enabled must be a boolean.")
         self.enabled = value
+        # Its container reassesses its own state upward (#2200); nothing below changes.
+        if self.container is not None:
+            self.container.reassess()
+
+    @property
+    def switch_state(self) -> str:
+        """Its On/Off state (#2200): a step is On or Off."""
+        return SWITCH_ON if self.enabled else SWITCH_OFF
 
     @property
     def included(self) -> bool:

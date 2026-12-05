@@ -68,7 +68,8 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup, in_order, position_at,
 )
 from rey_lib.workflow.workflow_step import (
-    RUNNING, WorkflowStep, definition_section, fixed_field, form_fields, setting_form,
+    RUNNING, SWITCH_ON, SWITCH_PARTIAL, WorkflowStep, definition_section, fixed_field,
+    form_fields, setting_form,
 )
 
 __all__ = ["Workflow", "WorkflowStepGroup"]
@@ -1115,14 +1116,17 @@ class Workflow(WorkflowContainer):
                               "operation": "save", "arguments": {}}}]
                 if self.unsaved() else [])
 
-        def switch(subject: str, enabled: bool) -> dict[str, Any]:
-            # Its own On/Off (#2131, #2165: an Application's too): lit while On; the press
-            # sends the opposite.
+        def switch(subject: str, part: Any) -> dict[str, Any]:
+            # Its On/Off as its state says (#2131, #2200): pressed while On, mixed while
+            # Partial. A press switches it explicitly -- Off when On, On otherwise, so a
+            # Partial container is switched On.
+            state = part.switch_state
             return {"id": "workflow_enabled", "role": {"act": "toggle", "on": "enabled"},
-                    "pressed": enabled,
+                    "pressed": (True if state == SWITCH_ON else "mixed"
+                                if state == SWITCH_PARTIAL else False),
                     "command": {"command": "operate", "object": subject,
                                 "operation": "set_enabled",
-                                "arguments": {"enabled": not enabled}}}
+                                "arguments": {"enabled": state != SWITCH_ON}}}
 
         def commands(name: str) -> list[dict[str, Any]]:
             # Run directs the selected path, or the whole Workflow where none is (#1735).
@@ -1146,18 +1150,18 @@ class Workflow(WorkflowContainer):
             return offered + save
 
         return {
-            "workflow": [*commands(self.name), switch("workflow", self.enabled),
+            "workflow": [*commands(self.name), switch("workflow", self),
                          # Save as CLI Command (#2174): the Workflow writes the command.
                          {"id": "save_cli_command", "role": {"act": "save", "on": "cli_command"},
                           "command": {"command": "operate", "object": "workflow",
                                       "operation": "save_cli_command", "arguments": {}}}],
             **{f"process:{process.ordinal}": [
                 *commands(process.name),
-                switch(f"process:{process.ordinal}", process.enabled),
+                switch(f"process:{process.ordinal}", process),
             ] for process in self.processes},
             **{f"group:{group.ordinal}": [
                 *commands(group.name),
-                switch(f"group:{group.ordinal}", group.enabled),
+                switch(f"group:{group.ordinal}", group),
                 {"id": "toggle_object_columns", "kind": "toggle",
                  "role": {"act": "toggle", "on": "members"},
                  "pressed": group not in self._collapsed,
@@ -1167,7 +1171,7 @@ class Workflow(WorkflowContainer):
             ] for group in self.groups},
             **{f"step:{step.ordinal}": [
                 *commands(step.id),
-                switch(f"step:{step.ordinal}", step.enabled),
+                switch(f"step:{step.ordinal}", step),
             ] for step in self.steps.values()},
         }
 
@@ -1287,9 +1291,9 @@ class Workflow(WorkflowContainer):
         """Its Applications, in order."""
         return self.processes
 
-    def _contain(self, members: Sequence[Any]) -> None:
-        """Hold exactly ``members`` as its Applications, in that order, as its own."""
-        self.processes = self._adopt(members)
+    def _hold(self, members: tuple[Any, ...]) -> None:
+        """Store exactly ``members`` as its Applications, in that order."""
+        self.processes = members
 
     @property
     def switch_label(self) -> str:
@@ -1335,7 +1339,9 @@ class Workflow(WorkflowContainer):
                 # by the shared MapPanel as every map's title is.
                 "title": {"name": self.name, "map_type": "Workflow Map"},
                 "enabled": self.enabled,
-                # Whether it takes part in execution (#2165): it holds an included step.
+                # Its derived On / Off / Partial (#2200), and whether it takes part in
+                # execution (#2165): it holds an included step.
+                "switch_state": self.switch_state,
                 "included": self.included,
                 **({"layout": self.map_layout_projection()} if self._layout is not None else {}),
                 # Its live settings, as configured ({} intact) and as resolved (#1325),
@@ -1370,6 +1376,7 @@ class Workflow(WorkflowContainer):
                         "application_icon": process.application.icon,
                         # Its own On/Off, and whether it takes part in execution (#2165).
                         "enabled": process.enabled,
+                        "switch_state": process.switch_state,
                         "included": process.included,
                         # On the selected path (#1735, #2165): it holds an included step
                         # Run will release.
@@ -1394,6 +1401,7 @@ class Workflow(WorkflowContainer):
                                 # The same settings as sections, as the editor presents them.
                                 "form": step.form(),
                                 "enabled": step.enabled,
+                                "switch_state": step.switch_state,
                                 # Whether it takes part in execution (#2165).
                                 "included": step.included,
                                 "apply_only": step.apply_only,

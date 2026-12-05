@@ -34,7 +34,8 @@ from rey_lib.config.config_namespace import Namespace
 from rey_lib.errors.error_utils import AppError
 from rey_lib.run.run import FAILED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
-    RUNNING, WorkflowStep, definition_section, fixed_field, form_fields, setting_form,
+    RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowStep, definition_section,
+    fixed_field, form_fields, setting_form,
 )
 
 if TYPE_CHECKING:
@@ -56,20 +57,27 @@ class WorkflowContainer(ABC):
     members' answer, never a walk from outside. Every member knows the container
     holding it (``container``).
 
-    A container states its members (``contained``), holds a new order of them
-    (``_contain``), says how a refusal names it (``switch_label``) and the Workflow it
-    is edited within (``_editing``).
+    A container states its members (``contained``), stores a new order of them
+    (``_hold``), says how a refusal names it (``switch_label``) and the Workflow it is
+    edited within (``_editing``).
+
+    ITS ON/OFF STATE IS DERIVED (#2200): On when every member is On, Off when every
+    member is Off, Partial otherwise -- a member's own state, a group's included. It is
+    reassessed when a member's state or the membership changes, and the change rises to
+    its own container; reassessing never switches anything below. Only an explicit
+    switch (``set_enabled``) propagates down. An empty container states its own setting.
 
     Attributes
     ----------
     enabled : bool
-        Its own On/Off.
+        Its own explicit setting: what it was last switched to, or governed as.
     container : WorkflowContainer | None
         The container holding it; None for the Workflow.
     """
 
     enabled: bool
     container: Optional["WorkflowContainer"] = None
+    _switch_state: Optional[str] = None
 
     @property
     @abstractmethod
@@ -77,8 +85,13 @@ class WorkflowContainer(ABC):
         """Its immediate members, in order."""
 
     @abstractmethod
+    def _hold(self, members: tuple[Any, ...]) -> None:
+        """Store exactly ``members`` as its own collection, in that order."""
+
     def _contain(self, members: Sequence[Any]) -> None:
-        """Hold exactly ``members``, in that order (see :meth:`_adopt`)."""
+        """Hold exactly ``members``, in that order, as its own, and reassess its state."""
+        self._hold(self._adopt(members))
+        self.reassess()
 
     @property
     @abstractmethod
@@ -114,8 +127,33 @@ class WorkflowContainer(ABC):
 
     # -- its On/Off -------------------------------------------------------------------
 
+    @property
+    def switch_state(self) -> str:
+        """Its derived On/Off state: On, Off or Partial (#2200)."""
+        if self._switch_state is None:
+            self.reassess()
+        return self._switch_state
+
+    def reassess(self) -> None:
+        """Derive its state from its members' states, and, when it changed, let its own
+        container reassess too (#2200). Upward only: no member is switched."""
+        states = {member.switch_state for member in self.contained}
+        if not states:
+            derived = SWITCH_ON if self.enabled else SWITCH_OFF
+        elif states == {SWITCH_ON}:
+            derived = SWITCH_ON
+        elif states == {SWITCH_OFF}:
+            derived = SWITCH_OFF
+        else:
+            derived = SWITCH_PARTIAL
+        changed = derived != self._switch_state
+        self._switch_state = derived
+        if changed and self.container is not None:
+            self.container.reassess()
+
     def set_enabled(self, enabled: Any) -> None:
-        """Switch it On or Off, and every member with it, recursively.
+        """Switch it On or Off explicitly, and every member with it, recursively; its
+        state, and its containers', are then reassessed upward (#2200).
 
         Raises:
             AppError: While its Workflow runs, outside a Workflow, or when ``enabled``
@@ -129,6 +167,7 @@ class WorkflowContainer(ABC):
         self.enabled = enabled
         for member in self.contained:
             member.set_enabled(enabled)
+        self.reassess()
         workflow.renumber()
 
     # -- its order --------------------------------------------------------------------
@@ -370,9 +409,9 @@ class WorkflowStepGroup(PathContainer):
         """Its immediate members, Steps and Step Groups, in order."""
         return self.members
 
-    def _contain(self, members: Sequence[Any]) -> None:
-        """Hold exactly ``members``, in that order, as its own."""
-        self.members = self._adopt(members)
+    def _hold(self, members: tuple[Any, ...]) -> None:
+        """Store exactly ``members`` as its members, in that order."""
+        self.members = members
 
     @property
     def switch_label(self) -> str:
@@ -436,6 +475,7 @@ class WorkflowStepGroup(PathContainer):
         return {"subject_reference": self.subject_reference(),
                 "name": self.name, "ordinal": self.ordinal, "mode": self.mode,
                 "mode_hint": self.mode_hint, "enabled": self.enabled,
+                "switch_state": self.switch_state,
                 "included": self.included, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [member.key for member in self.members],
@@ -695,9 +735,9 @@ class WorkflowProcess(PathContainer):
         """The members of its path, Steps and Step Groups, in order."""
         return self.path
 
-    def _contain(self, members: Sequence[Any]) -> None:
-        """Hold exactly ``members`` as its path, in that order, as its own."""
-        self.path = self._adopt(members)
+    def _hold(self, members: tuple[Any, ...]) -> None:
+        """Store exactly ``members`` as its path, in that order."""
+        self.path = members
 
     @property
     def switch_label(self) -> str:
