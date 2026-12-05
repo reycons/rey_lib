@@ -771,16 +771,6 @@ class ExecutionMode(ABC):
         """Start ``members`` as this mode coordinates them; a Future of whether any failed."""
 
     @abstractmethod
-    def startable(self, container: Any) -> list[Any]:
-        """The participating members of ``container`` this mode lets start now, from their
-        own state."""
-
-    @abstractmethod
-    def blocks(self, container: Any, member: Any) -> bool:
-        """Whether this mode blocks ``member`` of ``container``, from its participating
-        members' own state."""
-
-    @abstractmethod
     def compose(self, parts: Sequence[Contribution]) -> Contribution:
         """A container's contribution from its participating members', in member order."""
 
