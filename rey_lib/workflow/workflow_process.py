@@ -282,20 +282,19 @@ class WorkflowContainer(WorkflowPart, ABC):
         """The mode its members execute in: Sequential, unless it is set otherwise."""
         return SEQUENTIAL
 
-    def execute(self, start: Callable[[Any, bool], Future], admitted: Callable[[Any], bool],
-                blocked: bool) -> Future:
-        """Execute its admitted members as its mode coordinates them; a Future of whether
-        any failed. ``start`` starts one member; ``blocked`` comes from its container."""
-        return self.execution_mode.execute(
-            [one for one in self.contained if admitted(one)], start, blocked)
+    def execute(self, start: Callable[[Any, bool], Future], blocked: bool) -> Future:
+        """Execute its participating children as its mode coordinates them (#2318); a
+        Future of whether any failed. ``start`` starts one child; ``blocked`` is its own."""
+        return self.execution_mode.execute(list(self.participating), start, blocked)
 
     def perform(self, direction: Any, blocked: bool) -> Future:
-        """Perform its part in ``direction`` (#2203, #2230): its members that its Workflow
-        admits, each performing its own, as its mode coordinates them. ``blocked`` comes
-        from its own container; a Future of whether any failed. Distinct from
+        """Perform its part in ``direction`` (#2203, #2230, #2318): its participating
+        children, each performing its own, as its mode coordinates them; a Future of
+        whether any failed. Whether it is blocked is its own derived ``blocked`` -- the
+        same answer its container passes as ``blocked``. Distinct from
         ``Workflow.direct``, which starts a direction."""
         return self.execute(lambda member, held_back: member.perform(direction, held_back),
-                            direction.workflow.admits, blocked)
+                            self.blocked)
 
     def execution_links(self, admitted: Any) -> "Contribution":
         """Its execution contribution over the steps in ``admitted`` (#2201): its members'
@@ -755,13 +754,12 @@ class WorkflowStepGroup(PathContainer):
                 "name": self.name, "mode": self.mode, "enabled": self.enabled,
                 "steps": [member.persisted(identified) for member in self.members]}
 
-    def execute(self, start: Callable[[Any, bool], Future], admitted: Callable[[Any], bool],
-                blocked: bool) -> Future:
-        """Execute its admitted members as its mode coordinates them (#2132, #2201),
-        announcing itself as it begins and as it settles; its state is derived from its
-        participating members (#2302)."""
+    def execute(self, start: Callable[[Any, bool], Future], blocked: bool) -> Future:
+        """Execute its participating children as its mode coordinates them (#2132, #2201,
+        #2318), announcing itself as it begins and as it settles; its state is derived
+        from its participating members (#2302)."""
         self._announce()
-        done = super().execute(start, admitted, blocked)
+        done = super().execute(start, blocked)
 
         def settle(_finished: Future) -> None:
             self._announce()
