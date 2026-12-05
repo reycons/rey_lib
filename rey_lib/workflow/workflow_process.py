@@ -25,7 +25,7 @@ WorkflowProcess    A configured Application instance and its steps.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from copy import deepcopy
 from typing import (TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Optional,
                     Sequence)
@@ -35,8 +35,7 @@ from rey_lib.config.config_namespace import Namespace
 from rey_lib.errors.error_utils import AppError
 from rey_lib.run.run import FAILED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
-    PENDING, REFUSED, RUNNING, SETTLED, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart,
-    WorkflowStep,
+    RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
     configured_and_resolved, definition_section, fixed_field, form_fields, setting_form,
 )
 
@@ -735,11 +734,10 @@ Contribution = tuple[list[WorkflowStep], list[WorkflowStep], list[tuple[Workflow
 
 
 class ExecutionMode(ABC):
-    """How a container's members execute (#2132, #2201, #2234): the execution policy a
-    container holds and asks without knowing which it holds -- which of its members may
-    start now (``startable``), whether one is blocked (``blocks``) and their execution
-    dependencies (``compose``). It holds nothing: it reads its container's participating
-    members, their lifecycle and their state."""
+    """How a container's members execute (#2132, #2201): the one place a mode's meaning
+    lives -- their coordination (``execute``) and their execution dependencies, its
+    branching and convergence (``compose``). Execution, relationships and path selection
+    all ask it; none interprets the mode itself."""
 
     #: Its governed name, as a Step Group stores it.
     name: str
@@ -747,12 +745,9 @@ class ExecutionMode(ABC):
     hint: str
 
     @abstractmethod
-    def startable(self, container: Any) -> list[Any]:
-        """The members of ``container`` that may start now (#2234)."""
-
-    @abstractmethod
-    def blocks(self, container: Any, member: Any) -> bool:
-        """Whether ``member`` of ``container`` is blocked by its siblings (#2234)."""
+    def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
+                blocked: bool) -> Future:
+        """Start ``members`` as this mode coordinates them; a Future of whether any failed."""
 
     @abstractmethod
     def compose(self, parts: Sequence[Contribution]) -> Contribution:
@@ -766,21 +761,33 @@ class SequentialMode(ExecutionMode):
     name = "sequential"
     hint = "Sequential: Members execute in order."
 
-    def startable(self, container: Any) -> list[Any]:
-        """None while one of its participating members runs; otherwise the first of them
-        still PENDING, every one before it having settled (#2234)."""
-        members = container.participating_members()
-        if any(one.lifecycle == RUNNING for one in members):
-            return []
-        return next(([one] for one in members if one.lifecycle == PENDING), [])
+    def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
+                blocked: bool) -> Future:
+        """Start each member when the one before it has finished; a Future of any failure.
 
-    def blocks(self, container: Any, member: Any) -> bool:
-        """Blocked when a participating member before it settled FAILED or REFUSED
-        (#2234)."""
-        members = container.participating_members()
-        earlier = members[:members.index(member)] if member in members else []
-        return any(one.lifecycle == SETTLED and one.state in (FAILED, REFUSED)
-                   for one in earlier)
+        A member that failed blocks those after it, as the step's release reads
+        ``blocked``. A refusal a member raised ends the sequence and is the Future's
+        exception. Nothing waits: each finish starts the next.
+        """
+        done: Future = Future()
+
+        def advance(index: int, failed: bool) -> None:
+            if index >= len(members):
+                done.set_result(failed)
+                return
+            started = start(members[index], blocked or failed)
+
+            def next_member(finished: Future) -> None:
+                refusal = finished.exception()
+                if refusal is not None:
+                    done.set_exception(refusal)
+                    return
+                advance(index + 1, failed or bool(finished.result()))
+
+            started.add_done_callback(next_member)
+
+        advance(0, False)
+        return done
 
     def compose(self, parts: Sequence[Contribution]) -> Contribution:
         """Entered where its first member is, left where its last is; each member's exits
@@ -800,13 +807,35 @@ class ParallelMode(ExecutionMode):
     name = "parallel"
     hint = "Parallel: Members may execute concurrently."
 
-    def startable(self, container: Any) -> list[Any]:
-        """Every participating member still PENDING (#2234)."""
-        return [one for one in container.participating_members() if one.lifecycle == PENDING]
+    def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
+                blocked: bool) -> Future:
+        """Start them all; a Future finished when every one has, of whether any failed.
 
-    def blocks(self, container: Any, member: Any) -> bool:
-        """Never: no member depends on another (#2234)."""
-        return False
+        A refusal raised by any member is the result once all have finished.
+        """
+        futures = [start(one, blocked) for one in members]
+        done: Future = Future()
+        if not futures:
+            done.set_result(False)
+            return done
+
+        def check(_finished: Future) -> None:
+            if not all(one.done() for one in futures):
+                return
+            refusal = next((one.exception() for one in futures
+                            if one.exception() is not None), None)
+            try:
+                if refusal is not None:
+                    done.set_exception(refusal)
+                else:
+                    done.set_result(any(bool(one.result()) for one in futures))
+            except InvalidStateError:
+                # Another member's finish settled it first.
+                pass
+
+        for one in futures:
+            one.add_done_callback(check)
+        return done
 
     def compose(self, parts: Sequence[Contribution]) -> Contribution:
         """Entered at every member's entries, left from every member's exits; no member
