@@ -290,6 +290,17 @@ class WorkflowContainer(WorkflowPart, ABC):
             raise AppError(f"{self.switch_label} holds no member '{name}'.")
         return found
 
+    def member_keyed(self, key: str) -> Any:
+        """Its immediate member whose projection key is ``key`` (#2222).
+
+        Raises:
+            AppError: When it holds no immediate member with that key.
+        """
+        found = next((one for one in self.contained if one.key == key), None)
+        if found is None:
+            raise AppError(f"{self.switch_label} holds no member {key!r}.")
+        return found
+
     def place(self, member: Any, after: Optional[str] = None) -> None:
         """Hold ``member`` after the immediate member ``after`` names, or at the end."""
         held = list(self.contained)

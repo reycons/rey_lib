@@ -1061,6 +1061,17 @@ class Workflow(WorkflowContainer):
         A view of what its Applications hold, never a second collection kept in step."""
         return {step.id: step for step in self.held_steps}
 
+    def step_named(self, name: str) -> WorkflowStep:
+        """Its step of that name, as a capability names it (#1325, #2222).
+
+        Raises:
+            AppError: When it holds no step of that name.
+        """
+        step = self.steps.get(name)
+        if step is None:
+            raise AppError(f"workflow '{self.name}' holds no step '{name}'.")
+        return step
+
     # -- the container contract (#2199): it holds its Applications ------------------
 
     @property
