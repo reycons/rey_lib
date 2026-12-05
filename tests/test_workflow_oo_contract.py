@@ -82,12 +82,16 @@ class _Build:
         self._implementations[name] = implementation
 
     def step(self, step_id: str, *, fails: bool = False, refuses: bool = False,
-             always_run: bool = False, enabled: bool = True) -> WorkflowStep:
-        """A step that records its execution, and fails or is refused when told to."""
+             always_run: bool = False, enabled: bool = True,
+             during: Optional[Callable[[Any], None]] = None) -> WorkflowStep:
+        """A step that records its execution, and fails or is refused when told to;
+        ``during`` is told its Run while it executes."""
         calls = self.calls
 
-        def implementation(*_args: Any) -> None:
+        def implementation(_ctx: Any, _log: Any, _settings: Any, run: Any, _step: Any) -> None:
             calls.record(step_id)
+            if during is not None:
+                during(run)
             if fails:
                 raise RuntimeError(f"{step_id} failed")
 
@@ -375,3 +379,80 @@ def test_an_edit_after_a_run_is_not_reported_as_an_execution_event(build: _Build
     group.set_enabled(False)
 
     assert events.events == reported
+
+
+# --- Run selection (#2343) ---------------------------------------------------------------
+
+
+def test_while_a_direction_runs_its_own_selection_is_the_run_boundary(build: _Build) -> None:
+    seen: dict[str, Any] = {}
+    a = build.step("a")
+    b = build.step("b", during=lambda _run: seen.update(a=a.run_boundary, b=b.run_boundary))
+    c = build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+    workflow.select(step="a")
+
+    workflow.direct(from_step="b")
+
+    assert seen == {"a": None, "b": FROM}
+    assert build.calls.names == ["b", "c"]
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "a"}
+
+
+def test_a_new_selection_replaces_the_executed_direction(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+    workflow.direct(step="b")
+    assert b.run_boundary == ONLY
+
+    workflow.select(to_step="a")
+
+    assert a.run_boundary == TO and b.run_boundary is None
+    assert workflow.processes[0].participating == (a,)
+
+
+# --- Current Run association (#2339) -----------------------------------------------------
+
+
+def test_each_direction_gives_a_released_step_its_own_current_run(build: _Build) -> None:
+    a = build.step("a")
+    workflow, _events = build.workflow(a)
+
+    workflow.direct()
+    first = a.current_run
+    workflow.direct()
+
+    assert first is not None and a.current_run is not None
+    assert a.current_run is not first
+
+
+def test_a_step_creating_no_run_exposes_no_previous_run(build: _Build) -> None:
+    a, b = build.step("a", refuses=True), build.step("b")
+    workflow, _events = build.workflow(a, b)
+
+    with pytest.raises(AppError):
+        workflow.direct()
+
+    assert a.current_run is None and b.current_run is None
+
+
+# --- Execution inputs (#2340, #2341) -----------------------------------------------------
+
+
+def test_the_steps_of_one_direction_share_its_data_and_metadata(build: _Build) -> None:
+    read: list[tuple[Any, Any, Any]] = []
+
+    def write(run: Any) -> None:
+        run.data["count"] = run.data.get("count", 0) + 1
+        run.metadata["written"] = True
+
+    a = build.step("a", during=write)
+    b = build.step("b", during=lambda run: read.append(
+        (run.data.get("count"), run.metadata.get("written"), run.metadata.get("seed"))))
+    workflow, _events = build.workflow(a, b)
+
+    workflow.direct(metadata={"seed": 1})
+    workflow.direct()
+
+    assert read == [(1, True, 1), (1, True, None)]
+    assert a.current_run.parent_run_id == workflow.run_id

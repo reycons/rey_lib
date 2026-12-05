@@ -210,12 +210,15 @@ class Workflow(WorkflowContainer):
         #: owner state naming one of its own parts, None where it is opened whole.
         self.focused_process: Optional[WorkflowProcess] = None
         self.focused_step: Optional[WorkflowStep] = None
-        # This direction's route and the Steps that have reported a transition.
-        # Outcomes stay on the Steps; no previous direction is inferred from them.
+        # THE APPLICABLE PATH (#2343): the latest of the reviewed selection and the
+        # executed direction -- the running one while it runs -- as its selectors and the
+        # steps they resolve to; empty, the whole Workflow. Outcomes stay on the Steps.
+        self._direction_selected: dict[str, str] = {}
         self._direction_steps: tuple[WorkflowStep, ...] = ()
         self._observed_steps: set[WorkflowStep] = set()
         # The run path selected for review (#1735), as its selectors: what Run directs;
-        # empty -- the whole Workflow -- until a path is selected.
+        # empty -- the whole Workflow -- until a path is selected. A direction given its
+        # own selectors does not change it (#2343).
         self._selected: dict[str, str] = {}
         # Told when this Workflow or one of its steps changes.
         self._observers: list[Any] = []
@@ -951,11 +954,13 @@ class Workflow(WorkflowContainer):
         return offered
 
     def run_boundary_of(self, part: Any) -> Optional[str]:
-        """The run boundary its selection designates ``part`` (#2306): ONLY when ``step``
-        names it, or when ``from_step`` and ``to_step`` both name it; FROM when
-        ``from_step`` names it; TO when ``to_step`` does; else None. Each selector names
-        its part as the path resolves it (:meth:`_part_named`)."""
-        selected = self._selected
+        """The run boundary the applicable path designates ``part`` (#2306, #2343) -- the
+        running direction while it runs, else the latest of the reviewed selection and
+        the executed direction: ONLY when ``step`` names it, or when ``from_step`` and
+        ``to_step`` both name it; FROM when ``from_step`` names it; TO when ``to_step``
+        does; else None. Each selector names its part as the path resolves it
+        (:meth:`_part_named`)."""
+        selected = self._direction_selected
         if "step" in selected and self._part_named(selected["step"]) is part:
             return ONLY
         is_from = "from_step" in selected and self._part_named(selected["from_step"]) is part
@@ -1283,6 +1288,7 @@ class Workflow(WorkflowContainer):
             raise AppError(f"workflow '{self.name}' is already running.")
         outcome: Optional[str] = FAILED
         try:
+            self._direction_selected = {}
             self._direction_steps = ()
             self._observed_steps.clear()
             self._become(RUNNING)
@@ -1317,6 +1323,10 @@ class Workflow(WorkflowContainer):
 
         steps = list(self.steps.values())
         selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
+        # The executed direction is the applicable path from here on (#2343).
+        self._direction_selected = {key: value for key, value in
+                                    (("step", step), ("from_step", from_step),
+                                     ("to_step", to_step)) if value is not None}
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self.reset()
         self._changed(self, None)
@@ -1398,14 +1408,17 @@ class Workflow(WorkflowContainer):
         steps = list(self.steps.values())
         if step is None and from_step is None and to_step is None:
             self._selected = {}
+            self._direction_selected = {}
             self._direction_steps = ()
             self._observed_steps.clear()
             self._changed(self, None)
             return
         selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
+        # The reviewed selection, and with it the applicable path (#2343).
         self._selected = {key: value for key, value in
                           (("step", step), ("from_step", from_step), ("to_step", to_step))
                           if value is not None}
+        self._direction_selected = dict(self._selected)
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._observed_steps.clear()
         self._changed(self, None)
