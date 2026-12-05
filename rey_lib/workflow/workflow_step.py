@@ -188,6 +188,14 @@ class WorkflowStep:
             self.configured_object = self.implementation(self)
             self.implementation = self.configured_object.run
 
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        """Its canonical identity, stated by itself (#1925, #2152): its authored id in its
+        Workflow."""
+        workflow = None if self.process is None else self.process.workflow
+        return {"kind": "workflow_step",
+                "workflow": None if workflow is None else workflow.name, "id": self.id}
+
     @classmethod
     def hydrate(
         cls,

@@ -263,6 +263,11 @@ class Workflow:
         self._collapsed: set[WorkflowStepGroup] = set()
 
     @property
+    def canonical_identity(self) -> dict[str, Any]:
+        """Its canonical identity, stated by itself (#1925, #2152): its governed name."""
+        return {"kind": "workflow", "name": self.name}
+
+    @property
     def groups(self) -> tuple[WorkflowStepGroup, ...]:
         """Every Step Group of its Application paths, nested ones included, in order.
 
@@ -1166,6 +1171,8 @@ class Workflow:
             # No presentation (#1215): the governed subject's, resolved by
             # Projection.for_subject in the host.
             return {
+                # Each part's canonical identity, as the part states it (#2152).
+                "identity": self.canonical_identity,
                 "name": self.name,
                 # Its map's title (#1720): its own name and the type of map it is, presented
                 # by the shared MapPanel as every map's title is.
@@ -1193,6 +1200,7 @@ class Workflow:
                 },
                 "processes": [
                     {
+                        "identity": process.canonical_identity,
                         "ordinal": process.ordinal,
                         "name": process.name,
                         "application": process.application.name,
@@ -1207,6 +1215,7 @@ class Workflow:
                         "form": process.form(),
                         "steps": [
                             {
+                                "identity": step.canonical_identity,
                                 "ordinal": step.ordinal,
                                 "id": step.id,
                                 "operation": step.operation.name,

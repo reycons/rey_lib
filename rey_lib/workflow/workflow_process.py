@@ -93,6 +93,14 @@ class WorkflowStepGroup:
         self.state = "PENDING"
 
     @property
+    def canonical_identity(self) -> dict[str, Any]:
+        """Its canonical identity, stated by itself (#1925, #2152): its name, unique among
+        its Workflow's steps and groups, in that Workflow."""
+        workflow = None if self.process is None else self.process.workflow
+        return {"kind": "workflow_step_group",
+                "workflow": None if workflow is None else workflow.name, "name": self.name}
+
+    @property
     def mode_hint(self) -> str:
         """What its execution mode means (#2131), as its projection states it."""
         return {"sequential": "Sequential: Members execute in order.",
@@ -147,7 +155,8 @@ class WorkflowStepGroup:
 
     def projection(self) -> dict[str, Any]:
         """What it is and holds, by the keys the Workflow projects its parts under."""
-        return {"name": self.name, "ordinal": self.ordinal, "mode": self.mode,
+        return {"identity": self.canonical_identity,
+                "name": self.name, "ordinal": self.ordinal, "mode": self.mode,
                 "mode_hint": self.mode_hint, "enabled": self.enabled, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [_member_key(member) for member in self.members],
@@ -498,6 +507,14 @@ class WorkflowProcess:
         for group in self.groups:
             group.process = self
         self.workflow: Optional["Workflow"] = None
+
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        """Its canonical identity, stated by itself (#1925, #2152): its governed name in
+        its Workflow."""
+        return {"kind": "workflow_process",
+                "workflow": None if self.workflow is None else self.workflow.name,
+                "name": self.name}
 
     @property
     def steps(self) -> tuple[WorkflowStep, ...]:
