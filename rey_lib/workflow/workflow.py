@@ -117,8 +117,7 @@ class Workflow(WorkflowContainer):
     steps : dict[str, WorkflowStep]
         The steps of every process, keyed by ``WorkflowStep.id``, in
         workflow-wide ordinal order.
-    run_state : str
-        Its run lifecycle, published as ``state``:
+    state : str
         ``RUNNING`` while ``direct`` executes; then the direction's outcome,
         ``SUCCEEDED`` or ``FAILED``, until the next one. ``IDLE`` before the first
         direction and after a refused one.
@@ -206,7 +205,7 @@ class Workflow(WorkflowContainer):
         self._contain(processes)
         # Each part takes its number in the order it is held (#2216, #2217).
         self.number_members(0)
-        self.run_state = IDLE
+        self.state = IDLE
         #: The step this Workflow last released, None before it has released one.
         #: The held process, and step, this Workflow is opened at (backlog 1126):
         #: owner state naming one of its own parts, None where it is opened whole.
@@ -910,8 +909,8 @@ class Workflow(WorkflowContainer):
         self._changed(f"Group {group.name}: {group.state}" if settled else None)
 
     def _become(self, state: str) -> None:
-        """Take ``state`` as its run lifecycle, and tell the observers."""
-        self.run_state = state
+        """Take ``state``, and tell the observers."""
+        self.state = state
         self._changed(f"Workflow state: {state}")
 
     def _changed(self, notification: Optional[str] = None) -> None:
@@ -1100,16 +1099,6 @@ class Workflow(WorkflowContainer):
         """Itself: the Workflow its parts belong to, as their containers answer (#2221)."""
         return self
 
-    @property
-    def halted(self) -> bool:
-        """Whether it may start nothing more in the current run: when it refused."""
-        return self.refused
-
-    @property
-    def blocked(self) -> bool:
-        """Whether its container blocks it: held by no container, never."""
-        return False
-
     #: What it is: the top of its containers, which its parts find as their Workflow.
     member_kind = "workflow"
     #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).
@@ -1184,7 +1173,7 @@ class Workflow(WorkflowContainer):
                 # Each group and each Application as it projects itself (#2204), the
                 # groups as its Applications compose them (#2218).
                 "groups": self.projected_groups(),
-                "state": self.run_state,
+                "state": self.state,
                 # On the path Run releases (#1735, #2165).
                 "on_path": self.on_path(self),
                 # The part this Workflow is opened at (backlog 1126), None when whole.
@@ -1211,7 +1200,7 @@ class Workflow(WorkflowContainer):
                 "workflow_id": self.workflow_id,
                 "name": self.name,
                 "enabled": self.enabled,
-                "state": self.run_state,
+                "state": self.state,
                 # Each Step Group's domain read, as its Applications compose them (#2229).
                 "groups": self.group_reads(),
                 # Each Application's own domain read, its steps' within it (#2204).
