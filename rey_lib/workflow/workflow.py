@@ -40,6 +40,7 @@ Workflow       The orchestrator.
 
 from __future__ import annotations
 
+import shlex
 import threading
 
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -83,6 +84,11 @@ DEFAULT_PROCESSORS = 4
 #: The one arrangement of a Workflow's map (#1542): its reading, unfocused -- the
 #: ("workflow", {"workflow_id"}, {}) layouts it has always saved.
 _LAYOUT_SCOPE = MapLayoutScope.of("workflow", {})
+
+#: The operation of the hosting application that directs a Workflow unattended (#2174):
+#: its published ``run`` command, which takes the Workflow's name and its execution
+#: configuration.
+_RUN_OPERATION = "run"
 
 #: A step's states that are the outcome of its Run: what it completed as.
 _STEP_OUTCOMES = frozenset({SUCCEEDED, FAILED, SKIPPED, NOT_RUN})
@@ -261,6 +267,8 @@ class Workflow(OnOffContainer):
         # The Step Groups whose members its map hides (#2131): its presentation state,
         # held beside its map layout; every group shows its members until collapsed.
         self._collapsed: set[WorkflowStepGroup] = set()
+        # The command line Save as CLI Command last wrote (#2174); None until it is pressed.
+        self._cli_command: Optional[str] = None
 
     def subject_reference(self) -> dict[str, Any]:
         """This Workflow as a subject (#1955, #2152), stated by the Workflow itself: its
@@ -639,9 +647,14 @@ class Workflow(OnOffContainer):
         enabled["command"] = {"command": "operate", "object": "workflow",
                               "operation": "set_enabled", "arguments": {}}
         enabled["value_input"] = "arguments.enabled"
+        # The command Save as CLI Command last wrote (#2174), once it has been pressed.
+        command = ([fixed_field("workflow.cli_command", "CLI command", self._cli_command,
+                                "Runs this execution configuration unattended, as saved.")]
+                   if self._cli_command is not None else [])
         return [definition_section("Workflow", [
             fixed_field("workflow.name", "name", self.name, "The workflow's name."),
             enabled,
+            *command,
             fixed_field("workflow.processors", "Processors", self.processors,
                         "How many steps execute at once, across all groups."),
             *setting_form(self.configured_config, self.config),
@@ -954,6 +967,39 @@ class Workflow(OnOffContainer):
             ],
         }
 
+    def cli_command(self) -> str:
+        """The command line that reproduces its execution configuration unattended (#2174).
+
+        Built by its hosting Application from that Application's own configuration
+        (``Application.command_line``: the configured Python, its entry point, the
+        installation's configuration path) for the published run operation, with this
+        Workflow's name and its :meth:`execution_configuration` as one JSON argument --
+        so a scheduler runs it without the Console, through the same direction, run
+        records and logging as any run. It names connections only as the configuration
+        does; it carries no credential, the run signing in as any unattended run of
+        the installation does.
+
+        Raises:
+            ConfigError: When its runtime states no hosting application it configures,
+                or that application refuses the operation or its inputs.
+        """
+        hosting = getattr(self.runtime, "app_name", None)
+        application = next((one for one in getattr(self.runtime, "applications", None) or ()
+                            if one.name == hosting), None)
+        if application is None:
+            raise ConfigError(
+                f"workflow '{self.name}': its runtime configures no hosting application "
+                f"{hosting!r} to write a command for.")
+        return shlex.join(application.command_line(
+            self.runtime, _RUN_OPERATION,
+            {"workflow_name": self.name, "configuration": self.execution_configuration()}))
+
+    def save_cli_command(self) -> None:
+        """Save as CLI Command (#2174): write the command line for its execution
+        configuration as it is now, and state it in its Settings until the next."""
+        self._cli_command = self.cli_command()
+        self._changed()
+
     def save(self) -> None:
         """Save the complete working definition to the governed workflow it came from.
 
@@ -1117,7 +1163,11 @@ class Workflow(OnOffContainer):
             return offered + save
 
         return {
-            "workflow": [*commands(), switch("workflow", self.enabled)],
+            "workflow": [*commands(), switch("workflow", self.enabled),
+                         # Save as CLI Command (#2174): the Workflow writes the command.
+                         {"id": "save_cli_command", "role": {"act": "save", "on": "cli_command"},
+                          "command": {"command": "operate", "object": "workflow",
+                                      "operation": "save_cli_command", "arguments": {}}}],
             **{f"process:{process.ordinal}": [
                 *commands(process.name),
                 switch(f"process:{process.ordinal}", process.enabled),
