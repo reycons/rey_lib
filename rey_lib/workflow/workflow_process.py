@@ -225,12 +225,16 @@ class WorkflowContainer(WorkflowPart, ABC):
             AppError: While its Workflow runs, outside a Workflow, or when ``enabled``
                 is not a boolean.
         """
-        workflow = self._editing()
-        enabled = self.switched_to(enabled)
+        self._editing()
+        self._switch(self.switched_to(enabled))
+        self._changed()
+
+    def _switch(self, enabled: bool) -> None:
+        """Take ``enabled`` as its empty-container setting and switch each immediate member
+        to it."""
         self.enabled = enabled
         for member in self.contained:
-            member.set_enabled(enabled)
-        workflow.definition_changed()
+            member._switch(enabled)
 
     # -- its execution (#2201) -----------------------------------------------------------
 
