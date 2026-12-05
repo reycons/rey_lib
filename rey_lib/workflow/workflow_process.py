@@ -826,14 +826,14 @@ class SequentialMode(ExecutionMode):
         return self._blocks(container.participating, member)
 
     def _startable(self, members: Sequence[Any]) -> list[Any]:
-        """THE ORDER: none while a member runs, else the first still PENDING -- each starts
-        once the one before it has settled; a blocked member starts too, held back by its
-        own release."""
+        """THE ORDER: the first still PENDING, once every member before it has settled --
+        none while an earlier member has not (#2319); a blocked member starts too, held back
+        by its own release."""
         for member in members:
-            if member.state == RUNNING:
-                return []
             if member.state == PENDING:
                 return [member]
+            if not member.settled:
+                return []
         return []
 
     def _blocks(self, members: Sequence[Any], member: Any) -> bool:
@@ -847,9 +847,10 @@ class SequentialMode(ExecutionMode):
 
     def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
                 blocked: bool) -> Future:
-        """Start each member its order allows, telling it whether it is blocked; a Future of
-        whether any failed. A refusal a member raised ends the sequence and is the Future's
-        exception. Nothing waits: each finish starts the next."""
+        """Start each member its order allows, telling it whether it is blocked -- as the
+        member answers it (#2319); a Future of whether any failed. A refusal a member raised
+        ends the sequence and is the Future's exception. Nothing waits: each finish starts
+        the next."""
         done: Future = Future()
 
         def advance() -> None:
@@ -857,7 +858,7 @@ class SequentialMode(ExecutionMode):
             if not ready:
                 done.set_result(any(one.state == FAILED for one in members))
                 return
-            started = start(ready[0], blocked or self._blocks(members, ready[0]))
+            started = start(ready[0], ready[0].blocked)
 
             def next_member(finished: Future) -> None:
                 refusal = finished.exception()
