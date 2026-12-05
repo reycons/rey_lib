@@ -68,7 +68,7 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup, position_at,
 )
 from rey_lib.workflow.workflow_step import (
-    RUNNING, SWITCH_ON, SWITCH_PARTIAL, WorkflowStep, definition_section, fixed_field,
+    RUNNING, WorkflowStep, configured_and_resolved, definition_section, fixed_field,
     form_fields, setting_form,
 )
 
@@ -890,43 +890,19 @@ class Workflow(WorkflowContainer):
         governed id it holds (None for one added while editing). A copy: nothing
         held is shared. Equal definitions are the same working state.
         """
+        # Its own On/Off (#2168) and config, and each Application's entry as the
+        # Application states it, with its governed id (#2204).
+        return {"config": self._configured_execution_config(), "enabled": self.enabled,
+                "processes": [process.persisted(True) for process in self.processes]}
+
+    def _configured_execution_config(self) -> dict[str, Any]:
+        """Its configuration as configured, with each step's own execution settings as
+        ``execution.steps`` -- what each step states (WorkflowStep.execution_settings)."""
         config = deepcopy(self.configured_config or {})
         execution = dict(config.get("execution") or {})
-        execution["steps"] = {
-            step.id: {"apply_only": step.apply_only, "always_run": step.always_run,
-                      "enabled": step.enabled}
-            for step in self.steps.values()
-        }
+        execution["steps"] = {step.id: step.execution_settings() for step in self.steps.values()}
         config["execution"] = execution
-
-        def element(member: Any) -> dict[str, Any]:
-            """One path member as control.workflow_update reads it (#2132)."""
-            if isinstance(member, WorkflowStepGroup):
-                return {"type": "group", "workflow_step_group_id": member.governed_id,
-                        "name": member.name, "mode": member.mode, "enabled": member.enabled,
-                        "steps": [element(one) for one in member.members]}
-            return {
-                "workflow_step_id": member.governed_id,
-                "name": member.id,
-                "operation": member.operation.name,
-                "process_name": member.process_name,
-                "label": member.label,
-                "settings": deepcopy(member.configured_settings),
-            }
-
-        # Its own On/Off (#2168): control.workflow_update stores it.
-        return {"config": config, "enabled": self.enabled, "processes": [
-            {
-                "workflow_process_id": process.governed_id,
-                "name": process.name,
-                "application": process.application.name,
-                # Its own On/Off (#2165): control.workflow_update stores it.
-                "enabled": process.enabled,
-                "config": deepcopy(process.configured_config),
-                "steps": [element(one) for one in process.path],
-            }
-            for process in self.processes
-        ]}
+        return config
 
     def execution_configuration(self) -> dict[str, Any]:
         """Everything that decides what a direction of it executes, and nothing else (#2174).
@@ -938,26 +914,10 @@ class Workflow(WorkflowContainer):
         and without what only presents it -- map layout, collapsed groups, focus, the
         selected path. A copy; :meth:`from_configuration` interprets it.
         """
-        definition = self.configured_definition()
-
-        def element(member: Mapping[str, Any]) -> dict[str, Any]:
-            if member.get("type") == "group":
-                return {"type": "group", "name": member["name"], "mode": member["mode"],
-                        "enabled": member["enabled"],
-                        "steps": [element(one) for one in member["steps"]]}
-            return {name: member[name]
-                    for name in ("name", "operation", "process_name", "label", "settings")}
-
-        return {
-            "enabled": definition["enabled"],
-            "config": definition["config"],
-            "processes": [
-                {"name": process["name"], "application": process["application"],
-                 "enabled": process["enabled"], "config": process["config"],
-                 "steps": [element(one) for one in process["steps"]]}
-                for process in definition["processes"]
-            ],
-        }
+        # Each Application's entry as the Application states it, without governed ids
+        # (#2204): the same entries Save sends.
+        return {"enabled": self.enabled, "config": self._configured_execution_config(),
+                "processes": [process.persisted(False) for process in self.processes]}
 
     def cli_command(self) -> str:
         """The command line that reproduces its execution configuration unattended (#2174).
@@ -1104,76 +1064,49 @@ class Workflow(WorkflowContainer):
         """Whether the working definition differs from the one last saved (#1325)."""
         return self.configured_definition() != self._saved
 
-    def actions(self) -> dict[str, list[dict[str, Any]]]:
-        """The existing display subjects and their exact commands.
+    # -- what its parts' controls take from it (#2204) ---------------------------------
 
-        Each subject's direction commands; and, on every subject while the working
-        definition is unsaved, Save (#1325) -- the Workflow's own save, by the operate
-        command the host answers.
-        """
-        save = ([{"id": "save", "role": {"act": "save", "on": "definition"},
-                  "command": {"command": "operate", "object": "workflow",
+    def run_action(self) -> dict[str, Any]:
+        """Run: directs the selected path, or the default path where none is (#1735)."""
+        return {"id": "workflow_run", "command": {"command": "direct", **self._selected}}
+
+    def path_selections(self, name: str) -> list[dict[str, Any]]:
+        """The three path selections of the part named ``name`` (#1735, #2165): they select
+        and light a path for review and execute nothing. The selected one is pressed;
+        pressing it again clears the selection. The path itself is the Workflow's."""
+        offered = []
+        for action, selector in (("workflow_run_to", "to_step"),
+                                 ("workflow_run_from", "from_step"),
+                                 ("workflow_run_only", "step")):
+            pressed = self._selected == {selector: name}
+            offered.append(
+                {"id": action, "role": {"act": "select", "on": "path"}, "pressed": pressed,
+                 "command": {"command": "operate", "object": self.key, "operation": "select",
+                             "arguments": {} if pressed else {selector: name}}})
+        return offered
+
+    def save_actions(self) -> list[dict[str, Any]]:
+        """Save (#1325), on every part while the working definition is unsaved."""
+        return ([{"id": "save", "role": {"act": "save", "on": "definition"},
+                  "command": {"command": "operate", "object": self.key,
                               "operation": "save", "arguments": {}}}]
                 if self.unsaved() else [])
 
-        def switch(subject: str, part: Any) -> dict[str, Any]:
-            # Its On/Off as its state says (#2131, #2200): pressed while On, mixed while
-            # Partial. A press switches it explicitly -- Off when On, On otherwise, so a
-            # Partial container is switched On.
-            state = part.switch_state
-            return {"id": "workflow_enabled", "role": {"act": "toggle", "on": "enabled"},
-                    "pressed": (True if state == SWITCH_ON else "mixed"
-                                if state == SWITCH_PARTIAL else False),
-                    "command": {"command": "operate", "object": subject,
-                                "operation": "set_enabled",
-                                "arguments": {"enabled": state != SWITCH_ON}}}
+    def members_toggle(self, group: WorkflowStepGroup) -> dict[str, Any]:
+        """A group's +/- (#2131): whether its map shows its members, the map state this
+        Workflow holds."""
+        return {"id": "toggle_object_columns", "kind": "toggle",
+                "role": {"act": "toggle", "on": "members"},
+                "pressed": group not in self._collapsed,
+                "command": {"command": "operate", "object": self.key,
+                            "operation": "toggle_group", "arguments": {"ordinal": group.ordinal}}}
 
-        def commands(name: str) -> list[dict[str, Any]]:
-            # Run directs the selected path, or the whole Workflow where none is (#1735).
-            offered = [{"id": "workflow_run",
-                        "command": {"command": "direct", **self._selected}}]
-            # Each part's path selections (#1735): they select and light a path for review,
-            # and execute nothing. The selected one is pressed; pressing it again clears
-            # the path, so Run directs the whole Workflow. The same three on every part --
-            # the Workflow, an Application, a group, a step -- whatever its mode or On/Off
-            # (#2165): what a range means in a parallel group is _select's.
-            for action, selector in (("workflow_run_to", "to_step"),
-                                     ("workflow_run_from", "from_step"),
-                                     ("workflow_run_only", "step")):
-                pressed = self._selected == {selector: name}
-                offered.append(
-                    {"id": action, "role": {"act": "select", "on": "path"},
-                     "pressed": pressed,
-                     "command": {"command": "operate", "object": "workflow",
-                                 "operation": "select",
-                                 "arguments": {} if pressed else {selector: name}}})
-            return offered + save
-
-        return {
-            "workflow": [*commands(self.name), switch("workflow", self),
-                         # Save as CLI Command (#2174): the Workflow writes the command.
-                         {"id": "save_cli_command", "role": {"act": "save", "on": "cli_command"},
-                          "command": {"command": "operate", "object": "workflow",
-                                      "operation": "save_cli_command", "arguments": {}}}],
-            **{f"process:{process.ordinal}": [
-                *commands(process.name),
-                switch(f"process:{process.ordinal}", process),
-            ] for process in self.processes},
-            **{f"group:{group.ordinal}": [
-                *commands(group.name),
-                switch(f"group:{group.ordinal}", group),
-                {"id": "toggle_object_columns", "kind": "toggle",
-                 "role": {"act": "toggle", "on": "members"},
-                 "pressed": group not in self._collapsed,
-                 "command": {"command": "operate", "object": "workflow",
-                             "operation": "toggle_group",
-                             "arguments": {"ordinal": group.ordinal}}},
-            ] for group in self.groups},
-            **{f"step:{step.ordinal}": [
-                *commands(step.id),
-                switch(f"step:{step.ordinal}", step),
-            ] for step in self.steps.values()},
-        }
+    def actions(self) -> list[dict[str, Any]]:
+        """Its own controls: every part's, then Save as CLI Command (#2174)."""
+        return [*super().actions(),
+                {"id": "save_cli_command", "role": {"act": "save", "on": "cli_command"},
+                 "command": {"command": "operate", "object": self.key,
+                             "operation": "save_cli_command", "arguments": {}}}]
 
     def relationships(self) -> list[dict[str, Any]]:
         """The held hierarchy, and the execution dependencies between its steps (#2202).
@@ -1222,25 +1155,26 @@ class Workflow(WorkflowContainer):
         it holds. None when it holds no such object.
         """
         with self._acting:
-            held: dict[str, dict[str, Any]] = {
-                "workflow": {"member_kind": "workflow", "label": self.name},
-                **{f"process:{process.ordinal}": {
-                    "member_kind": "process", "label": process.name,
-                    "application": process.application.name, "ordinal": process.ordinal}
-                   for process in self.processes},
-                **{f"group:{group.ordinal}": {
-                    "member_kind": "step_group", "label": group.name, "mode": group.mode,
-                    "ordinal": group.ordinal}
-                   for group in self.groups},
-                **{f"step:{step.ordinal}": {
-                    "member_kind": "step", "label": step.id,
-                    "operation": step.operation.name, "ordinal": step.ordinal}
-                   for step in self.steps.values()},
-            }
-            named = held.get(str(node_id or ""))
-            if named is None:
+            part = self.part(str(node_id or ""))
+            if part is None:
                 return None
-            return {"identity": {"member": str(node_id), "workflow": self.name, **named}}
+            # The part names itself (#2204); the Workflow says whose part it is.
+            return {"identity": {"member": str(node_id), "workflow": self.name,
+                                 **part.explained()}}
+
+    def explained(self) -> dict[str, Any]:
+        """Itself as an explain gesture names it (#1925, #2204)."""
+        return {"member_kind": "workflow", "label": self.name}
+
+    def on_path(self, part: Any) -> bool:
+        """Whether ``part`` is on the path Run releases (#1735, #2165): it holds an
+        included step of it -- the selected path, else the default. A part asks."""
+        path = self._path_steps()
+        return any(one.included and one in path for one in part.held_steps)
+
+    def shows_members(self, group: WorkflowStepGroup) -> bool:
+        """Whether its map shows ``group``'s members (#2131): the map state it holds."""
+        return group not in self._collapsed
 
     def _path_state(self, step: WorkflowStep) -> str:
         """A release-path endpoint's state in this direction, owned by its Step."""
@@ -1277,12 +1211,6 @@ class Workflow(WorkflowContainer):
         self.refuse_edit_while_directing()
         return self
 
-    def _on_path(self, steps: Iterable[WorkflowStep]) -> bool:
-        """Whether any of ``steps`` is on the path Run releases (#1735, #2165) -- the
-        selected one, else the default -- and included: a step that is Off never is."""
-        path = self._path_steps()
-        return any(one.included and one in path for one in steps)
-
     def _path_steps(self) -> tuple[WorkflowStep, ...]:
         """The steps of the path Run releases (#1735, #2165): the direction selected or
         running, else the default path -- every step, as Run with no selection directs
@@ -1318,78 +1246,25 @@ class Workflow(WorkflowContainer):
                 **({"layout": self.map_layout_projection()} if self._layout is not None else {}),
                 # Its live settings, as configured ({} intact) and as resolved (#1325),
                 # read from the object as every other field here is.
-                "config": _configured_and_resolved(self.configured_config, self.config),
+                "config": configured_and_resolved(self.configured_config, self.config),
                 # What its editor draws, stated whole by the object (#1325).
                 "facts": self.facts(),
                 "fields": self.fields(),
                 "form": self.form(),
-                "actions": self.actions(),
+                # Every part's own controls, by key, as each declares them (#2204).
+                "actions": self.declared_actions(),
                 "relationships": self.relationships(),
-                # Each group on the selected path (#2165) when it holds an included step
-                # Run will release.
-                "groups": [{**group.projection(), "expanded": group not in self._collapsed,
-                            "on_path": self._on_path(group.steps)}
-                           for group in self.groups],
+                # Each group and each Application as it projects itself (#2204).
+                "groups": [group.projection() for group in self.groups],
                 "state": self.state,
-                # On the selected path (#1735, #2165): it holds an included step Run will
-                # release.
-                "on_path": self._on_path(self.steps.values()),
+                # On the path Run releases (#1735, #2165).
+                "on_path": self.on_path(self),
                 # The part this Workflow is opened at (backlog 1126), None when whole.
                 "focus": None if self.focused_process is None else {
                     "process": self.focused_process.ordinal,
                     "step": None if self.focused_step is None else self.focused_step.id,
                 },
-                "processes": [
-                    {
-                        "subject_reference": process.subject_reference(),
-                        "ordinal": process.ordinal,
-                        "name": process.name,
-                        "application": process.application.name,
-                        "application_icon": process.application.icon,
-                        # Its own On/Off, and whether it takes part in execution (#2165).
-                        "enabled": process.enabled,
-                        "switch_state": process.switch_state,
-                        "included": process.included,
-                        # On the selected path (#1735, #2165): it holds an included step
-                        # Run will release.
-                        "on_path": self._on_path(process.steps),
-                        "config": _configured_and_resolved(process.configured_config,
-                                                           process.config),
-                        "facts": process.facts(),
-                        "fields": process.fields(),
-                        "form": process.form(),
-                        "steps": [
-                            {
-                                "subject_reference": step.subject_reference(),
-                                "ordinal": step.ordinal,
-                                "id": step.id,
-                                "operation": step.operation.name,
-                                "settings": _configured_and_resolved(
-                                    step.configured_settings, step.settings),
-                                # What its editor draws, stated whole by the step:
-                                # who it is, and every setting its operation offers.
-                                "facts": step.facts(),
-                                "fields": step.fields(),
-                                # The same settings as sections, as the editor presents them.
-                                "form": step.form(),
-                                "enabled": step.enabled,
-                                "switch_state": step.switch_state,
-                                # Whether it takes part in execution (#2165).
-                                "included": step.included,
-                                "apply_only": step.apply_only,
-                                "always_run": step.always_run,
-                                "state": step.state,
-                                # On the selected path (#1735, #2165): an included step
-                                # Run will release.
-                                "on_path": self._on_path((step,)),
-                                "run_id": (step.current_run.run_id
-                                           if step.current_run is not None else None),
-                            }
-                            for step in process.steps
-                        ],
-                    }
-                    for process in self.processes
-                ],
+                "processes": [process.projection() for process in self.processes],
             }
 
     def definition(self) -> dict[str, Any]:
@@ -1409,29 +1284,8 @@ class Workflow(WorkflowContainer):
                 "enabled": self.enabled,
                 "state": self.state,
                 "groups": [group.projection() for group in self.groups],
-                "processes": [
-                    {
-                        "ordinal": process.ordinal,
-                        "name": process.name,
-                        "application": process.application.name,
-                        "enabled": process.enabled,
-                        "steps": [
-                            {
-                                "ordinal": step.ordinal,
-                                "id": step.id,
-                                "operation": step.operation.name,
-                                "enabled": step.enabled,
-                                "apply_only": step.apply_only,
-                                "always_run": step.always_run,
-                                "state": step.state,
-                                "run_id": (step.current_run.run_id
-                                           if step.current_run is not None else None),
-                            }
-                            for step in process.steps
-                        ],
-                    }
-                    for process in self.processes
-                ],
+                # Each Application's own domain read, its steps' within it (#2204).
+                "processes": [process.domain_read() for process in self.processes],
             }
 
     def direct(
@@ -1905,16 +1759,3 @@ def _configured_rows(governed: Mapping[str, Any],
     return rows
 
 
-def _configured_and_resolved(
-    configured: Optional[Mapping[str, Any]], resolved: Optional[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """One live object's settings, as configured and as resolved (#1325).
-
-    ``configured`` keeps the {} expressions the configuration states; ``resolved``
-    is what the run uses. Read from the object; detached like the rest of the
-    snapshot, so the channel never holds a path into its state.
-    """
-    return {
-        "configured": deepcopy(dict(configured or {})),
-        "resolved": deepcopy(dict(resolved or {})),
-    }

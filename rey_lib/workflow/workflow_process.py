@@ -34,8 +34,8 @@ from rey_lib.config.config_namespace import Namespace
 from rey_lib.errors.error_utils import AppError
 from rey_lib.run.run import FAILED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
-    RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowStep, definition_section,
-    fixed_field, form_fields, setting_form,
+    RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
+    configured_and_resolved, definition_section, fixed_field, form_fields, setting_form,
 )
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ __all__ = ["WorkflowProcess", "WorkflowStepGroup"]
 
 
 
-class WorkflowContainer(ABC):
+class WorkflowContainer(WorkflowPart, ABC):
     """The one container contract of a Workflow (#2165, #2199): the Workflow, an
     Application and a Step Group.
 
@@ -74,7 +74,6 @@ class WorkflowContainer(ABC):
     """
 
     enabled: bool
-    container: Optional["WorkflowContainer"] = None
     _switch_state: Optional[str] = None
 
     @property
@@ -122,6 +121,20 @@ class WorkflowContainer(ABC):
     def included(self) -> bool:
         """Whether it takes part in execution: it holds a step that does."""
         return any(step.included for step in self.held_steps)
+
+    def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
+        """Its own controls and every member's, each by its projection key (#2204)."""
+        return {self.key: self.actions(),
+                **{key: offered for member in self.contained
+                   for key, offered in member.declared_actions().items()}}
+
+    def part(self, key: str) -> Any:
+        """Itself, or the member at any depth, whose projection key is ``key``; None when
+        it holds none. Each member answers for what it holds (#2204)."""
+        if self.key == key:
+            return self
+        return next((found for found in (member.part(key) for member in self.contained)
+                     if found is not None), None)
 
     def containment(self) -> list[tuple[str, str]]:
         """Its containment, by projection key: itself to each member, then what each
@@ -415,10 +428,10 @@ class WorkflowStepGroup(PathContainer):
         """The name a container finds it by."""
         return self.name
 
-    @property
-    def key(self) -> str:
-        """Its projection key, ``group:N``."""
-        return f"{self.member_kind}:{self.ordinal}"
+    def actions(self) -> list[dict[str, Any]]:
+        """Its own controls (#2204): every part's, then its +/- (#2131), which its
+        Workflow's map state answers."""
+        return [*super().actions(), self.root.members_toggle(self)]
 
     def subject_reference(self) -> dict[str, Any]:
         """This Step Group as a subject (#1955, #2152): its Workflow supplies its identity;
@@ -516,7 +529,24 @@ class WorkflowStepGroup(PathContainer):
                 "included": self.included, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [member.key for member in self.members],
-                "form": self.form()}
+                "form": self.form(),
+                # Its participation in the path its Workflow releases, and whether its
+                # Workflow's map shows its members (#2131, #2204).
+                "on_path": self.root.on_path(self),
+                "expanded": self.root.shows_members(self)}
+
+    def explained(self) -> dict[str, Any]:
+        """Itself as an explain gesture names it (#1925, #2204)."""
+        return {"member_kind": "step_group", "label": self.name, "mode": self.mode,
+                "ordinal": self.ordinal}
+
+    def persisted(self, identified: bool) -> dict[str, Any]:
+        """Its definition entry, its members' entries within it (#2132, #2204): with its
+        governed id for the saved definition, without it for an execution configuration."""
+        return {"type": "group",
+                **({"workflow_step_group_id": self.governed_id} if identified else {}),
+                "name": self.name, "mode": self.mode, "enabled": self.enabled,
+                "steps": [member.persisted(identified) for member in self.members]}
 
     def execute(self, start: Callable[[Any, bool], Future], admitted: Callable[[Any], bool],
                 blocked: bool) -> Future:
@@ -806,11 +836,6 @@ class WorkflowProcess(PathContainer):
         """The name its Workflow finds it by."""
         return self.name
 
-    @property
-    def key(self) -> str:
-        """Its projection key, ``process:N``."""
-        return f"{self.member_kind}:{self.ordinal}"
-
     def subject_reference(self) -> dict[str, Any]:
         """This Application path as a subject (#1955, #2152): its Workflow supplies its
         identity; the process names itself within it by its governed name."""
@@ -848,6 +873,47 @@ class WorkflowProcess(PathContainer):
     def groups(self) -> tuple[WorkflowStepGroup, ...]:
         """Every Step Group of its path, nested ones included, in path order."""
         return self.held_groups
+
+    def projection(self) -> dict[str, Any]:
+        """What it shows (#2204): who it is, its Application and its mark, its On/Off, its
+        participation, its configuration configured beside resolved, its editor, and its
+        steps as each projects itself."""
+        return {
+            "subject_reference": self.subject_reference(),
+            "ordinal": self.ordinal,
+            "name": self.name,
+            "application": self.application.name,
+            "application_icon": self.application.icon,
+            "enabled": self.enabled,
+            "switch_state": self.switch_state,
+            "included": self.included,
+            "on_path": self.root.on_path(self),
+            "config": configured_and_resolved(self.configured_config, self.config),
+            "facts": self.facts(),
+            "fields": self.fields(),
+            "form": self.form(),
+            "steps": [step.projection() for step in self.steps],
+        }
+
+    def domain_read(self) -> dict[str, Any]:
+        """Itself and its steps' domain reads, without presentation (#1199 S3, #2204)."""
+        return {"ordinal": self.ordinal, "name": self.name,
+                "application": self.application.name, "enabled": self.enabled,
+                "steps": [step.domain_read() for step in self.steps]}
+
+    def explained(self) -> dict[str, Any]:
+        """Itself as an explain gesture names it (#1925, #2204)."""
+        return {"member_kind": "process", "label": self.name,
+                "application": self.application.name, "ordinal": self.ordinal}
+
+    def persisted(self, identified: bool) -> dict[str, Any]:
+        """Its definition entry, its path members' entries within it (#2165, #2204): with
+        its governed id for the saved definition, without it for an execution
+        configuration."""
+        return {**({"workflow_process_id": self.governed_id} if identified else {}),
+                "name": self.name, "application": self.application.name,
+                "enabled": self.enabled, "config": deepcopy(self.configured_config),
+                "steps": [member.persisted(identified) for member in self.path]}
 
     def new_step(self, workflow: "Workflow", operation: str, name: str) -> WorkflowStep:
         """A new step of this Application, for its path or one of its groups.

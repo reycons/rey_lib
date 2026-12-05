@@ -62,7 +62,78 @@ SWITCH_OFF = "off"
 SWITCH_PARTIAL = "partial"
 
 
-class WorkflowStep:
+def configured_and_resolved(
+    configured: Optional[Mapping[str, Any]], resolved: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """One live object's settings, as configured and as resolved (#1325).
+
+    ``configured`` keeps the {} expressions the configuration states; ``resolved``
+    is what the run uses. Read from the object; detached like the rest of the
+    snapshot, so the channel never holds a path into its state.
+    """
+    return {
+        "configured": deepcopy(dict(configured or {})),
+        "resolved": deepcopy(dict(resolved or {})),
+    }
+
+
+class WorkflowPart:
+    """What every part of a Workflow states of itself (#2199, #2204) -- the Workflow, an
+    Application, a Step Group and a step: the container holding it, its projection key,
+    the Workflow at its root, and its own controls.
+
+    Its controls are its own: the three path selections under its name and its On/Off as
+    its state says, between its Workflow's Run and Save. A container declares its own and
+    composes its members' (``declared_actions``).
+    """
+
+    #: What it is: ``step``, ``group`` or ``process``; the Workflow states ``workflow``.
+    member_kind: str = ""
+    #: The container holding it -- None for the Workflow; set by the container.
+    container: Any = None
+    ordinal: int
+
+    @property
+    def key(self) -> str:
+        """Its projection key, ``kind:N``."""
+        return f"{self.member_kind}:{self.ordinal}"
+
+    @property
+    def root(self) -> Any:
+        """The Workflow it belongs to: its container's, or itself at the top."""
+        return self if self.container is None else self.container.root
+
+    def switch_action(self) -> dict[str, Any]:
+        """Its On/Off as its state says (#2131, #2200): pressed while On, mixed while
+        Partial. A press switches it explicitly -- Off when On, On otherwise, so a Partial
+        container is switched On."""
+        state = self.switch_state
+        return {"id": "workflow_enabled", "role": {"act": "toggle", "on": "enabled"},
+                "pressed": (True if state == SWITCH_ON else "mixed"
+                            if state == SWITCH_PARTIAL else False),
+                "command": {"command": "operate", "object": self.key,
+                            "operation": "set_enabled",
+                            "arguments": {"enabled": state != SWITCH_ON}}}
+
+    def actions(self) -> list[dict[str, Any]]:
+        """Its own controls (#2165, #2204): its Workflow's Run, its three path selections,
+        its Workflow's Save while unsaved, and its On/Off -- the same on every part,
+        whatever its mode or state."""
+        root = self.root
+        return [root.run_action(), *root.path_selections(self.member_name),
+                *root.save_actions(), self.switch_action()]
+
+    def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
+        """Its controls, by its projection key."""
+        return {self.key: self.actions()}
+
+    def part(self, key: str) -> Any:
+        """Itself when ``key`` is its projection key, else None; a container also asks
+        its members."""
+        return self if self.key == key else None
+
+
+class WorkflowStep(WorkflowPart):
     """One ApplicationOperation instantiated in a workflow, with its own settings.
 
     Attributes
@@ -414,8 +485,6 @@ class WorkflowStep:
 
     #: What it is among a path's members: a step, beside groups.
     member_kind = "step"
-    #: The container holding it -- its Application path or a Step Group; set by it.
-    container: Any = None
 
     @property
     def process(self) -> Optional["WorkflowProcess"]:
@@ -426,11 +495,6 @@ class WorkflowStep:
     def member_name(self) -> str:
         """The name a container finds it by: its id."""
         return self.id
-
-    @property
-    def key(self) -> str:
-        """Its projection key, ``step:N``."""
-        return f"{self.member_kind}:{self.ordinal}"
 
     @property
     def held_steps(self) -> tuple["WorkflowStep", ...]:
@@ -449,6 +513,56 @@ class WorkflowStep:
     def containment(self) -> list[tuple[str, str]]:
         """What it contains: nothing."""
         return []
+
+    # -- what it states of itself (#2204) -----------------------------------------
+
+    def persisted(self, identified: bool) -> dict[str, Any]:
+        """Its definition entry, as control.workflow_update reads it (#2132): with its
+        governed id for the saved definition, without it for an execution configuration."""
+        return {**({"workflow_step_id": self.governed_id} if identified else {}),
+                "name": self.id, "operation": self.operation.name,
+                "process_name": self.process_name, "label": self.label,
+                "settings": deepcopy(self.configured_settings)}
+
+    def projection(self) -> dict[str, Any]:
+        """What it shows (#2204): who it is, its settings configured beside resolved, its
+        editor, its On/Off, its participation in execution and in the path its Workflow
+        releases, its state and its current Run."""
+        return {
+            "subject_reference": self.subject_reference(),
+            "ordinal": self.ordinal,
+            "id": self.id,
+            "operation": self.operation.name,
+            "settings": configured_and_resolved(self.configured_settings, self.settings),
+            "facts": self.facts(),
+            "fields": self.fields(),
+            "form": self.form(),
+            "enabled": self.enabled,
+            "switch_state": self.switch_state,
+            "included": self.included,
+            "apply_only": self.apply_only,
+            "always_run": self.always_run,
+            "state": self.state,
+            "on_path": self.root.on_path(self),
+            "run_id": self.current_run.run_id if self.current_run is not None else None,
+        }
+
+    def domain_read(self) -> dict[str, Any]:
+        """Itself and where its execution stands, without presentation (#1199 S3, #2204)."""
+        return {"ordinal": self.ordinal, "id": self.id, "operation": self.operation.name,
+                "enabled": self.enabled, "apply_only": self.apply_only,
+                "always_run": self.always_run, "state": self.state,
+                "run_id": self.current_run.run_id if self.current_run is not None else None}
+
+    def explained(self) -> dict[str, Any]:
+        """Itself as an explain gesture names it (#1925, #2204)."""
+        return {"member_kind": "step", "label": self.id, "operation": self.operation.name,
+                "ordinal": self.ordinal}
+
+    def execution_settings(self) -> dict[str, Any]:
+        """Its own execution settings, as its Workflow's ``execution.steps`` holds them."""
+        return {"apply_only": self.apply_only, "always_run": self.always_run,
+                "enabled": self.enabled}
 
     # -- its own release in a direction (#2203) -----------------------------------
 
