@@ -281,7 +281,7 @@ class Workflow(WorkflowContainer):
         if group is None:
             raise AppError(f"workflow '{self.name}' holds no step group {ordinal!r}.")
         self._collapsed ^= {group}
-        self._changed()
+        self._changed(self, None)
 
     @property
     def processors(self) -> int:
@@ -318,17 +318,17 @@ class Workflow(WorkflowContainer):
     def edit_map_layout(self, geometry: Any, scope: Any) -> None:
         """Hold a reported geometry edit of the arrangement ``scope`` names; only Save writes it."""
         self._map_layout().edit(geometry, MapLayoutScope.given(scope), _LAYOUT_SCOPE)
-        self._changed()
+        self._changed(self, None)
 
     def save_map_layout(self, scope: Any) -> None:
         """Save the held geometry of the arrangement ``scope`` names."""
         self._map_layout().save(MapLayoutScope.given(scope), _LAYOUT_SCOPE)
-        self._changed()
+        self._changed(self, None)
 
     def load_map_layout(self, scope: Any) -> None:
         """Hold the saved arrangement ``scope`` names again; nothing is written."""
         self._map_layout().load(MapLayoutScope.given(scope), _LAYOUT_SCOPE)
-        self._changed()
+        self._changed(self, None)
 
     def map_layout_projection(self) -> dict[str, Any]:
         """Its map's geometry and the exact commands its MapLayout permits."""
@@ -769,7 +769,7 @@ class Workflow(WorkflowContainer):
         self.number_members(0)
         if self.focused_step is not None and self.focused_step.id not in self.steps:
             self.focused_step = None
-        self._changed()
+        self._changed(self, None)
 
     # -- saving its definition (#1325) ---------------------------------------
 
@@ -831,7 +831,7 @@ class Workflow(WorkflowContainer):
         """Save as CLI Command (#2174): write the command line for its execution
         configuration as it is now, and state it in its Settings until the next."""
         self._cli_command = self.cli_command()
-        self._changed()
+        self._changed(self, None)
 
     def save(self) -> None:
         """Save the complete working definition to the governed workflow it came from.
@@ -873,7 +873,7 @@ class Workflow(WorkflowContainer):
         self.take_saved_ids({"processes": iter(saved["processes"]),
                              "steps": iter(saved["steps"]), "groups": iter(saved_groups)})
         self._saved = self.configured_definition()
-        self._changed()
+        self._changed(self, None)
 
     def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
         """Give each of its Applications its saved id (#2211); its own is its workflow_id,
@@ -887,45 +887,25 @@ class Workflow(WorkflowContainer):
         """Be told, through ``observer.changed(workflow)``, each time this Workflow changes."""
         self._observers.append(observer)
 
-    def step_changed(self, step: WorkflowStep) -> None:
-        """One of this Workflow's steps changed its state: so has this Workflow.
-
-        A step that has completed is announced with its outcome.
-        """
-        if step in self._direction_steps:
-            self._observed_steps.add(step)
-        self._changed(f"Step {step.id}: {step.state}" if step.settled else None)
-
-    def member_changed(self, member: Any, origin: WorkflowPart) -> None:
-        """A change reached it through its immediate member (#2325): a step's event is
-        reported as that step's; any other change tells the observers it changed."""
-        if isinstance(origin, WorkflowStep):
-            self.step_changed(origin)
-        else:
-            self._changed()
-
     def definition_changed(self) -> None:
         """Its working definition changed without a change of order -- a part switched On
         or Off, a group's mode edited (#2212): tell the observers."""
-        self._changed()
-
-    def group_changed(self, group: WorkflowStepGroup) -> None:
-        """One of its Step Groups changed its execution state (#2132): a settled one -- as
-        the group answers it from the state table (#2324), SKIPPED and NOT_RUN included --
-        is reported with its state."""
-        self._changed(f"Group {group.name}: {group.state}" if group.settled else None)
+        self._changed(self, None)
 
     def _become(self, state: str) -> None:
         """Take ``state`` as its run lifecycle, and tell the observers."""
         self.run_state = state
-        self._changed(f"Workflow state: {state}")
+        self._changed(self, f"Workflow state: {state}")
 
-    def _changed(self, notification: Optional[str] = None) -> None:
-        """Tell every display observer this Workflow changed (backlog 1045).
+    def _changed(self, origin: WorkflowPart, event: Optional[str]) -> None:
+        """The inherited report of a change (#2325), at the root: with no owner above it,
+        it tells every display observer (backlog 1045).
 
-        ``notification`` is the event, as this Workflow states it, when the change
-        is one: the Workflow entering a state, or a step completing. None for a
-        change that is not (a step starting, say). The observer is told both.
+        ``origin`` is the part the change is of -- itself or one of its parts -- and
+        ``event`` the execution event that part stated, passed to the observer as it
+        was worded; None for a change that is not one (an edit, a step starting). A
+        step of the running direction that reports is one the direction has reached,
+        what its relationship lines read (#2326).
 
         The boundary where the Workflow calls external display behaviour: an
         observer cannot decide whether the domain execution succeeds. Each
@@ -933,9 +913,11 @@ class Workflow(WorkflowContainer):
         and the next observer is still told; the Workflow, its Steps and their
         Runs continue by their own lifecycle. Nothing else is caught here.
         """
+        if origin in self._direction_steps:
+            self._observed_steps.add(origin)
         for observer in list(self._observers):
             try:
-                observer.changed(self, notification)
+                observer.changed(self, event)
             except Exception as exc:  # noqa: BLE001 — canonical notification boundary
                 error = exc if isinstance(exc, AppError) else AppError(
                     f"workflow '{self.name}': display observer failed")
@@ -1337,7 +1319,7 @@ class Workflow(WorkflowContainer):
         selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self.reset()
-        self._changed()
+        self._changed(self, None)
 
         # This direction's execution values, handed to each step it releases or
         # holds back: what one step writes in ``data`` or ``metadata``, a later
@@ -1418,7 +1400,7 @@ class Workflow(WorkflowContainer):
             self._selected = {}
             self._direction_steps = ()
             self._observed_steps.clear()
-            self._changed()
+            self._changed(self, None)
             return
         selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
         self._selected = {key: value for key, value in
@@ -1426,7 +1408,7 @@ class Workflow(WorkflowContainer):
                           if value is not None}
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._observed_steps.clear()
-        self._changed()
+        self._changed(self, None)
 
     def _select(
         self,

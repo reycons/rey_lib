@@ -217,10 +217,11 @@ class WorkflowContainer(WorkflowPart, ABC):
         states while it holds no member, and only then."""
         self._setting = enabled
 
-    def member_changed(self, member: Any, origin: WorkflowPart) -> None:
-        """One of its immediate members reported a change: it reports its own, passing on
-        ``origin``, the part whose event it is, unchanged (#2325)."""
-        self._changed(origin)
+    def member_changed(self, member: Any, origin: WorkflowPart,
+                       event: Optional[str]) -> None:
+        """One of its immediate members reported a change: it passes ``origin`` and its
+        ``event`` on, unchanged, through its own owner (#2325)."""
+        self._changed(origin, event)
 
     def set_enabled(self, enabled: Any) -> None:
         """Switch it On or Off explicitly, and every member with it, recursively (#2200).
@@ -231,7 +232,7 @@ class WorkflowContainer(WorkflowPart, ABC):
         """
         self._editing()
         self._switch(self.switched_to(enabled))
-        self.member_changed(self, self)
+        self._changed(self, None)
 
     def _switch(self, enabled: bool) -> None:
         """Take ``enabled`` as its empty-container setting and switch each immediate member
@@ -758,34 +759,17 @@ class WorkflowStepGroup(PathContainer):
                 "name": self.name, "mode": self.mode, "enabled": self.enabled,
                 "steps": [member.persisted(identified) for member in self.members]}
 
-    def execute(self, start: Callable[[Any, bool], Future], blocked: bool) -> Future:
-        """Execute its participating children as its mode coordinates them (#2132, #2201,
-        #2318), announcing itself as it begins and as it settles; its state is derived
-        from its participating members (#2302)."""
-        self._announce()
-        done = super().execute(start, blocked)
-
-        def settle(_finished: Future) -> None:
-            self._announce()
-
-        done.add_done_callback(settle)
-        return done
-
-    def member_changed(self, member: Any, origin: WorkflowPart) -> None:
-        """A member reported a change (#2325): passed on, and, once it is settled -- as
-        after termination settlement -- it announces its outcome."""
-        super().member_changed(member, origin)
-        if self.settled:
-            self._announce()
-
-    def _announce(self) -> None:
-        """Tell its Workflow's observers this group changed; a settled group logs its
-        outcome as its own event (#2325)."""
-        if self.settled:
-            _logger.info("Group %s: %s", self.name, self.state)
-        workflow = self.workflow
-        if workflow is not None:
-            workflow.group_changed(self)
+    def member_changed(self, member: Any, origin: WorkflowPart,
+                       event: Optional[str]) -> None:
+        """A member reported a change (#2325): passed on unchanged; and where it was an
+        execution event that leaves this group settled -- termination settlement
+        included -- the group logs and reports its own, ``Group <name>: <state>``. An
+        edit is no execution event."""
+        super().member_changed(member, origin, event)
+        if event is not None and self.settled:
+            outcome = f"Group {self.name}: {self.state}"
+            _logger.info("%s", outcome)
+            self._changed(self, outcome)
 
 
 #: One part's execution contribution (#2201): the participating steps a line enters it

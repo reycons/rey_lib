@@ -361,12 +361,13 @@ class WorkflowPart(ABC):
         """Be let go by the container holding it (#2216): it belongs to none."""
         self.container = None
 
-    def _changed(self, origin: "WorkflowPart") -> None:
-        """Report a change to its immediate owner, the container holding it, with the
-        part whose event it is (#2325): ``origin`` is passed on unchanged; the owner
-        derives and reports its own. Nothing while no container holds it."""
+    def _changed(self, origin: "WorkflowPart", event: Optional[str]) -> None:
+        """Report a change to its immediate owner, the container holding it (#2325):
+        ``origin`` is the part the change is of, and ``event`` the execution event that
+        part stated for it -- None for a change that is not one, an edit. Both pass on
+        unchanged; the owner reports its own. Nothing while no container holds it."""
         if self.container is not None:
-            self.container.member_changed(self, origin)
+            self.container.member_changed(self, origin, event)
 
     def reset(self) -> None:
         """Reset its execution state (#2300): each part implements its own.
@@ -385,9 +386,11 @@ class WorkflowPart(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement perform.")
 
-    def member_changed(self, member: Any, origin: "WorkflowPart") -> None:
+    def member_changed(self, member: Any, origin: "WorkflowPart",
+                       event: Optional[str]) -> None:
         """Receive notification of a change from an immediate child (#2300), carrying
-        ``origin``, the part whose event it is (#2325): each part implements its own.
+        ``origin`` and its ``event``, None for an edit (#2325): each part implements its
+        own.
 
         Raises:
             NotImplementedError: Where a part does not implement it.
@@ -1171,11 +1174,11 @@ class WorkflowStep(WorkflowPart):
         return child
 
     def _become(self, state: str) -> None:
-        """Take ``state``, log it as its own event, and report it to its owner as the
-        event's origin (#2325)."""
+        """Take ``state``, log it as its own event, and report it to its owner (#2325):
+        a settled state is reported as its execution event, ``Step <id>: <state>``."""
         self._state = state
         _logger.info("Step %s: %s", self.id, state)
-        self._changed(self)
+        self._changed(self, f"Step {self.id}: {state}" if self.settled else None)
 
     def reset(self) -> None:
         """Begin a run with nothing of a previous one: PENDING, no refusal."""
