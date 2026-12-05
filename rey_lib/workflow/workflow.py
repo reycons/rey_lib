@@ -1340,7 +1340,7 @@ class Workflow(WorkflowContainer):
                 self._first_failure = None
                 direction = Direction(self, ctx, apply=apply, data=data,
                                       metadata=shared_metadata, pool=pool)
-                self.direct(direction, False).result()
+                self.perform(direction, False).result()
 
             # One completion, after the whole declared order has been walked.
             run_log.set_nest_level("workflow")

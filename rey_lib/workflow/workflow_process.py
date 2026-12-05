@@ -242,11 +242,12 @@ class WorkflowContainer(WorkflowPart, ABC):
         return self.execution_mode.execute(
             [one for one in self.contained if admitted(one)], start, blocked)
 
-    def direct(self, direction: Any, blocked: bool) -> Future:
-        """Direct its members in ``direction`` (#2203): those its Workflow admits, each
-        directing itself, as its mode coordinates them. ``blocked`` comes from its own
-        container; a Future of whether any failed."""
-        return self.execute(lambda member, held_back: member.direct(direction, held_back),
+    def perform(self, direction: Any, blocked: bool) -> Future:
+        """Perform its part in ``direction`` (#2203, #2230): its members that its Workflow
+        admits, each performing its own, as its mode coordinates them. ``blocked`` comes
+        from its own container; a Future of whether any failed. Distinct from
+        ``Workflow.direct``, which starts a direction."""
+        return self.execute(lambda member, held_back: member.perform(direction, held_back),
                             direction.workflow.admits, blocked)
 
     def execution_links(self, admitted: Any) -> "Contribution":

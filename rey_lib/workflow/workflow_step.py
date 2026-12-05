@@ -808,9 +808,10 @@ class WorkflowStep(WorkflowPart):
         terminal NOT RUN its own Run records."""
         return self.included and (not blocked or self.always_run) and (apply or not self.apply_only)
 
-    def direct(self, direction: Any, blocked: bool) -> Any:
-        """Release itself in ``direction`` on one of its Workflow's workers; a Future of
-        whether it failed. ``blocked`` comes from its container."""
+    def perform(self, direction: Any, blocked: bool) -> Any:
+        """Perform its part in ``direction`` (#2230): release itself on one of its
+        Workflow's workers; a Future of whether it failed. ``blocked`` comes from its
+        container."""
         return direction.submit(self.release, direction, blocked)
 
     def release(self, direction: Any, blocked: bool) -> bool:
