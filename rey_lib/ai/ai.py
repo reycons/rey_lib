@@ -386,32 +386,7 @@ _DEFAULT_ONLY_SETTINGS = ("temperature",)
 #: Save, declared while an edit is unsaved: the command that persists the settings.
 _SAVE_SETTINGS_ACTION = {"role": {"act": "save", "on": "settings"},
                          "command": {"command": "save_settings"}}
-#: The governed task an explanation is (#1399, #1925): the AI's own choice, never a caller's.
-_EXPLAIN_TASK = "explain_object"
-#: What an explanation is asked where the identity names nothing to call it by; the
-#: task's contract says what explaining is.
-_EXPLAIN_PROMPT = "Explain this object."
-#: An identity naming the error a panel's status shows (#1607); the prompt carries it.
-_ERROR = "error"
 __all__ = ["AI"]
-
-
-def _explain_prompt(identity: Mapping[str, Any]) -> str:
-    """What an explanation of ``identity`` is asked (#1465, #2146): the error it names,
-    else the object by the names its identity states; else the plain request."""
-    error = identity.get(_ERROR)
-    if isinstance(error, str) and error.strip():
-        return f"Explain this error: {error.strip()}"
-    if identity.get("column"):
-        fields: tuple[str, ...] = ("schema", "object", "column")
-    else:
-        fields = ("schema", "name")
-    name = ".".join(value.strip() for field in fields
-                    if isinstance(value := identity.get(field), str) and value.strip())
-    if not name:
-        name = next((value.strip() for field in ("qualified_name", "label", "relative_path")
-                     if isinstance(value := identity.get(field), str) and value.strip()), "")
-    return f"Explain {name}." if name else _EXPLAIN_PROMPT
 
 
 class AI:
@@ -2791,27 +2766,6 @@ class AI:
         task = AITask.from_governed(control, installation, **facts)
         self._tasks[task.id] = task
         return task
-
-    def explain(self, control: Any, installation: str, identity: Mapping[str, Any],
-                **facts: Any) -> AITask:
-        """Explain one identified object (#1925, #2146): the AI's own operation.
-
-        The AI selects its explanation task, makes ``identity`` -- the object's canonical
-        identity, as the object declared it -- the task's subject, and prepares what it is
-        asked; the task is held, idle, for its execution. ``facts`` are the caller's runtime
-        facts and choices, as :meth:`hydrate_task` takes them.
-
-        Raises:
-            AIRequestError: When ``identity`` is not one non-empty mapping, or a fact is
-                named that a task does not take.
-            AIConfigurationError: As ``AITask.from_governed`` does.
-        """
-        if not isinstance(identity, Mapping) or not identity:
-            raise AIRequestError("An explanation names the identity of the object it explains.")
-        stated = dict(identity)
-        return self.hydrate_task(control, installation, task_key=_EXPLAIN_TASK,
-                                 subject_reference=stated,
-                                 input=AIInput.of(text(_explain_prompt(stated))), **facts)
 
     def task(self, task_id: str) -> AITask | None:
         """The task one id addresses in this session, or nothing.
