@@ -9,10 +9,10 @@ and nothing here hydrates, merges, propagates or reconstructs configuration.
 
 ``direct(step, from_step, to_step)`` directs the steps (backlog 964). There is
 no Workflow Run: each Step Run is a child of the Application Run that created
-this Workflow (``run_id``) and writes through the Workflow's log. The Workflow
-selects the path; each container directs its admitted members as its mode
-coordinates them; each step decides whether it is released (dry run, earlier
-failure, ``always_run``, #2203) from this direction's execution values -- its
+this Workflow (``run_id``) and writes through the Workflow's log. For each
+hydrated step, in workflow-wide ordinal order, the Workflow decides whether it
+is released (selection, dry run, earlier failure, ``always_run``) and sets its
+indent level, and hands the step this direction's execution values -- its
 ``apply``, and the working ``data`` and ``metadata`` its steps share. A released
 step runs itself: it checks its own contract, creates its own Step Run and
 executes through it. A step a terminal run-time rule holds back creates its own
@@ -68,7 +68,7 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    PENDING, RUNNING, WorkflowStep, configured_and_resolved, definition_section, fixed_field,
+    RUNNING, WorkflowStep, configured_and_resolved, definition_section, fixed_field,
     form_fields, setting_form,
 )
 
@@ -650,10 +650,11 @@ class Workflow(WorkflowContainer):
             raise AppError(f"workflow '{self.name}': a new process needs a name.")
         if any(one.name == name for one in self.processes):
             raise AppError(f"workflow '{self.name}' already has a process '{name}'.")
-        # Constructed as every Application instance is (#2215): from its entry; held after
-        # ``after`` or at the end, as every container places a member.
+        landed = (len(self.processes) if after is None
+                  else self.processes.index(self.member(after)) + 1)
+        # Constructed as every Application instance is (#2215): from its entry.
         process = self.member_from(WorkflowProcess.first_entry(name, application))
-        self.place(process, after)
+        self.insert(process, landed)
         self.renumber()
         return process
 
@@ -1008,8 +1009,8 @@ class Workflow(WorkflowContainer):
             edge = link(self.key if before is None else before.key, after.key, "precedes")
             if lit:
                 edge["on_path"] = True
-                edge["state"] = (NOT_RUN if before is not None
-                                 and self._path_state(before) == NOT_RUN
+                edge["state"] = ("NOT RUN" if before is not None
+                                 and self._path_state(before) == "NOT RUN"
                                  else self._path_state(after))
 
         # The execution dependencies between steps, as the containers and their modes
@@ -1054,7 +1055,7 @@ class Workflow(WorkflowContainer):
 
     def _path_state(self, step: WorkflowStep) -> str:
         """A release-path endpoint's state in this direction, owned by its Step."""
-        return step.state if step in self._observed_steps else PENDING
+        return step.state if step in self._observed_steps else "PENDING"
 
     @property
     def steps(self) -> dict[str, WorkflowStep]:
@@ -1224,9 +1225,8 @@ class Workflow(WorkflowContainer):
     ) -> Optional[str]:
         """Direct the eligible steps: all, one, or an inclusive range of them.
 
-        The Workflow selects the path and holds the run; it executes none. Each
-        container directs its admitted members as its mode coordinates them, and
-        each step decides its own release (#2203). A released WorkflowStep runs itself through its
+        The Workflow decides eligibility and releases each eligible step in
+        order; it executes none. A released WorkflowStep runs itself through its
         own Run, a child of the Application Run (``run_id``) that writes through
         the Workflow's log. The Workflow hands each step this direction's
         ``apply``, ``data`` and ``metadata``, created fresh for every direction.
