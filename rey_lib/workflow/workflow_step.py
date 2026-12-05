@@ -1171,9 +1171,11 @@ class WorkflowStep(WorkflowPart):
         self._changed(self, f"Step {self.id}: {state}" if self.settled else None)
 
     def reset(self) -> None:
-        """Begin a run with nothing of a previous one: PENDING, no refusal."""
+        """Begin a run with nothing of a previous one: PENDING, no refusal, and no current
+        Run until this run creates one (#2339) -- the previous Run stays in its records."""
         self._state = PENDING
         self._refusal = None
+        self.current_run = None
 
     def settle_pending(self) -> None:
         """Settle as NOT_RUN if still PENDING when execution terminates (#2304); any
