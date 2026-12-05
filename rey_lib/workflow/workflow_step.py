@@ -110,10 +110,17 @@ class WorkflowPart(ABC):
     enabled: bool
     #: The immediate owning container. The root Workflow has no parent.
     parent: Any
-    #: The ordered collection of its immediate children; a WorkflowStep's is empty.
-    children: tuple[Any, ...]
-    #: Whether its children collection is non-empty. Derived from its children.
-    has_children: bool
+    @property
+    def children(self) -> tuple[Any, ...]:
+        """The ordered collection of its immediate children (#2301): its contained
+        members, as it states them; empty for a part that holds none."""
+        return self.contained
+
+    @property
+    def has_children(self) -> bool:
+        """Whether its children collection is non-empty (#2301)."""
+        return bool(self.children)
+
     #: The execution states of its immediate children, in child order. Derived from its
     #: children.
     children_states: tuple[str, ...]
