@@ -43,8 +43,8 @@ from rey_lib.inferred_architecture.architecture_objects import (
     ArchitectureArea, ArchitectureObject,
 )
 from rey_lib.inferred_architecture.map_objects import (
-    BaseMapObject, MapColumn, MapDatabaseMember, MapFile, MapFunction, MapParameter,
-    MapProcedure, MapTable, MapViewObject,
+    BaseMapObject, MapColumn, MapDatabaseMember, MapFile, MapFunction, MapProcedure, MapTable,
+    MapViewObject,
 )
 from rey_lib.inferred_architecture.map_relationship import MapRelationship
 from rey_lib.inferred_architecture.readings import (
@@ -857,7 +857,8 @@ class ObjectMap:
         Every drawn object of this running map is explained as itself (#1429, #1925): a
         box, an area, a member row, a transform, a line or a relationship pill's
         relationship becomes the map's selection -- the state its own read answers --
-        never its owner or what it opens. What the BFF is handed is :meth:`explain`'s.
+        and its identity is what the BFF explains from this map (``member`` beside
+        what the map holds of it), never its owner or what it opens.
         """
         node_id = str(node_id or "")
         # A row standing for another -- an INOUT parameter's Outputs row (#1451) --
@@ -866,32 +867,10 @@ class ObjectMap:
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
         """The selection an explain gesture on ``node_id`` hands the BFF's one explain
-        path (#1925, #1955): the drawn object, made the map's selection by
-        :meth:`explain_member`, named by the subject reference of what this map holds for
-        it; None when the node is none drawn or what it draws states no durable identity.
-        Every host of an ObjectMap answers explain with this."""
-        if self.explain_member(node_id) is None:
-            return None
-        reference = self._subject_reference(self._reading.object_for(str(node_id)))
-        return None if reference is None else {"identity": reference}
-
-    def _subject_reference(self, name: str) -> dict[str, Any] | None:
-        """The subject reference of what a drawn node stands for (#1925): a held object's
-        own -- a column or parameter given its table or routine, as its owner supplies it
-        -- or the held relationship's a line, or the line a pill is drawn on, stands for;
-        None where what is drawn states none."""
-        name = self._reading.pill_lines.get(name, name)
-        node = next((one for one in self.projection()["nodes"] if one["id"] == name), None)
-        name = str((node or {}).get("relationship") or name)
-        if name in self._drawn:
-            held = self._objects.get(self._drawn[name])
-            if isinstance(held, (MapColumn, MapParameter)):
-                owner = self._objects.get(held.owner)
-                return None if owner is None else held.subject_reference(owner.identity)
-        else:
-            held = self.relationship(self._reading.lines.get(name, ()))
-        stated = getattr(held, "subject_reference", None)
-        return (stated() if callable(stated) else None) or None
+        path (#1925): the drawn object itself, as :meth:`explain_member` names it; None
+        when the node is none drawn. Every host of an ObjectMap answers explain with this."""
+        member = self.explain_member(node_id)
+        return None if member is None else {"identity": member}
 
     def column_lineage(self, limit: int | None = None) -> dict[str, Any]:
         """The selected member's full lineage (#1426, #1429), for the AI: the map's
