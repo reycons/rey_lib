@@ -293,6 +293,21 @@ class PathContainer(WorkflowContainer):
     def application_process(self) -> "WorkflowProcess":
         """The Application instance whose steps it holds."""
 
+    @staticmethod
+    def member_from(entry: Mapping[str, Any], *, application: Application,
+                    workflow: Any) -> Any:
+        """One immediate path member, made from its own definition entry (#2210): a Step
+        Group where the entry is a group's (``type: group``), else a step -- each through
+        its own ``hydrate``.
+
+        Raises:
+            AppError: When the entry is not a mapping, or the member refuses it.
+        """
+        if not isinstance(entry, Mapping):
+            raise AppError("A Workflow definition path member is an object.")
+        kind = WorkflowStepGroup if entry.get("type") == "group" else WorkflowStep
+        return kind.hydrate(entry, application=application, workflow=workflow)
+
     def add_step(self, operation: str, name: str, after: Optional[str] = None) -> WorkflowStep:
         """Add a step of its Application to its members, after ``after`` or at the end.
 
@@ -414,6 +429,25 @@ class WorkflowStepGroup(PathContainer):
         self._contain(members)
         #: Its own execution state: PENDING, RUNNING, then SUCCEEDED or FAILED.
         self.state = "PENDING"
+
+    @classmethod
+    def hydrate(cls, entry: Mapping[str, Any], *, application: Application,
+                workflow: Any) -> "WorkflowStepGroup":
+        """The Step Group its own definition entry states (#2210), with its immediate
+        members made from their entries, each through its own construction. Its
+        governed id is the entry's ``workflow_step_group_id``, None where it states none.
+
+        Raises:
+            AppError: When the group or a member refuses its entry.
+        """
+        return cls(
+            name=str(entry.get("name") or ""),
+            mode=str(entry.get("mode") or ""),
+            enabled=entry.get("enabled", True),
+            governed_id=entry.get("workflow_step_group_id"),
+            members=[cls.member_from(member, application=application, workflow=workflow)
+                     for member in entry.get("steps") or []],
+        )
 
     #: What it is among a path's members (#2199): a group, beside steps.
     member_kind = "group"
@@ -1015,54 +1049,31 @@ class WorkflowProcess(PathContainer):
         ]
 
     @classmethod
-    def hydrate(
-        cls,
-        rows: Sequence[Mapping[str, Any]],
-        *,
-        application: Application,
-        approved: Mapping[str, Callable[..., Any]],
-    ) -> "WorkflowProcess":
-        """The process its governed rows state, with its steps (backlog 963).
+    def hydrate(cls, entry: Mapping[str, Any], *, application: Application,
+                workflow: Any) -> "WorkflowProcess":
+        """The Application instance its own definition entry states (#2210): the entry
+        :meth:`persisted` states, from a governed definition or an execution
+        configuration alike.
 
-        ``rows`` are this process's rows of control.workflow_flat_vw, their
-        configuration already resolved by the workflow's hydration. A process
-        without steps is one row with no step columns, and has no steps.
+        Its configuration is resolved by the process itself, through ``workflow``'s
+        paths (``Workflow.resolved_settings``); null stays null. It makes its immediate
+        path members from their entries, each through its own construction
+        (:meth:`PathContainer.member_from`), and holds them in order. Its governed id is
+        the entry's ``workflow_process_id``, None where the entry states none.
 
         Raises:
-            AppError: When the rows are empty, or a step or the process is refused.
+            AppError: When a member or the process is refused.
         """
-        if not rows:
-            raise AppError("a workflow process was hydrated from no rows.")
-        first = rows[0]
-        # Its path (#2132): each step row names the group holding it, each group
-        # row its parent group; every container lists its members by ordinal.
-        held: dict[Any, list[Any]] = {}
-        groups: dict[Any, WorkflowStepGroup] = {}
-        for row in rows:
-            if row.get("workflow_step_group_id") is not None:
-                group = WorkflowStepGroup(
-                    name=str(row.get("group_name") or ""),
-                    mode=str(row.get("group_mode") or ""),
-                    enabled=bool(row.get("group_enabled")),
-                    ordinal=int(row["group_ordinal"]),
-                    governed_id=row["workflow_step_group_id"],
-                )
-                groups[row["workflow_step_group_id"]] = group
-                held.setdefault(row.get("parent_workflow_step_group_id"), []).append(group)
-            elif row.get("workflow_step_id") is not None:
-                step = WorkflowStep.hydrate(row, application=application, approved=approved)
-                held.setdefault(row.get("step_workflow_step_group_id"), []).append(step)
-        for governed, group in groups.items():
-            for member in sorted(held.get(governed, []), key=lambda one: one.ordinal):
-                group.place(member)
+        configured = entry.get("config")
         return cls(
-            name=str(first.get("process_name") or ""),
-            ordinal=int(first["process_ordinal"]),
-            governed_id=first.get("workflow_process_id"),
+            name=str(entry.get("name") or ""),
+            ordinal=0,
+            governed_id=entry.get("workflow_process_id"),
             application=application,
-            config=first.get("process_config"),
-            configured_config=first.get("configured_process_config"),
-            path=sorted(held.get(None, []), key=lambda one: one.ordinal),
-            # Its own On/Off (#2165), On where the governed rows state none.
-            enabled=bool(first.get("process_enabled", True)),
+            config=None if configured is None else workflow.resolved_settings(configured),
+            configured_config=configured,
+            path=[cls.member_from(member, application=application, workflow=workflow)
+                  for member in entry.get("steps") or []],
+            # Its own On/Off (#2165), On where its entry states none.
+            enabled=entry.get("enabled", True),
         )

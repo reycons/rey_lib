@@ -320,51 +320,46 @@ class WorkflowStep(WorkflowPart):
     @classmethod
     def hydrate(
         cls,
-        row: Mapping[str, Any],
+        entry: Mapping[str, Any],
         *,
         application: Application,
-        approved: Mapping[str, Callable[..., Any]],
+        workflow: Any,
     ) -> "WorkflowStep":
-        """The step one governed row states (backlog 963).
+        """The step its own definition entry states (#2210): the entry :meth:`persisted`
+        states, from a governed definition or an execution configuration alike.
 
-        Takes the row as control.workflow_flat_vw shapes it, with its
-        ``step_settings`` already resolved by the workflow's hydration; those
-        are the operation's settings only and are passed through unchanged.
-
-        ``apply_only`` and ``always_run`` are this step's orchestration
-        properties, read from
-        ``row.workflow_config.execution.steps[row.workflow_step_name]``. Both
-        must be booleans; a missing or invalid value is refused, never filled
-        from this constructor's defaults.
-        The optional ``enabled`` boolean defaults to On for existing definitions.
+        Its settings are resolved by the step itself, through ``workflow``'s paths
+        (``Workflow.resolved_settings``), before it is made -- its configured object is
+        made with it and reads them. It is bound through ``workflow``'s approved
+        implementation catalog for ``application``. ``apply_only`` and ``always_run``
+        are its own and must be booleans: a missing or invalid value is refused, never
+        filled from this constructor's defaults; ``enabled`` is On where the entry
+        states none. Its governed id is the entry's ``workflow_step_id``, None where the
+        entry states none (an execution configuration).
 
         Raises:
             AppError: Naming the step, when either control is missing or not a
                 boolean, or when the constructor refuses the binding.
         """
-        step_id = str(row.get("workflow_step_name") or "")
-        execution = (row.get("workflow_config") or {}).get("execution") or {}
-        controls = (execution.get("steps") or {}).get(step_id) or {}
+        step_id = str(entry.get("name") or "")
         for name in ("apply_only", "always_run"):
-            if not isinstance(controls.get(name), bool):
-                raise AppError(
-                    f"step '{step_id}': workflow_config.execution.steps states no "
-                    f"boolean '{name}' for it."
-                )
+            if not isinstance(entry.get(name), bool):
+                raise AppError(f"step '{step_id}': its definition states no boolean '{name}'.")
+        configured = dict(entry.get("settings") or {})
         return cls(
             id=step_id,
-            process_name=str(row.get("configured_process_name") or ""),
-            label=str(row.get("step_label") or ""),
-            ordinal=int(row["step_ordinal"]),
+            process_name=str(entry.get("process_name") or ""),
+            label=str(entry.get("label") or ""),
+            ordinal=0,
             application=application,
-            operation_name=str(row.get("application_operation_name") or ""),
-            approved=approved,
-            settings=row.get("step_settings") or {},
-            configured_settings=row.get("configured_step_settings"),
-            apply_only=controls["apply_only"],
-            always_run=controls["always_run"],
-            enabled=controls.get("enabled", True),
-            governed_id=row.get("workflow_step_id"),
+            operation_name=str(entry.get("operation") or ""),
+            approved=workflow.approved_for(application.name),
+            settings=workflow.resolved_settings(configured),
+            configured_settings=configured,
+            apply_only=entry["apply_only"],
+            always_run=entry["always_run"],
+            enabled=entry.get("enabled", True),
+            governed_id=entry.get("workflow_step_id"),
         )
 
     def contract_refusal(self, workflow_name: str) -> str:
@@ -456,8 +451,8 @@ class WorkflowStep(WorkflowPart):
         """Its settings as its editor presents them (#1325), in two sections:
 
         - **Workflow** -- what the workflow defines for this step: its name, label,
-          position, and the engine controls (``apply_only``, ``always_run``) the
-          workflow's ``execution.steps`` states. The On toggle is editable here;
+          position, and its own engine controls (``apply_only``, ``always_run``,
+          #2210). The On toggle is editable here;
           the other authored properties remain shown.
         - **<application> · <operation>** -- the settings the application exposes to
           the workflow through this operation's contract, in the sections it
@@ -491,10 +486,9 @@ class WorkflowStep(WorkflowPart):
                 fixed("step.ordinal", "ordinal", self.ordinal,
                       "Its position in the workflow's order."),
                 fixed("step.apply_only", "apply_only", self.apply_only,
-                      "Held back on a dry run (workflow config execution.steps)."),
+                      "Held back on a dry run."),
                 fixed("step.always_run", "always_run", self.always_run,
-                      "Runs even after an earlier step failed "
-                      "(workflow config execution.steps)."),
+                      "Runs even after an earlier step failed."),
             ]),
             definition_section(
                 " · ".join(one for one in (application, self.operation.name) if one),
@@ -566,7 +560,9 @@ class WorkflowStep(WorkflowPart):
         return {**({"workflow_step_id": self.governed_id} if identified else {}),
                 "name": self.id, "operation": self.operation.name,
                 "process_name": self.process_name, "label": self.label,
-                "settings": deepcopy(self.configured_settings)}
+                "settings": deepcopy(self.configured_settings),
+                # Its own execution settings (#2210): the persistence contract stores them.
+                **self.execution_settings()}
 
     def projection(self) -> dict[str, Any]:
         """What it shows (#2204): who it is, its settings configured beside resolved, its
@@ -605,7 +601,7 @@ class WorkflowStep(WorkflowPart):
                 "ordinal": self.ordinal}
 
     def execution_settings(self) -> dict[str, Any]:
-        """Its own execution settings, as its Workflow's ``execution.steps`` holds them."""
+        """Its own execution settings, as its definition entry states them (#2210)."""
         return {"apply_only": self.apply_only, "always_run": self.always_run,
                 "enabled": self.enabled}
 
