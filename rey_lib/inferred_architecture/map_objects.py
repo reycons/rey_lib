@@ -207,6 +207,17 @@ class BaseMapObject:
         self.map_state.neighbours_shown = shown
 
     @property
+    def canonical_identity(self) -> dict[str, Any]:
+        """Its canonical identity, stated by the object itself (#1925, #2149): what it is,
+        named by the identity it is held by (``map_identity``) -- never a drawn id. A
+        projection only exposes it. Every map object class states its own.
+
+        Raises:
+            NotImplementedError: When its class states none.
+        """
+        raise NotImplementedError(f"{type(self).__name__} states no canonical identity.")
+
+    @property
     def is_revealed(self) -> bool:
         """Whether it is shown inside its open container on its own (#1903)."""
         return self.map_state.revealed
@@ -251,6 +262,35 @@ def _member_identity(self: Any) -> tuple[str, ...]:
     return (*self.owner, self.name)
 
 
+def _database_canonical_identity(self: Any) -> dict[str, Any]:
+    """A database object's canonical identity (#2149): its map identity named -- schema,
+    name, the index's word for its type, and its signature where it has one."""
+    schema, name, object_type, signature = self.map_identity
+    return {"kind": "database_object", "schema": schema, "name": name,
+            "object_type": object_type, **({"signature": signature} if signature else {})}
+
+
+def _member_canonical_identity(self: Any) -> dict[str, Any]:
+    """A held column's or parameter's canonical identity (#2149): its holder's identity
+    and its own name, as its map identity states them (``owner``, then ``name``)."""
+    schema, name, object_type, signature = self.owner
+    return {"schema": schema, "object": name, "object_type": object_type,
+            **({"signature": signature} if signature else {}), self.MEMBER: self.name}
+
+
+def _index_canonical_identity(identity: IndexIdentity) -> dict[str, Any]:
+    """A published code identity, named (#2149): which id it is, and the id."""
+    return {"kind": identity.kind, "id": identity.id}
+
+
+def _owned_canonical_identity(self: Any, key: str) -> dict[str, Any]:
+    """A code operation's held part, named (#2149): its kind, its operation's published
+    identity, and what distinguishes it there (``key``: its name or its ordinal)."""
+    return {"kind": self.KIND,
+            "owner": None if self.owner is None else _index_canonical_identity(self.owner),
+            key: getattr(self, key)}
+
+
 def _retain_published(self: Any, published: IndexedDatabaseMember) -> None:
     """Retain the member the index publishes for it (#1698): its published metadata --
     member kind, owner and signature, data type, details -- kept as the index's own
@@ -266,6 +306,8 @@ class MapColumn(DatabaseColumn, BaseMapObject):
     canonical map object of its published index member (#1698), which it retains."""
 
     SUBJECT: ClassVar[type] = DatabaseColumn
+    #: What its name is in its canonical identity (#2149).
+    MEMBER: ClassVar[str] = "column"
 
     #: The map identity of the table or view that holds it.
     owner: tuple[str, ...] = field(default=(), kw_only=True)
@@ -274,6 +316,7 @@ class MapColumn(DatabaseColumn, BaseMapObject):
                                                     kw_only=True)
 
     map_identity = property(_member_identity)
+    canonical_identity = property(_member_canonical_identity)
     retain_published = _retain_published
 
 
@@ -286,6 +329,8 @@ class MapParameter(DatabaseParameter, BaseMapObject):
     index member (#1698), which it retains."""
 
     SUBJECT: ClassVar[type] = DatabaseParameter
+    #: What its name is in its canonical identity (#2149).
+    MEMBER: ClassVar[str] = "parameter"
 
     #: The map identity of the procedure or function that holds it.
     owner: tuple[str, ...] = field(default=(), kw_only=True)
@@ -294,6 +339,7 @@ class MapParameter(DatabaseParameter, BaseMapObject):
                                                     kw_only=True)
 
     map_identity = property(_member_identity)
+    canonical_identity = property(_member_canonical_identity)
     retain_published = _retain_published
 
 
@@ -323,6 +369,7 @@ class MapTable(DatabaseTable, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    canonical_identity = property(_database_canonical_identity)
     lineage_identity = property(_lineage_identity)
     mapped = classmethod(_holding_members)
 
@@ -343,6 +390,7 @@ class MapViewObject(DatabaseView, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    canonical_identity = property(_database_canonical_identity)
     lineage_identity = property(_lineage_identity)
     mapped = classmethod(_holding_members)
 
@@ -378,6 +426,7 @@ class MapProcedure(DatabaseProcedure, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    canonical_identity = property(_database_canonical_identity)
     lineage_identity = property(_lineage_identity)
     member_groups = _member_groups
     mapped = classmethod(_holding_members)
@@ -400,6 +449,7 @@ class MapFunction(DatabaseFunction, BaseMapObject):
     related = IndexedDatabaseObject.related
     reached_by_code = IndexedDatabaseObject.reached_by_code
     map_identity = property(_database_identity)
+    canonical_identity = property(_database_canonical_identity)
     lineage_identity = property(_lineage_identity)
     member_groups = _member_groups
     mapped = classmethod(_holding_members)
@@ -422,6 +472,7 @@ class MapIndexedDatabaseObject(IndexedDatabaseObject, BaseMapObject):
 
     SUBJECT: ClassVar[type] = IndexedDatabaseObject
     map_identity = property(IndexedDatabaseObject._identity)
+    canonical_identity = property(_database_canonical_identity)
     lineage_identity = property(lambda self: (self.schema, self.name, self.object_type))
 
     @property
@@ -450,6 +501,10 @@ class MapDatabaseMember(IndexedDatabaseMember, BaseMapObject):
 
     SUBJECT: ClassVar[type] = IndexedDatabaseMember
     map_identity = property(lambda self: self.identity)
+    #: Its canonical identity (#2149): its published database node, the one identity the
+    #: index names it by.
+    canonical_identity = property(lambda self: {"kind": "database_member",
+                                                "node": self.identity})
 
     @property
     def published(self) -> IndexedDatabaseMember:
@@ -472,6 +527,7 @@ class MapClass(IndexClass, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexClass
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+    canonical_identity = property(lambda self: _index_canonical_identity(self.identity))
 
     @property
     def opens(self) -> bool:
@@ -485,6 +541,7 @@ class MapCodeFunction(IndexFunction, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexFunction
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+    canonical_identity = property(lambda self: _index_canonical_identity(self.identity))
 
 
 @dataclass(frozen=True)
@@ -495,6 +552,9 @@ class MapContainer(IndexContainer, BaseMapObject):
 
     SUBJECT: ClassVar[type] = IndexContainer
     map_identity = property(lambda self: ("structure", self.node_id))
+    #: Its canonical identity (#2149): its node id, as the structure read states it.
+    canonical_identity = property(lambda self: {"kind": "code_structure",
+                                                "node_id": self.node_id})
 
 
 @dataclass(frozen=True)
@@ -506,6 +566,7 @@ class MapMethod(IndexMethod, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexMethod
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+    canonical_identity = property(lambda self: _index_canonical_identity(self.identity))
 
 
 @dataclass(frozen=True)
@@ -515,6 +576,7 @@ class MapProperty(IndexProperty, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexProperty
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+    canonical_identity = property(lambda self: _index_canonical_identity(self.identity))
 
 
 @dataclass(frozen=True)
@@ -530,6 +592,7 @@ class MapCodeParameter(IndexParameter, BaseMapObject):
     owner: IndexIdentity | None = field(default=None, kw_only=True)
 
     map_identity = property(lambda self: (self.owner, self.KIND, self.name))
+    canonical_identity = property(lambda self: _owned_canonical_identity(self, "name"))
 
 
 @dataclass(frozen=True)
@@ -544,6 +607,7 @@ class MapReturnSite(IndexReturnSite, BaseMapObject):
     owner: IndexIdentity | None = field(default=None, kw_only=True)
 
     map_identity = property(lambda self: (self.owner, self.KIND, self.ordinal))
+    canonical_identity = property(lambda self: _owned_canonical_identity(self, "ordinal"))
 
 
 @dataclass(frozen=True)
@@ -564,6 +628,7 @@ class MapLocalVariable(BaseMapObject):
     assignments: tuple[IndexAssignment, ...] = ()
 
     map_identity = property(lambda self: (self.owner, self.KIND, self.name))
+    canonical_identity = property(lambda self: _owned_canonical_identity(self, "name"))
 
     @classmethod
     def assigned_in(cls, owner: IndexIdentity,
@@ -593,6 +658,8 @@ class MapApplication(BaseMapObject):
     flow_keys: tuple[str, ...] = ()
 
     map_identity = property(lambda self: (self.KIND, self.repository_key))
+    canonical_identity = property(lambda self: {"kind": self.KIND,
+                                                "repository_key": self.repository_key})
 
     @classmethod
     def of_flows(cls, flows: list[dict[str, Any]]) -> tuple["MapApplication", ...]:
@@ -614,6 +681,7 @@ class MapIndexObject(IndexObject, BaseMapObject):
     SUBJECT: ClassVar[type] = IndexObject
     IS_CODE_OBJECT: ClassVar[bool] = True
     map_identity = property(_code_map_identity)
+    canonical_identity = property(lambda self: _index_canonical_identity(self.identity))
 
 
 # -- inferred-architecture extensions (#1633) ---------------------------------------
@@ -631,6 +699,7 @@ class MapArchitectureArea(ArchitectureArea, BaseMapObject):
 
     SUBJECT: ClassVar[type] = ArchitectureArea
     map_identity = property(_architecture_map_identity)
+    canonical_identity = property(lambda self: {"kind": self.KIND, "area_id": self.area_id})
 
     @property
     def opens(self) -> bool:
@@ -643,6 +712,7 @@ class MapArchitectureObject(ArchitectureObject, BaseMapObject):
 
     SUBJECT: ClassVar[type] = ArchitectureObject
     map_identity = property(_architecture_map_identity)
+    canonical_identity = property(lambda self: {"kind": self.KIND, "object_id": self.object_id})
 
 
 # -- the mapped file --------------------------------------------------------------
@@ -674,6 +744,11 @@ class MapFile(File):
     def map_identity(self) -> tuple[str, str]:
         """How a map holds it: its configured identity."""
         return self.ROOT, self.relative_path
+
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        """Its canonical identity (#2149): its configured identity, as its host opens it."""
+        return {"kind": self.KIND, "root": self.ROOT, "relative_path": self.relative_path}
 
     def opening(self, line: int | None = None) -> dict[str, Any]:
         """Its opening through its host: its configured identity, and the line it is to
