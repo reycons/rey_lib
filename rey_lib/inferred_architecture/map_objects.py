@@ -565,11 +565,6 @@ class MapLocalVariable(BaseMapObject):
 
     map_identity = property(lambda self: (self.owner, self.KIND, self.name))
 
-    def subject_reference(self) -> dict[str, Any]:
-        """This variable as a subject (#1955, #2149): no published class is the variable
-        itself, so it states its own -- the operation that assigns it, and its name."""
-        return {"kind": self.KIND, "owner": self.owner.subject_reference(), "name": self.name}
-
     @classmethod
     def assigned_in(cls, owner: IndexIdentity,
                     assignments: tuple[IndexAssignment, ...]) -> tuple["MapLocalVariable", ...]:
