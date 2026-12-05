@@ -59,6 +59,9 @@ PUBLIC_NODE_FIELDS = (
     "right_click",
     "buttons",
     "panel_controls",
+    # The reference of the object the node stands for, as that object states it
+    # (#1955, #2180); None for a node that stands for no object.
+    "subject_reference",
 )
 
 
