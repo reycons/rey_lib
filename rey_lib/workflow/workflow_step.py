@@ -413,8 +413,6 @@ class WorkflowStep(WorkflowPart):
             raise AppError(f"step '{id}': enabled must be a boolean.")
         self.enabled = enabled
         self._state = PENDING
-        # Its refusal evidence in the current run (#2283): None unless it refused.
-        self._refusal: Optional[dict[str, Any]] = None
         self.current_run: Optional[Run] = None
         # Its operation's setting references by setting path, read through its Workflow
         # (#1330): None until a field is first selected.
@@ -646,11 +644,6 @@ class WorkflowStep(WorkflowPart):
         return self._state
 
     @property
-    def refused(self) -> bool:
-        """Whether it refused in the current run: its contract refused its release."""
-        return self._refusal is not None
-
-    @property
     def switch_state(self) -> str:
         """Its On/Off state (#2200): a step is On or Off."""
         return SWITCH_ON if self.enabled else SWITCH_OFF
@@ -849,10 +842,7 @@ class WorkflowStep(WorkflowPart):
         try:
             child = self.run(**values, ctx=direction.ctx)
         except AppError as refusal:
-            evidence = self.refusal_evidence(refusal)
-            self._refusal = evidence
-            self._become(FAILED)
-            direction.workflow.record_refusal(evidence)
+            direction.workflow.record_refusal(self.refusal_evidence(refusal))
             raise
         if child.status != FAILED:
             return False
