@@ -45,7 +45,6 @@ from rey_lib.db.connection import connection_owner, shared_connection
 from rey_lib.db.database_objects import (
     DatabaseFunction,
     DatabaseProcedure,
-    DatabaseCatalog,
     DatabaseSchema,
     DatabaseTable,
     DatabaseView,
@@ -365,13 +364,11 @@ class DatabaseDataObject:
     def _catalogs(self, configured: dict[str, Any], state: Any) -> list[dict[str, Any]]:
         """The catalogs the connection reported."""
         return [
-            {**self._branch(
+            self._branch(
                 str(entry.get("name") or ""),
                 {**configured, "catalog": entry.get("name")},
                 _CATALOG_TYPE,
-            ),
-             # The catalog's own reference, as it stated it (#2181).
-             "subject_reference": entry.get("subject_reference")}
+            )
             for entry in (state or {}).get("catalogs") or []
         ]
 
@@ -1177,10 +1174,9 @@ def connection_snapshot(ctx: Any, connection: str) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 -- the database-read boundary (#1057)
         raise DatabaseError(str(exc)) from exc
     # The connection is not closed: it is shared and outlives this read.
+    catalogs = list(dict.fromkeys(schema.catalog for schema in listed))
     return {
-        # Each catalog the listed schemas sit in, as the catalog states itself (#2181).
-        "catalogs": [{"name": catalog.catalog, "subject_reference": catalog.subject_reference()}
-                     for catalog in DatabaseCatalog.of_schemas(listed)],
+        "catalogs": [{"name": catalog} for catalog in catalogs],
         # Each schema with the reference it states (#2181).
         "schemas": [{"catalog": schema.catalog, "name": schema.schema,
                      "subject_reference": schema.subject_reference()} for schema in listed],

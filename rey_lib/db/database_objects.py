@@ -243,31 +243,6 @@ class DatabaseSchemaIdentity:
         return {"connection": self.connection, "catalog": self.catalog, "schema": self.schema}
 
 
-@dataclass(frozen=True)
-class DatabaseCatalogIdentity:
-    """Which catalog: the connection it is reached through, and its name (#2181)."""
-
-    connection: str
-    catalog: str
-
-    @classmethod
-    def from_parts(cls, of: str, **parts: Any) -> "DatabaseCatalogIdentity":
-        """The identity of a ``of`` from its named parts: connection, catalog.
-
-        Raises:
-            ConfigError: When a part it is not identified by is given, or the
-                connection is absent.
-        """
-        given = _parts(parts, ("connection", "catalog"), of)
-        if not given["connection"]:
-            raise ConfigError(f"A '{of}' is identified by its connection and catalog.")
-        return cls(**given)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Its named parts, exactly as :meth:`from_parts` takes them."""
-        return {"connection": self.connection, "catalog": self.catalog}
-
-
 def _parts(given: Mapping[str, Any], takes: tuple[str, ...], of: str) -> dict[str, str]:
     """The named parts an identity takes; a part it does not take, given, is refused.
 
@@ -2450,45 +2425,6 @@ class DatabaseSchema(DatabaseObject):
             "procedures": [procedure.to_dict() for procedure in self.procedures],
             "functions": [function.to_dict() for function in self.functions],
         }
-
-
-@dataclass(frozen=True)
-class DatabaseCatalog(DatabaseObject):
-    """One catalog a connection reaches (#2181): what its schemas sit in. It owns its
-    identity and states it as every database object does (``subject_reference``)."""
-
-    connection: str
-    catalog: str
-
-    #: Its kind in the canonical vocabulary.
-    KIND: ClassVar[str] = "catalogs"
-    #: Which identity it has: what identify builds.
-    IDENTITY: ClassVar[type] = DatabaseCatalogIdentity
-
-    @property
-    def identity(self) -> DatabaseCatalogIdentity:
-        """Its identity: the connection it is reached through, and its name."""
-        return DatabaseCatalogIdentity(connection=self.connection, catalog=self.catalog)
-
-    @classmethod
-    def list(  # type: ignore[override]
-        cls, conn: Any, connection: str, adapter: Any = None,
-    ) -> tuple["DatabaseCatalog", ...]:
-        """Every catalog the connection's schemas sit in, in the order first listed --
-        from the schema enumeration (``DatabaseSchema.list``), as a schema's catalog
-        is reported there; none is invented.
-
-        Raises:
-            UnsupportedDatabaseCapabilityError: As ``DatabaseSchema.list`` does.
-        """
-        return cls.of_schemas(DatabaseSchema.list(conn, connection, adapter))
-
-    @classmethod
-    def of_schemas(cls, schemas: Iterable["DatabaseSchema"]) -> tuple["DatabaseCatalog", ...]:
-        """The catalogs ``schemas`` sit in, each once, in the order first listed."""
-        return tuple(cls(connection=connection, catalog=catalog)
-                     for connection, catalog in dict.fromkeys(
-                         (schema.connection, schema.catalog) for schema in schemas))
 
 
 #: Providers whose server supplies a view's SELECT body rather than a statement;
