@@ -122,12 +122,6 @@ class IndexedDatabaseObject:
         """Its whole natural identity, as every read is asked by it: the signature too."""
         return self.schema, self.name, self.object_type, self.signature or ""
 
-    def subject_reference(self) -> dict[str, Any]:
-        """This object as a subject (#1955, #2149): its published index identity -- the
-        index states no live connection or catalog for it, and none is invented."""
-        return {"kind": "indexed_database_object", "schema": self.schema, "name": self.name,
-                "object_type": self.object_type, "signature": self.signature or ""}
-
 
 @dataclass(frozen=True)
 class IndexedDatabaseMember:
@@ -163,11 +157,6 @@ class IndexedDatabaseMember:
     def identity(self) -> str:
         """Its canonical identity: its published database node."""
         return self.node
-
-    def subject_reference(self) -> dict[str, Any]:
-        """This member as a subject (#1955, #2149): its published index identity, its
-        database node -- no live coordinates are invented for it."""
-        return {"kind": "indexed_database_member", "node": self.node}
 
     def details(self) -> dict[str, Any]:
         """What the index publishes of it, as facts."""

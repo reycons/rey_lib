@@ -565,11 +565,6 @@ class MapLocalVariable(BaseMapObject):
 
     map_identity = property(lambda self: (self.owner, self.KIND, self.name))
 
-    def subject_reference(self) -> dict[str, Any]:
-        """This variable as a subject (#1955, #2149): no published class is the variable
-        itself, so it states its own -- the operation that assigns it, and its name."""
-        return {"kind": self.KIND, "owner": self.owner.subject_reference(), "name": self.name}
-
     @classmethod
     def assigned_in(cls, owner: IndexIdentity,
                     assignments: tuple[IndexAssignment, ...]) -> tuple["MapLocalVariable", ...]:
@@ -598,11 +593,6 @@ class MapApplication(BaseMapObject):
     flow_keys: tuple[str, ...] = ()
 
     map_identity = property(lambda self: (self.KIND, self.repository_key))
-
-    def subject_reference(self) -> dict[str, Any]:
-        """This application as a subject (#1955, #2149): no domain class is it (the
-        authorized exception), so it states its own -- its published repository key."""
-        return {"kind": self.KIND, "repository_key": self.repository_key}
 
     @classmethod
     def of_flows(cls, flows: list[dict[str, Any]]) -> tuple["MapApplication", ...]:
@@ -684,12 +674,6 @@ class MapFile(File):
     def map_identity(self) -> tuple[str, str]:
         """How a map holds it: its configured identity."""
         return self.ROOT, self.relative_path
-
-    def subject_reference(self) -> dict[str, Any]:
-        """This file as a subject (#1955, #2149): the configured identity its host opens it
-        by -- the same identity a file opened from its host states (data_engine's file
-        subject is the identity it was opened by)."""
-        return {"kind": self.KIND, "root": self.ROOT, "relative_path": self.relative_path}
 
     def opening(self, line: int | None = None) -> dict[str, Any]:
         """Its opening through its host: its configured identity, and the line it is to

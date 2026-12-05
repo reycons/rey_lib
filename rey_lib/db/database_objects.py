@@ -189,17 +189,6 @@ class DatabaseChildIdentity:
     table: DatabaseObjectIdentity
     name: str
 
-    def to_dict(self) -> dict[str, Any]:
-        """Its named parts, exactly as :meth:`from_parts` takes them (#2149): its table's
-        connection, catalog and schema, the table's name, and its own name."""
-        return {
-            "connection": self.table.connection,
-            "catalog": self.table.catalog,
-            "schema": self.table.schema,
-            "table": self.table.name,
-            "name": self.name,
-        }
-
     @classmethod
     def from_parts(cls, of: str, **parts: Any) -> "DatabaseChildIdentity":
         """The identity of a ``of`` child from its named parts.
@@ -237,10 +226,6 @@ class DatabaseSchemaIdentity:
         if not (given["connection"] and given["schema"]):
             raise ConfigError(f"A '{of}' is identified by its connection and schema.")
         return cls(**given)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Its named parts, exactly as :meth:`from_parts` takes them (#2149)."""
-        return {"connection": self.connection, "catalog": self.catalog, "schema": self.schema}
 
 
 def _parts(given: Mapping[str, Any], takes: tuple[str, ...], of: str) -> dict[str, str]:
@@ -284,12 +269,6 @@ def _read_identified(cls: type, conn: Any, identity: Any, adapter: Any = None) -
     if cls.IDENTITY is DatabaseSchemaIdentity:
         return cls.read(conn, identity.connection, identity.catalog, identity.schema, adapter)
     return cls.read(conn, identity, adapter)
-
-
-def _child_identity(self: Any) -> DatabaseChildIdentity:
-    """A table child's identity (#1141, #2149): its table's identity and its own name, so
-    its subject reference is the one construction's (``DatabaseObject.subject_reference``)."""
-    return DatabaseChildIdentity(table=self.table, name=self.name)
 
 
 @dataclass(frozen=True)
@@ -485,15 +464,6 @@ class DatabaseColumn:
     #: or None for none (backlog 911). An identity column has no default.
     identity: str | None = None
 
-    #: Its kind in the canonical vocabulary: what a table's ``MEMBERS`` names it.
-    KIND: ClassVar[str] = "columns"
-
-    def subject_reference(self, table: DatabaseObjectIdentity) -> dict[str, Any]:
-        """This column as a subject (#1955, #2149): a child of its table. The table that
-        holds it supplies its identity; the column names itself within it, as every table
-        child is identified (``DatabaseChildIdentity``)."""
-        return {"kind": self.KIND, **DatabaseChildIdentity(table=table, name=self.name).to_dict()}
-
     def definition(self, conn: Any, adapter: Any = None) -> str:
         """This column's definition fragment: name, type, default or identity, nullability.
 
@@ -653,8 +623,6 @@ class DatabasePrimaryKey(DatabaseObject):
     KIND: ClassVar[str] = "primary_keys"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseChildIdentity
-    #: Its identity, as its table and name state it (#2149).
-    identity = property(_child_identity)
 
     @staticmethod
     def _owns_constraint(kind: str) -> bool:
@@ -731,8 +699,6 @@ class DatabaseForeignKey(DatabaseObject):
     KIND: ClassVar[str] = "foreign_keys"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseChildIdentity
-    #: Its identity, as its table and name state it (#2149).
-    identity = property(_child_identity)
 
     @staticmethod
     def _owns_constraint(kind: str) -> bool:
@@ -805,8 +771,6 @@ class DatabaseIndex(DatabaseObject):
     KIND: ClassVar[str] = "indexes"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseChildIdentity
-    #: Its identity, as its table and name state it (#2149).
-    identity = property(_child_identity)
 
     @classmethod
     def read(
@@ -900,8 +864,6 @@ class DatabaseConstraint(DatabaseObject):
     UNIQUE: ClassVar[str] = "unique"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseChildIdentity
-    #: Its identity, as its table and name state it (#2149).
-    identity = property(_child_identity)
 
     @staticmethod
     def _owns_constraint(kind: str) -> bool:
@@ -1141,8 +1103,6 @@ class DatabaseTrigger(DatabaseObject):
     KIND: ClassVar[str] = "triggers"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseChildIdentity
-    #: Its identity, as its table and name state it (#2149).
-    identity = property(_child_identity)
 
     @classmethod
     def read(
