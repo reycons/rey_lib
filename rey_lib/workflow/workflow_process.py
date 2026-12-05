@@ -33,7 +33,7 @@ from typing import (TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, O
 from rey_lib.config.applications import Application
 from rey_lib.config.config_namespace import Namespace
 from rey_lib.errors.error_utils import AppError
-from rey_lib.run.run import FAILED, SUCCEEDED
+from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
     PENDING, RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
     configured_and_resolved, definition_section, fixed_field, form_fields, setting_form,
@@ -243,6 +243,33 @@ class WorkflowContainer(WorkflowPart, ABC):
         for member in self.contained:
             if workflow.admits(member):
                 member.reset()
+
+    @property
+    def state(self) -> str:
+        """Its execution state, derived from its participating children's own states
+        alone (#2302), by the approved rules in order -- the first that matches:
+        none participating NOT_RUN; any RUNNING RUNNING; all PENDING PENDING; some PENDING,
+        the rest settled RUNNING; any FAILED FAILED; all SKIPPED SKIPPED; all NOT_RUN
+        NOT_RUN; any SUCCEEDED SUCCEEDED; any other mix of SKIPPED and NOT_RUN NOT_RUN.
+        Children outside the current run contribute nothing."""
+        states = [child.state for child in self.participating]
+        if not states:
+            return NOT_RUN
+        if RUNNING in states:
+            return RUNNING
+        if all(state == PENDING for state in states):
+            return PENDING
+        if PENDING in states:
+            return RUNNING
+        if FAILED in states:
+            return FAILED
+        if all(state == SKIPPED for state in states):
+            return SKIPPED
+        if all(state == NOT_RUN for state in states):
+            return NOT_RUN
+        if SUCCEEDED in states:
+            return SUCCEEDED
+        return NOT_RUN
 
     def settle_pending(self) -> None:
         """Settle what is still PENDING when execution terminates (#2304): each
@@ -556,8 +583,6 @@ class WorkflowStepGroup(PathContainer):
         self.governed_id = governed_id
         self.members: tuple[Any, ...] = ()
         self._contain(members)
-        #: Its own execution state: PENDING, RUNNING, then SUCCEEDED or FAILED.
-        self.state = PENDING
 
     @classmethod
     def hydrate(cls, entry: Mapping[str, Any], *, application: Application,
@@ -735,14 +760,12 @@ class WorkflowStepGroup(PathContainer):
     def execute(self, start: Callable[[Any, bool], Future], admitted: Callable[[Any], bool],
                 blocked: bool) -> Future:
         """Execute its admitted members as its mode coordinates them (#2132, #2201),
-        holding its own execution state while they run."""
-        self.state = RUNNING
+        announcing itself as it begins and as it settles; its state is derived from its
+        participating members (#2302)."""
         self._announce()
         done = super().execute(start, admitted, blocked)
 
-        def settle(finished: Future) -> None:
-            failed = finished.exception() is not None or bool(finished.result())
-            self.state = FAILED if failed else SUCCEEDED
+        def settle(_finished: Future) -> None:
             self._announce()
 
         done.add_done_callback(settle)
