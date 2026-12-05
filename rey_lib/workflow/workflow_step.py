@@ -1031,6 +1031,11 @@ class WorkflowStep(WorkflowPart):
         self._state = state
         self._changed()
 
+    def reset(self) -> None:
+        """Begin a run with nothing of a previous one: PENDING, no refusal."""
+        self._state = PENDING
+        self._refusal = None
+
 
 
 def _as_text(value: Any) -> str:
