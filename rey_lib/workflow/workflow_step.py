@@ -108,8 +108,11 @@ class WorkflowPart(ABC):
     run_to: bool
     #: Whether it is enabled.
     enabled: bool
-    #: The immediate owning container. The root Workflow has no parent.
-    parent: Any
+    @property
+    def parent(self) -> Any:
+        """The immediate owning container (#2302): the container holding it; None for the
+        root Workflow."""
+        return self.container
     @property
     def children(self) -> tuple[Any, ...]:
         """The ordered collection of its immediate children (#2301): its contained
