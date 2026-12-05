@@ -132,8 +132,14 @@ class WorkflowPart(ABC):
 
     #: Its execution state.
     state: str
-    #: The ordered collection of its immediate children admitted to the current run.
-    participating: tuple[Any, ...]
+
+    @property
+    def participating(self) -> tuple[Any, ...]:
+        """The immediate children admitted to the current run, in child order (#2303): its
+        children its Workflow admits; empty for a part that holds none."""
+        workflow = self.workflow
+        return tuple(child for child in self.children if workflow.admits(child))
+
     #: Whether it is blocked from normal execution.
     blocked: bool
     #: Whether execution must stop at it.
