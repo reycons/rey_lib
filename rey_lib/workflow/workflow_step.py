@@ -375,13 +375,14 @@ class WorkflowPart(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement reset.")
 
-    def execute(self, start: Any, admitted: Any, blocked: bool) -> Any:
-        """Execute it (#2300): each part implements its own.
+    def perform(self, direction: Any, blocked: bool) -> Any:
+        """Perform its part in ``direction`` (#2317): the common execution contract; each
+        part implements its own. ``blocked`` comes from its container.
 
         Raises:
             NotImplementedError: Where a part does not implement it.
         """
-        raise NotImplementedError(f"{type(self).__name__} does not implement execute.")
+        raise NotImplementedError(f"{type(self).__name__} does not implement perform.")
 
     def member_changed(self, member: Any) -> None:
         """Receive notification of a change from an immediate child (#2300): each part
