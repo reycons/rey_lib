@@ -97,6 +97,39 @@ class WorkflowPart(ABC):
     governed_id: Any = None
     ordinal: int
 
+    # -- the common contract of a Workflow execution object (#2300) ----------------------
+    # Declared here, as ``ordinal`` is; each part implements what it owns.
+
+    #: Whether it is the designated starting point of the run.
+    run_from: bool
+    #: Whether it is the designated exclusive subject of the run.
+    run_only: bool
+    #: Whether it is the designated ending point of the run.
+    run_to: bool
+    #: Whether it is enabled.
+    enabled: bool
+    #: The immediate owning container. The root Workflow has no parent.
+    parent: Any
+    #: The ordered collection of its immediate children; a WorkflowStep's is empty.
+    children: tuple[Any, ...]
+    #: Whether its children collection is non-empty. Derived from its children.
+    has_children: bool
+    #: The execution states of its immediate children, in child order. Derived from its
+    #: children.
+    children_states: tuple[str, ...]
+    #: Its execution state.
+    state: str
+    #: The ordered collection of its immediate children admitted to the current run.
+    participating: tuple[Any, ...]
+    #: Whether it is blocked from normal execution.
+    blocked: bool
+    #: Whether execution must stop at it.
+    halted: bool
+    #: Whether its execution has been refused.
+    refused: bool
+    #: Whether it executes despite a preceding failure.
+    always_run: bool
+
     @property
     @abstractmethod
     def member_name(self) -> str:
@@ -268,6 +301,40 @@ class WorkflowPart(ABC):
         owner derives and reports its own. Nothing while no container holds it."""
         if self.container is not None:
             self.container.member_changed(self)
+
+    def reset(self) -> None:
+        """Reset its execution state (#2300): each part implements its own.
+
+        Raises:
+            NotImplementedError: Where a part does not implement it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement reset.")
+
+    def execute(self, start: Any, admitted: Any, blocked: bool) -> Any:
+        """Execute it (#2300): each part implements its own.
+
+        Raises:
+            NotImplementedError: Where a part does not implement it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement execute.")
+
+    def member_changed(self, member: Any) -> None:
+        """Receive notification of a change from an immediate child (#2300): each part
+        implements its own.
+
+        Raises:
+            NotImplementedError: Where a part does not implement it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement "
+                                  f"member_changed.")
+
+    def set_enabled(self, enabled: Any) -> None:
+        """Change its enabled state (#2300): each part implements its own.
+
+        Raises:
+            NotImplementedError: Where a part does not implement it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement set_enabled.")
 
     #: The key the persistence contract answers its saved id under (#2211):
     #: ``processes``, ``groups`` or ``steps``.
