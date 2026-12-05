@@ -45,7 +45,7 @@ import threading
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from rey_lib.config.applications import Application
 from rey_lib.config.config_namespace import Namespace
@@ -893,38 +893,34 @@ class Workflow(WorkflowContainer):
         self.refuse_edit_while_directing()
         if self.control is None:
             raise ConfigError(f"workflow '{self.name}' has no control database to save to.")
-        from rey_lib.db.connection import connection_owner, workflow_connection_names
+        from rey_lib.db.connection import connection_owner
 
         control = getattr(self.runtime, "shared_control", None)
         if control is not None and control.binds("get_config_connections"):
-            owner = connection_owner()
-            for process in self.processes:
-                for step in process.held_steps:
-                    added = workflow_connection_names(step.settings) - step.initial_connection_names
-                    for name in added:
-                        try:
-                            owner.resolve(self.runtime, name)
-                        except ConfigError:
-                            raise ConfigError("A workflow edit names an unavailable connection.") from None
+            # Each step checks the connections it newly names, through its containers.
+            self.check_connections(connection_owner(), self.runtime)
         saved = self.control.update_workflow(self.workflow_id, self.configured_definition())
-        steps = list(self.steps.values())
-        groups = list(self.held_groups)
+        steps = len(self.held_steps)
+        groups = len(self.held_groups)
         saved_groups = list(saved.get("groups") or [])
         if (len(saved["processes"]) != len(self.processes)
-                or len(saved["steps"]) != len(steps) or len(saved_groups) != len(groups)):
+                or len(saved["steps"]) != steps or len(saved_groups) != groups):
             raise AppError(
                 f"workflow '{self.name}': the save answered {len(saved['processes'])} "
                 f"processes, {len(saved['steps'])} steps and {len(saved_groups)} groups "
-                f"for {len(self.processes)}, {len(steps)} and {len(groups)}.")
-        for process, governed in zip(self.processes, saved["processes"]):
-            process.governed_id = governed
-        for step, governed in zip(steps, saved["steps"]):
-            step.governed_id = governed
-        # Answered in saved order, depth first, as ``groups`` reads them (#2132).
-        for group, governed in zip(groups, saved_groups):
-            group.governed_id = governed
+                f"for {len(self.processes)}, {steps} and {groups}.")
+        # Answered in saved order, depth first (#2132): each Application takes its own and
+        # gives its members theirs (#2211).
+        self.take_saved_ids({"processes": iter(saved["processes"]),
+                             "steps": iter(saved["steps"]), "groups": iter(saved_groups)})
         self._saved = self.configured_definition()
         self._changed()
+
+    def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
+        """Give each of its Applications its saved id (#2211); its own is its workflow_id,
+        which a save does not change."""
+        for process in self.processes:
+            process.take_saved_ids(saved)
 
     # -- its observers -------------------------------------------------------
 

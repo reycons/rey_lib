@@ -27,7 +27,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, InvalidStateError
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import (TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Optional,
+                    Sequence)
 
 from rey_lib.config.applications import Application
 from rey_lib.config.config_namespace import Namespace
@@ -133,6 +134,18 @@ class WorkflowContainer(WorkflowPart, ABC):
             return self
         return next((found for found in (member.part(key) for member in self.contained)
                      if found is not None), None)
+
+    def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
+        """Take its own saved id, then give each immediate member its own, in order --
+        the depth-first order the save answers them in (#2211)."""
+        super().take_saved_ids(saved)
+        for member in self.contained:
+            member.take_saved_ids(saved)
+
+    def check_connections(self, owner: Any, runtime: Any) -> None:
+        """Have each immediate member check the connections it newly names (#2211)."""
+        for member in self.contained:
+            member.check_connections(owner, runtime)
 
     def containment(self) -> list[tuple[str, str]]:
         """Its containment, by projection key: itself to each member, then what each
@@ -451,6 +464,8 @@ class WorkflowStepGroup(PathContainer):
 
     #: What it is among a path's members (#2199): a group, beside steps.
     member_kind = "group"
+    #: Its saved id is answered among the groups (#2211).
+    saved_ids_key = "groups"
     #: What it answers to an operate command (#2132, #2165): its mode, its On/Off and
     #: its own members.
     operations = ("update", "set_enabled", "add_step", "remove_step", "move_step",
@@ -846,6 +861,8 @@ class WorkflowProcess(PathContainer):
 
     #: What it is among a Workflow's members (#2199).
     member_kind = "process"
+    #: Its saved id is answered among the processes (#2211).
+    saved_ids_key = "processes"
     #: What it answers to an operate command (#2132, #2165): its On/Off and its path.
     operations = ("set_enabled", "add_step", "remove_step", "move_step", "add_group",
                   "remove_group", "move_group")

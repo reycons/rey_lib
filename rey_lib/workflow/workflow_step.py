@@ -28,13 +28,13 @@ import io
 import json
 import re
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 
 from rey_lib.config.applications import Application, ApplicationOperation
 from rey_lib.config.inventory import to_plain_data
 from rey_lib.config.operation_contract import contract_review, settings_shape
 from rey_lib.content import Content
-from rey_lib.errors.error_utils import AppError
+from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs import AppLogger
 from rey_lib.run.run import FAILED, Run
@@ -166,6 +166,15 @@ class WorkflowPart:
         """Itself when ``key`` is its projection key, else None; a container also asks
         its members."""
         return self if self.key == key else None
+
+    #: The key the persistence contract answers its saved id under (#2211):
+    #: ``processes``, ``groups`` or ``steps``.
+    saved_ids_key: str = ""
+
+    def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
+        """Take its own saved id: the next the save answered under its key (#2211).
+        A container then gives each of its members theirs."""
+        self.governed_id = next(saved[self.saved_ids_key])
 
     #: The operations it answers to an operate command (#2205), each its own method.
     operations: tuple[str, ...] = ()
@@ -521,8 +530,25 @@ class WorkflowStep(WorkflowPart):
 
     #: What it is among a path's members: a step, beside groups.
     member_kind = "step"
+    #: Its saved id is answered among the steps (#2211).
+    saved_ids_key = "steps"
     #: What it answers to an operate command (#1325, #1330, #2165).
     operations = ("update", "apply_selection", "set_enabled")
+
+    def check_connections(self, owner: Any, runtime: Any) -> None:
+        """Refuse a connection its settings newly name that ``owner`` cannot resolve in
+        ``runtime`` (#2211): the connections it was constructed with stand.
+
+        Raises:
+            ConfigError: When a newly named connection is unavailable.
+        """
+        from rey_lib.db.connection import workflow_connection_names
+
+        for name in workflow_connection_names(self.settings) - self.initial_connection_names:
+            try:
+                owner.resolve(runtime, name)
+            except ConfigError:
+                raise ConfigError("A workflow edit names an unavailable connection.") from None
 
     @property
     def process(self) -> Optional["WorkflowProcess"]:
