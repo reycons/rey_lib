@@ -1306,7 +1306,6 @@ class Workflow(WorkflowContainer):
         steps = list(self.steps.values())
         selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
-        self.reset()
         self._changed()
 
         # This direction's execution values, handed to each step it releases or
