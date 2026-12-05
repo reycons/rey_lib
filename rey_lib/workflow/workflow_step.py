@@ -103,6 +103,24 @@ class WorkflowPart:
         """The Workflow it belongs to: its container's, or itself at the top."""
         return self if self.container is None else self.container.root
 
+    @property
+    def shown_at(self) -> str:
+        """The key its Workflow's map draws it at (#2206): its own, unless a container
+        holding it does not show its members -- then that container's, as the container
+        is itself drawn."""
+        if self.container is None:
+            return self.key
+        drawn = self.container.shown_at
+        if drawn != self.container.key or not self.container.shows_its_members:
+            return drawn
+        return self.key
+
+    def placement(self) -> dict[str, Any]:
+        """Where it sits, as its projection states it (#2206): the key of its container
+        and the key its map draws it at."""
+        return {"container": None if self.container is None else self.container.key,
+                "shown_at": self.shown_at}
+
     def switch_action(self) -> dict[str, Any]:
         """Its On/Off as its state says (#2131, #2200): pressed while On, mixed while
         Partial. A press switches it explicitly -- Off when On, On otherwise, so a Partial
@@ -548,6 +566,7 @@ class WorkflowStep(WorkflowPart):
             "subject_reference": self.subject_reference(),
             "ordinal": self.ordinal,
             "id": self.id,
+            **self.placement(),
             "operation": self.operation.name,
             "settings": configured_and_resolved(self.configured_settings, self.settings),
             "facts": self.facts(),

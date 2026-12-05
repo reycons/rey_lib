@@ -122,6 +122,12 @@ class WorkflowContainer(WorkflowPart, ABC):
         """Whether it takes part in execution: it holds a step that does."""
         return any(step.included for step in self.held_steps)
 
+    @property
+    def shows_its_members(self) -> bool:
+        """Whether its Workflow's map shows its members (#2206): always, unless it says
+        otherwise."""
+        return True
+
     def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
         """Its own controls and every member's, each by its projection key (#2204)."""
         return {self.key: self.actions(),
@@ -534,10 +540,17 @@ class WorkflowStepGroup(PathContainer):
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [member.key for member in self.members],
                 "form": self.form(),
-                # Its participation in the path its Workflow releases, and whether its
-                # Workflow's map shows its members (#2131, #2204).
+                # Its participation in the path its Workflow releases, whether its
+                # Workflow's map shows its members, and where it sits (#2131, #2204, #2206).
                 "on_path": self.root.on_path(self),
-                "expanded": self.root.shows_members(self)}
+                "expanded": self.shows_its_members,
+                **self.placement()}
+
+    @property
+    def shows_its_members(self) -> bool:
+        """Whether its Workflow's map shows its members: its +/- (#2131), the map state
+        its Workflow holds."""
+        return self.root.shows_members(self)
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""
@@ -889,6 +902,7 @@ class WorkflowProcess(PathContainer):
             "subject_reference": self.subject_reference(),
             "ordinal": self.ordinal,
             "name": self.name,
+            **self.placement(),
             "application": self.application.name,
             "application_icon": self.application.icon,
             "enabled": self.enabled,
