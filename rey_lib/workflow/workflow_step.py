@@ -35,7 +35,7 @@ from rey_lib.config.applications import Application, ApplicationOperation
 from rey_lib.config.inventory import to_plain_data
 from rey_lib.config.operation_contract import contract_review, settings_shape
 from rey_lib.content import Content
-from rey_lib.errors.error_utils import AppError, ConfigError
+from rey_lib.errors.error_utils import AppError, ConfigError, build_safe_error_payload
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs import AppLogger
 from rey_lib.run.run import FAILED, Run
@@ -792,12 +792,31 @@ class WorkflowStep(WorkflowPart):
         try:
             child = self.run(**values, ctx=direction.ctx)
         except AppError as refusal:
-            direction.workflow.record_refusal(self, refusal)
+            direction.workflow.record_refusal(self.refusal_evidence(refusal))
             raise
         if child.status != FAILED:
             return False
-        direction.workflow.record_failure(self, child)
+        direction.workflow.record_failure(self.failure_evidence(child))
         return True
+
+    def run_identity(self) -> dict[str, Any]:
+        """Who it is in run evidence (#2226): its id and its name in run records."""
+        return {"failed_step_id": self.id, "failed_step_name": self.label or self.id}
+
+    def failure_evidence(self, child: Run) -> dict[str, Any]:
+        """Its failed Run as the run's failure evidence (#2226): the Run's error or detail,
+        its failure record, and who it is -- what RUN_COMPLETE reports."""
+        message = child.error or child.detail or f"workflow step '{self.id}' failed."
+        return {"message": message, "failure_record_id": child.failure_record_id,
+                **self.run_identity(), "failure_message": message}
+
+    def refusal_evidence(self, error: AppError) -> dict[str, Any]:
+        """Its contract refusal as run evidence (#2226): the originating error's own,
+        through the canonical evidence path (``build_safe_error_payload``), with who it
+        is, its position and its authored process."""
+        return build_safe_error_payload(error, **self.run_identity(),
+                                        failed_step_sequence=self.ordinal,
+                                        process=self.process_name)
 
     def execution_links(self, admitted: Any) -> tuple[list["WorkflowStep"], list["WorkflowStep"],
                                                        list[tuple["WorkflowStep", "WorkflowStep"]]]:

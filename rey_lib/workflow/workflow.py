@@ -53,7 +53,7 @@ from rey_lib.config.config_paths import resolve_config_paths
 from rey_lib.config.config_utils import record_config_file_references
 from rey_lib.config.inventory import to_plain_data
 from rey_lib.config.bootstrap import open_shared_control
-from rey_lib.errors.error_utils import AppError, ConfigError, build_safe_error_payload
+from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.logs import (
     AppLogger,
     bind_run,
@@ -1508,47 +1508,34 @@ class Workflow(WorkflowContainer):
         path = self._path_steps()
         return any(one in path for one in member.held_steps)
 
-    def record_failure(self, step: WorkflowStep, child: Any) -> None:
-        """A released step's Run failed: kept as the run's failure when it is the first,
-        what RUN_COMPLETE reports. Parallel steps settle at once, so under a lock."""
-        message = child.error or child.detail or f"workflow step '{step.id}' failed."
+    def record_failure(self, evidence: Mapping[str, Any]) -> None:
+        """A released step's Run failed, as the step states it (WorkflowStep.failure_evidence,
+        #2226): kept as the run's failure when it is the first, what RUN_COMPLETE reports.
+        Parallel steps settle at once, so under a lock."""
         with self._failure_guard:
             if self._first_failure is None:
-                self._first_failure = {
-                    "message": message,
-                    "failure_record_id": child.failure_record_id,
-                    "failed_step_id": step.id,
-                    "failed_step_name": step.label,
-                    "failure_message": message,
-                }
+                self._first_failure = dict(evidence)
 
-    def record_refusal(self, one: WorkflowStep, error: AppError) -> None:
-        """Record a released step's contract refusal as this direction's failure.
+    def record_refusal(self, evidence: Mapping[str, Any]) -> None:
+        """Record a released step's contract refusal, as the step states it
+        (WorkflowStep.refusal_evidence, #2226), as this direction's failure.
 
-        The evidence is the originating error's own, through the canonical
-        evidence path (``build_safe_error_payload``) an in-step failure uses in
-        Run.execute; nothing here relabels or recreates it. The caller re-raises
-        that same error. Not reported here: it propagates, and the AppError
-        boundary reports it once.
+        The evidence is the originating error's own, through the canonical evidence
+        path; nothing here relabels or recreates it. The caller re-raises that same
+        error. Not reported here: it propagates, and the AppError boundary reports it
+        once.
         """
         # Run-level evidence: written at the workflow's level, which the Workflow resets.
         run_log = self.log
         run_log.set_nest_level("workflow")
-        payload = build_safe_error_payload(
-            error,
-            failed_step_id=one.id,
-            failed_step_name=one.label or one.id,
-            failed_step_sequence=one.ordinal,
-            process=one.process_name,
-        )
-        failure_id = log_step_failure(run_log, **payload)
+        failure_id = log_step_failure(run_log, **evidence)
         log_run_complete(run_log,
             "failed",
-            message=payload["message"],
+            message=evidence["message"],
             failure_record_id=failure_id,
-            failed_step_id=one.id,
-            failed_step_name=one.label or one.id,
-            failure_message=payload["message"],
+            failed_step_id=evidence["failed_step_id"],
+            failed_step_name=evidence["failed_step_name"],
+            failure_message=evidence["message"],
         )
 
 
