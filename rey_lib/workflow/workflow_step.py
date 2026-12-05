@@ -976,11 +976,12 @@ class WorkflowStep(WorkflowPart):
 
     def perform(self, direction: Any) -> Any:
         """Perform its part in ``direction`` (#2230): release itself on one of its
-        Workflow's workers; a Future of whether it failed."""
+        Workflow's workers; a Future finished when it has (#2336)."""
         return direction.submit(self.release, direction)
 
-    def release(self, direction: Any) -> bool:
-        """Release itself, or hold itself back, in ``direction``; whether it failed.
+    def release(self, direction: Any) -> None:
+        """Release itself, or hold itself back, in ``direction``; its outcome is its own
+        ``state`` (#2336).
 
         Released, it checks its own contract, creates its own Run and executes through
         it; a refusal raises before any Run exists, the direction recording the
@@ -992,7 +993,7 @@ class WorkflowStep(WorkflowPart):
         if not self.releases(apply=direction.apply):
             _logger.info("workflow '%s' step '%s' not released.", values["workflow_name"], self.id)
             self.not_released(**values)
-            return False
+            return
         try:
             child = self.run(**values, ctx=direction.ctx)
         except AppError as refusal:
@@ -1001,10 +1002,8 @@ class WorkflowStep(WorkflowPart):
             self._become(FAILED)
             direction.workflow.record_refusal(evidence)
             raise
-        if child.status != FAILED:
-            return False
-        direction.workflow.record_failure(self.failure_evidence(child))
-        return True
+        if child.status == FAILED:
+            direction.workflow.record_failure(self.failure_evidence(child))
 
     def run_identity(self) -> dict[str, Any]:
         """Who it is in run evidence (#2226): its id and its name in run records."""
