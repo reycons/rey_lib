@@ -1176,12 +1176,13 @@ class Workflow(WorkflowContainer):
         }
 
     def relationships(self) -> list[dict[str, Any]]:
-        """The held hierarchy and execution stages, including parallel barriers.
+        """The held hierarchy, and the execution dependencies between its steps (#2202).
 
-        Each Application path, and each Sequential group inside it, links its
-        consecutive members; a Parallel group's members precede nothing among
-        themselves. A line reaches a group, never a member inside it, and the next
-        line leaves the group (#2132). This describes execution; it does not run it.
+        ``contains`` as each container states its members; ``precedes`` from step to
+        step as the containers and their modes compose them -- a line enters the
+        participating steps of a Parallel group, branching, and leaves from all of them,
+        converging; a Sequential container's lines follow its participating steps in
+        order. This describes execution; it does not run it.
         """
         relationships: dict[tuple[str, str, str], dict[str, Any]] = {}
 
@@ -1190,67 +1191,28 @@ class Workflow(WorkflowContainer):
                                             {"source": source, "target": target, "kind": kind,
                                              "on_path": False})
 
-        def key(member: Any) -> str:
-            kind = "group" if isinstance(member, WorkflowStepGroup) else "step"
-            return f"{kind}:{member.ordinal}"
+        # The hierarchy, as each container states its own members (#2199).
+        for source, target in self.containment():
+            link(source, target, "contains")
 
-        def held_steps(member: Any) -> tuple[WorkflowStep, ...]:
-            return member.steps if isinstance(member, WorkflowStepGroup) else (member,)
+        def follows(before: Optional[WorkflowStep], after: WorkflowStep, lit: bool) -> None:
+            edge = link(self.key if before is None else before.key, after.key, "precedes")
+            if lit:
+                edge["on_path"] = True
+                edge["state"] = ("NOT RUN" if before is not None
+                                 and self._path_state(before) == "NOT RUN"
+                                 else self._path_state(after))
 
-        def contain(owner: str, members: Sequence[Any]) -> None:
-            for member in members:
-                link(owner, key(member), "contains")
-                if isinstance(member, WorkflowStepGroup):
-                    contain(key(member), member.members)
-
-        for process in self.processes:
-            link("workflow", f"process:{process.ordinal}", "contains")
-            contain(f"process:{process.ordinal}", process.path)
-
-        def execution(chosen: Sequence[WorkflowStep], selected: bool) -> None:
-            admitted = set(chosen)
-
-            def present(members: Sequence[Any]) -> list[Any]:
-                return [one for one in members if any(s in admitted for s in held_steps(one))]
-
-            def follows(before: Any, after: Any) -> None:
-                source = "workflow" if before is None else key(before)
-                edge = link(source, key(after), "precedes")
-                if selected:
-                    edge["on_path"] = True
-                    states = ([] if before is None
-                              else [self._path_state(one) for one in held_steps(before)
-                                    if one in admitted])
-                    edge["state"] = ("NOT RUN" if "NOT RUN" in states
-                                     else self._path_state(present_steps(after)[0]))
-
-            def present_steps(member: Any) -> list[WorkflowStep]:
-                return [one for one in held_steps(member) if one in admitted]
-
-            def inside(group: WorkflowStepGroup) -> None:
-                members = present(group.members)
-                if group.mode == "sequential":
-                    for before, after in zip(members, members[1:]):
-                        follows(before, after)
-                for one in members:
-                    if isinstance(one, WorkflowStepGroup):
-                        inside(one)
-
-            # The Workflow's path: each Application's path in turn.
-            stages = [one for process in self.processes for one in present(process.path)]
-            if stages:
-                follows(None, stages[0])
-            for before, after in zip(stages, stages[1:]):
-                follows(before, after)
-            for one in stages:
-                if isinstance(one, WorkflowStepGroup):
-                    inside(one)
-
-        # The execution order, unlit; then the path Run releases, lit, through its
-        # included steps only (#2165): the default path where none is selected, and a
-        # step that is Off is never on it.
-        execution(list(self.steps.values()), False)
-        execution([one for one in self._path_steps() if one.included], True)
+        # The execution dependencies between steps, as the containers and their modes
+        # compose them (#2201, #2202): unlit over every step, then lit over the path Run
+        # releases -- its included steps only, so a step that is Off is never on it.
+        for steps, lit in ((set(self.steps.values()), False),
+                           ({one for one in self._path_steps() if one.included}, True)):
+            entries, _exits, links = self.execution_links(steps)
+            for entered in entries:
+                follows(None, entered, lit)
+            for before, after in links:
+                follows(before, after, lit)
         return list(relationships.values())
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
@@ -1299,6 +1261,16 @@ class Workflow(WorkflowContainer):
     def switch_label(self) -> str:
         """How a refusal names it."""
         return f"workflow '{self.name}'"
+
+    @property
+    def key(self) -> str:
+        """Its projection key: ``workflow``."""
+        return "workflow"
+
+    @property
+    def member_name(self) -> str:
+        """Its own name, which selects the whole of it (#2165)."""
+        return self.name
 
     def _editing(self) -> "Workflow":
         """Itself, while it may be edited."""
@@ -1739,78 +1711,53 @@ class Workflow(WorkflowContainer):
             return set(range(total))
 
         if step is not None:
-            if step == name:
-                return set(range(total))
-            for process in self.processes:
-                if process.name == step and process.steps:
-                    return {index for index, one in enumerate(steps) if one.process is process}
-            # A Step Group, by name: exactly the steps it holds (#2132).
-            for held in self.groups:
-                if held.name == step:
-                    members = set(held.steps)
-                    return {index for index, one in enumerate(steps) if one in members}
-            return {self._resolve_index(steps, step)}
+            held = set(self._part_named(steps, step).held_steps)
+            return {index for index, one in enumerate(steps) if one in held}
 
-        start = self._resolve_span(steps, from_step)[0] if from_step is not None else 0
-        end = self._resolve_span(steps, to_step)[1] if to_step is not None else total - 1
-        if start > end:
+        # A range follows the execution dependencies the containers and their modes
+        # state (#2202), never row order: to a part, it and what precedes it; from a part,
+        # it and what follows it. A Parallel sibling neither precedes nor follows.
+        _entries, _exits, links = self.execution_links(set(steps))
+        after: dict[WorkflowStep, set[WorkflowStep]] = {}
+        before: dict[WorkflowStep, set[WorkflowStep]] = {}
+        for earlier, later in links:
+            after.setdefault(earlier, set()).add(later)
+            before.setdefault(later, set()).add(earlier)
+
+        def reached(start: set[WorkflowStep],
+                    onward: dict[WorkflowStep, set[WorkflowStep]]) -> set[WorkflowStep]:
+            found, frontier = set(start), list(start)
+            while frontier:
+                for one in onward.get(frontier.pop(), ()):
+                    if one not in found:
+                        found.add(one)
+                        frontier.append(one)
+            return found
+
+        chosen = set(steps)
+        if from_step is not None:
+            chosen &= reached(set(self._part_named(steps, from_step).held_steps), after)
+        if to_step is not None:
+            chosen &= reached(set(self._part_named(steps, to_step).held_steps), before)
+        if not chosen:
             raise AppError(
-                f"workflow '{name}': from_step '{from_step}' resolves after to_step "
+                f"workflow '{name}': from_step '{from_step}' does not lead to to_step "
                 f"'{to_step}' (empty range)."
             )
-        concurrent = {id(one) for endpoint in (from_step, to_step) if endpoint is not None
-                      for one in self._concurrent_with(steps, endpoint)}
-        return {index for index in range(start, end + 1) if id(steps[index]) not in concurrent}
+        return {index for index, one in enumerate(steps) if one in chosen}
 
-    def _concurrent_with(self, steps: list[WorkflowStep],
-                         identifier: str) -> list[WorkflowStep]:
-        """The steps that run concurrently with the range endpoint ``identifier`` (#2165).
+    def _part_named(self, steps: list[WorkflowStep], identifier: str) -> Any:
+        """The part a selector names: this Workflow by its own name, one of its
+        Applications or Step Groups by name, else the one step it matches (#2165).
 
-        At each Parallel group holding it -- directly, or through the groups between --
-        the steps of every other member of that group. None for the Workflow itself, an
-        Application, or a part no Parallel group holds.
+        Raises:
+            AppError: When it names no part, or more than one step.
         """
-        if identifier == self.name or any(one.name == identifier for one in self.processes):
-            return []
-        held: Any = next((one for one in self.groups if one.name == identifier), None)
-        if held is None:
-            held = steps[self._resolve_index(steps, identifier)]
-        holder = {id(member): group for group in self.groups for member in group.members}
-        concurrent: list[WorkflowStep] = []
-        while id(held) in holder:
-            group = holder[id(held)]
-            if group.mode == "parallel":
-                concurrent += [step for member in group.members if member is not held
-                               for step in (member.steps if isinstance(member, WorkflowStepGroup)
-                                            else (member,))]
-            held = group
-        return concurrent
-
-    def _resolve_span(self, steps: list[WorkflowStep], identifier: str) -> tuple[int, int]:
-        """The first and last step index ``identifier`` stands for, as a range endpoint.
-
-        One of this Workflow's processes, by name: its first and last step in
-        release order. Otherwise the one step it matches. A range concern only:
-        it does not define a process's membership (see :meth:`_select`). This
-        Workflow's own name spans all of it (#2165). A member of a Parallel group is an
-        endpoint like any other; its concurrent siblings are :meth:`_select`'s to leave
-        out (#2165).
-        """
-        if identifier == self.name and steps:
-            return 0, len(steps) - 1
-        for process in self.processes:
-            if process.name == identifier and process.steps:
-                indices = [index for index, one in enumerate(steps) if one.process is process]
-                return min(indices), max(indices)
-        for held in self.groups:
-            if held.name == identifier:
-                members = set(held.steps)
-                indices = [index for index, one in enumerate(steps) if one in members]
-                if not indices:
-                    raise AppError(f"workflow '{self.name}': group '{identifier}' holds no step.")
-                return min(indices), max(indices)
-        index = self._resolve_index(steps, identifier)
-        return index, index
+        if identifier == self.name:
+            return self
+        named = next((one for one in (*self.processes, *self.groups)
+                      if one.member_name == identifier and one.held_steps), None)
+        return named if named is not None else steps[self._resolve_index(steps, identifier)]
 
     def _resolve_index(self, steps: list[WorkflowStep], identifier: str) -> int:
         """Return the one step index matching ``identifier`` by id, label or process.

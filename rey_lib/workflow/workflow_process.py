@@ -123,6 +123,12 @@ class WorkflowContainer(ABC):
         """Whether it takes part in execution: it holds a step that does."""
         return any(step.included for step in self.held_steps)
 
+    def containment(self) -> list[tuple[str, str]]:
+        """Its containment, by projection key: itself to each member, then what each
+        member contains (#2202)."""
+        return [pair for member in self.contained
+                for pair in ((self.key, member.key), *member.containment())]
+
     # -- its On/Off -------------------------------------------------------------------
 
     @property

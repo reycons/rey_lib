@@ -446,6 +446,10 @@ class WorkflowStep:
         """Number what it holds on from ``sequence``: nothing; ``sequence`` stands."""
         return sequence
 
+    def containment(self) -> list[tuple[str, str]]:
+        """What it contains: nothing."""
+        return []
+
     def execution_links(self, admitted: Any) -> tuple[list["WorkflowStep"], list["WorkflowStep"],
                                                        list[tuple["WorkflowStep", "WorkflowStep"]]]:
         """Its execution contribution (#2201): entered and left at itself when it is among
