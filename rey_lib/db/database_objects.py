@@ -620,10 +620,22 @@ class DatabaseParameter:
     has_default: bool | None
     default: str | None = None
 
+    #: Its kind in the canonical vocabulary: what a routine's ``MEMBERS`` names it.
+    KIND: ClassVar[str] = "parameters"
+
     @property
     def role(self) -> str:
         """input, output or input_output, from the mode."""
         return parameter_role(self.mode)
+
+    def subject_reference(self, routine: "DatabaseRoutineIdentity") -> dict[str, Any]:
+        """This parameter as a subject (#1955, #2149): a child of its routine, inheriting
+        the routine's complete identity -- connection, catalog, schema, name and the
+        signature that tells it from its overloads -- and naming itself within it, as a
+        table child names itself within its table."""
+        return {"kind": self.KIND, "connection": routine.connection, "catalog": routine.catalog,
+                "schema": routine.schema, "routine": routine.name,
+                "signature": routine.signature, "name": self.name}
 
     def to_dict(self) -> dict[str, Any]:
         return {
