@@ -491,3 +491,23 @@ def test_selecting_a_path_highlights_it_without_replacing_execution_state(
     lines = _lit_lines(workflow)
     assert lines == {(workflow.key, a.key): SUCCEEDED}
     assert workflow.on_path(a) and not workflow.on_path(b)
+
+
+# --- State table integrity (#2347) -------------------------------------------------------
+
+
+def test_the_state_table_and_its_classifications_cannot_be_changed(build: _Build) -> None:
+    a = build.step("a")
+    _workflow, _events = build.workflow(a)
+    table = a.state_table
+
+    with pytest.raises(TypeError):
+        table[PENDING] = {"active": True, "settled": True, "successful": True}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        table[SUCCEEDED]["successful"] = False  # type: ignore[index]
+
+    assert len(table) == 12
+    assert (table[SUCCEEDED]["settled"], table[SUCCEEDED]["successful"]) == (True, True)
+    assert (table[FAILED]["settled"], table[FAILED]["successful"]) == (True, False)
+    assert (table[PENDING]["active"], table[PENDING]["settled"]) == (False, False)
+    assert a.state_table is WorkflowPart.state_table

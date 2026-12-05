@@ -148,20 +148,21 @@ class WorkflowPart(ABC):
 
     #: THE STATE TABLE (#2300): the one definition of the execution states and what each
     #: means -- whether it is active, settled and successful. Every part inherits it; the
-    #: part determines its own current state.
+    #: part determines its own current state. Read-only throughout, the table and each
+    #: state's classification alike (#2347).
     state_table: Mapping[str, Mapping[str, bool]] = MappingProxyType({
-        PENDING: {"active": False, "settled": False, "successful": False},
-        QUEUED: {"active": False, "settled": False, "successful": False},
-        RUNNING: {"active": True, "settled": False, "successful": False},
-        WAITING: {"active": False, "settled": False, "successful": False},
-        PAUSED: {"active": False, "settled": False, "successful": False},
-        RETRYING: {"active": True, "settled": False, "successful": False},
-        SUCCEEDED: {"active": False, "settled": True, "successful": True},
-        FAILED: {"active": False, "settled": True, "successful": False},
-        SKIPPED: {"active": False, "settled": True, "successful": False},
-        NOT_RUN: {"active": False, "settled": True, "successful": False},
-        CANCELLED: {"active": False, "settled": True, "successful": False},
-        TIMED_OUT: {"active": False, "settled": True, "successful": False},
+        PENDING: MappingProxyType({"active": False, "settled": False, "successful": False}),
+        QUEUED: MappingProxyType({"active": False, "settled": False, "successful": False}),
+        RUNNING: MappingProxyType({"active": True, "settled": False, "successful": False}),
+        WAITING: MappingProxyType({"active": False, "settled": False, "successful": False}),
+        PAUSED: MappingProxyType({"active": False, "settled": False, "successful": False}),
+        RETRYING: MappingProxyType({"active": True, "settled": False, "successful": False}),
+        SUCCEEDED: MappingProxyType({"active": False, "settled": True, "successful": True}),
+        FAILED: MappingProxyType({"active": False, "settled": True, "successful": False}),
+        SKIPPED: MappingProxyType({"active": False, "settled": True, "successful": False}),
+        NOT_RUN: MappingProxyType({"active": False, "settled": True, "successful": False}),
+        CANCELLED: MappingProxyType({"active": False, "settled": True, "successful": False}),
+        TIMED_OUT: MappingProxyType({"active": False, "settled": True, "successful": False}),
     })
 
     @property
