@@ -456,3 +456,38 @@ def test_the_steps_of_one_direction_share_its_data_and_metadata(build: _Build) -
 
     assert read == [(1, True, 1), (1, True, None)]
     assert a.current_run.parent_run_id == workflow.run_id
+
+
+# --- Relationship state (#2344) ----------------------------------------------------------
+
+
+def _lit_lines(workflow: Workflow) -> dict[tuple[str, str], Optional[str]]:
+    """Each lit execution line, by its ends, with the state the Workflow states for it."""
+    return {(line["source"], line["target"]): line.get("state")
+            for line in workflow.relationships()
+            if line["kind"] == "precedes" and line.get("on_path")}
+
+
+def test_lit_lines_state_their_steps_own_execution_state(build: _Build) -> None:
+    a, b, c = build.step("a", fails=True), build.step("b"), build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+
+    workflow.direct()
+
+    lines = _lit_lines(workflow)
+    assert lines[(workflow.key, a.key)] == FAILED
+    assert lines[(a.key, b.key)] == NOT_RUN
+    assert lines[(b.key, c.key)] == NOT_RUN
+
+
+def test_selecting_a_path_highlights_it_without_replacing_execution_state(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+    workflow.direct()
+
+    workflow.select(step="a")
+
+    lines = _lit_lines(workflow)
+    assert lines == {(workflow.key, a.key): SUCCEEDED}
+    assert workflow.on_path(a) and not workflow.on_path(b)

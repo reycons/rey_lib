@@ -68,7 +68,7 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    FROM, ONLY, PENDING, RUNNING, TO, WorkflowPart, WorkflowStep, configured_and_resolved,
+    FROM, ONLY, RUNNING, TO, WorkflowPart, WorkflowStep, configured_and_resolved,
     definition_section, fixed_field, form_fields, setting_form,
 )
 
@@ -215,7 +215,6 @@ class Workflow(WorkflowContainer):
         # steps they resolve to; empty, the whole Workflow. Outcomes stay on the Steps.
         self._direction_selected: dict[str, str] = {}
         self._direction_steps: tuple[WorkflowStep, ...] = ()
-        self._observed_steps: set[WorkflowStep] = set()
         # The run path selected for review (#1735), as its selectors: what Run directs;
         # empty -- the whole Workflow -- until a path is selected. A direction given its
         # own selectors does not change it (#2343).
@@ -906,9 +905,7 @@ class Workflow(WorkflowContainer):
 
         ``origin`` is the part the change is of -- itself or one of its parts -- and
         ``event`` the execution event that part stated, passed to the observer as it
-        was worded; None for a change that is not one (an edit, a step starting). A
-        step of the running direction that reports is one the direction has reached,
-        what its relationship lines read (#2326).
+        was worded; None for a change that is not one (an edit, a step starting).
 
         The boundary where the Workflow calls external display behaviour: an
         observer cannot decide whether the domain execution succeeds. Each
@@ -916,8 +913,6 @@ class Workflow(WorkflowContainer):
         and the next observer is still told; the Workflow, its Steps and their
         Runs continue by their own lifecycle. Nothing else is caught here.
         """
-        if origin in self._direction_steps:
-            self._observed_steps.add(origin)
         for observer in list(self._observers):
             try:
                 observer.changed(self, event)
@@ -1021,8 +1016,8 @@ class Workflow(WorkflowContainer):
             if lit:
                 edge["on_path"] = True
                 edge["state"] = (NOT_RUN if before is not None
-                                 and self._path_state(before) == NOT_RUN
-                                 else self._path_state(after))
+                                 and before.state == NOT_RUN
+                                 else after.state)
 
         # The execution dependencies between steps, as the containers and their modes
         # compose them (#2201, #2202): unlit over every step, then lit over the path Run
@@ -1063,10 +1058,6 @@ class Workflow(WorkflowContainer):
     def shows_members(self, group: WorkflowStepGroup) -> bool:
         """Whether its map shows ``group``'s members (#2131): the map state it holds."""
         return group not in self._collapsed
-
-    def _path_state(self, step: WorkflowStep) -> str:
-        """A release-path endpoint's state in this direction, owned by its Step."""
-        return step.state if step in self._observed_steps else PENDING
 
     @property
     def steps(self) -> dict[str, WorkflowStep]:
@@ -1290,7 +1281,6 @@ class Workflow(WorkflowContainer):
         try:
             self._direction_selected = {}
             self._direction_steps = ()
-            self._observed_steps.clear()
             self._become(RUNNING)
             outcome = self._direct(self.runtime, apply=apply, step=step,
                                    from_step=from_step, to_step=to_step,
@@ -1394,8 +1384,8 @@ class Workflow(WorkflowContainer):
 
         The selection resolves exactly as :meth:`direct` resolves it (``_select``, fail
         closed) and is held: its steps are the route the relationships light and the
-        steps the projection states ``on_path``, each PENDING until a direction observes
-        it, and its selectors are what Run directs. Cleared, the default path -- the whole
+        steps the projection states ``on_path``, each line in its step's own state
+        (#2344), and its selectors are what Run directs. Cleared, the default path -- the whole
         Workflow, through what is On -- is lit, and Run directs it.
 
         Raises
@@ -1410,7 +1400,6 @@ class Workflow(WorkflowContainer):
             self._selected = {}
             self._direction_selected = {}
             self._direction_steps = ()
-            self._observed_steps.clear()
             self._changed(self, None)
             return
         selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
@@ -1420,7 +1409,6 @@ class Workflow(WorkflowContainer):
                           if value is not None}
         self._direction_selected = dict(self._selected)
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
-        self._observed_steps.clear()
         self._changed(self, None)
 
     def _select(
