@@ -231,15 +231,13 @@ class WorkflowContainer(WorkflowPart, ABC):
                 is not a boolean.
         """
         self._editing()
-        self._switch(self.switched_to(enabled))
-        self._changed(self, None)
-
-    def _switch(self, enabled: bool) -> None:
-        """Take ``enabled`` as its empty-container setting and switch each immediate member
-        to it."""
-        self.enabled = enabled
+        switched = self.switched_to(enabled)
+        # Its empty-container setting, then each immediate member through its own public
+        # switch (#2337), which applies its own refusal rule and switches its own members.
+        self.enabled = switched
         for member in self.contained:
-            member._switch(enabled)
+            member.set_enabled(switched)
+        self._changed(self, None)
 
     def reset(self) -> None:
         """Begin a run: each participating child resets itself (#2314); the others keep
