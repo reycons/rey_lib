@@ -446,6 +446,12 @@ class WorkflowStep:
         """Number what it holds on from ``sequence``: nothing; ``sequence`` stands."""
         return sequence
 
+    def execution_links(self, admitted: Any) -> tuple[list["WorkflowStep"], list["WorkflowStep"],
+                                                       list[tuple["WorkflowStep", "WorkflowStep"]]]:
+        """Its execution contribution (#2201): entered and left at itself when it is among
+        ``admitted``, nothing otherwise."""
+        return ([self], [self], []) if self in admitted else ([], [], [])
+
     def update(self, name: str, value: Any) -> None:
         """Edit one configured setting of this live step (#1325); nothing is written.
 

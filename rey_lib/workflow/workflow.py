@@ -65,7 +65,7 @@ from rey_lib.logs import (
 from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_process import (
-    WorkflowContainer, WorkflowProcess, WorkflowStepGroup, in_order, position_at,
+    WorkflowContainer, WorkflowProcess, WorkflowStepGroup, position_at,
 )
 from rey_lib.workflow.workflow_step import (
     RUNNING, SWITCH_ON, SWITCH_PARTIAL, WorkflowStep, definition_section, fixed_field,
@@ -1642,21 +1642,19 @@ class Workflow(WorkflowContainer):
             chosen = set(self._direction_steps)
 
             def admitted(member: Any) -> bool:
-                held = member.steps if isinstance(member, WorkflowStepGroup) else (member,)
-                return any(one in chosen for one in held)
+                return any(one in chosen for one in member.held_steps)
 
             with ThreadPoolExecutor(max_workers=self.processors,
                                     thread_name_prefix=f"workflow-{name}") as pool:
 
                 def start(member: Any, blocked: bool) -> Future:
-                    if isinstance(member, WorkflowStepGroup):
+                    if isinstance(member, WorkflowContainer):
                         return member.execute(start, admitted, blocked)
                     return pool.submit(release, member, blocked)
 
-                # The Workflow's path: each Application's path in turn, in order.
-                path = [one for process in self.processes for one in process.path
-                        if admitted(one)]
-                in_order(path, start, False).result()
+                # Its Applications in turn, each its own path, each group as its mode
+                # coordinates it (#2201): the containers execute, the Workflow starts them.
+                self.execute(start, admitted, False).result()
 
             # One completion, after the whole declared order has been walked.
             run_log.set_nest_level("workflow")
