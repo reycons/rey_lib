@@ -1,0 +1,377 @@
+"""Workflow object-oriented contract tests (#2329 execution, #2330 failure; wrapper #2299).
+
+Each test builds real Workflow objects through their public constructors and observes
+them through their public interface: their common properties, ``direct``, ``select``,
+``set_enabled``, the events their Workflow tells its observers, and what they log. The
+fixtures only declare parts and the implementations their steps run; nothing in them
+sequences, admits or settles anything -- the objects do that themselves.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Optional
+
+import pytest
+
+from tests.conftest import make_db_run_log
+from tests.support.workflow_runs import RecordingControl
+
+from rey_lib.config.applications import Application, ApplicationOperation
+from rey_lib.errors.error_utils import AppError
+from rey_lib.run.run import FAILED, NOT_RUN, SUCCEEDED
+from rey_lib.workflow.workflow import Workflow
+from rey_lib.workflow.workflow_process import WorkflowProcess, WorkflowStepGroup
+from rey_lib.workflow.workflow_step import FROM, ONLY, PENDING, TO, WorkflowPart, WorkflowStep
+
+_SCHEMA = "https://json-schema.org/draft/2020-12/schema"
+
+#: The twelve common properties every WorkflowPart exposes (Phase 1 gate, #2299).
+_COMMON_PROPERTIES = ("parent", "children", "has_children", "children_states",
+                      "participating", "run_boundary", "state", "enabled", "blocked",
+                      "active", "settled", "successful")
+
+
+class _Calls:
+    """What the steps' implementations were called for, in call order."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.names: list[str] = []
+
+    def record(self, name: str) -> None:
+        """Note that the step ``name`` executed."""
+        with self._lock:
+            self.names.append(name)
+
+
+class _Events:
+    """A Workflow observer: every notification it is told, events only."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def changed(self, _workflow: Any, notification: Optional[str] = None) -> None:
+        """Keep the event, when the change is one."""
+        if notification is not None:
+            self.events.append(notification)
+
+
+class _Build:
+    """Declares one Workflow's parts. It sequences nothing: the objects run themselves."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.calls = _Calls()
+        self._tmp_path = tmp_path
+        self._ordinal = 0
+        self._implementations: dict[str, Callable[..., Any]] = {}
+        self._operations: list[ApplicationOperation] = []
+        self.application: Optional[Application] = None
+
+    def _operation(self, name: str, implementation: Callable[..., Any],
+                   required: tuple[str, ...] = ()) -> None:
+        """Publish operation ``name`` with ``implementation``; ``required`` settings."""
+        contract: dict[str, Any] = {"$schema": _SCHEMA, "type": "object"}
+        if required:
+            contract["required"] = list(required)
+        self._operations.append(ApplicationOperation(name=name, contract_definition=contract))
+        self._implementations[name] = implementation
+
+    def step(self, step_id: str, *, fails: bool = False, refuses: bool = False,
+             always_run: bool = False, enabled: bool = True) -> WorkflowStep:
+        """A step that records its execution, and fails or is refused when told to."""
+        calls = self.calls
+
+        def implementation(*_args: Any) -> None:
+            calls.record(step_id)
+            if fails:
+                raise RuntimeError(f"{step_id} failed")
+
+        self._operation(step_id, implementation, required=("needed",) if refuses else ())
+        self.application = Application(
+            name="app", workflow_operations=tuple(self._operations),
+            approved_implementations=dict(self._implementations))
+        self._ordinal += 1
+        return WorkflowStep(id=step_id, process_name="p", label=step_id, ordinal=self._ordinal,
+                            application=self.application, operation_name=step_id,
+                            settings={}, always_run=always_run, enabled=enabled)
+
+    def workflow(self, *path: Any, name: str = "wf") -> tuple[Workflow, _Events]:
+        """A Workflow of one process holding ``path``, with an event observer."""
+        process = WorkflowProcess(name="p", application=self.application, config={},
+                                  path=list(path))
+        workflow = Workflow(workflow_id=1, name=name, enabled=True, config={},
+                            processes=[process], control=RecordingControl(),
+                            runtime=SimpleNamespace(),
+                            log=make_db_run_log(self._tmp_path), run_id=1)
+        events = _Events()
+        workflow.observe(events)
+        return workflow, events
+
+
+@pytest.fixture()
+def build(tmp_path: Path) -> _Build:
+    """Declares the parts of one Workflow."""
+    return _Build(tmp_path)
+
+
+def _states(*parts: Any) -> list[str]:
+    """Each part's own state."""
+    return [part.state for part in parts]
+
+
+# --- Common properties and inherited behaviour -----------------------------------------
+
+
+def test_every_part_exposes_the_common_properties_and_the_one_state_table(
+        build: _Build) -> None:
+    a = build.step("a")
+    group = WorkflowStepGroup(name="g", members=[build.step("b")])
+    workflow, _events = build.workflow(a, group)
+    process = workflow.processes[0]
+
+    for part in (workflow, process, group, a):
+        assert isinstance(part, WorkflowPart)
+        for name in _COMMON_PROPERTIES:
+            getattr(part, name)
+        assert part.state_table is WorkflowPart.state_table
+
+
+def test_parent_and_children_state_the_containment(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[b])
+    workflow, _events = build.workflow(a, group)
+    process = workflow.processes[0]
+
+    assert workflow.parent is None
+    assert process.parent is workflow
+    assert a.parent is process and group.parent is process and b.parent is group
+    assert process.children == (a, group) and group.children == (b,)
+    assert process.has_children and not a.has_children
+    assert process.children_states == (PENDING, PENDING)
+
+
+# --- Step execution and state transitions ----------------------------------------------
+
+
+def test_a_step_moves_from_pending_to_its_outcome(build: _Build) -> None:
+    a = build.step("a")
+    workflow, _events = build.workflow(a)
+
+    assert a.state == PENDING and not a.settled
+    assert workflow.direct() == SUCCEEDED
+    assert a.state == SUCCEEDED and a.settled and a.successful and not a.active
+    assert build.calls.names == ["a"]
+
+
+# --- Container state derivation ---------------------------------------------------------
+
+
+def test_containers_derive_their_state_from_their_members(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b", fails=True), build.step("c")
+    good = WorkflowStepGroup(name="good", members=[a])
+    bad = WorkflowStepGroup(name="bad", mode="parallel", members=[b, c])
+    workflow, _events = build.workflow(good, bad)
+
+    workflow.direct()
+
+    assert good.state == SUCCEEDED
+    assert bad.state == FAILED
+    assert workflow.processes[0].state == FAILED
+    assert workflow.state == FAILED
+
+
+# --- Sequential and parallel execution --------------------------------------------------
+
+
+def test_sequential_members_execute_in_order(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+
+    assert workflow.direct() == SUCCEEDED
+    assert build.calls.names == ["a", "b", "c"]
+
+
+def test_a_sequential_failure_blocks_what_follows_unless_it_always_runs(
+        build: _Build) -> None:
+    a, b = build.step("a", fails=True), build.step("b")
+    c = build.step("c", always_run=True)
+    workflow, _events = build.workflow(a, b, c)
+
+    assert workflow.direct() == FAILED
+    assert build.calls.names == ["a", "c"]
+    assert _states(a, b, c) == [FAILED, NOT_RUN, SUCCEEDED]
+    assert b.blocked and c.blocked and not a.blocked
+
+
+def test_parallel_members_all_execute_and_none_blocks_another(build: _Build) -> None:
+    a, b, c = build.step("a", fails=True), build.step("b"), build.step("c")
+    group = WorkflowStepGroup(name="g", mode="parallel", members=[a, b, c])
+    workflow, _events = build.workflow(group)
+
+    assert workflow.direct() == FAILED
+    assert sorted(build.calls.names) == ["a", "b", "c"]
+    assert _states(a, b, c) == [FAILED, SUCCEEDED, SUCCEEDED]
+    assert not any(one.blocked for one in (a, b, c))
+
+
+# --- Nested containers ------------------------------------------------------------------
+
+
+def test_nested_groups_execute_their_own_members_by_their_own_modes(build: _Build) -> None:
+    a, b, c, d = build.step("a"), build.step("b"), build.step("c"), build.step("d")
+    inner = WorkflowStepGroup(name="inner", mode="sequential", members=[b, c])
+    outer = WorkflowStepGroup(name="outer", mode="parallel", members=[a, inner])
+    workflow, _events = build.workflow(outer, d)
+
+    assert workflow.direct() == SUCCEEDED
+    names = build.calls.names
+    assert sorted(names) == ["a", "b", "c", "d"]
+    assert names.index("b") < names.index("c") < names.index("d")
+    assert names.index("a") < names.index("d")
+    assert inner.parent is outer and inner.state == SUCCEEDED and outer.state == SUCCEEDED
+
+
+# --- Run boundaries and participation ---------------------------------------------------
+
+
+def test_a_selection_states_each_parts_run_boundary(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+
+    workflow.select(step="b")
+    assert [one.run_boundary for one in (a, b, c)] == [None, ONLY, None]
+    workflow.select(from_step="b")
+    assert [one.run_boundary for one in (a, b, c)] == [None, FROM, None]
+    workflow.select(to_step="b")
+    assert [one.run_boundary for one in (a, b, c)] == [None, TO, None]
+    workflow.select(from_step="b", to_step="b")
+    assert b.run_boundary == ONLY
+    workflow.select()
+    assert [one.run_boundary for one in (a, b, c)] == [None, None, None]
+
+
+def test_a_partial_direction_runs_only_its_participating_parts(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+
+    assert workflow.direct(from_step="b") == SUCCEEDED
+    assert build.calls.names == ["b", "c"]
+    process = workflow.processes[0]
+    assert process.participating == (b, c)
+    assert a.state == PENDING and _states(b, c) == [SUCCEEDED, SUCCEEDED]
+    assert process.state == SUCCEEDED
+
+
+# --- Enabled and blocked ----------------------------------------------------------------
+
+
+def test_an_off_step_is_not_executed_and_settles_not_run(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", enabled=False)
+    workflow, _events = build.workflow(a, b)
+
+    assert workflow.direct() == SUCCEEDED
+    assert build.calls.names == ["a"]
+    assert not b.enabled and b.state == NOT_RUN and b.settled
+
+
+def test_switching_a_group_off_switches_its_members(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a, b])
+    _workflow, _events = build.workflow(group)
+
+    group.set_enabled(False)
+    assert not group.enabled and not a.enabled and not b.enabled
+    group.set_enabled(True)
+    assert group.enabled and a.enabled and b.enabled
+
+
+# --- Failure, refusal and termination ---------------------------------------------------
+
+
+def test_a_refusal_ends_the_direction_and_settles_what_was_not_reached(
+        build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b", refuses=True), build.step("c")
+    group = WorkflowStepGroup(name="g", members=[a, b, c])
+    workflow, events = build.workflow(group)
+
+    with pytest.raises(AppError):
+        workflow.direct()
+    assert build.calls.names == ["a"]
+    assert _states(a, b, c) == [SUCCEEDED, FAILED, NOT_RUN]
+    assert b.refused
+    assert group.state == FAILED and group.settled
+    assert "Group g: FAILED" in events.events
+    assert "Step c: NOT RUN" in events.events
+
+
+def test_a_failed_step_fails_the_direction(build: _Build) -> None:
+    a = build.step("a", fails=True)
+    workflow, events = build.workflow(a)
+
+    assert workflow.direct() == FAILED
+    assert workflow.run_state == FAILED
+    assert events.events[-1] == "Workflow state: FAILED"
+
+
+# --- Repeated execution -----------------------------------------------------------------
+
+
+def test_a_repeated_direction_starts_again_from_pending(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, events = build.workflow(a, b)
+
+    assert workflow.direct() == SUCCEEDED
+    assert workflow.direct() == SUCCEEDED
+    assert build.calls.names == ["a", "b", "a", "b"]
+    assert _states(a, b) == [SUCCEEDED, SUCCEEDED]
+    assert events.events.count("Step a: SUCCEEDED") == 2
+
+
+# --- Notifications and logging ----------------------------------------------------------
+
+
+def test_each_settled_step_and_group_is_reported_to_the_observers(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[b])
+    workflow, events = build.workflow(a, group)
+
+    workflow.direct()
+
+    assert events.events[0] == "Workflow state: RUNNING"
+    assert "Step a: SUCCEEDED" in events.events
+    assert "Step b: SUCCEEDED" in events.events
+    assert "Group g: SUCCEEDED" in events.events
+    assert events.events[-1] == "Workflow state: SUCCEEDED"
+    assert events.events.index("Step b: SUCCEEDED") < events.events.index("Group g: SUCCEEDED")
+
+
+def test_steps_and_groups_log_their_own_events(build: _Build,
+                                                caplog: pytest.LogCaptureFixture) -> None:
+    a = build.step("a")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group)
+
+    with caplog.at_level(logging.INFO):
+        workflow.direct()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Step a: RUNNING" in messages
+    assert "Step a: SUCCEEDED" in messages
+    assert "Group g: SUCCEEDED" in messages
+
+
+def test_an_edit_after_a_run_is_not_reported_as_an_execution_event(build: _Build) -> None:
+    a = build.step("a")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, events = build.workflow(group)
+    workflow.direct()
+    reported = list(events.events)
+
+    group.set_enabled(False)
+
+    assert events.events == reported
