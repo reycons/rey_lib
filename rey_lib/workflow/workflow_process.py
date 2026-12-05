@@ -908,13 +908,13 @@ class ParallelMode(ExecutionMode):
 
     def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
                 blocked: bool) -> Future:
-        """Start every member its policy allows at once, telling each whether it is blocked;
-        a Future finished when every one has, of whether any failed.
+        """Start every member its policy allows at once, telling each whether it is blocked
+        as the member answers it (#2320); a Future finished when every one has, of whether
+        any failed.
 
         A refusal raised by any member is the result once all have finished.
         """
-        futures = [start(one, blocked or self._blocks(members, one))
-                   for one in self._startable(members)]
+        futures = [start(one, one.blocked) for one in self._startable(members)]
         done: Future = Future()
         if not futures:
             done.set_result(any(one.state == FAILED for one in members))
