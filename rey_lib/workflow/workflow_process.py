@@ -237,12 +237,10 @@ class WorkflowContainer(WorkflowPart, ABC):
             member._switch(enabled)
 
     def reset(self) -> None:
-        """Begin a run: each immediate member the run admits begins one; the others keep
+        """Begin a run: each participating child resets itself (#2314); the others keep
         their outcomes."""
-        workflow = self.workflow
-        for member in self.contained:
-            if workflow.admits(member):
-                member.reset()
+        for child in self.participating:
+            child.reset()
 
     @property
     def state(self) -> str:
