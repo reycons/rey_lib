@@ -498,12 +498,7 @@ class Workflow(OnOffContainer):
             )
         kind, value = given[0]
         named = f"'{value}'" if kind == "name" else f"{kind} {value}"
-        control = open_shared_control(ctx).shared_control
-        if control is None:
-            raise ConfigError(
-                f"Workflow: this runtime has no control database to read workflow "
-                f"{named} from."
-            )
+        control = cls._governed_control(ctx, named)
         if workflow_name is not None:
             rows = control.workflow(ctx.installation.name, workflow_name)
         else:
@@ -518,7 +513,67 @@ class Workflow(OnOffContainer):
                 f"Workflow: installation '{ctx.installation.name}' has no workflow "
                 f"{named}."
             )
-        workflow = cls.hydrate(
+        workflow = cls._hydrated(ctx, rows, control, log=log, run_id=run_id)
+        if workflow_process_id is not None or workflow_step_id is not None:
+            workflow.focus(
+                workflow_process_id=workflow_process_id, workflow_step_id=workflow_step_id,
+            )
+        return workflow
+
+    @classmethod
+    def from_configuration(
+        cls,
+        ctx: Any,
+        workflow_name: str,
+        configuration: Mapping[str, Any],
+        *,
+        log: Any = None,
+        run_id: Optional[int] = None,
+    ) -> "Workflow":
+        """The governed Workflow named, as an execution configuration states it (#2174).
+
+        Its identity is the installation's governed Workflow of that name; everything
+        that decides what it executes is ``configuration``, as
+        :meth:`execution_configuration` stated it -- not the governed definition, which
+        may have changed since. Interpreted by the same hydration a governed Workflow
+        takes (:meth:`hydrate`), from the rows the governed definition would give for
+        it, so a CLI or scheduled run directs exactly as an interactive one does.
+
+        Raises:
+            ConfigError: When the runtime has no control database, the installation has
+                no such workflow, or ``configuration`` states no list of processes.
+        """
+        named = f"'{workflow_name}'"
+        control = cls._governed_control(ctx, named)
+        governed = control.workflow(ctx.installation.name, workflow_name)
+        if not governed:
+            raise ConfigError(
+                f"Workflow: installation '{ctx.installation.name}' has no workflow {named}."
+            )
+        rows = _configured_rows(governed[0], configuration)
+        return cls._hydrated(ctx, rows, control, log=log, run_id=run_id)
+
+    @staticmethod
+    def _governed_control(ctx: Any, named: str) -> Any:
+        """The runtime's one Control, which reads the installation's workflows.
+
+        Raises:
+            ConfigError: When the runtime has no control database.
+        """
+        control = open_shared_control(ctx).shared_control
+        if control is None:
+            raise ConfigError(
+                f"Workflow: this runtime has no control database to read workflow "
+                f"{named} from."
+            )
+        return control
+
+    @classmethod
+    def _hydrated(cls, ctx: Any, rows: Sequence[Mapping[str, Any]], control: Any, *,
+                  log: Any, run_id: Optional[int]) -> "Workflow":
+        """The Workflow ``rows`` state, with the installation's Applications and the
+        implementations each approves: the one hydration every opening takes."""
+        return cls.hydrate(
             rows,
             applications=ctx.applications,
             approved={
@@ -530,11 +585,6 @@ class Workflow(OnOffContainer):
             log=log,
             run_id=run_id,
         )
-        if workflow_process_id is not None or workflow_step_id is not None:
-            workflow.focus(
-                workflow_process_id=workflow_process_id, workflow_step_id=workflow_step_id,
-            )
-        return workflow
 
     def focus(self, *, workflow_process_id: Any = None, workflow_step_id: Any = None) -> None:
         """Open this Workflow at one of its own processes or steps (backlog 1126).
@@ -872,6 +922,37 @@ class Workflow(OnOffContainer):
             }
             for process in self.processes
         ]}
+
+    def execution_configuration(self) -> dict[str, Any]:
+        """Everything that decides what a direction of it executes, and nothing else (#2174).
+
+        Its working definition as configured: its own On/Off; its config, {} expressions
+        intact -- Processors, execution parameters, each step's On/Off, apply_only and
+        always_run; each Application with its On/Off and configuration; and each path of
+        Step Groups (mode, On/Off) and steps (operation, settings). Without governed ids,
+        and without what only presents it -- map layout, collapsed groups, focus, the
+        selected path. A copy; :meth:`from_configuration` interprets it.
+        """
+        definition = self.configured_definition()
+
+        def element(member: Mapping[str, Any]) -> dict[str, Any]:
+            if member.get("type") == "group":
+                return {"type": "group", "name": member["name"], "mode": member["mode"],
+                        "enabled": member["enabled"],
+                        "steps": [element(one) for one in member["steps"]]}
+            return {name: member[name]
+                    for name in ("name", "operation", "process_name", "label", "settings")}
+
+        return {
+            "enabled": definition["enabled"],
+            "config": definition["config"],
+            "processes": [
+                {"name": process["name"], "application": process["application"],
+                 "enabled": process["enabled"], "config": process["config"],
+                 "steps": [element(one) for one in process["steps"]]}
+                for process in definition["processes"]
+            ],
+        }
 
     def save(self) -> None:
         """Save the complete working definition to the governed workflow it came from.
@@ -1750,6 +1831,68 @@ def _governed_id(value: Any) -> int | None:
     if isinstance(value, str) and value and all(char in "0123456789" for char in value):
         return int(value)
     return None
+
+
+def _configured_rows(governed: Mapping[str, Any],
+                     configuration: Any) -> list[dict[str, Any]]:
+    """The rows control.workflow_flat_vw would give for an execution configuration (#2174).
+
+    The Workflow's identity is the governed row's; everything else is the
+    configuration's, as :meth:`Workflow.execution_configuration` states it. Each
+    process, group and step is keyed by its place in the configuration -- a key for
+    hydration to group by, never a governed id: a Workflow interpreted from a
+    configuration is directed, not saved. Elements are numbered depth first across the
+    Workflow, as control.workflow_update numbers them.
+
+    Raises:
+        ConfigError: When the configuration states no list of processes.
+    """
+    if not isinstance(configuration, Mapping) or not isinstance(
+            configuration.get("processes"), list):
+        raise ConfigError("A Workflow execution configuration states its processes as a list.")
+    workflow = {name: governed.get(name)
+                for name in ("workflow_id", "workflow_name", "installation_id",
+                             "installation_key")}
+    workflow["workflow_enabled"] = bool(configuration.get("enabled", True))
+    workflow["workflow_config"] = deepcopy(configuration.get("config") or {})
+    rows: list[dict[str, Any]] = []
+    ordinal = 0
+
+    def place(members: Sequence[Any], held: Mapping[str, Any], parent: Optional[str]) -> None:
+        nonlocal ordinal
+        for member in members:
+            ordinal += 1
+            if not isinstance(member, Mapping):
+                raise ConfigError("A Workflow execution configuration path member is an object.")
+            if member.get("type") == "group":
+                group = f"group:{ordinal}"
+                rows.append({**held, "workflow_step_group_id": group,
+                             "parent_workflow_step_group_id": parent,
+                             "group_name": member.get("name"), "group_mode": member.get("mode"),
+                             "group_enabled": bool(member.get("enabled", True)),
+                             "group_ordinal": ordinal})
+                place(member.get("steps") or [], held, group)
+                continue
+            rows.append({**held, "workflow_step_id": f"step:{ordinal}",
+                         "workflow_step_name": member.get("name"),
+                         "configured_process_name": member.get("process_name"),
+                         "step_label": member.get("label"), "step_ordinal": ordinal,
+                         "application_operation_name": member.get("operation"),
+                         "step_settings": deepcopy(member.get("settings")),
+                         "step_workflow_step_group_id": parent})
+
+    for process_ordinal, process in enumerate(configuration["processes"], start=1):
+        if not isinstance(process, Mapping):
+            raise ConfigError("A Workflow execution configuration process is an object.")
+        held = {**workflow, "workflow_process_id": f"process:{process_ordinal}",
+                "process_name": process.get("name"), "process_ordinal": process_ordinal,
+                "application_name": process.get("application"),
+                "process_config": deepcopy(process.get("config")),
+                "process_enabled": bool(process.get("enabled", True))}
+        # The process itself, as the flat view gives a process with no steps.
+        rows.append(dict(held))
+        place(process.get("steps") or [], held, None)
+    return rows
 
 
 def _configured_and_resolved(
