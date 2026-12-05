@@ -213,14 +213,8 @@ class Workflow(WorkflowContainer):
         # The applications a process added while editing instantiates (#1325), by name.
         self._applications: dict[str, Application] = {
             one.name: one for one in (applications or ())}
-        for process in processes:
-            if process.workflow is not None:
-                raise AppError(
-                    f"workflow '{name}': process '{process.name}' already belongs to "
-                    f"workflow '{process.workflow.name}'."
-                )
         # Its Application instances, in order, held as its own (#2199); each owns its
-        # path of steps and groups.
+        # path of steps and groups; one another Workflow holds refuses (held_by, #2216).
         self.processes: tuple[WorkflowProcess, ...] = ()
         self._contain(processes)
         steps = [step for process in self.processes for step in process.held_steps]
@@ -802,17 +796,12 @@ class Workflow(WorkflowContainer):
     def renumber(self) -> None:
         """Restate the order after a structural edit, and tell the observers.
 
-        Processes are numbered 1.. in their order. Steps and Step Groups share one
-        sequence across the Workflow, depth first through each Application path,
-        a group before its members -- as control.workflow_update stores them
-        (#2132). ``steps`` follows.
+        A process's number is its position, where it is held. Steps and Step Groups
+        share one sequence across the Workflow, depth first through each Application
+        path, a group before its members -- as control.workflow_update stores them
+        (#2132); each part takes its own (#2216). ``steps`` follows.
         """
-        # Its Applications are numbered 1.. among themselves; each numbers its own path on
-        # the one sequence steps and groups share (WorkflowContainer.number, #2199).
-        sequence = 0
-        for at, process in enumerate(self.processes, start=1):
-            process.ordinal = at
-            sequence = process.number(sequence)
+        self.number_members(0)
         if self.focused_step is not None and self.focused_step.id not in self.steps:
             self.focused_step = None
         self._changed()

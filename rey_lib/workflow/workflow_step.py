@@ -184,6 +184,21 @@ class WorkflowPart(ABC):
         its members."""
         return self if self.key == key else None
 
+    def held_by(self, container: Any) -> None:
+        """Be held by ``container`` (#2216): the container it now belongs to.
+
+        Raises:
+            AppError: When another container already holds it.
+        """
+        if self.container is not None and self.container is not container:
+            raise AppError(f"'{self.member_name}' already belongs to "
+                           f"{self.container.switch_label}.")
+        self.container = container
+
+    def released(self) -> None:
+        """Be let go by the container holding it (#2216): it belongs to none."""
+        self.container = None
+
     #: The key the persistence contract answers its saved id under (#2211):
     #: ``processes``, ``groups`` or ``steps``.
     saved_ids_key: str = ""
@@ -596,8 +611,10 @@ class WorkflowStep(WorkflowPart):
         return ()
 
     def number(self, sequence: int) -> int:
-        """Number what it holds on from ``sequence``: nothing; ``sequence`` stands."""
-        return sequence
+        """Take the next number after ``sequence`` as its own (#2216); it holds nothing to
+        number. Answers the number it took."""
+        self.ordinal = sequence + 1
+        return self.ordinal
 
     def containment(self) -> list[tuple[str, str]]:
         """What it contains: nothing."""

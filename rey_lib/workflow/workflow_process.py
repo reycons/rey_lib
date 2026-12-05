@@ -104,9 +104,9 @@ class WorkflowContainer(WorkflowPart, ABC):
         """The Workflow it is edited within, while it may be edited."""
 
     def _adopt(self, members: Sequence[Any]) -> tuple[Any, ...]:
-        """Make each of ``members`` its own: each knows it as its container."""
+        """Make each of ``members`` its own: each is held by it (#2216)."""
         for member in members:
-            member.container = self
+            member.held_by(self)
         return tuple(members)
 
     # -- what it holds, as its members state it -----------------------------------
@@ -252,15 +252,17 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     # -- its order --------------------------------------------------------------------
 
-    def number(self, sequence: int) -> int:
-        """Number its members on from ``sequence``, each before what it holds -- the one
-        sequence steps and groups share, as control.workflow_update stores it (#2132).
-        Answers the last number given."""
+    def number_members(self, sequence: int) -> int:
+        """Have its members number themselves on from ``sequence``, in order, each before
+        what it holds -- the one sequence steps and groups share, as
+        control.workflow_update stores it (#2132, #2216). Answers the last number taken."""
         for member in self.contained:
-            sequence += 1
-            member.ordinal = sequence
             sequence = member.number(sequence)
         return sequence
+
+    def position_of(self, member: Any) -> int:
+        """Where ``member`` stands among its members, counted from 1 (#2216)."""
+        return self.contained.index(member) + 1
 
     # -- its structure ----------------------------------------------------------------
 
@@ -301,7 +303,7 @@ class WorkflowContainer(WorkflowPart, ABC):
         if not any(one is held for one in self.contained):
             raise AppError(f"{self.switch_label} holds no such member.")
         self._contain([one for one in self.contained if one is not held])
-        held.container = None
+        held.released()
         return held
 
     def move(self, name: str, to: Any) -> None:
@@ -570,6 +572,13 @@ class WorkflowStepGroup(PathContainer):
         """Itself, then every group nested in it, in path order."""
         return (self, *super().held_groups)
 
+    def number(self, sequence: int) -> int:
+        """Take the next number after ``sequence`` as its own, then have its members
+        number themselves after it (#2132, #2216): a group comes before its members.
+        Answers the last number taken."""
+        self.ordinal = sequence + 1
+        return self.number_members(self.ordinal)
+
 
     def update(self, name: str, value: Any) -> None:
         """Edit this group's execution mode; the Workflow's Save persists it."""
@@ -825,7 +834,6 @@ class WorkflowProcess(PathContainer):
         self,
         *,
         name: str,
-        ordinal: int,
         application: Application,
         config: Optional[Mapping[str, Any]],
         governed_id: Any = None,
@@ -837,8 +845,8 @@ class WorkflowProcess(PathContainer):
 
         Parameters
         ----------
-        name, ordinal
-            The process's governed identity and position.
+        name
+            The process's governed name; its position is where its Workflow holds it.
         governed_id : Any
             The governed row it was hydrated from, where it was.
         application : Application
@@ -867,7 +875,6 @@ class WorkflowProcess(PathContainer):
             raise AppError(f"process '{name}': enabled must be a boolean.")
         self.enabled = enabled
         self.name = name
-        self.ordinal = ordinal
         self.governed_id = governed_id
         self.application = application
         self.config: Optional[dict[str, Any]] = (
@@ -880,17 +887,11 @@ class WorkflowProcess(PathContainer):
         # By identity: a step is bound to the operation object its Application
         # published, so an equal operation another Application publishes is not it.
         published = application.workflow_operations
-        given = tuple(path)
-        for member in given:
-            if member.container is not None:
-                raise AppError(
-                    f"process '{name}': '{member.member_name}' already belongs to "
-                    f"{member.container.switch_label}."
-                )
         # Its path, held as its own (#2199): each member, and so each step and group
-        # under it, belongs to this Application through its containers.
+        # under it, belongs to this Application through its containers; a member another
+        # container holds refuses (WorkflowPart.held_by, #2216).
         self.path: tuple[Any, ...] = ()
-        self._contain(given)
+        self._contain(tuple(path))
         for step in self.held_steps:
             if not any(step.operation is one for one in published):
                 raise AppError(
@@ -939,6 +940,17 @@ class WorkflowProcess(PathContainer):
     def application_process(self) -> "WorkflowProcess":
         """Itself: the Application instance whose steps its path holds."""
         return self
+
+    @property
+    def ordinal(self) -> int:
+        """Its position among its Workflow's Application instances, from 1 (#2216): where
+        its Workflow holds it; 0 while none does."""
+        return 0 if self.container is None else self.container.position_of(self)
+
+    def number(self, sequence: int) -> int:
+        """Have its path number itself on from ``sequence`` (#2216): its own number is its
+        position. Answers the last number taken."""
+        return self.number_members(sequence)
 
 
     def projection(self) -> dict[str, Any]:
@@ -1102,7 +1114,6 @@ class WorkflowProcess(PathContainer):
         configured = entry.get("config")
         return cls(
             name=str(entry.get("name") or ""),
-            ordinal=0,
             governed_id=entry.get("workflow_process_id"),
             application=application,
             config=None if configured is None else workflow.resolved_settings(configured),
