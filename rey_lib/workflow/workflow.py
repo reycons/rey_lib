@@ -232,10 +232,6 @@ class Workflow(WorkflowContainer):
                     f"share ordinal {step.ordinal}."
                 )
             seen[step.ordinal] = step.id
-        # The declared workflow-wide order: control.workflow_step.ordinal.
-        self.steps: dict[str, WorkflowStep] = {
-            one.id: one for one in sorted(steps, key=lambda one: one.ordinal)
-        }
         self.state = IDLE
         #: The step this Workflow last released, None before it has released one.
         #: The held process, and step, this Workflow is opened at (backlog 1126):
@@ -859,7 +855,6 @@ class Workflow(WorkflowContainer):
         for at, process in enumerate(self.processes, start=1):
             process.ordinal = at
             sequence = process.number(sequence)
-        self.steps = {step.id: step for step in self.held_steps}
         if self.focused_step is not None and self.focused_step.id not in self.steps:
             self.focused_step = None
         self._changed()
@@ -1163,6 +1158,12 @@ class Workflow(WorkflowContainer):
     def _path_state(self, step: WorkflowStep) -> str:
         """A release-path endpoint's state in this direction, owned by its Step."""
         return step.state if step in self._observed_steps else "PENDING"
+
+    @property
+    def steps(self) -> dict[str, WorkflowStep]:
+        """Every step it holds, by id, in path order -- the declared workflow-wide order.
+        A view of what its Applications hold, never a second collection kept in step."""
+        return {step.id: step for step in self.held_steps}
 
     # -- the container contract (#2199): it holds its Applications ------------------
 
