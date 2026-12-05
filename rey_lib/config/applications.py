@@ -565,6 +565,11 @@ class Application:
             raise ConfigError(f"Application map answers no action {action!r}.")
         return None
 
+    def subject_reference(self) -> dict[str, Any]:
+        """This Application as a subject (#1955, #2182): its configured name, the
+        ``application_id`` it is configured and opened by."""
+        return {"kind": "application", "application_id": self.name}
+
     def for_console(self, ctx: Any) -> "Application":
         """An independent live Application for one Console opening (#1255)."""
         opened = replace(self)
