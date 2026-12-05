@@ -114,16 +114,13 @@ class IndexContainer:
         return self.child_count > 0
 
     def subject_reference(self) -> dict[str, Any]:
-        """This structural object as a subject (#1955, #2149), by its durable identity: a
-        symbol by its repository and dotted identity, a module by its repository and relative
-        path, a repository or package by its node id (built from keys and paths) -- never a
-        publication-scoped id (code_index_ids_are_publication_scoped)."""
+        """This structural object as a subject (#1955, #2149), by its published identity:
+        a symbol is the code symbol it is (the Code Map's identity); a module is its
+        indexed file; a repository or package is the structure read's own node id."""
         if self.code_symbol_id is not None:
-            return {"kind": CODE_SYMBOL, "repository_key": self.repository_key,
-                    "dotted_identity": self.dotted_identity}
+            return IndexIdentity(CODE_SYMBOL, int(self.code_symbol_id)).subject_reference()
         if self.code_file_id is not None:
-            return {"kind": "code_file", "repository_key": self.repository_key,
-                    "relative_path": self.relative_path}
+            return {"kind": "code_file", "code_file_id": int(self.code_file_id)}
         return {"kind": "code_structure", "node_id": self.node_id}
 
 
@@ -155,6 +152,13 @@ class IndexIdentity:
     kind: str
     id: int
 
+    def subject_reference(self) -> dict[str, Any]:
+        """The published object it identifies, as a subject (#1955, #2149): its kind and its
+        published id under the index's own name for it -- a code symbol by
+        ``code_symbol_id`` (the identity the Code Map is opened by), a class attribute by
+        ``code_class_attribute_id``."""
+        named = "code_class_attribute_id" if self.kind == CLASS_ATTRIBUTE else "code_symbol_id"
+        return {"kind": self.kind, named: self.id}
 
 
 @dataclass(frozen=True)
@@ -207,6 +211,12 @@ class IndexParameter:
     is_optional: bool
     annotation: str | None
 
+    def subject_reference(self, operation: IndexIdentity) -> dict[str, Any]:
+        """This declared input as a subject (#2149): the operation that declares it supplies
+        its identity; the parameter names itself within it."""
+        return {"kind": "code_parameter", "owner": operation.subject_reference(),
+                "name": self.name}
+
 
 @dataclass(frozen=True)
 class IndexArgument:
@@ -231,6 +241,12 @@ class IndexReturnSite:
     has_value: bool
     value_kind: str | None
     value_chain: str | None
+
+    def subject_reference(self, operation: IndexIdentity) -> dict[str, Any]:
+        """This published return as a subject (#2149): the operation it returns from supplies
+        its identity; the return names itself by its published ordinal."""
+        return {"kind": "code_return_site", "owner": operation.subject_reference(),
+                "ordinal": self.ordinal}
 
 
 @dataclass(frozen=True)
@@ -330,12 +346,8 @@ class IndexObject:
         return IndexIdentity(CODE_SYMBOL, int(self.code_symbol_id or 0))
 
     def subject_reference(self) -> dict[str, Any]:
-        """This published object as a subject (#1955, #2149): its durable identity -- its
-        repository and its dotted identity -- never its publication-scoped id
-        (code_index_ids_are_publication_scoped)."""
-        return {"kind": CLASS_ATTRIBUTE if self.code_class_attribute_id is not None else CODE_SYMBOL,
-                "repository_key": self.location.repository_key,
-                "dotted_identity": self.dotted_identity}
+        """This published object as a subject (#1955, #2149): its published identity's."""
+        return self.identity.subject_reference()
 
     @property
     def owner_knowledge(self) -> Knowledge:

@@ -165,11 +165,9 @@ class IndexedDatabaseMember:
         return self.node
 
     def subject_reference(self) -> dict[str, Any]:
-        """This member as a subject (#1955, #2149): its owning object's durable identity
-        and its own kind and name -- never its publication-scoped database node
-        (code_index_ids_are_publication_scoped)."""
-        return {"kind": "indexed_database_member", "owner": self.owner.subject_reference(),
-                "member_kind": self.member_kind, "name": self.name}
+        """This member as a subject (#1955, #2149): its published index identity, its
+        database node -- no live coordinates are invented for it."""
+        return {"kind": "indexed_database_member", "node": self.node}
 
     def details(self) -> dict[str, Any]:
         """What the index publishes of it, as facts."""

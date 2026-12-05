@@ -57,9 +57,8 @@ class ArchitectureArea:
         return self.KIND, self.area_id
 
     def subject_reference(self) -> dict[str, Any]:
-        """This area as a subject (#1955, #2149): its durable area key -- never its
-        generation-scoped id."""
-        return {"kind": self.KIND, "area_key": self.area_key}
+        """This area as a subject (#1955, #2149): its published id."""
+        return {"kind": self.KIND, "inferred_architecture_area_id": self.area_id}
 
     @property
     def is_empty(self) -> bool:
@@ -121,9 +120,8 @@ class ArchitectureObject:
         return self.KIND, self.object_id
 
     def subject_reference(self) -> dict[str, Any]:
-        """This logical object as a subject (#1955, #2149): its durable object key -- never
-        its publication-scoped claim id."""
-        return {"kind": self.KIND, "object_key": self.object_key}
+        """This logical object as a subject (#1955, #2149): its published claim's id."""
+        return {"kind": self.KIND, "canonical_object_id": self.object_id}
 
     @property
     def label(self) -> str:
