@@ -1861,6 +1861,32 @@ class Control:
             }, required=required) or [])
         ]
 
+    def workflow_definition(self, installation: str, *, workflow_name: Optional[str] = None,
+                            workflow_id: Any = None, workflow_process_id: Any = None,
+                            workflow_step_id: Any = None,
+                            required: bool = True) -> list[dict[str, Any]]:
+        """One installation's Workflow definitions, each as the Workflow states it (#2209).
+
+        Rows of control.workflow_definition_vw: ``workflow_id``, ``workflow_name`` and
+        ``definition`` -- nested exactly as :meth:`update_workflow` takes it. Named by
+        its name, its id, or the id of one of its processes or steps; none answers every
+        workflow. The view owns that assembly; nothing here re-derives it.
+        """
+        def given(value: Any) -> Optional[int]:
+            """An id as the routine takes it; None where none is named."""
+            return None if value is None else int(value)
+
+        rows = self._call_rows("get_workflow_definition", {
+            "installation": str(installation),
+            "workflow_name": None if workflow_name is None else str(workflow_name),
+            "workflow_id": given(workflow_id),
+            "workflow_process_id": given(workflow_process_id),
+            "workflow_step_id": given(workflow_step_id),
+        }, required=required) or []
+        return [{**dict(row), "definition": json.loads(row["definition"])
+                 if isinstance(row.get("definition"), str) else row.get("definition")}
+                for row in rows]
+
     def ai_engine_profiles(self, installation: str,
                            required: bool = True) -> list[dict[str, Any]]:
         """The engine profiles available to one installation (#1296).
