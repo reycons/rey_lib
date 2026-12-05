@@ -113,11 +113,6 @@ class WorkflowPart(ABC):
         return f"{self.member_kind}:{self.ordinal}"
 
     @property
-    def root(self) -> Any:
-        """The top of the containers holding it: its container's, or itself."""
-        return self if self.container is None else self.container.root
-
-    @property
     def workflow(self) -> Any:
         """The Workflow it belongs to, as its container answers it (#2165, #2221); None
         while no container holds it. The Workflow answers itself."""
@@ -182,9 +177,9 @@ class WorkflowPart(ABC):
         """Its own controls (#2165, #2204): its Workflow's Run, its three path selections,
         its Workflow's Save while unsaved, and its On/Off -- the same on every part,
         whatever its mode or state."""
-        root = self.root
-        return [root.run_action(), *root.path_selections(self.member_name),
-                *root.save_actions(), self.switch_action()]
+        workflow = self.workflow
+        return [workflow.run_action(), *workflow.path_selections(self.member_name),
+                *workflow.save_actions(), self.switch_action()]
 
     def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
         """Its controls, by its projection key."""
@@ -763,7 +758,7 @@ class WorkflowStep(WorkflowPart):
             "apply_only": self.apply_only,
             "always_run": self.always_run,
             "state": self.state,
-            "on_path": self.root.on_path(self),
+            "on_path": self.workflow.on_path(self),
             "run_id": self.current_run.run_id if self.current_run is not None else None,
         }
 
