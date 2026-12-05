@@ -568,7 +568,7 @@ class WorkflowStepGroup(PathContainer):
     def actions(self) -> list[dict[str, Any]]:
         """Its own controls (#2204): every part's, then its +/- (#2131), which its
         Workflow's map state answers."""
-        return [*super().actions(), self.workflow.members_toggle(self)]
+        return [*super().actions(), self.root.members_toggle(self)]
 
     def subject_reference(self) -> dict[str, Any]:
         """This Step Group as a subject (#1955, #2152): its Workflow supplies its identity;
@@ -671,7 +671,7 @@ class WorkflowStepGroup(PathContainer):
                 "members": [member.key for member in self.members],
                 # Its participation in the path its Workflow releases, and its container
                 # (#2131, #2204, #2206).
-                "on_path": self.workflow.on_path(self),
+                "on_path": self.root.on_path(self),
                 "container": self.container_key}
 
     def group_reads(self) -> list[dict[str, Any]]:
@@ -682,7 +682,7 @@ class WorkflowStepGroup(PathContainer):
         """What it shows (#2204): its domain read, with its mode's hint, its editor and
         whether its Workflow's map shows its members (#2131)."""
         return {**self.domain_read(), "mode_hint": self.mode_hint, "form": self.form(),
-                "expanded": self.workflow.shows_members(self)}
+                "expanded": self.root.shows_members(self)}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""
@@ -1029,7 +1029,7 @@ class WorkflowProcess(PathContainer):
             "enabled": self.enabled,
             "switch_state": self.switch_state,
             "included": self.included,
-            "on_path": self.workflow.on_path(self),
+            "on_path": self.root.on_path(self),
             "config": configured_and_resolved(self.configured_config, self.config),
             "facts": self.facts(),
             "fields": self.fields(),
