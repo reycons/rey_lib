@@ -179,6 +179,14 @@ class WorkflowPart(ABC):
         selected."""
         return []
 
+    def projected_steps(self) -> list[dict[str, Any]]:
+        """The step projections it contributes to its Application's projection (#2218)."""
+        return []
+
+    def projected_groups(self) -> list[dict[str, Any]]:
+        """The Step Group projections it contributes to its Workflow's projection (#2218)."""
+        return []
+
     def part(self, key: str) -> Any:
         """Itself when ``key`` is its projection key, else None; a container also asks
         its members."""
@@ -686,6 +694,10 @@ class WorkflowStep(WorkflowPart):
             "on_path": self.root.on_path(self),
             "run_id": self.current_run.run_id if self.current_run is not None else None,
         }
+
+    def projected_steps(self) -> list[dict[str, Any]]:
+        """Its own projection, which its Application lists among its steps (#2218)."""
+        return [self.projection()]
 
     def domain_read(self) -> dict[str, Any]:
         """Itself and where its execution stands, without presentation (#1199 S3, #2204)."""

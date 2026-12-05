@@ -1142,8 +1142,9 @@ class Workflow(WorkflowContainer):
                 # Every part's own controls, by key, as each declares them (#2204).
                 "actions": self.declared_actions(),
                 "relationships": self.relationships(),
-                # Each group and each Application as it projects itself (#2204).
-                "groups": [group.projection() for group in self.held_groups],
+                # Each group and each Application as it projects itself (#2204), the
+                # groups as its Applications compose them (#2218).
+                "groups": self.projected_groups(),
                 "state": self.state,
                 # On the path Run releases (#1735, #2165).
                 "on_path": self.on_path(self),
@@ -1159,11 +1160,12 @@ class Workflow(WorkflowContainer):
         """What this Workflow is, and where its execution stands (#1199 S3).
 
         Its domain read, independent of how it is presented: identity, whether it
-        is enabled, its state and the step it released, and each process's
-        Application with its steps and their own states and Runs. No presentation
-        (panel type, display commands, display relationships, focus) and nothing it
-        was configured with (settings, contracts, config). Read from the objects
-        already built, under one act, as copies -- nothing is re-read.
+        is enabled, its state, and each process's own domain read -- its path of
+        steps and Step Groups, each group with its members, each step with its own
+        state and Run (#2218). No presentation (forms, controls, display
+        relationships, focus) and nothing it was configured with (settings,
+        contracts, config). Read from the objects already built, under one act, as
+        copies -- nothing is re-read.
         """
         with self._acting:
             return {
@@ -1171,8 +1173,7 @@ class Workflow(WorkflowContainer):
                 "name": self.name,
                 "enabled": self.enabled,
                 "state": self.state,
-                "groups": [group.projection() for group in self.held_groups],
-                # Each Application's own domain read, its steps' within it (#2204).
+                # Each Application's own domain read, its members' within it (#2204).
                 "processes": [process.domain_read() for process in self.processes],
             }
 

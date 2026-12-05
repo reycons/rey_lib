@@ -150,6 +150,14 @@ class WorkflowContainer(WorkflowPart, ABC):
         (#2213): its members' contributions."""
         return self.members_settings()
 
+    def projected_steps(self) -> list[dict[str, Any]]:
+        """The step projections its members contribute, in path order (#2218)."""
+        return [one for member in self.contained for one in member.projected_steps()]
+
+    def projected_groups(self) -> list[dict[str, Any]]:
+        """The Step Group projections its members contribute, in path order (#2218)."""
+        return [one for member in self.contained for one in member.projected_groups()]
+
     def answers_to(self, identifier: str) -> bool:
         """Whether a selector naming ``identifier`` names it (#2165, #2212): its name, while
         it holds a step to select."""
@@ -622,6 +630,16 @@ class WorkflowStepGroup(PathContainer):
         (#2213): its own form, then its members' contributions."""
         return [*self.form(), *self.members_settings()]
 
+    def projected_groups(self) -> list[dict[str, Any]]:
+        """Its own projection, then its members' group projections (#2218)."""
+        return [self.projection(), *super().projected_groups()]
+
+    def domain_read(self) -> dict[str, Any]:
+        """Itself and its members' domain reads, without presentation (#2218)."""
+        return {"type": "group", "name": self.name, "ordinal": self.ordinal,
+                "mode": self.mode, "enabled": self.enabled, "state": self.state,
+                "members": [member.domain_read() for member in self.members]}
+
     def projection(self) -> dict[str, Any]:
         """What it is and holds, by the keys the Workflow projects its parts under."""
         return {"subject_reference": self.subject_reference(),
@@ -979,14 +997,15 @@ class WorkflowProcess(PathContainer):
             "facts": self.facts(),
             "fields": self.fields(),
             "form": self.form(),
-            "steps": [step.projection() for step in self.held_steps],
+            "steps": self.projected_steps(),
         }
 
     def domain_read(self) -> dict[str, Any]:
-        """Itself and its steps' domain reads, without presentation (#1199 S3, #2204)."""
+        """Itself and its path members' domain reads, without presentation (#1199 S3,
+        #2204, #2218)."""
         return {"ordinal": self.ordinal, "name": self.name,
                 "application": self.application.name, "enabled": self.enabled,
-                "steps": [step.domain_read() for step in self.held_steps]}
+                "path": [member.domain_read() for member in self.path]}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""
