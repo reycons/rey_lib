@@ -65,7 +65,7 @@ from rey_lib.logs import (
 from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_process import (
-    OnOffContainer, WorkflowProcess, WorkflowStepGroup, in_order, position_at,
+    WorkflowContainer, WorkflowProcess, WorkflowStepGroup, in_order, position_at,
 )
 from rey_lib.workflow.workflow_step import (
     RUNNING, WorkflowStep, definition_section, fixed_field, form_fields, setting_form,
@@ -94,7 +94,7 @@ _RUN_OPERATION = "run"
 _STEP_OUTCOMES = frozenset({SUCCEEDED, FAILED, SKIPPED, NOT_RUN})
 
 
-class Workflow(OnOffContainer):
+class Workflow(WorkflowContainer):
     """A fully hydrated workflow: its governed state, groups, applications and steps.
 
     Attributes
@@ -218,8 +218,10 @@ class Workflow(OnOffContainer):
                     f"workflow '{name}': process '{process.name}' already belongs to "
                     f"workflow '{process.workflow.name}'."
                 )
-        # Its Application instances, in order; each owns its path of steps and groups.
-        self.processes: tuple[WorkflowProcess, ...] = tuple(processes)
+        # Its Application instances, in order, held as its own (#2199); each owns its
+        # path of steps and groups.
+        self.processes: tuple[WorkflowProcess, ...] = ()
+        self._contain(processes)
         steps = [step for process in self.processes for step in process.steps]
         seen: dict[int, str] = {}
         for step in steps:
@@ -233,8 +235,6 @@ class Workflow(OnOffContainer):
         self.steps: dict[str, WorkflowStep] = {
             one.id: one for one in sorted(steps, key=lambda one: one.ordinal)
         }
-        for process in self.processes:
-            process.workflow = self
         self.state = IDLE
         #: The step this Workflow last released, None before it has released one.
         #: The held process, and step, this Workflow is opened at (backlog 1126):
@@ -282,7 +282,7 @@ class Workflow(OnOffContainer):
         Each group is owned by the Application path, or the group, that holds it
         (#2132); this is a reading of them, not a second membership.
         """
-        return tuple(group for process in self.processes for group in process.groups)
+        return self.held_groups
 
     def toggle_group(self, ordinal: Any) -> None:
         """Show or hide a Step Group's members on its map, the group's +/- (#2131).
@@ -714,10 +714,7 @@ class Workflow(OnOffContainer):
                 f"for this workflow.")
         process = WorkflowProcess(name=name, ordinal=0, application=instantiated,
                                   config=None, steps=())
-        process.workflow = self
-        processes = list(self.processes)
-        processes.insert(landed, process)
-        self.processes = tuple(processes)
+        self.insert(process, landed)
         self.renumber()
         return process
 
@@ -744,8 +741,7 @@ class Workflow(OnOffContainer):
                     f"workflow '{self.name}' holds no such process '{process.name}'.")
         else:
             process = self._process_named(name)
-        self.processes = tuple(one for one in self.processes if one is not process)
-        process.workflow = None
+        self.take(process)
         if self.focused_process is process:
             self.focused_process, self.focused_step = None, None
         self.renumber()
@@ -761,13 +757,7 @@ class Workflow(OnOffContainer):
                 ``to`` names no position.
         """
         self.refuse_edit_while_directing()
-        process = self._process_named(name)
-        position = position_at(to, len(self.processes), f"workflow '{self.name}': process")
-        if self.processes.index(process) == position:
-            return
-        processes = [one for one in self.processes if one is not process]
-        processes.insert(position, process)
-        self.processes = tuple(processes)
+        self.move(self._process_named(name).name, to)
         self.renumber()
 
     def move_step_to_process(self, step: str, source: WorkflowProcess,
@@ -803,9 +793,9 @@ class Workflow(OnOffContainer):
             raise AppError(
                 f"workflow '{self.name}': step '{step}' is already in process "
                 f"'{source.name}'; a step moves within its process with move_step.")
-        moved = next((one for one in source.steps if one.id == step), None)
-        if moved is None:
-            raise AppError(f"process '{source.name}' holds no step '{step}'.")
+        moved = source.member(step)
+        if moved.member_kind != WorkflowStep.member_kind:
+            raise AppError(f"process '{source.name}': '{step}' is a group, not a step.")
         # By identity, as WorkflowProcess binds a step: the destination's application
         # must publish the very operation the step instantiates.
         if not any(moved.operation is one for one in destination.application.workflow_operations):
@@ -813,14 +803,25 @@ class Workflow(OnOffContainer):
                 f"workflow '{self.name}': process '{destination.name}' instantiates "
                 f"application '{destination.application.name}', which does not publish "
                 f"step '{step}''s operation '{moved.operation.name}'.")
-        position = position_at(to, len(destination.steps) + 1,
-                               f"process '{destination.name}': step")
-        source.steps = tuple(one for one in source.steps if one is not moved)
-        steps = list(destination.steps)
-        steps.insert(position, moved)
-        destination.steps = tuple(steps)
-        moved.process = destination
+        # Each container moves it through its own operations (#2199): the source lets it
+        # go, the destination holds it at the position given among its path members.
+        position_at(to, len(destination.contained) + 1, f"process '{destination.name}': step")
+        destination.insert(source.take(moved), to)
         self.renumber()
+
+    def require_free_name(self, name: str, what: str) -> None:
+        """Refuse a blank name, or one a step or group of this Workflow already has.
+
+        Steps and Step Groups share one namespace in a Workflow: a selection names
+        either (#2132).
+
+        Raises:
+            AppError: For a blank or taken name.
+        """
+        if not str(name or "").strip():
+            raise AppError(f"{what} needs a name.")
+        if name in self.steps or any(one.name == name for one in self.groups):
+            raise AppError(f"workflow '{self.name}' already has a step or group '{name}'.")
 
     def _process_named(self, name: str) -> WorkflowProcess:
         """This Workflow's process of that name.
@@ -867,23 +868,13 @@ class Workflow(OnOffContainer):
         a group before its members -- as control.workflow_update stores them
         (#2132). ``steps`` follows.
         """
-        ordered: list[WorkflowStep] = []
+        # Its Applications are numbered 1.. among themselves; each numbers its own path on
+        # the one sequence steps and groups share (WorkflowContainer.number, #2199).
         sequence = 0
-
-        def number(members: Sequence[Any]) -> None:
-            nonlocal sequence
-            for member in members:
-                sequence += 1
-                member.ordinal = sequence
-                if isinstance(member, WorkflowStepGroup):
-                    number(member.members)
-                else:
-                    ordered.append(member)
-
         for at, process in enumerate(self.processes, start=1):
             process.ordinal = at
-            number(process.path)
-        self.steps = {step.id: step for step in ordered}
+            sequence = process.number(sequence)
+        self.steps = {step.id: step for step in self.held_steps}
         if self.focused_step is not None and self.focused_step.id not in self.steps:
             self.focused_step = None
         self._changed()
@@ -1289,17 +1280,16 @@ class Workflow(OnOffContainer):
         """A release-path endpoint's state in this direction, owned by its Step."""
         return step.state if step in self._observed_steps else "PENDING"
 
-    # -- its On/Off, as every container switches (OnOffContainer, #2168) -------
+    # -- the container contract (#2199): it holds its Applications ------------------
 
     @property
-    def switched_members(self) -> Sequence[Any]:
-        """Its Applications."""
+    def contained(self) -> tuple[WorkflowProcess, ...]:
+        """Its Applications, in order."""
         return self.processes
 
-    @property
-    def held_steps(self) -> Iterable[WorkflowStep]:
-        """Every step it holds."""
-        return self.steps.values()
+    def _contain(self, members: Sequence[Any]) -> None:
+        """Hold exactly ``members`` as its Applications, in that order, as its own."""
+        self.processes = self._adopt(members)
 
     @property
     def switch_label(self) -> str:

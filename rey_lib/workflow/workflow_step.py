@@ -165,7 +165,6 @@ class WorkflowStep:
         if not isinstance(enabled, bool):
             raise AppError(f"step '{id}': enabled must be a boolean.")
         self.enabled = enabled
-        self.process: Optional["WorkflowProcess"] = None
         self.state = PENDING
         self.current_run: Optional[Run] = None
         self._observer: Any = None
@@ -396,6 +395,42 @@ class WorkflowStep:
         """Whether it takes part in execution (#2165): its own On/Off, which a container's
         switch has already set and which may since have been switched on its own."""
         return self.enabled
+
+    # -- a member of a container (#2199) ------------------------------------------
+
+    #: What it is among a path's members: a step, beside groups.
+    member_kind = "step"
+    #: The container holding it -- its Application path or a Step Group; set by it.
+    container: Any = None
+
+    @property
+    def process(self) -> Optional["WorkflowProcess"]:
+        """The Application instance it belongs to: its container's; None until held."""
+        return None if self.container is None else self.container.application_process
+
+    @property
+    def member_name(self) -> str:
+        """The name a container finds it by: its id."""
+        return self.id
+
+    @property
+    def key(self) -> str:
+        """Its projection key, ``step:N``."""
+        return f"{self.member_kind}:{self.ordinal}"
+
+    @property
+    def held_steps(self) -> tuple["WorkflowStep", ...]:
+        """The steps it stands for: itself."""
+        return (self,)
+
+    @property
+    def held_groups(self) -> tuple[Any, ...]:
+        """The Step Groups it holds: none."""
+        return ()
+
+    def number(self, sequence: int) -> int:
+        """Number what it holds on from ``sequence``: nothing; ``sequence`` stands."""
+        return sequence
 
     def update(self, name: str, value: Any) -> None:
         """Edit one configured setting of this live step (#1325); nothing is written.

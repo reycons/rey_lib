@@ -46,51 +46,73 @@ __all__ = ["WorkflowProcess", "WorkflowStepGroup"]
 GROUP_MODES = ("sequential", "parallel")
 
 
-class OnOffContainer(ABC):
-    """The one On/Off behaviour every Workflow container shares (#2165, #2168): the
-    Workflow, an Application and a Step Group.
+class WorkflowContainer(ABC):
+    """The one container contract of a Workflow (#2165, #2199): the Workflow, an
+    Application and a Step Group.
 
-    Switching a container sets its own setting and every member's, recursively,
-    replacing theirs. A member switched afterwards keeps its own setting, and its
-    containers' settings are not changed by it. A container takes part in execution
-    while it holds a step that does -- so an Off container never keeps a step that was
-    switched On after it from executing.
+    A container owns its immediate members: their order, the structural changes to
+    them, their numbering and the propagation of its On/Off. It talks only to its
+    immediate members, each of which does the same with its own -- recursion is the
+    members' answer, never a walk from outside. Every member knows the container
+    holding it (``container``).
 
-    Each container states its members (``switched_members``), the steps it holds
-    (``held_steps``), how a refusal names it (``switch_label``) and the Workflow it is
-    edited within (``_editing``).
+    A container states its members (``contained``), holds a new order of them
+    (``_contain``), says how a refusal names it (``switch_label``) and the Workflow it
+    is edited within (``_editing``).
 
     Attributes
     ----------
     enabled : bool
         Its own On/Off.
+    container : WorkflowContainer | None
+        The container holding it; None for the Workflow.
     """
 
     enabled: bool
+    container: Optional["WorkflowContainer"] = None
 
     @property
     @abstractmethod
-    def switched_members(self) -> Sequence[Any]:
-        """Its immediate members, each switched with it."""
+    def contained(self) -> tuple[Any, ...]:
+        """Its immediate members, in order."""
 
-    @property
     @abstractmethod
-    def held_steps(self) -> Iterable[WorkflowStep]:
-        """Every step it holds, nested ones included."""
+    def _contain(self, members: Sequence[Any]) -> None:
+        """Hold exactly ``members``, in that order (see :meth:`_adopt`)."""
 
     @property
     @abstractmethod
     def switch_label(self) -> str:
-        """How a refusal of its switch names it."""
+        """How a refusal names it."""
 
     @abstractmethod
     def _editing(self) -> "Workflow":
         """The Workflow it is edited within, while it may be edited."""
 
+    def _adopt(self, members: Sequence[Any]) -> tuple[Any, ...]:
+        """Make each of ``members`` its own: each knows it as its container."""
+        for member in members:
+            member.container = self
+        return tuple(members)
+
+    # -- what it holds, as its members state it -----------------------------------
+
+    @property
+    def held_steps(self) -> tuple[WorkflowStep, ...]:
+        """Every step it holds, nested ones included, in path order."""
+        return tuple(step for member in self.contained for step in member.held_steps)
+
+    @property
+    def held_groups(self) -> tuple["WorkflowStepGroup", ...]:
+        """Every Step Group it holds, nested ones included, in path order."""
+        return tuple(group for member in self.contained for group in member.held_groups)
+
     @property
     def included(self) -> bool:
         """Whether it takes part in execution: it holds a step that does."""
         return any(step.included for step in self.held_steps)
+
+    # -- its On/Off -------------------------------------------------------------------
 
     def set_enabled(self, enabled: Any) -> None:
         """Switch it On or Off, and every member with it, recursively.
@@ -105,12 +127,168 @@ class OnOffContainer(ABC):
         if not isinstance(enabled, bool):
             raise AppError(f"{self.switch_label}: enabled must be a boolean.")
         self.enabled = enabled
-        for member in self.switched_members:
+        for member in self.contained:
             member.set_enabled(enabled)
         workflow.renumber()
 
+    # -- its order --------------------------------------------------------------------
 
-class WorkflowStepGroup(OnOffContainer):
+    def number(self, sequence: int) -> int:
+        """Number its members on from ``sequence``, each before what it holds -- the one
+        sequence steps and groups share, as control.workflow_update stores it (#2132).
+        Answers the last number given."""
+        for member in self.contained:
+            sequence += 1
+            member.ordinal = sequence
+            sequence = member.number(sequence)
+        return sequence
+
+    # -- its structure ----------------------------------------------------------------
+
+    def member(self, name: str) -> Any:
+        """Its immediate member of that name.
+
+        Raises:
+            AppError: When it holds none; a nested member is its own container's.
+        """
+        found = next((one for one in self.contained if one.member_name == name), None)
+        if found is None:
+            raise AppError(f"{self.switch_label} holds no member '{name}'.")
+        return found
+
+    def place(self, member: Any, after: Optional[str] = None) -> None:
+        """Hold ``member`` after the immediate member ``after`` names, or at the end."""
+        held = list(self.contained)
+        held.insert(len(held) if after is None else held.index(self.member(after)) + 1, member)
+        self._contain(held)
+
+    def insert(self, member: Any, position: int) -> None:
+        """Hold ``member`` at ``position`` (0-based) among its members.
+
+        Raises:
+            AppError: When ``position`` names no place among them.
+        """
+        held = list(self.contained)
+        held.insert(position_at(position, len(held) + 1, f"{self.switch_label}: member"), member)
+        self._contain(held)
+
+    def take(self, member: Any) -> Any:
+        """Let go of ``member`` -- one of its own, or the one its name names -- and answer it.
+
+        Raises:
+            AppError: When it holds no such member.
+        """
+        held = member if not isinstance(member, str) else self.member(member)
+        if not any(one is held for one in self.contained):
+            raise AppError(f"{self.switch_label} holds no such member.")
+        self._contain([one for one in self.contained if one is not held])
+        held.container = None
+        return held
+
+    def move(self, name: str, to: Any) -> None:
+        """Move its immediate member of that name to position ``to`` (0-based).
+
+        Raises:
+            AppError: When it holds no such member, or ``to`` names no position.
+        """
+        moved = self.member(name)
+        held = self.contained
+        position = position_at(to, len(held), f"{self.switch_label}: member")
+        if held.index(moved) == position:
+            return
+        reordered = [one for one in held if one is not moved]
+        reordered.insert(position, moved)
+        self._contain(reordered)
+
+
+class PathContainer(WorkflowContainer):
+    """An Application path or a Step Group (#2132, #2199): the containers that hold
+    steps of one Application and Step Groups, edited the same way.
+
+    States the Application instance its steps belong to (``application_process``).
+    """
+
+    @property
+    @abstractmethod
+    def application_process(self) -> "WorkflowProcess":
+        """The Application instance whose steps it holds."""
+
+    def add_step(self, operation: str, name: str, after: Optional[str] = None) -> WorkflowStep:
+        """Add a step of its Application to its members, after ``after`` or at the end.
+
+        Only the working definition changes; it is written when the Workflow is saved.
+        The step starts from its operation's contract_sample, apply_only and always_run
+        false.
+
+        Raises:
+            AppError: While the Workflow runs, outside a Workflow, for a blank or taken
+                name, an ``after`` it does not hold, or an operation the application
+                does not publish or approve.
+        """
+        workflow = self._editing()
+        step = self.application_process.new_step(workflow, operation, name)
+        self.place(step, after)
+        workflow.adopt(step)
+        workflow.renumber()
+        return step
+
+    def remove_step(self, name: str) -> None:
+        """Remove one of its own member steps; a nested one is its own group's (#2132).
+
+        Raises:
+            AppError: While the Workflow runs, or when it holds no step of that name.
+        """
+        workflow = self._editing()
+        self.take(self._member_of_kind(name, WorkflowStep.member_kind))
+        workflow.renumber()
+
+    def move_step(self, name: str, to: int) -> None:
+        """Move one of its own member steps to position ``to`` (0-based)."""
+        workflow = self._editing()
+        self.move(self._member_of_kind(name, WorkflowStep.member_kind).member_name, to)
+        workflow.renumber()
+
+    def add_group(self, name: str, mode: str = "sequential",
+                  after: Optional[str] = None) -> "WorkflowStepGroup":
+        """Add an empty Step Group to its members, after ``after`` or at the end.
+
+        Raises:
+            AppError: While the Workflow runs, for a blank or taken name, an invalid
+                mode, or an ``after`` it does not hold.
+        """
+        workflow = self._editing()
+        workflow.require_free_name(name, f"{self.switch_label}: a new group")
+        group = WorkflowStepGroup(name=name, mode=mode)
+        self.place(group, after)
+        workflow.renumber()
+        return group
+
+    def remove_group(self, name: str) -> None:
+        """Remove one of its own member groups, with the members it holds."""
+        workflow = self._editing()
+        self.take(self._member_of_kind(name, WorkflowStepGroup.member_kind))
+        workflow.renumber()
+
+    def move_group(self, name: str, to: int) -> None:
+        """Move one of its own member groups to position ``to`` (0-based)."""
+        workflow = self._editing()
+        self.move(self._member_of_kind(name, WorkflowStepGroup.member_kind).member_name, to)
+        workflow.renumber()
+
+    def _member_of_kind(self, name: str, kind: str) -> Any:
+        """Its immediate member of that name, which must be a ``kind`` (step or group).
+
+        Raises:
+            AppError: When it holds none, or that member is of the other kind.
+        """
+        found = self.member(name)
+        if found.member_kind != kind:
+            raise AppError(f"{self.switch_label}: '{name}' is a {found.member_kind}, "
+                           f"not a {kind}.")
+        return found
+
+
+class WorkflowStepGroup(PathContainer):
     """One ordered position in an Application's path, holding Steps and Step Groups.
 
     A Step Group belongs to one WorkflowProcess (the Application instance) and
@@ -152,10 +330,23 @@ class WorkflowStepGroup(OnOffContainer):
         self.enabled = enabled
         self.ordinal = ordinal
         self.governed_id = governed_id
-        self.members: tuple[Any, ...] = tuple(members)
-        self.process: Optional["WorkflowProcess"] = None
+        self.members: tuple[Any, ...] = ()
+        self._contain(members)
         #: Its own execution state: PENDING, RUNNING, then SUCCEEDED or FAILED.
         self.state = "PENDING"
+
+    #: What it is among a path's members (#2199): a group, beside steps.
+    member_kind = "group"
+
+    @property
+    def member_name(self) -> str:
+        """The name a container finds it by."""
+        return self.name
+
+    @property
+    def key(self) -> str:
+        """Its projection key, ``group:N``."""
+        return f"{self.member_kind}:{self.ordinal}"
 
     def subject_reference(self) -> dict[str, Any]:
         """This Step Group as a subject (#1955, #2152): its Workflow supplies its identity;
@@ -172,33 +363,46 @@ class WorkflowStepGroup(OnOffContainer):
         return {"sequential": "Sequential: Members execute in order.",
                 "parallel": "Parallel: Members may execute concurrently."}[self.mode]
 
-    @property
-    def steps(self) -> tuple[WorkflowStep, ...]:
-        """Every step it holds, nested ones included, in path order."""
-        return tuple(step for member in self.members for step in _steps_of(member))
+    # -- the container contract (#2199) -------------------------------------------
 
     @property
-    def groups(self) -> tuple["WorkflowStepGroup", ...]:
-        """Itself and every group nested in it, in path order."""
-        return (self, *(group for member in self.members
-                        if isinstance(member, WorkflowStepGroup) for group in member.groups))
-
-    # -- its On/Off, as every container switches (OnOffContainer, #2168) ---------
-
-    @property
-    def switched_members(self) -> Sequence[Any]:
-        """Its immediate members."""
+    def contained(self) -> tuple[Any, ...]:
+        """Its immediate members, Steps and Step Groups, in order."""
         return self.members
 
-    @property
-    def held_steps(self) -> Iterable[WorkflowStep]:
-        """Every step it holds."""
-        return self.steps
+    def _contain(self, members: Sequence[Any]) -> None:
+        """Hold exactly ``members``, in that order, as its own."""
+        self.members = self._adopt(members)
 
     @property
     def switch_label(self) -> str:
         """How a refusal names it."""
         return f"step group '{self.name}'"
+
+    @property
+    def process(self) -> Optional["WorkflowProcess"]:
+        """The Application instance whose path holds it: its container's; None until held."""
+        return None if self.container is None else self.container.application_process
+
+    @property
+    def application_process(self) -> "WorkflowProcess":
+        """The Application instance whose path holds it."""
+        return self.process
+
+    @property
+    def held_groups(self) -> tuple["WorkflowStepGroup", ...]:
+        """Itself, then every group nested in it, in path order."""
+        return (self, *super().held_groups)
+
+    @property
+    def steps(self) -> tuple[WorkflowStep, ...]:
+        """Every step it holds, nested ones included, in path order."""
+        return self.held_steps
+
+    @property
+    def groups(self) -> tuple["WorkflowStepGroup", ...]:
+        """Itself and every group nested in it, in path order."""
+        return self.held_groups
 
     def update(self, name: str, value: Any) -> None:
         """Edit this group's execution mode; the Workflow's Save persists it."""
@@ -234,62 +438,8 @@ class WorkflowStepGroup(OnOffContainer):
                 "mode_hint": self.mode_hint, "enabled": self.enabled,
                 "included": self.included, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
-                "members": [_member_key(member) for member in self.members],
+                "members": [member.key for member in self.members],
                 "form": self.form()}
-
-    # -- its own members (#2132), by the rules its Application path follows --------
-
-    def add_step(self, operation: str, name: str, after: Optional[str] = None) -> WorkflowStep:
-        """Add a step of its Application to its members, after ``after`` or at the end."""
-        workflow = self._editing()
-        step = self.process._new_step(workflow, operation, name)
-        _place(self, step, after)
-        workflow.adopt(step)
-        workflow.renumber()
-        return step
-
-    def remove_step(self, name: str) -> None:
-        """Remove one of its own member steps from the working definition."""
-        workflow = self._editing()
-        if isinstance(_named(self, name), WorkflowStepGroup):
-            raise AppError(f"step group '{self.name}': '{name}' is a group, not a step.")
-        _remove(self, name)
-        workflow.renumber()
-
-    def move_step(self, name: str, to: int) -> None:
-        """Move one of its own member steps to position ``to`` (0-based)."""
-        workflow = self._editing()
-        if isinstance(_named(self, name), WorkflowStepGroup):
-            raise AppError(f"step group '{self.name}': '{name}' is a group, not a step.")
-        _move(self, name, to)
-        workflow.renumber()
-
-    def add_group(self, name: str, mode: str = "sequential",
-                  after: Optional[str] = None) -> "WorkflowStepGroup":
-        """Add an empty nested Step Group to its members, after ``after`` or at the end."""
-        workflow = self._editing()
-        _free_name(workflow, name, f"step group '{self.name}': a new group")
-        group = WorkflowStepGroup(name=name, mode=mode)
-        group.process = self.process
-        _place(self, group, after)
-        workflow.renumber()
-        return group
-
-    def remove_group(self, name: str) -> None:
-        """Remove one of its own nested groups, with the members it holds."""
-        workflow = self._editing()
-        if not isinstance(_named(self, name), WorkflowStepGroup):
-            raise AppError(f"step group '{self.name}': '{name}' is a step, not a group.")
-        _remove(self, name)
-        workflow.renumber()
-
-    def move_group(self, name: str, to: int) -> None:
-        """Move one of its own nested groups to position ``to`` (0-based)."""
-        workflow = self._editing()
-        if not isinstance(_named(self, name), WorkflowStepGroup):
-            raise AppError(f"step group '{self.name}': '{name}' is a step, not a group.")
-        _move(self, name, to)
-        workflow.renumber()
 
     def execute(self, start: Callable[[Any, bool], Future], admitted: Callable[[Any], bool],
                 blocked: bool) -> Future:
@@ -393,86 +543,6 @@ def _all_of(futures: Sequence[Future]) -> Future:
     return done
 
 
-def _held(container: Any) -> tuple[Any, ...]:
-    """A container's immediate members: an Application path or a group's members."""
-    return container.path if isinstance(container, WorkflowProcess) else container.members
-
-
-def _hold(container: Any, members: Sequence[Any]) -> None:
-    """Set a container's immediate members, in order."""
-    if isinstance(container, WorkflowProcess):
-        container.path = tuple(members)
-    else:
-        container.members = tuple(members)
-
-
-def _named(container: Any, name: str) -> Any:
-    """The container's immediate member of that name, Step or Step Group.
-
-    Raises:
-        AppError: When it holds none; a nested member is its own group's to edit.
-    """
-    found = next((one for one in _held(container)
-                  if (one.name if isinstance(one, WorkflowStepGroup) else one.id) == name),
-                 None)
-    if found is None:
-        raise AppError(f"'{_label(container)}' holds no step or group '{name}'.")
-    return found
-
-
-def _label(container: Any) -> str:
-    return container.name
-
-
-def _free_name(workflow: "Workflow", name: str, what: str) -> None:
-    """Refuse a blank name, or one a step or group of the Workflow already has.
-
-    Steps and Step Groups share one namespace: a selection names either (#2132).
-    """
-    if not str(name or "").strip():
-        raise AppError(f"{what} needs a name.")
-    if name in workflow.steps or any(one.name == name for one in workflow.groups):
-        raise AppError(f"workflow '{workflow.name}' already has a step or group '{name}'.")
-
-
-def _place(container: Any, member: Any, after: Optional[str]) -> None:
-    """Put ``member`` after the immediate member ``after`` names, or at the end."""
-    held = list(_held(container))
-    landed = len(held) if after is None else held.index(_named(container, after)) + 1
-    held.insert(landed, member)
-    _hold(container, held)
-
-
-def _remove(container: Any, name: str) -> Any:
-    """Take the immediate member of that name out of the container; it is answered."""
-    member = _named(container, name)
-    _hold(container, [one for one in _held(container) if one is not member])
-    return member
-
-
-def _move(container: Any, name: str, to: int) -> None:
-    """Move the immediate member of that name to position ``to`` (0-based)."""
-    member = _named(container, name)
-    held = _held(container)
-    position = position_at(to, len(held), f"'{_label(container)}': member")
-    if held.index(member) == position:
-        return
-    reordered = [one for one in held if one is not member]
-    reordered.insert(position, member)
-    _hold(container, reordered)
-
-
-def _steps_of(member: Any) -> tuple[WorkflowStep, ...]:
-    """The steps a path member stands for: itself, or a group's steps in order."""
-    return member.steps if isinstance(member, WorkflowStepGroup) else (member,)
-
-
-def _member_key(member: Any) -> str:
-    """A path member's key, as the Workflow projects it: ``step:N`` or ``group:N``."""
-    kind = "group" if isinstance(member, WorkflowStepGroup) else "step"
-    return f"{kind}:{member.ordinal}"
-
-
 def position_at(to: Any, count: int, what: str) -> int:
     """``to`` as a 0-based position among ``count`` parts, or a refusal (#1325).
 
@@ -484,7 +554,7 @@ def position_at(to: Any, count: int, what: str) -> int:
     return to
 
 
-class WorkflowProcess(OnOffContainer):
+class WorkflowProcess(PathContainer):
     """One Application instantiated in a workflow, with its configuration and steps.
 
     Attributes
@@ -574,7 +644,17 @@ class WorkflowProcess(OnOffContainer):
         # By identity: a step is bound to the operation object its Application
         # published, so an equal operation another Application publishes is not it.
         published = application.workflow_operations
-        self.path: tuple[Any, ...] = tuple(steps if path is None else path)
+        given = tuple(steps if path is None else path)
+        for member in given:
+            if member.container is not None:
+                raise AppError(
+                    f"process '{name}': '{member.member_name}' already belongs to "
+                    f"{member.container.switch_label}."
+                )
+        # Its path, held as its own (#2199): each member, and so each step and group
+        # under it, belongs to this Application through its containers.
+        self.path: tuple[Any, ...] = ()
+        self._contain(given)
         for step in self.steps:
             if not any(step.operation is one for one in published):
                 raise AppError(
@@ -582,16 +662,24 @@ class WorkflowProcess(OnOffContainer):
                     f"'{step.operation.name}', which application "
                     f"'{application.name}' does not publish."
                 )
-            if step.process is not None:
-                raise AppError(
-                    f"process '{name}': step '{step.id}' already belongs to process "
-                    f"'{step.process.name}'."
-                )
-        for step in self.steps:
-            step.process = self
-        for group in self.groups:
-            group.process = self
-        self.workflow: Optional["Workflow"] = None
+
+    #: What it is among a Workflow's members (#2199).
+    member_kind = "process"
+
+    @property
+    def workflow(self) -> Optional["Workflow"]:
+        """The Workflow holding it -- its container -- None before one holds it."""
+        return self.container
+
+    @property
+    def member_name(self) -> str:
+        """The name its Workflow finds it by."""
+        return self.name
+
+    @property
+    def key(self) -> str:
+        """Its projection key, ``process:N``."""
+        return f"{self.member_kind}:{self.ordinal}"
 
     def subject_reference(self) -> dict[str, Any]:
         """This Application path as a subject (#1955, #2152): its Workflow supplies its
@@ -600,75 +688,48 @@ class WorkflowProcess(OnOffContainer):
                 "workflow": None if self.workflow is None else self.workflow.subject_reference(),
                 "name": self.name}
 
-    @property
-    def steps(self) -> tuple[WorkflowStep, ...]:
-        """Every step of its path, those in groups included, in path order."""
-        return tuple(step for member in self.path for step in _steps_of(member))
+    # -- the container contract (#2199) -------------------------------------------
 
     @property
-    def groups(self) -> tuple[WorkflowStepGroup, ...]:
-        """Every Step Group of its path, nested ones included, in path order."""
-        return tuple(group for member in self.path
-                     if isinstance(member, WorkflowStepGroup) for group in member.groups)
-
-    # -- its On/Off, as every container switches (OnOffContainer, #2168) ---------
-
-    @property
-    def switched_members(self) -> Sequence[Any]:
-        """The members of its path."""
+    def contained(self) -> tuple[Any, ...]:
+        """The members of its path, Steps and Step Groups, in order."""
         return self.path
 
-    @property
-    def held_steps(self) -> Iterable[WorkflowStep]:
-        """Every step of its path."""
-        return self.steps
+    def _contain(self, members: Sequence[Any]) -> None:
+        """Hold exactly ``members`` as its path, in that order, as its own."""
+        self.path = self._adopt(members)
 
     @property
     def switch_label(self) -> str:
         """How a refusal names it."""
         return f"process '{self.name}'"
 
-    # -- editing its steps (#1325) -------------------------------------------
+    @property
+    def application_process(self) -> "WorkflowProcess":
+        """Itself: the Application instance whose steps its path holds."""
+        return self
 
-    def add_step(self, operation: str, name: str, after: Optional[str] = None) -> WorkflowStep:
-        """Add a step instantiating one of its application's operations.
+    @property
+    def steps(self) -> tuple[WorkflowStep, ...]:
+        """Every step of its path, those in groups included, in path order."""
+        return self.held_steps
 
-        Only the working definition changes; it is written when the Workflow is
-        saved. The step is bound through the Workflow's approved implementation
-        catalog, its settings start from the operation's contract_sample, and
-        apply_only and always_run start false. It goes after the step ``after``
-        names, which must be one of this process's, or at the end of this
-        process's steps; the Workflow-wide order is restated.
+    @property
+    def groups(self) -> tuple[WorkflowStepGroup, ...]:
+        """Every Step Group of its path, nested ones included, in path order."""
+        return self.held_groups
 
-        Args:
-            operation: The operation, as the application publishes it.
-            name: The step's name: not blank, and no other step of the Workflow
-                has it.
-            after: The step of this process it follows, or None for the end.
+    def new_step(self, workflow: "Workflow", operation: str, name: str) -> WorkflowStep:
+        """A new step of this Application, for its path or one of its groups.
 
-        Returns:
-            The step added.
-
-        Raises:
-            AppError: While the Workflow runs, outside a Workflow, for a blank or
-                taken name, an ``after`` this process does not hold, or an
-                operation the application does not publish or approve.
-        """
-        workflow = self._editing()
-        step = self._new_step(workflow, operation, name)
-        _place(self, step, after)
-        workflow.adopt(step)
-        workflow.renumber()
-        return step
-
-    def _new_step(self, workflow: "Workflow", operation: str, name: str) -> WorkflowStep:
-        """A new step of this Application, for this path or one of its groups.
+        Bound through the Workflow's approved implementation catalog; its settings start
+        from the operation's contract_sample, apply_only and always_run false.
 
         Raises:
             AppError: For a blank name, a name a step or group already has, or an
                 operation the application does not publish or approve.
         """
-        _free_name(workflow, name, f"process '{self.name}': a new step")
+        workflow.require_free_name(name, f"process '{self.name}': a new step")
         published = next((one for one in self.application.workflow_operations
                           if one.name == operation), None)
         sample = deepcopy(dict(published.contract_sample)) if published is not None else {}
@@ -685,84 +746,6 @@ class WorkflowProcess(OnOffContainer):
             apply_only=False,
             always_run=False,
         )
-        step.process = self
-        return step
-
-    def remove_step(self, name: str) -> None:
-        """Remove one of its own path's steps from the working definition.
-
-        A step held by a Step Group is that group's to remove (#2132). Nothing is
-        written.
-
-        Raises:
-            AppError: While the Workflow runs, outside a Workflow, or when its path
-                holds no step of that name.
-        """
-        workflow = self._editing()
-        _remove(self, self._step_named(name).id)
-        workflow.renumber()
-
-    def add_group(self, name: str, mode: str = "sequential",
-                  after: Optional[str] = None) -> WorkflowStepGroup:
-        """Add an empty Step Group to its own path, after ``after`` or at the end.
-
-        Raises:
-            AppError: While the Workflow runs, for a blank or taken name, an invalid
-                mode, or an ``after`` its path does not hold.
-        """
-        workflow = self._editing()
-        _free_name(workflow, name, f"process '{self.name}': a new group")
-        group = WorkflowStepGroup(name=name, mode=mode)
-        group.process = self
-        _place(self, group, after)
-        workflow.renumber()
-        return group
-
-    def remove_group(self, name: str) -> None:
-        """Remove one of its own path's groups, with the members it holds."""
-        workflow = self._editing()
-        _remove(self, self._group_named(name).name)
-        workflow.renumber()
-
-    def move_group(self, name: str, to: int) -> None:
-        """Move one of its own path's groups to position ``to`` (0-based)."""
-        workflow = self._editing()
-        _move(self, self._group_named(name).name, to)
-        workflow.renumber()
-
-    def _group_named(self, name: str) -> WorkflowStepGroup:
-        """The Step Group of that name among its own path members."""
-        member = _named(self, name)
-        if not isinstance(member, WorkflowStepGroup):
-            raise AppError(f"process '{self.name}': '{name}' is a step, not a group.")
-        return member
-
-    def move_step(self, name: str, to: int) -> None:
-        """Move one of its steps to position ``to`` (0-based) in its own path.
-
-        A step moves within its process only. Moving it where it is changes
-        nothing. Nothing is written.
-
-        Raises:
-            AppError: While the Workflow runs, outside a Workflow, when this
-                process holds no step of that name, or ``to`` names no position.
-        """
-        workflow = self._editing()
-        _move(self, self._step_named(name).id, to)
-        workflow.renumber()
-
-    def _step_named(self, name: str) -> WorkflowStep:
-        """The step of that name among this process's own path members.
-
-        A step held by a Step Group is that group's to edit (#2132).
-
-        Raises:
-            AppError: When it holds none.
-        """
-        step = next((one for one in self.path
-                     if not isinstance(one, WorkflowStepGroup) and one.id == name), None)
-        if step is None:
-            raise AppError(f"process '{self.name}' holds no step '{name}'.")
         return step
 
     def _editing(self) -> "Workflow":
@@ -902,7 +885,8 @@ class WorkflowProcess(OnOffContainer):
                 step = WorkflowStep.hydrate(row, application=application, approved=approved)
                 held.setdefault(row.get("step_workflow_step_group_id"), []).append(step)
         for governed, group in groups.items():
-            group.members = tuple(sorted(held.get(governed, []), key=lambda one: one.ordinal))
+            for member in sorted(held.get(governed, []), key=lambda one: one.ordinal):
+                group.place(member)
         return cls(
             name=str(first.get("process_name") or ""),
             ordinal=int(first["process_ordinal"]),
