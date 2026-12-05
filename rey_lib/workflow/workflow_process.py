@@ -290,7 +290,7 @@ class WorkflowContainer(WorkflowPart, ABC):
     def execute(self, start: Callable[[Any], Future]) -> Future:
         """Execute its participating children as its mode coordinates them (#2318); a
         Future of whether any failed. ``start`` starts one child."""
-        return self.execution_mode.execute(list(self.participating), start)
+        return self.execution_mode.execute(self, start)
 
     def perform(self, direction: Any) -> Future:
         """Perform its part in ``direction`` (#2203, #2230, #2318): its participating
@@ -787,8 +787,9 @@ class ExecutionMode(ABC):
     hint: str
 
     @abstractmethod
-    def execute(self, members: Sequence[Any], start: Callable[[Any], Future]) -> Future:
-        """Start ``members`` as this mode coordinates them; a Future of whether any failed."""
+    def execute(self, container: Any, start: Callable[[Any], Future]) -> Future:
+        """Start ``container``'s participating members as this mode coordinates them, through
+        :meth:`startable` (#2335); a Future of whether any failed."""
 
     @abstractmethod
     def startable(self, container: Any) -> list[Any]:
@@ -813,44 +814,36 @@ class SequentialMode(ExecutionMode):
     hint = "Sequential: Members execute in order."
 
     def startable(self, container: Any) -> list[Any]:
-        """The member that may start now (see :meth:`_startable`)."""
-        return self._startable(container.participating)
-
-    def blocks(self, container: Any, member: Any) -> bool:
-        """Whether ``member`` is blocked (see :meth:`_blocks`)."""
-        return self._blocks(container.participating, member)
-
-    def _startable(self, members: Sequence[Any]) -> list[Any]:
-        """THE ORDER: the first still PENDING, once every member before it has settled --
-        none while an earlier member has not (#2319); a blocked member starts too, held back
-        by its own release."""
-        for member in members:
+        """THE ORDER: the first participating member still PENDING, once every member
+        before it has settled -- none while an earlier member has not (#2319); a blocked
+        member starts too, held back by its own release."""
+        for member in container.participating:
             if member.state == PENDING:
                 return [member]
             if not member.settled:
                 return []
         return []
 
-    def _blocks(self, members: Sequence[Any], member: Any) -> bool:
-        """THE BLOCKING: a member before ``member`` settled FAILED."""
-        for earlier in members:
+    def blocks(self, container: Any, member: Any) -> bool:
+        """THE BLOCKING: a participating member before ``member`` settled FAILED."""
+        for earlier in container.participating:
             if earlier is member:
                 return False
             if earlier.state == FAILED:
                 return True
         return False
 
-    def execute(self, members: Sequence[Any], start: Callable[[Any], Future]) -> Future:
-        """Start each member its order allows -- each answers its own ``blocked`` (#2319,
-        #2334); a Future of whether any failed. A refusal a member raised
+    def execute(self, container: Any, start: Callable[[Any], Future]) -> Future:
+        """Start each member its order allows (:meth:`startable`, #2335) -- each answers its
+        own ``blocked`` (#2319, #2334); a Future of whether any failed. A refusal a member raised
         ends the sequence and is the Future's exception. Nothing waits: each finish starts
         the next."""
         done: Future = Future()
 
         def advance() -> None:
-            ready = self._startable(members)
+            ready = self.startable(container)
             if not ready:
-                done.set_result(any(one.state == FAILED for one in members))
+                done.set_result(any(one.state == FAILED for one in container.participating))
                 return
             started = start(ready[0])
 
@@ -885,32 +878,24 @@ class ParallelMode(ExecutionMode):
     hint = "Parallel: Members may execute concurrently."
 
     def startable(self, container: Any) -> list[Any]:
-        """The members that may start now (see :meth:`_startable`)."""
-        return self._startable(container.participating)
+        """THE CONCURRENCY: every participating member still PENDING starts at once."""
+        return [member for member in container.participating if member.state == PENDING]
 
     def blocks(self, container: Any, member: Any) -> bool:
-        """Whether ``member`` is blocked (see :meth:`_blocks`)."""
-        return self._blocks(container.participating, member)
-
-    def _startable(self, members: Sequence[Any]) -> list[Any]:
-        """THE CONCURRENCY: every member still PENDING starts at once."""
-        return [member for member in members if member.state == PENDING]
-
-    def _blocks(self, members: Sequence[Any], member: Any) -> bool:
         """THE BLOCKING: none -- no member depends on another."""
         return False
 
-    def execute(self, members: Sequence[Any], start: Callable[[Any], Future]) -> Future:
-        """Start every member its policy allows at once -- each answers its own ``blocked``
-        (#2320, #2334); a Future finished when every one has, of whether
+    def execute(self, container: Any, start: Callable[[Any], Future]) -> Future:
+        """Start every member its policy allows at once (:meth:`startable`, #2335) -- each
+        answers its own ``blocked`` (#2320, #2334); a Future finished when every one has, of whether
         any failed.
 
         A refusal raised by any member is the result once all have finished.
         """
-        futures = [start(one) for one in self._startable(members)]
+        futures = [start(one) for one in self.startable(container)]
         done: Future = Future()
         if not futures:
-            done.set_result(any(one.state == FAILED for one in members))
+            done.set_result(any(one.state == FAILED for one in container.participating))
             return done
 
         def check(_finished: Future) -> None:
@@ -922,7 +907,7 @@ class ParallelMode(ExecutionMode):
                 if refusal is not None:
                     done.set_exception(refusal)
                 else:
-                    done.set_result(any(one.state == FAILED for one in members))
+                    done.set_result(any(one.state == FAILED for one in container.participating))
             except InvalidStateError:
                 # Another member's finish settled it first.
                 pass
