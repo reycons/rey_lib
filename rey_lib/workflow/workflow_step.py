@@ -436,12 +436,20 @@ class WorkflowStep(WorkflowPart):
                             else None) or []}
         self._selected = name
 
-    def resolve_settings(self) -> None:
-        """Resolve its configured settings through its Workflow's paths (#1325): what a
-        step new to a Workflow does once it is held."""
-        workflow = self.workflow
-        if workflow is not None:
-            self.settings = workflow.resolved_settings(self.configured_settings)
+    @staticmethod
+    def first_entry(name: str, operation: str, application: Application,
+                    process_name: str) -> dict[str, Any]:
+        """The definition entry of a step new to a Workflow (#2215): its operation's
+        contract_sample as its settings, apply_only and always_run false, On -- what
+        :meth:`hydrate` then constructs it from, as it constructs every step.
+
+        Raises:
+            AppError: When ``application`` does not publish ``operation``.
+        """
+        published = _published_operation(application, operation, name)
+        return {"name": name, "operation": operation, "process_name": process_name,
+                "label": "", "settings": deepcopy(dict(published.contract_sample or {})),
+                "apply_only": False, "always_run": False, "enabled": True}
 
     def _directing(self) -> bool:
         """Whether its Workflow is running a direction now."""

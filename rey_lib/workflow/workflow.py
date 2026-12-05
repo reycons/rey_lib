@@ -401,19 +401,27 @@ class Workflow(WorkflowContainer):
         entries = definition.get("processes")
         if not isinstance(entries, list):
             raise AppError(f"workflow '{name}': its definition states no list of processes.")
-        processes = []
-        for entry in entries:
-            if not isinstance(entry, Mapping):
-                raise AppError(f"workflow '{name}': a process entry is not an object.")
-            application = by_name.get(str(entry.get("application") or ""))
-            if application is None:
-                raise AppError(
-                    f"workflow '{name}': process '{entry.get('name')}' instantiates "
-                    f"application '{entry.get('application')}', which is not present.")
-            processes.append(WorkflowProcess.hydrate(entry, application=application,
-                                                     workflow=workflow))
-        workflow._hold_constructed(processes)
+        workflow._hold_constructed([workflow.member_from(entry) for entry in entries])
         return workflow
+
+    def member_from(self, entry: Any) -> WorkflowProcess:
+        """One of its Application instances, made from its own definition entry through
+        ``WorkflowProcess.hydrate`` with the Application it names (#2215): the one
+        construction of an Application instance, loaded, configured or added.
+
+        Raises:
+            AppError: When the entry is not an object, or names an Application this
+                Workflow was not constructed with.
+        """
+        if not isinstance(entry, Mapping):
+            raise AppError(f"workflow '{self.name}': a process entry is not an object.")
+        application = self._applications.get(str(entry.get("application") or ""))
+        if application is None:
+            raise AppError(
+                f"workflow '{self.name}': process '{entry.get('name')}' instantiates "
+                f"application '{entry.get('application')}', which is not published for "
+                f"this workflow.")
+        return WorkflowProcess.hydrate(entry, application=application, workflow=self)
 
     def _hold_constructed(self, processes: Sequence[WorkflowProcess]) -> None:
         """Hold the Applications its construction made, in order, numbered; what it now
@@ -636,8 +644,8 @@ class Workflow(WorkflowContainer):
 
         Only the working definition changes; it is written when the Workflow is
         saved. The application is one of those this Workflow was hydrated with;
-        the process is built by the constructor hydration builds each process
-        with, with no configuration and no steps. It goes after the process
+        the process is constructed as every process is (:meth:`member_from`), from
+        its first entry: no configuration, no steps. It goes after the process
         ``after`` names, or at the end; the order is restated.
 
         Args:
@@ -660,13 +668,8 @@ class Workflow(WorkflowContainer):
             raise AppError(f"workflow '{self.name}' already has a process '{name}'.")
         landed = (len(self.processes) if after is None
                   else self.processes.index(self.member(after)) + 1)
-        instantiated = self._applications.get(application)
-        if instantiated is None:
-            raise AppError(
-                f"workflow '{self.name}': application '{application}' is not published "
-                f"for this workflow.")
-        process = WorkflowProcess(name=name, ordinal=0, application=instantiated,
-                                  config=None)
+        # Constructed as every Application instance is (#2215): from its entry.
+        process = self.member_from(WorkflowProcess.first_entry(name, application))
         self.insert(process, landed)
         self.renumber()
         return process

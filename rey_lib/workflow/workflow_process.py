@@ -360,9 +360,13 @@ class PathContainer(WorkflowContainer):
                 does not publish or approve.
         """
         workflow = self._editing()
-        step = self.application_process.new_step(workflow, operation, name)
+        workflow.require_free_name(name, f"{self.switch_label}: a new step")
+        application = self.application_process.application
+        # Constructed as every step is (#2215): from its entry, through its own hydrate.
+        step = self.member_from(
+            WorkflowStep.first_entry(name, operation, application, self.application_process.name),
+            application=application, workflow=workflow)
         self.place(step, after)
-        step.resolve_settings()
         workflow.renumber()
         return step
 
@@ -392,7 +396,10 @@ class PathContainer(WorkflowContainer):
         """
         workflow = self._editing()
         workflow.require_free_name(name, f"{self.switch_label}: a new group")
-        group = WorkflowStepGroup(name=name, mode=mode)
+        # Constructed as every group is (#2215): from its entry, through its own hydrate.
+        group = self.member_from(WorkflowStepGroup.first_entry(name, mode),
+                                 application=self.application_process.application,
+                                 workflow=workflow)
         self.place(group, after)
         workflow.renumber()
         return group
@@ -487,6 +494,12 @@ class WorkflowStepGroup(PathContainer):
             members=[cls.member_from(member, application=application, workflow=workflow)
                      for member in entry.get("steps") or []],
         )
+
+    @staticmethod
+    def first_entry(name: str, mode: str) -> dict[str, Any]:
+        """The definition entry of a Step Group new to a Workflow (#2215): empty, On, in
+        ``mode`` -- what :meth:`hydrate` then constructs it from."""
+        return {"type": "group", "name": name, "mode": mode, "enabled": True, "steps": []}
 
     #: What it is among a path's members (#2199): a group, beside steps.
     member_kind = "group"
@@ -970,34 +983,12 @@ class WorkflowProcess(PathContainer):
                 "enabled": self.enabled, "config": deepcopy(self.configured_config),
                 "steps": [member.persisted(identified) for member in self.path]}
 
-    def new_step(self, workflow: "Workflow", operation: str, name: str) -> WorkflowStep:
-        """A new step of this Application, for its path or one of its groups.
-
-        Bound through the Workflow's approved implementation catalog; its settings start
-        from the operation's contract_sample, apply_only and always_run false.
-
-        Raises:
-            AppError: For a blank name, a name a step or group already has, or an
-                operation the application does not publish or approve.
-        """
-        workflow.require_free_name(name, f"process '{self.name}': a new step")
-        published = next((one for one in self.application.workflow_operations
-                          if one.name == operation), None)
-        sample = deepcopy(dict(published.contract_sample)) if published is not None else {}
-        step = WorkflowStep(
-            id=name,
-            process_name=self.name,
-            label="",
-            ordinal=0,
-            application=self.application,
-            operation_name=operation,
-            approved=workflow.approved_for(self.application.name),
-            settings=sample,
-            configured_settings=sample,
-            apply_only=False,
-            always_run=False,
-        )
-        return step
+    @staticmethod
+    def first_entry(name: str, application: str) -> dict[str, Any]:
+        """The definition entry of an Application instance new to a Workflow (#2215): no
+        configuration, an empty path, On -- what :meth:`hydrate` then constructs it from."""
+        return {"name": name, "application": application, "enabled": True, "config": None,
+                "steps": []}
 
     def _editing(self) -> "Workflow":
         """The Workflow this process is edited within, while it may be edited."""
