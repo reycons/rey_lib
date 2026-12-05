@@ -186,8 +186,14 @@ class WorkflowPart(ABC):
         workflow = self.workflow
         return tuple(child for child in self.children if workflow.admits(child))
 
-    #: Whether it is blocked from normal execution.
-    blocked: bool
+    @property
+    def blocked(self) -> bool:
+        """Whether it is blocked from normal execution (#2312): its parent is blocked, or
+        its parent's execution mode blocks it among the parent's participating children.
+        The root Workflow states its own (never). Whether it executes despite being
+        blocked is its own decision, not this one."""
+        parent = self.parent
+        return parent.blocked or parent.execution_mode.blocks(parent, self)
 
     @property
     @abstractmethod
