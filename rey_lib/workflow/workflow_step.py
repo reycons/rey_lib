@@ -377,9 +377,9 @@ class WorkflowPart(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement reset.")
 
-    def perform(self, direction: Any, blocked: bool) -> Any:
+    def perform(self, direction: Any) -> Any:
         """Perform its part in ``direction`` (#2317): the common execution contract; each
-        part implements its own. ``blocked`` comes from its container.
+        part implements its own. Whether it is blocked it answers itself (#2334).
 
         Raises:
             NotImplementedError: Where a part does not implement it.
@@ -967,19 +967,19 @@ class WorkflowStep(WorkflowPart):
 
     # -- its own release in a direction (#2203) -----------------------------------
 
-    def releases(self, *, blocked: bool, apply: bool) -> bool:
-        """Whether it is released: included (#2165), not depending on a failure unless it
-        always runs, and not apply_only in a dry run. Otherwise it is held back -- a
-        terminal NOT RUN its own Run records."""
-        return self.included and (not blocked or self.always_run) and (apply or not self.apply_only)
+    def releases(self, *, apply: bool) -> bool:
+        """Whether it is released: included (#2165), not blocked -- its own derived
+        ``blocked`` (#2334) -- unless it always runs, and not apply_only in a dry run.
+        Otherwise it is held back -- a terminal NOT RUN its own Run records."""
+        return (self.included and (not self.blocked or self.always_run)
+                and (apply or not self.apply_only))
 
-    def perform(self, direction: Any, blocked: bool) -> Any:
+    def perform(self, direction: Any) -> Any:
         """Perform its part in ``direction`` (#2230): release itself on one of its
-        Workflow's workers; a Future of whether it failed. ``blocked`` comes from its
-        container."""
-        return direction.submit(self.release, direction, blocked)
+        Workflow's workers; a Future of whether it failed."""
+        return direction.submit(self.release, direction)
 
-    def release(self, direction: Any, blocked: bool) -> bool:
+    def release(self, direction: Any) -> bool:
         """Release itself, or hold itself back, in ``direction``; whether it failed.
 
         Released, it checks its own contract, creates its own Run and executes through
@@ -989,7 +989,7 @@ class WorkflowStep(WorkflowPart):
         # Its indent level: workflow-step semantic level 5.
         direction.log.set_nest_level("workflow_step")
         values = direction.step_values()
-        if not self.releases(blocked=blocked, apply=direction.apply):
+        if not self.releases(apply=direction.apply):
             _logger.info("workflow '%s' step '%s' not released.", values["workflow_name"], self.id)
             self.not_released(**values)
             return False

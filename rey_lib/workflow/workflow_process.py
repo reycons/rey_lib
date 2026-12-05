@@ -287,19 +287,17 @@ class WorkflowContainer(WorkflowPart, ABC):
         """The mode its members execute in: Sequential, unless it is set otherwise."""
         return SEQUENTIAL
 
-    def execute(self, start: Callable[[Any, bool], Future], blocked: bool) -> Future:
+    def execute(self, start: Callable[[Any], Future]) -> Future:
         """Execute its participating children as its mode coordinates them (#2318); a
-        Future of whether any failed. ``start`` starts one child; ``blocked`` is its own."""
-        return self.execution_mode.execute(list(self.participating), start, blocked)
+        Future of whether any failed. ``start`` starts one child."""
+        return self.execution_mode.execute(list(self.participating), start)
 
-    def perform(self, direction: Any, blocked: bool) -> Future:
+    def perform(self, direction: Any) -> Future:
         """Perform its part in ``direction`` (#2203, #2230, #2318): its participating
         children, each performing its own, as its mode coordinates them; a Future of
-        whether any failed. Whether it is blocked is its own derived ``blocked`` -- the
-        same answer its container passes as ``blocked``. Distinct from
+        whether any failed. Each answers its own ``blocked`` (#2334). Distinct from
         ``Workflow.direct``, which starts a direction."""
-        return self.execute(lambda member, held_back: member.perform(direction, held_back),
-                            self.blocked)
+        return self.execute(lambda member: member.perform(direction))
 
     def execution_links(self, admitted: Any) -> "Contribution":
         """Its execution contribution over the steps in ``admitted`` (#2201): its members'
@@ -789,8 +787,7 @@ class ExecutionMode(ABC):
     hint: str
 
     @abstractmethod
-    def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
-                blocked: bool) -> Future:
+    def execute(self, members: Sequence[Any], start: Callable[[Any], Future]) -> Future:
         """Start ``members`` as this mode coordinates them; a Future of whether any failed."""
 
     @abstractmethod
@@ -843,10 +840,9 @@ class SequentialMode(ExecutionMode):
                 return True
         return False
 
-    def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
-                blocked: bool) -> Future:
-        """Start each member its order allows, telling it whether it is blocked -- as the
-        member answers it (#2319); a Future of whether any failed. A refusal a member raised
+    def execute(self, members: Sequence[Any], start: Callable[[Any], Future]) -> Future:
+        """Start each member its order allows -- each answers its own ``blocked`` (#2319,
+        #2334); a Future of whether any failed. A refusal a member raised
         ends the sequence and is the Future's exception. Nothing waits: each finish starts
         the next."""
         done: Future = Future()
@@ -856,7 +852,7 @@ class SequentialMode(ExecutionMode):
             if not ready:
                 done.set_result(any(one.state == FAILED for one in members))
                 return
-            started = start(ready[0], ready[0].blocked)
+            started = start(ready[0])
 
             def next_member(finished: Future) -> None:
                 refusal = finished.exception()
@@ -904,15 +900,14 @@ class ParallelMode(ExecutionMode):
         """THE BLOCKING: none -- no member depends on another."""
         return False
 
-    def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
-                blocked: bool) -> Future:
-        """Start every member its policy allows at once, telling each whether it is blocked
-        as the member answers it (#2320); a Future finished when every one has, of whether
+    def execute(self, members: Sequence[Any], start: Callable[[Any], Future]) -> Future:
+        """Start every member its policy allows at once -- each answers its own ``blocked``
+        (#2320, #2334); a Future finished when every one has, of whether
         any failed.
 
         A refusal raised by any member is the result once all have finished.
         """
-        futures = [start(one, one.blocked) for one in self._startable(members)]
+        futures = [start(one) for one in self._startable(members)]
         done: Future = Future()
         if not futures:
             done.set_result(any(one.state == FAILED for one in members))

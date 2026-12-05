@@ -1357,7 +1357,7 @@ class Workflow(WorkflowContainer):
                     self._first_failure = None
                     direction = Direction(self, ctx, apply=apply, data=data,
                                           metadata=shared_metadata, pool=pool)
-                    self.perform(direction, False).result()
+                    self.perform(direction).result()
             finally:
                 self.settle_pending()
 
