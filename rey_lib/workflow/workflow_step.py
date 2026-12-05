@@ -29,6 +29,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from copy import deepcopy
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional
 
 from rey_lib.config.applications import Application
@@ -38,7 +39,7 @@ from rey_lib.content import Content
 from rey_lib.errors.error_utils import AppError, ConfigError, build_safe_error_payload
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs import AppLogger
-from rey_lib.run.run import FAILED, NOT_RUN, Run
+from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED, Run
 
 if TYPE_CHECKING:
     from rey_lib.workflow.workflow_process import WorkflowProcess
@@ -55,6 +56,13 @@ _STEP_SUBJECT = "step"
 PENDING = "PENDING"
 #: A step's state while its Run executes.
 RUNNING = "RUNNING"
+#: States the common state table defines (#2300); no execution produces them yet.
+QUEUED = "QUEUED"
+WAITING = "WAITING"
+PAUSED = "PAUSED"
+RETRYING = "RETRYING"
+CANCELLED = "CANCELLED"
+TIMED_OUT = "TIMED_OUT"
 
 #: The On/Off states of a Workflow part (#2200): a step is On or Off; a container is On
 #: (every member On), Off (every member Off) or Partial (any other mix) -- derived.
@@ -137,6 +145,39 @@ class WorkflowPart(ABC):
 
     #: Its execution state.
     state: str
+
+    #: THE STATE TABLE (#2300): the one definition of the execution states and what each
+    #: means -- whether it is active, settled and successful. Every part inherits it; the
+    #: part determines its own current state.
+    state_table: Mapping[str, Mapping[str, bool]] = MappingProxyType({
+        PENDING: {"active": False, "settled": False, "successful": False},
+        QUEUED: {"active": False, "settled": False, "successful": False},
+        RUNNING: {"active": True, "settled": False, "successful": False},
+        WAITING: {"active": False, "settled": False, "successful": False},
+        PAUSED: {"active": False, "settled": False, "successful": False},
+        RETRYING: {"active": True, "settled": False, "successful": False},
+        SUCCEEDED: {"active": False, "settled": True, "successful": True},
+        FAILED: {"active": False, "settled": True, "successful": False},
+        SKIPPED: {"active": False, "settled": True, "successful": False},
+        NOT_RUN: {"active": False, "settled": True, "successful": False},
+        CANCELLED: {"active": False, "settled": True, "successful": False},
+        TIMED_OUT: {"active": False, "settled": True, "successful": False},
+    })
+
+    @property
+    def active(self) -> bool:
+        """Whether its current state is active, as the state table defines it."""
+        return self.state_table[self.state]["active"]
+
+    @property
+    def settled(self) -> bool:
+        """Whether its current state is settled, as the state table defines it."""
+        return self.state_table[self.state]["settled"]
+
+    @property
+    def successful(self) -> bool:
+        """Whether its current state is successful, as the state table defines it."""
+        return self.state_table[self.state]["successful"]
 
     @property
     def participating(self) -> tuple[Any, ...]:
