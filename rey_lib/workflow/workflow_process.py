@@ -188,6 +188,13 @@ class WorkflowContainer(ABC):
         return self.execution_mode.execute(
             [one for one in self.contained if admitted(one)], start, blocked)
 
+    def direct(self, direction: Any, blocked: bool) -> Future:
+        """Direct its members in ``direction`` (#2203): those the direction admits, each
+        directing itself, as its mode coordinates them. ``blocked`` comes from its own
+        container; a Future of whether any failed."""
+        return self.execute(lambda member, held_back: member.direct(direction, held_back),
+                            direction.admits, blocked)
+
     def execution_links(self, admitted: Any) -> "Contribution":
         """Its execution contribution over the steps in ``admitted`` (#2201): its members'
         contributions, composed by its mode -- where lines enter and leave it and the

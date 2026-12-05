@@ -37,7 +37,7 @@ from rey_lib.content import Content
 from rey_lib.errors.error_utils import AppError
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs import AppLogger
-from rey_lib.run.run import Run
+from rey_lib.run.run import FAILED, Run
 
 if TYPE_CHECKING:
     from rey_lib.workflow.workflow_process import WorkflowProcess
@@ -449,6 +449,43 @@ class WorkflowStep:
     def containment(self) -> list[tuple[str, str]]:
         """What it contains: nothing."""
         return []
+
+    # -- its own release in a direction (#2203) -----------------------------------
+
+    def releases(self, *, blocked: bool, apply: bool) -> bool:
+        """Whether it is released: included (#2165), not depending on a failure unless it
+        always runs, and not apply_only in a dry run. Otherwise it is held back -- a
+        terminal NOT RUN its own Run records."""
+        return self.included and (not blocked or self.always_run) and (apply or not self.apply_only)
+
+    def direct(self, direction: Any, blocked: bool) -> Any:
+        """Release itself in ``direction`` on one of its Workflow's workers; a Future of
+        whether it failed. ``blocked`` comes from its container."""
+        return direction.submit(self.release, direction, blocked)
+
+    def release(self, direction: Any, blocked: bool) -> bool:
+        """Release itself, or hold itself back, in ``direction``; whether it failed.
+
+        Released, it checks its own contract, creates its own Run and executes through
+        it; a refusal raises before any Run exists, the direction recording the
+        consequence. Held back, its own Run records NOT RUN.
+        """
+        # Its indent level: workflow-step semantic level 5.
+        direction.log.set_nest_level("workflow_step")
+        values = direction.step_values()
+        if not self.releases(blocked=blocked, apply=direction.apply):
+            _logger.info("workflow '%s' step '%s' not released.", values["workflow_name"], self.id)
+            self.not_released(**values)
+            return False
+        try:
+            child = self.run(**values, ctx=direction.ctx)
+        except AppError as refusal:
+            direction.refused(self, refusal)
+            raise
+        if child.status != FAILED:
+            return False
+        direction.failed(self, child)
+        return True
 
     def execution_links(self, admitted: Any) -> tuple[list["WorkflowStep"], list["WorkflowStep"],
                                                        list[tuple["WorkflowStep", "WorkflowStep"]]]:

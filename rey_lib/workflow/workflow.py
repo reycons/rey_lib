@@ -1550,92 +1550,26 @@ class Workflow(WorkflowContainer):
             record_config_file_references(ctx, run_log)
             run_log.enter_phase("steps")
 
-            # The first failure, captured once: what RUN_COMPLETE reports. A later
-            # failure records itself without replacing it. Steps of a parallel group
-            # settle at once, so it is set under a lock.
-            first_failure: dict[str, Any] | None = None
-            failure_guard = threading.Lock()
-
-            def release(one: WorkflowStep, blocked: bool) -> bool:
-                """Release one step, or hold it back; whether it failed.
-
-                ``blocked`` is its container's answer (#2132): a member before it in
-                a sequential container failed, so it depends on a failure.
-                """
-                nonlocal first_failure
-                # The step's indent level: workflow-step semantic level 5.
-                run_log.set_nest_level("workflow_step")
-                # A terminal run-time rule holds the step back: a failure it depends on
-                # (unless always_run), not being included (#2165: Off, as its container's
-                # switch set it or as it was switched since), or apply_only in a dry run.
-                # It is never released; the Step records its NOT RUN transition through
-                # its own Run.
-                if not one.included or (
-                    blocked and not one.always_run
-                ) or (not apply and one.apply_only):
-                    _logger.info("workflow '%s' step '%s' not released.", name, one.id)
-                    one.not_released(
-                        control=self.control, parent_run_id=self.run_id, log=run_log,
-                        apply=apply, data=data, metadata=shared_metadata, workflow_name=name,
-                    )
-                    return False
-
-                # Released: the step checks its own contract, creates its own Run and
-                # executes through it. A refusal raises before any Step Run exists.
-                try:
-                    child = one.run(control=self.control, parent_run_id=self.run_id, log=run_log,
-                                    apply=apply, data=data, metadata=shared_metadata, ctx=ctx,
-                                    workflow_name=name)
-                except AppError as refusal:
-                    # The step's own refusal propagates unchanged; the Workflow only
-                    # records the consequence for its direction.
-                    self._pre_execution_failure(one, refusal)
-                    raise
-                if child.status != FAILED:
-                    return False
-                failure_message = (
-                    child.error or child.detail or f"workflow step '{one.id}' failed."
-                )
-                with failure_guard:
-                    if first_failure is None:
-                        first_failure = {
-                            "message": failure_message,
-                            "failure_record_id": child.failure_record_id,
-                            "failed_step_id": one.id,
-                            "failed_step_name": one.label,
-                            "failure_message": failure_message,
-                        }
-                return True
-
-            # THE COMPOSITE OVER ONE BOUNDED EXECUTOR (#2132): only executing steps
-            # take one of the Workflow's Processors workers; each group coordinates
-            # its own members by their completion and holds none while it waits, so
-            # nesting neither multiplies the limit nor deadlocks.
-            chosen = set(self._direction_steps)
-
-            def admitted(member: Any) -> bool:
-                return any(one in chosen for one in member.held_steps)
-
+            # THE COMPOSITE OVER ONE BOUNDED EXECUTOR (#2132, #2203): the Workflow directs
+            # itself as a container; each container directs its admitted members as its
+            # mode coordinates them, holding no worker while it waits; each step decides
+            # and performs its own release on one of the Processors workers, from the
+            # direction it is given.
             with ThreadPoolExecutor(max_workers=self.processors,
                                     thread_name_prefix=f"workflow-{name}") as pool:
-
-                def start(member: Any, blocked: bool) -> Future:
-                    if isinstance(member, WorkflowContainer):
-                        return member.execute(start, admitted, blocked)
-                    return pool.submit(release, member, blocked)
-
-                # Its Applications in turn, each its own path, each group as its mode
-                # coordinates it (#2201): the containers execute, the Workflow starts them.
-                self.execute(start, admitted, False).result()
+                direction = Direction(self, ctx, apply=apply, data=data,
+                                      metadata=shared_metadata,
+                                      chosen=set(self._direction_steps), pool=pool)
+                self.direct(direction, False).result()
 
             # One completion, after the whole declared order has been walked.
             run_log.set_nest_level("workflow")
-            if first_failure is None:
+            if direction.first_failure is None:
                 log_run_complete(run_log, "success")
             else:
-                log_run_complete(run_log, "failed", **first_failure)
+                log_run_complete(run_log, "failed", **direction.first_failure)
             run_log.enter_phase("close")
-            return SUCCEEDED if first_failure is None else FAILED
+            return SUCCEEDED if direction.first_failure is None else FAILED
         finally:
             clear_run()
 
@@ -1849,6 +1783,64 @@ def _governed_id(value: Any) -> int | None:
     if isinstance(value, str) and value and all(char in "0123456789" for char in value):
         return int(value)
     return None
+
+
+class Direction:
+    """One direction of a Workflow (#2203): the execution context its parts are directed
+    in. Each step is given it and releases itself from it -- Control, the Application Run,
+    the log, apply, the data and metadata the direction's steps share, the runtime and the
+    Workflow's name; the steps chosen; the one bounded executor; and the direction's first
+    failure, recorded once."""
+
+    def __init__(self, workflow: "Workflow", ctx: Any, *, apply: bool, data: dict[str, Any],
+                 metadata: dict[str, Any], chosen: set[WorkflowStep], pool: Any) -> None:
+        self.workflow = workflow
+        self.ctx = ctx
+        self.apply = apply
+        self.data = data
+        self.metadata = metadata
+        self.chosen = chosen
+        self._pool = pool
+        #: The first failure, what RUN_COMPLETE reports; a later one records itself
+        #: without replacing it. Parallel steps settle at once, so it is set under a lock.
+        self.first_failure: Optional[dict[str, Any]] = None
+        self._guard = threading.Lock()
+
+    @property
+    def log(self) -> Any:
+        """The Workflow's log, which every step's Run writes through."""
+        return self.workflow.log
+
+    def admits(self, member: Any) -> bool:
+        """Whether ``member`` holds a step this direction chose."""
+        return any(one in self.chosen for one in member.held_steps)
+
+    def submit(self, release: Callable[..., bool], *arguments: Any) -> Future:
+        """Run ``release`` on one of the Workflow's Processors workers."""
+        return self._pool.submit(release, *arguments)
+
+    def step_values(self) -> dict[str, Any]:
+        """What a step's Run is created and recorded with, in this direction."""
+        return {"control": self.workflow.control, "parent_run_id": self.workflow.run_id,
+                "log": self.log, "apply": self.apply, "data": self.data,
+                "metadata": self.metadata, "workflow_name": self.workflow.name}
+
+    def refused(self, step: WorkflowStep, refusal: AppError) -> None:
+        """A step refused before any Run existed: the Workflow records the consequence."""
+        self.workflow._pre_execution_failure(step, refusal)
+
+    def failed(self, step: WorkflowStep, child: Any) -> None:
+        """A step's Run failed: kept as the direction's failure when it is the first."""
+        message = child.error or child.detail or f"workflow step '{step.id}' failed."
+        with self._guard:
+            if self.first_failure is None:
+                self.first_failure = {
+                    "message": message,
+                    "failure_record_id": child.failure_record_id,
+                    "failed_step_id": step.id,
+                    "failed_step_name": step.label,
+                    "failure_message": message,
+                }
 
 
 def _configured_rows(governed: Mapping[str, Any],
