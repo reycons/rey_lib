@@ -124,14 +124,15 @@ class WorkflowPart(ABC):
         return None if self.container is None else self.container.workflow
 
     def switched_to(self, enabled: Any) -> bool:
-        """The On/Off an explicit switch states (#2221): a boolean, or the text
-        ``true`` or ``false`` its Settings select sends -- one reading for every part.
+        """The On/Off an explicit switch states (#2221, #2229): a boolean, or the text
+        ``true`` or ``false`` in any case, surrounding space ignored -- every input a part
+        has accepted -- one reading for every part.
 
         Raises:
             AppError: For anything else, Partial included: Partial is never chosen.
         """
-        if isinstance(enabled, str) and enabled in ("true", "false"):
-            return enabled == "true"
+        if isinstance(enabled, str) and enabled.strip().lower() in ("true", "false"):
+            return enabled.strip().lower() == "true"
         if not isinstance(enabled, bool):
             raise AppError(f"{self.member_kind} '{self.member_name}': enabled must be a "
                            f"boolean.")
@@ -202,6 +203,21 @@ class WorkflowPart(ABC):
     def projected_groups(self) -> list[dict[str, Any]]:
         """The Step Group projections it contributes to its Workflow's projection (#2218)."""
         return []
+
+    def step_settings(self) -> list[dict[str, Any]]:
+        """Each step's configured settings it holds, in path order, as each step states
+        its own (#2229): its members' answers, composed."""
+        return [entry for member in self.contained for entry in member.step_settings()]
+
+    def step_reads(self) -> list[dict[str, Any]]:
+        """Each step's domain read it holds, in path order, as each step states its own
+        (#2229): its members' answers, composed."""
+        return [entry for member in self.contained for entry in member.step_reads()]
+
+    def group_reads(self) -> list[dict[str, Any]]:
+        """Each Step Group's domain read it holds, in path order, as each group states its
+        own (#2229): its members' answers, composed."""
+        return [entry for member in self.contained for entry in member.group_reads()]
 
     def part(self, key: str) -> Any:
         """Itself when ``key`` is its projection key, else None; a container also asks
@@ -756,11 +772,23 @@ class WorkflowStep(WorkflowPart):
         return [self.projection()]
 
     def domain_read(self) -> dict[str, Any]:
-        """Itself and where its execution stands, without presentation (#1199 S3, #2204)."""
+        """Itself and where its execution stands, without presentation (#1199 S3, #2204):
+        with its authored process name, which workflow_app --view lists (#2229)."""
         return {"ordinal": self.ordinal, "id": self.id, "operation": self.operation.name,
+                "process_name": self.process_name,
                 "enabled": self.enabled, "apply_only": self.apply_only,
                 "always_run": self.always_run, "state": self.state,
                 "run_id": self.current_run.run_id if self.current_run is not None else None}
+
+    def step_reads(self) -> list[dict[str, Any]]:
+        """Its own domain read, which its Application lists among its steps (#2229)."""
+        return [self.domain_read()]
+
+    def step_settings(self) -> list[dict[str, Any]]:
+        """Its own configured settings, as the AI context lists them (#2229): its id, its
+        number and its settings as configured."""
+        return [{"step": self.id, "ordinal": self.ordinal,
+                 "settings": to_plain_data(self.configured_settings)}]
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""

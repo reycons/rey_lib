@@ -1188,13 +1188,13 @@ class Workflow(WorkflowContainer):
     def definition(self) -> dict[str, Any]:
         """What this Workflow is, and where its execution stands (#1199 S3).
 
-        Its domain read, independent of how it is presented: identity, whether it
-        is enabled, its state, and each process's own domain read -- its path of
-        steps and Step Groups, each group with its members, each step with its own
-        state and Run (#2218). No presentation (forms, controls, display
-        relationships, focus) and nothing it was configured with (settings,
-        contracts, config). Read from the objects already built, under one act, as
-        copies -- nothing is re-read.
+        Its domain read, independent of how it is presented, in the structure it has
+        always published (#2229): identity, whether it is enabled, its state, each Step
+        Group's domain read, and each process's own domain read with its steps -- each
+        part stating its own, its containers composing them. No presentation (forms,
+        controls, map state, display relationships, focus) and nothing it was
+        configured with (settings, contracts, config). Read from the objects already
+        built, under one act, as copies -- nothing is re-read.
         """
         with self._acting:
             return {
@@ -1202,9 +1202,17 @@ class Workflow(WorkflowContainer):
                 "name": self.name,
                 "enabled": self.enabled,
                 "state": self.state,
-                # Each Application's own domain read, its members' within it (#2204).
+                # Each Step Group's domain read, as its Applications compose them (#2229).
+                "groups": self.group_reads(),
+                # Each Application's own domain read, its steps' within it (#2204).
                 "processes": [process.domain_read() for process in self.processes],
             }
+
+    def step_settings(self) -> list[dict[str, Any]]:
+        """Each step's configured settings, in path order, as each states its own and its
+        containers compose them (#2229): under one act, as copies."""
+        with self._acting:
+            return super().step_settings()
 
     def direct(
         self,

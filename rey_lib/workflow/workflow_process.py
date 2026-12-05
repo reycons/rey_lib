@@ -659,26 +659,29 @@ class WorkflowStepGroup(PathContainer):
         return [self.projection(), *super().projected_groups()]
 
     def domain_read(self) -> dict[str, Any]:
-        """Itself and its members' domain reads, without presentation (#2218)."""
-        return {"type": "group", "name": self.name, "ordinal": self.ordinal,
-                "mode": self.mode, "enabled": self.enabled, "state": self.state,
-                "members": [member.domain_read() for member in self.members]}
-
-    def projection(self) -> dict[str, Any]:
-        """What it is and holds, by the keys the Workflow projects its parts under."""
+        """What it is and holds, without presentation (#2218, #2229): the keys the
+        Workflow has always published its groups under, less its editor form, its mode's
+        hint and its map state."""
         return {"subject_reference": self.subject_reference(),
                 "name": self.name, "ordinal": self.ordinal, "mode": self.mode,
-                "mode_hint": self.mode_hint, "enabled": self.enabled,
-                "switch_state": self.switch_state,
+                "enabled": self.enabled, "switch_state": self.switch_state,
                 "included": self.included, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [member.key for member in self.members],
-                "form": self.form(),
-                # Its participation in the path its Workflow releases, whether its
-                # Workflow's map shows its members, and its container (#2131, #2204, #2206).
+                # Its participation in the path its Workflow releases, and its container
+                # (#2131, #2204, #2206).
                 "on_path": self.root.on_path(self),
-                "expanded": self.root.shows_members(self),
                 "container": self.container_key}
+
+    def group_reads(self) -> list[dict[str, Any]]:
+        """Its own domain read, then its members' group reads (#2229)."""
+        return [self.domain_read(), *super().group_reads()]
+
+    def projection(self) -> dict[str, Any]:
+        """What it shows (#2204): its domain read, with its mode's hint, its editor and
+        whether its Workflow's map shows its members (#2131)."""
+        return {**self.domain_read(), "mode_hint": self.mode_hint, "form": self.form(),
+                "expanded": self.root.shows_members(self)}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""
@@ -1016,11 +1019,11 @@ class WorkflowProcess(PathContainer):
         }
 
     def domain_read(self) -> dict[str, Any]:
-        """Itself and its path members' domain reads, without presentation (#1199 S3,
-        #2204, #2218)."""
+        """Itself and its steps' domain reads, without presentation (#1199 S3, #2204):
+        its steps as its path composes them (#2229)."""
         return {"ordinal": self.ordinal, "name": self.name,
                 "application": self.application.name, "enabled": self.enabled,
-                "path": [member.domain_read() for member in self.path]}
+                "steps": self.step_reads()}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""
