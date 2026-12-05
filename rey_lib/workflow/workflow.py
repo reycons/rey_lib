@@ -1260,11 +1260,10 @@ class Workflow(OnOffContainer):
                     inside(one)
 
         # The execution order, unlit; then the path Run releases, lit, through its
-        # included steps only (#2165): with no path selected nothing is lit, and a step
-        # that is Off is never on the path.
+        # included steps only (#2165): the default path where none is selected, and a
+        # step that is Off is never on it.
         execution(list(self.steps.values()), False)
-        if self._direction_steps:
-            execution([one for one in self._direction_steps if one.included], True)
+        execution([one for one in self._path_steps() if one.included], True)
         return list(relationships.values())
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
@@ -1321,9 +1320,16 @@ class Workflow(OnOffContainer):
         return self
 
     def _on_path(self, steps: Iterable[WorkflowStep]) -> bool:
-        """Whether any of ``steps`` is on the selected path (#1735, #2165): one Run
-        releases, and included -- a step that is Off is never on it."""
-        return any(one.included and one in self._direction_steps for one in steps)
+        """Whether any of ``steps`` is on the path Run releases (#1735, #2165) -- the
+        selected one, else the default -- and included: a step that is Off never is."""
+        path = self._path_steps()
+        return any(one.included and one in path for one in steps)
+
+    def _path_steps(self) -> tuple[WorkflowStep, ...]:
+        """The steps of the path Run releases (#1735, #2165): the direction selected or
+        running, else the default path -- every step, as Run with no selection directs
+        it. Which of them execute is each step's inclusion."""
+        return self._direction_steps or tuple(self.steps.values())
 
     def projection(self, ctx: Any) -> dict[str, Any]:
         """What this Workflow shows: one snapshot of the hydrated graph.
@@ -1686,8 +1692,8 @@ class Workflow(OnOffContainer):
         The selection resolves exactly as :meth:`direct` resolves it (``_select``, fail
         closed) and is held: its steps are the route the relationships light and the
         steps the projection states ``on_path``, each PENDING until a direction observes
-        it, and its selectors are what Run directs. Cleared, nothing is lit and Run
-        directs the whole Workflow.
+        it, and its selectors are what Run directs. Cleared, the default path -- the whole
+        Workflow, through what is On -- is lit, and Run directs it.
 
         Raises
         ------
