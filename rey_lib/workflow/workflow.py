@@ -1124,11 +1124,6 @@ class Workflow(OnOffContainer):
                               "operation": "save", "arguments": {}}}]
                 if self.unsaved() else [])
 
-        # A direct member of a Parallel group has no order among its siblings, so it
-        # offers Run Only This and no range (#2132); everything else offers all three.
-        in_parallel = {id(member) for group in self.groups if group.mode == "parallel"
-                       for member in group.members}
-
         def switch(subject: str, enabled: bool) -> dict[str, Any]:
             # Its own On/Off (#2131, #2165: an Application's too): lit while On; the press
             # sends the opposite.
@@ -1138,32 +1133,29 @@ class Workflow(OnOffContainer):
                                 "operation": "set_enabled",
                                 "arguments": {"enabled": not enabled}}}
 
-        def commands(name: Optional[str] = None,
-                     ranged: bool = True) -> list[dict[str, Any]]:
+        def commands(name: str) -> list[dict[str, Any]]:
             # Run directs the selected path, or the whole Workflow where none is (#1735).
             offered = [{"id": "workflow_run",
                         "command": {"command": "direct", **self._selected}}]
-            if name is not None:
-                # Each part's path selections (#1735): they select and light a path for
-                # review, and execute nothing. The selected one is pressed; pressing it
-                # again clears the path, so Run directs the whole Workflow.
-                selections = (
-                    ("workflow_run_to", "to_step"),
-                    ("workflow_run_from", "from_step"),
-                    ("workflow_run_only", "step"),
-                ) if ranged else (("workflow_run_only", "step"),)
-                for action, selector in selections:
-                    pressed = self._selected == {selector: name}
-                    offered.append(
-                        {"id": action, "role": {"act": "select", "on": "path"},
-                         "pressed": pressed,
-                         "command": {"command": "operate", "object": "workflow",
-                                     "operation": "select",
-                                     "arguments": {} if pressed else {selector: name}}})
+            # Each part's path selections (#1735): they select and light a path for review,
+            # and execute nothing. The selected one is pressed; pressing it again clears
+            # the path, so Run directs the whole Workflow. The same three on every part --
+            # the Workflow, an Application, a group, a step -- whatever its mode or On/Off
+            # (#2165): what a range means in a parallel group is _select's.
+            for action, selector in (("workflow_run_to", "to_step"),
+                                     ("workflow_run_from", "from_step"),
+                                     ("workflow_run_only", "step")):
+                pressed = self._selected == {selector: name}
+                offered.append(
+                    {"id": action, "role": {"act": "select", "on": "path"},
+                     "pressed": pressed,
+                     "command": {"command": "operate", "object": "workflow",
+                                 "operation": "select",
+                                 "arguments": {} if pressed else {selector: name}}})
             return offered + save
 
         return {
-            "workflow": [*commands(), switch("workflow", self.enabled),
+            "workflow": [*commands(self.name), switch("workflow", self.enabled),
                          # Save as CLI Command (#2174): the Workflow writes the command.
                          {"id": "save_cli_command", "role": {"act": "save", "on": "cli_command"},
                           "command": {"command": "operate", "object": "workflow",
@@ -1173,7 +1165,7 @@ class Workflow(OnOffContainer):
                 switch(f"process:{process.ordinal}", process.enabled),
             ] for process in self.processes},
             **{f"group:{group.ordinal}": [
-                *commands(group.name, id(group) not in in_parallel),
+                *commands(group.name),
                 switch(f"group:{group.ordinal}", group.enabled),
                 {"id": "toggle_object_columns", "kind": "toggle",
                  "role": {"act": "toggle", "on": "members"},
@@ -1183,7 +1175,7 @@ class Workflow(OnOffContainer):
                              "arguments": {"ordinal": group.ordinal}}},
             ] for group in self.groups},
             **{f"step:{step.ordinal}": [
-                *commands(step.id, id(step) not in in_parallel),
+                *commands(step.id),
                 switch(f"step:{step.ordinal}", step.enabled),
             ] for step in self.steps.values()},
         }
@@ -1735,6 +1727,11 @@ class Workflow(OnOffContainer):
         process holds, in release order, never a step of another process between
         them -- and is a range endpoint with ``from_step`` (its first step) and
         ``to_step`` (its last), where the range is positional (backlog 1044).
+
+        This Workflow's own name selects the whole Workflow, as any of the three
+        (#2165). A range endpoint inside a Parallel group (#2132, #2165) has no order
+        among its siblings: the range runs to or from it and leaves out every member
+        that runs concurrently with it, at each Parallel level that holds it.
         """
         name = self.name
         total = len(steps)
@@ -1746,6 +1743,8 @@ class Workflow(OnOffContainer):
             return set(range(total))
 
         if step is not None:
+            if step == name:
+                return set(range(total))
             for process in self.processes:
                 if process.name == step and process.steps:
                     return {index for index, one in enumerate(steps) if one.process is process}
@@ -1763,38 +1762,58 @@ class Workflow(OnOffContainer):
                 f"workflow '{name}': from_step '{from_step}' resolves after to_step "
                 f"'{to_step}' (empty range)."
             )
-        return set(range(start, end + 1))
+        concurrent = {id(one) for endpoint in (from_step, to_step) if endpoint is not None
+                      for one in self._concurrent_with(steps, endpoint)}
+        return {index for index in range(start, end + 1) if id(steps[index]) not in concurrent}
+
+    def _concurrent_with(self, steps: list[WorkflowStep],
+                         identifier: str) -> list[WorkflowStep]:
+        """The steps that run concurrently with the range endpoint ``identifier`` (#2165).
+
+        At each Parallel group holding it -- directly, or through the groups between --
+        the steps of every other member of that group. None for the Workflow itself, an
+        Application, or a part no Parallel group holds.
+        """
+        if identifier == self.name or any(one.name == identifier for one in self.processes):
+            return []
+        held: Any = next((one for one in self.groups if one.name == identifier), None)
+        if held is None:
+            held = steps[self._resolve_index(steps, identifier)]
+        holder = {id(member): group for group in self.groups for member in group.members}
+        concurrent: list[WorkflowStep] = []
+        while id(held) in holder:
+            group = holder[id(held)]
+            if group.mode == "parallel":
+                concurrent += [step for member in group.members if member is not held
+                               for step in (member.steps if isinstance(member, WorkflowStepGroup)
+                                            else (member,))]
+            held = group
+        return concurrent
 
     def _resolve_span(self, steps: list[WorkflowStep], identifier: str) -> tuple[int, int]:
         """The first and last step index ``identifier`` stands for, as a range endpoint.
 
         One of this Workflow's processes, by name: its first and last step in
         release order. Otherwise the one step it matches. A range concern only:
-        it does not define a process's membership (see :meth:`_select`).
+        it does not define a process's membership (see :meth:`_select`). This
+        Workflow's own name spans all of it (#2165). A member of a Parallel group is an
+        endpoint like any other; its concurrent siblings are :meth:`_select`'s to leave
+        out (#2165).
         """
+        if identifier == self.name and steps:
+            return 0, len(steps) - 1
         for process in self.processes:
             if process.name == identifier and process.steps:
                 indices = [index for index, one in enumerate(steps) if one.process is process]
                 return min(indices), max(indices)
-        # A range endpoint has an order to range over; a direct member of a Parallel
-        # group has none among its siblings (#2132).
-        parallel = {id(member) for group in self.groups if group.mode == "parallel"
-                    for member in group.members}
         for held in self.groups:
             if held.name == identifier:
-                if id(held) in parallel:
-                    raise AppError(f"workflow '{self.name}': group '{identifier}' runs in "
-                                   "parallel with its siblings; it has no range to run "
-                                   "to or from.")
                 members = set(held.steps)
                 indices = [index for index, one in enumerate(steps) if one in members]
                 if not indices:
                     raise AppError(f"workflow '{self.name}': group '{identifier}' holds no step.")
                 return min(indices), max(indices)
         index = self._resolve_index(steps, identifier)
-        if id(steps[index]) in parallel:
-            raise AppError(f"workflow '{self.name}': step '{identifier}' runs in parallel "
-                           "with its siblings; it has no range to run to or from.")
         return index, index
 
     def _resolve_index(self, steps: list[WorkflowStep], identifier: str) -> int:
