@@ -1155,11 +1155,8 @@ class WorkflowStep(WorkflowPart):
             app_name=self.process.application.name if self.process is not None else "",
             settings=self.settings,
             parent_run_id=parent_run_id,
+            log=log, apply=apply, data=data, metadata=metadata,
         )
-        child.log = log
-        child.apply = apply
-        child.data = data
-        child.metadata = metadata
         self.current_run = child
         return child
 

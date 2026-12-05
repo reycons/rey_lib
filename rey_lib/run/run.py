@@ -203,6 +203,10 @@ class AppExecute:
         parent_run_id: Optional[int] = None,
         settings: Optional[dict[str, Any]] = None,
         parent: Optional["AppExecute"] = None,
+        log: Any = None,
+        apply: Optional[bool] = None,
+        data: Optional[dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> "AppExecute":
         """Record a starting run and return it, carrying the id it was given.
 
@@ -236,6 +240,11 @@ class AppExecute:
             The parent Run of a child execution. The child records
             ``parent.run_id`` as its ``parent_run_id``, and works in the
             parent's ``apply``, ``data`` and ``metadata``.
+        log, apply, data, metadata
+            Its execution inputs, where its launcher holds them apart from any
+            parent Run (#2340): the RunLog it writes through, whether it applies,
+            and the ``data`` and ``metadata`` it works in -- the same objects, not
+            copies. Not given, it keeps its own initial ones.
 
         Returns
         -------
@@ -246,7 +255,16 @@ class AppExecute:
         ------
         DatabaseError
             If the run could not be recorded, and therefore has no identity.
+        ValueError
+            When execution inputs are given together with ``parent``, whose inputs a
+            child works in.
         """
+        given = {name: value for name, value in (("log", log), ("apply", apply),
+                                                 ("data", data), ("metadata", metadata))
+                 if value is not None}
+        if parent is not None and given:
+            raise ValueError("A child Run works in its parent's execution inputs; "
+                             f"{sorted(given)} cannot also be given.")
         if parent is not None:
             parent_run_id = parent.run_id
         run_id = control.create_run_manifest(
@@ -279,6 +297,8 @@ class AppExecute:
             run._parent = parent
             with parent._stdout_guard:
                 parent._children.append(run)
+        for name, value in given.items():
+            setattr(run, name, value)
         return run
 
     # -- reconstruction -----------------------------------------------------
