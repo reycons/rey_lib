@@ -364,6 +364,19 @@ class PathContainer(WorkflowContainer):
     def application_process(self) -> "WorkflowProcess":
         """The Application instance whose steps it holds."""
 
+    def _editing(self) -> "Workflow":
+        """The Workflow it is edited within, while it may be edited: the one its container
+        answers.
+
+        Raises:
+            AppError: When it belongs to no Workflow, or its Workflow is running.
+        """
+        workflow = self.workflow
+        if workflow is None:
+            raise AppError(f"{self.switch_label} belongs to no workflow to edit it in.")
+        workflow.refuse_edit_while_directing()
+        return workflow
+
     @staticmethod
     def member_from(entry: Mapping[str, Any], *, application: Application,
                     workflow: Any) -> Any:
@@ -719,14 +732,6 @@ class WorkflowStepGroup(PathContainer):
         if workflow is not None:
             workflow.group_changed(self)
 
-    def _editing(self) -> "Workflow":
-        """The Workflow this group is edited within, while it may be edited."""
-        workflow = self.workflow
-        if workflow is None:
-            raise AppError(f"step group '{self.name}' belongs to no workflow to edit it in.")
-        workflow.refuse_edit_while_directing()
-        return workflow
-
 
 #: One part's execution contribution (#2201): the participating steps a line enters it
 #: at, the ones it leaves from, and the step-to-step links inside it.
@@ -1046,13 +1051,6 @@ class WorkflowProcess(PathContainer):
         configuration, an empty path, On -- what :meth:`hydrate` then constructs it from."""
         return {"name": name, "application": application, "enabled": True, "config": None,
                 "steps": []}
-
-    def _editing(self) -> "Workflow":
-        """The Workflow this process is edited within, while it may be edited."""
-        if self.workflow is None:
-            raise AppError(f"process '{self.name}' belongs to no workflow to edit it in.")
-        self.workflow.refuse_edit_while_directing()
-        return self.workflow
 
     def data_source(self, name: str) -> Namespace:
         """One of this process's data sources, by name (backlogs 1032, 1043).
