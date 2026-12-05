@@ -348,17 +348,13 @@ class DatabaseDataObject:
         none, and is listed in that order; it is addressed by its name.
         """
         labelled = [
-            (connection.display_name or connection.name, connection.name,
-             connection.subject_reference())
+            (connection.display_name or connection.name, connection.name)
             for connection in self._browsable(ctx)
             if str(connection.provider or "") == provider
         ]
         return [
-            {**self._branch(label, {**configured, "connection": name}, _CONNECTION_TYPE),
-             # The configured connection's own reference, as it states it (#2181).
-             "subject_reference": reference}
-            for label, name, reference in sorted(
-                labelled, key=lambda one: (one[0].casefold(), one[0], one[1]))
+            self._branch(label, {**configured, "connection": name}, _CONNECTION_TYPE)
+            for label, name in sorted(labelled, key=lambda one: (one[0].casefold(), one))
         ]
 
     def _catalogs(self, configured: dict[str, Any], state: Any) -> list[dict[str, Any]]:
