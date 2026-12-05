@@ -244,6 +244,12 @@ class WorkflowContainer(WorkflowPart, ABC):
             if workflow.admits(member):
                 member.reset()
 
+    def settle_pending(self) -> None:
+        """Settle what is still PENDING when execution terminates (#2304): each
+        participating child settles its own; it holds no state of its own to settle."""
+        for child in self.participating:
+            child.settle_pending()
+
     # -- its execution (#2201) -----------------------------------------------------------
 
     @property

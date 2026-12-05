@@ -38,7 +38,7 @@ from rey_lib.content import Content
 from rey_lib.errors.error_utils import AppError, ConfigError, build_safe_error_payload
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs import AppLogger
-from rey_lib.run.run import FAILED, Run
+from rey_lib.run.run import FAILED, NOT_RUN, Run
 
 if TYPE_CHECKING:
     from rey_lib.workflow.workflow_process import WorkflowProcess
@@ -354,6 +354,16 @@ class WorkflowPart(ABC):
             NotImplementedError: Where a part does not implement it.
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement set_enabled.")
+
+    def settle_pending(self) -> None:
+        """Settle what is still PENDING when execution terminates (#2304): each part
+        implements its own.
+
+        Raises:
+            NotImplementedError: Where a part does not implement it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement "
+                                  f"settle_pending.")
 
     #: The key the persistence contract answers its saved id under (#2211):
     #: ``processes``, ``groups`` or ``steps``.
@@ -1121,6 +1131,12 @@ class WorkflowStep(WorkflowPart):
         """Begin a run with nothing of a previous one: PENDING, no refusal."""
         self._state = PENDING
         self._refusal = None
+
+    def settle_pending(self) -> None:
+        """Settle as NOT_RUN if still PENDING when execution terminates (#2304); any
+        other state is its outcome and stays."""
+        if self._state == PENDING:
+            self._become(NOT_RUN)
 
 
 
