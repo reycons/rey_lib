@@ -1182,13 +1182,10 @@ class Workflow(OnOffContainer):
                              "operation": "toggle_group",
                              "arguments": {"ordinal": group.ordinal}}},
             ] for group in self.groups},
-            # A step that is Off offers neither Run controls nor its On/Off (owner, #2165):
-            # it is shown, dimmed, and keeps only the definition's Save. How it is switched
-            # back On on its own is not yet defined; a container's switch still sets it.
-            **{f"step:{step.ordinal}": ([
+            **{f"step:{step.ordinal}": [
                 *commands(step.id, id(step) not in in_parallel),
                 switch(f"step:{step.ordinal}", step.enabled),
-            ] if step.enabled else save) for step in self.steps.values()},
+            ] for step in self.steps.values()},
         }
 
     def relationships(self) -> list[dict[str, Any]]:
