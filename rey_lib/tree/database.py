@@ -414,8 +414,6 @@ class DatabaseDataObject:
                 "schema": entry.get("name"),
                 # The row's tree.subject_panel key (#1240): a schema opens as its map.
                 "subject_key": "schema.map",
-                # The schema's own reference, as it stated it (#2181).
-                "subject_reference": entry.get("subject_reference"),
             }
             for entry in (state or {}).get("schemas") or []
             if not catalog or str(entry.get("catalog") or "") == catalog
@@ -521,8 +519,6 @@ class DatabaseDataObject:
             "tree_object_key": DATABASE_SOURCE,
             "tree_configuration": self._addressed(configured, entry, collection),
             "catalog": configured.get("catalog"),
-            # The object's own reference, as it stated it (#2181).
-            "subject_reference": entry.get("subject_reference"),
             **self._identity(entry),
             # The row's tree.subject_panel key (#1240): what this object opens as.
             **({"subject_key": f"database.{_MEMBER_TYPE[collection]}"}
@@ -588,7 +584,7 @@ class DatabaseDataObject:
             return [
                 self._leaf(
                     "  ".join(str(one.get(key) or "") for key in ("name", "type", "mode")).strip(),
-                    "parameter", one.get("subject_reference"),
+                    "parameter",
                 )
                 for one in parameters
             ]
@@ -599,7 +595,7 @@ class DatabaseDataObject:
             return [
                 self._leaf(
                     f"{one.get('name') or ''}  {one.get('type') or ''}".rstrip(),
-                    "column", one.get("subject_reference"),
+                    "column",
                 )
                 for one in columns
             ]
@@ -607,7 +603,7 @@ class DatabaseDataObject:
             return [
                 self._leaf(
                     f"{self._named_columns(one)}{' unique' if one.get('unique') else ''}",
-                    "index", one.get("subject_reference"),
+                    "index",
                 )
                 for one in _by_name(entry.get("indexes") or [])
             ]
@@ -621,7 +617,7 @@ class DatabaseDataObject:
             return [
                 self._leaf(
                     self._constraint_label(structure, one),
-                    _CONSTRAINT_TYPE[structure], one.get("subject_reference"),
+                    _CONSTRAINT_TYPE[structure],
                 )
                 for one in _by_name(groups[structure])
             ]
@@ -654,16 +650,14 @@ class DatabaseDataObject:
         """A name and the columns it covers, as `name (a, b)`."""
         return f"{one.get('name') or ''} ({', '.join(one.get('columns') or [])})"
 
-    def _leaf(self, label: str, node_type: str,
-              reference: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _leaf(self, label: str, node_type: str) -> dict[str, Any]:
         """One structural entry: shown, and nothing more.
 
-        It opens into nothing, cannot be selected and offers no action. Its icon is its
-        node type's (#1326). ``reference`` is the reference the part it shows states --
-        a column's, a parameter's, an index's, a key's or a constraint's (#2181).
+        It opens into nothing, cannot be selected and offers no action -- an
+        entry describes part of an object rather than being one. Its icon is its
+        node type's (#1326).
         """
         return {
-            "subject_reference": reference,
             "row_type": "node",
             "node_type": node_type,
             "label": label,
@@ -1173,9 +1167,7 @@ def connection_snapshot(ctx: Any, connection: str) -> dict[str, Any]:
     catalogs = list(dict.fromkeys(schema.catalog for schema in listed))
     return {
         "catalogs": [{"name": catalog} for catalog in catalogs],
-        # Each schema with the reference it states (#2181).
-        "schemas": [{"catalog": schema.catalog, "name": schema.schema,
-                     "subject_reference": schema.subject_reference()} for schema in listed],
+        "schemas": [{"catalog": schema.catalog, "name": schema.schema} for schema in listed],
     }
 
 
@@ -1254,45 +1246,21 @@ def schema_projection(schema: DatabaseSchema) -> dict[str, Any]:
         is written.
     """
     projection = schema.to_dict()
-    projection["tables"] = [_referenced(table, _opens(table)) for table in schema.tables]
-    projection["views"] = [_referenced(view, _opens(view)) for view in schema.views]
+    projection["tables"] = [
+        {**table.to_dict(), **_opens(table)} for table in schema.tables
+    ]
+    projection["views"] = [
+        {**view.to_dict(), **_opens(view)} for view in schema.views
+    ]
     projection["procedures"] = [
-        _referenced(procedure, _addresses(procedure)) for procedure in schema.procedures
+        {**procedure.to_dict(), **_addresses(procedure)}
+        for procedure in schema.procedures
     ]
     projection["functions"] = [
-        _referenced(function, _addresses(function)) for function in schema.functions
+        {**function.to_dict(), **_addresses(function)}
+        for function in schema.functions
     ]
     return projection
-
-
-#: The children an object's serialization lists, each a database object stating its own
-#: reference (#2181): its keys, indexes and constraints.
-_CHILD_LISTS = ("foreign_keys", "indexes", "constraints")
-
-
-def _referenced(held: Any, addressed: dict[str, str]) -> dict[str, Any]:
-    """One object's serialization, with the reference each object in it states (#2181).
-
-    The object's own ``subject_reference``; each member it holds (a column, a
-    parameter) its own, the object supplying its identity; each key, index and
-    constraint its own. Nothing is built here: every reference is its object's answer.
-    """
-    entry = {**held.to_dict(), **addressed, "subject_reference": held.subject_reference()}
-    members = getattr(held, held.MEMBERS, None) if held.MEMBERS else None
-    if members and held.MEMBERS in entry:
-        entry[held.MEMBERS] = [
-            {**stated, "subject_reference": member.subject_reference(held.identity)}
-            for stated, member in zip(entry[held.MEMBERS], members)
-        ]
-    for key in _CHILD_LISTS:
-        children = getattr(held, key, None)
-        if children and key in entry:
-            entry[key] = [{**stated, "subject_reference": child.subject_reference()}
-                          for stated, child in zip(entry[key], children)]
-    key = getattr(held, "primary_key", None)
-    if key is not None and entry.get("primary_key"):
-        entry["primary_key"] = {**entry["primary_key"], "subject_reference": key.subject_reference()}
-    return entry
 
 
 def _addresses(routine: DatabaseProcedure | DatabaseFunction) -> dict[str, str]:
