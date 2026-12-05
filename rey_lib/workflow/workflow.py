@@ -905,9 +905,10 @@ class Workflow(WorkflowContainer):
         self._changed()
 
     def group_changed(self, group: WorkflowStepGroup) -> None:
-        """One of its Step Groups changed its execution state (#2132)."""
-        settled = group.state in (SUCCEEDED, FAILED)
-        self._changed(f"Group {group.name}: {group.state}" if settled else None)
+        """One of its Step Groups changed its execution state (#2132): a settled one -- as
+        the group answers it from the state table (#2324), SKIPPED and NOT_RUN included --
+        is reported with its state."""
+        self._changed(f"Group {group.name}: {group.state}" if group.settled else None)
 
     def _become(self, state: str) -> None:
         """Take ``state`` as its run lifecycle, and tell the observers."""
