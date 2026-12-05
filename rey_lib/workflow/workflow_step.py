@@ -121,11 +121,15 @@ class WorkflowPart(ABC):
         """Whether its children collection is non-empty (#2301)."""
         return bool(self.children)
 
-    #: The execution states of its immediate children, in child order. Derived from its
-    #: children.
-    children_states: tuple[str, ...]
-    #: Its execution state.
-    state: str
+    @property
+    def children_states(self) -> tuple[str, ...]:
+        """The current execution state of each of its immediate children, in child order
+        (#2302): each child's own; empty for a part that holds none."""
+        return tuple(child.state for child in self.children)
+
+    #: Its execution state (#2302): PENDING, unless the part provides its own -- a step
+    #: holds its own; a Step Group sets its own as it executes.
+    state: str = PENDING
     #: The ordered collection of its immediate children admitted to the current run.
     participating: tuple[Any, ...]
     #: Whether it is blocked from normal execution.
