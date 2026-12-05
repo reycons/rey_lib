@@ -851,26 +851,18 @@ class ObjectMap:
         }
 
     def explain_member(self, node_id: str) -> dict[str, Any] | None:
-        """The object an explain gesture names (#1399, #1426, #1836); None when the node
-        is none drawn.
+        """The member an explain gesture names (#1399, #1426); None when the node is none.
 
-        Every drawn object of this running map is explained as itself (#1429, #1925): a
-        box, an area, a member row, a transform, a line or a relationship pill's
-        relationship becomes the map's selection -- the state its own read answers --
-        and its identity is what the BFF explains from this map (``member`` beside
-        what the map holds of it), never its owner or what it opens.
+        A drawn column row, transform or line is a member of this running map
+        (#1429): it becomes the map's selection -- the state its lineage read
+        answers -- and its identity is what the BFF explains from this map
+        (``member`` beside what the map holds of it). An object -- a panel or its
+        header -- is not a member: it goes on to be opened by its owner, as before.
         """
         node_id = str(node_id or "")
         # A row standing for another -- an INOUT parameter's Outputs row (#1451) --
         # explains what it stands for, as every other gesture acts on it.
         return self._reading.explain(self._reading.object_for(node_id)) if node_id else None
-
-    def explain(self, node_id: str) -> dict[str, Any] | None:
-        """The selection an explain gesture on ``node_id`` hands the BFF's one explain
-        path (#1925): the drawn object itself, as :meth:`explain_member` names it; None
-        when the node is none drawn. Every host of an ObjectMap answers explain with this."""
-        member = self.explain_member(node_id)
-        return None if member is None else {"identity": member}
 
     def column_lineage(self, limit: int | None = None) -> dict[str, Any]:
         """The selected member's full lineage (#1426, #1429), for the AI: the map's

@@ -232,38 +232,8 @@ class ReadingCommon(ABC):
         self.map.click(None)
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
-        """The object an explain gesture names on its screen (#1925, #1836): the drawn
-        object itself -- a box, an area, a group's object, a line, or the relationship a
-        relationship pill stands for -- never its owner or what it opens.
-
-        It becomes the map's selection, so the map's own read states it, and is named as
-        the last projection drew it: its kind, its label and the identity its node
-        carries; a line or pill as its relationship and its two ends. None when the
-        node is none the screen draws.
-        """
-        # A half line through a pill is its pill's; a header row or control its object's.
-        node_id = self.pill_lines.get(node_id, self.object_for(node_id))
-        screen = self.map.projection()
-        names = {node["id"]: node.get("label") or node["id"] for node in screen["nodes"]}
-        node = next((one for one in screen["nodes"] if one["id"] == node_id), None)
-        line = next((edge for edge in screen["edges"] if edge["id"] == node_id), None)
-        if node is not None and node.get("relationship"):
-            # A relationship pill is presentation (#1477): it explains the relationship
-            # whose line it is drawn on, from the line's source to the line's target.
-            into = next(edge for edge in screen["edges"] if edge["target"] == node_id)
-            out_of = next(edge for edge in screen["edges"] if edge["source"] == node_id)
-            line = {**into, "id": node["relationship"], "target": out_of["target"]}
-        elif node is None and line is None:
-            return None
-        self.map.click(node_id)
-        if line is not None:
-            return {"member": node_id, "member_kind": "relationship",
-                    "relationship": line.get("kind"),
-                    "label": node.get("label") if node is not None else None,
-                    "source": names.get(line["source"], line["source"]),
-                    "target": names.get(line["target"], line["target"])}
-        return {**dict(node.get("identity") or {}), "member": node_id,
-                "member_kind": node.get("kind"), "label": names[node_id]}
+        """The member an explain gesture names on its screen; none here."""
+        return None
 
     def selection_moved(self) -> None:
         """The map's selection moved: the line it inspected is no longer inspected."""
@@ -2301,10 +2271,8 @@ class SchemaReading(ReadingCommon):
         super().double_click(node_id)
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
-        """A drawn column row, Python member row or column transform, selected and
-        named as a member of this map with its member context (#1399, #1426, #1464);
-        any other drawn object -- a box, a line, a relationship pill -- as every
-        reading names it (#1836)."""
+        """A drawn column row, Python member row, transform or line, selected and
+        named as a member of this map (#1399, #1426, #1464); None for any other node."""
         if node_id in self.column_rows:
             self.map.click(node_id)
             return {"member": node_id, **self._member_identity(node_id)}
@@ -2313,16 +2281,20 @@ class SchemaReading(ReadingCommon):
         if python_member is not None:
             self.map.click(node_id)
             return {"member": node_id, **python_member}
-        # A column transform carries its expression; a relationship pill, also drawn as a
-        # transform, stands for its relationship and is named as every reading names it.
-        transform = next((node for node in self.map.projection()["nodes"]
-                          if node["id"] == node_id and node.get("kind") == "transform"
-                          and not node.get("relationship")), None)
-        if transform is None:
-            return super().explain(node_id)
+        screen = self.map.projection()
+        transform = next((node for node in screen["nodes"]
+                          if node["id"] == node_id and node.get("kind") == "transform"), None)
+        line = next((edge for edge in screen["edges"] if edge["id"] == node_id), None)
+        if transform is None and line is None:
+            return None
         self.map.click(node_id)
-        return {"member": node_id, "member_kind": "transform",
-                "label": transform.get("label"), "expression": transform.get("expression")}
+        if transform is not None:
+            return {"member": node_id, "member_kind": "transform",
+                    "label": transform.get("label"), "expression": transform.get("expression")}
+        names = {node["id"]: node.get("label") or node["id"] for node in screen["nodes"]}
+        return {"member": node_id, "member_kind": "relationship", "relationship": line["kind"],
+                "source": names.get(line["source"], line["source"]),
+                "target": names.get(line["target"], line["target"])}
 
     def selected_member(self) -> dict[str, Any] | None:
         """The Python member row the map's selection is (#1464), as an explain names it."""
