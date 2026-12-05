@@ -100,8 +100,15 @@ class WorkflowPart:
 
     @property
     def root(self) -> Any:
-        """The Workflow it belongs to: its container's, or itself at the top."""
+        """The top of the containers holding it: its container's, or itself."""
         return self if self.container is None else self.container.root
+
+    @property
+    def workflow(self) -> Any:
+        """The Workflow it belongs to, through its containers; None while no Workflow
+        holds it (#2165)."""
+        root = self.root
+        return root if root.member_kind == "workflow" else None
 
     @property
     def container_key(self) -> Optional[str]:
@@ -116,7 +123,7 @@ class WorkflowPart:
         or Partial -- edited by the same explicit switch. Partial is shown, never chosen:
         it is derived."""
         state = self.switch_state
-        field = fixed_field(f"{self.member_kind or 'workflow'}.enabled", "On",
+        field = fixed_field(f"{self.member_kind}.enabled", "On",
                             {SWITCH_ON: "true", SWITCH_OFF: "false"}.get(state, SWITCH_PARTIAL),
                             "Switching a container sets everything in it; anything may then "
                             "be switched on its own. Partial: what it holds differs.",
@@ -170,7 +177,7 @@ class WorkflowPart:
             AppError: When it declares no such operation.
         """
         if operation not in self.operations:
-            raise AppError(f"{self.member_kind or 'workflow'} {self.key} answers "
+            raise AppError(f"{self.member_kind} {self.key} answers "
                            f"{', '.join(self.operations)}, not {operation!r}.")
         getattr(self, operation)(**dict(arguments))
 
@@ -286,12 +293,8 @@ class WorkflowStep(WorkflowPart):
         self.enabled = enabled
         self.state = PENDING
         self.current_run: Optional[Run] = None
-        self._observer: Any = None
-        # How configured settings resolve: the Workflow's own paths, bound by it.
-        self._resolve: Optional[Callable[[Mapping[str, Any]], dict[str, Any]]] = None
-        # How its operation's setting references are read, bound by its Workflow (#1330).
-        self._read_references: Optional[Callable[[], Any]] = None
-        # Those references by setting path: None until a field is first selected.
+        # Its operation's setting references by setting path, read through its Workflow
+        # (#1330): None until a field is first selected.
         self._references: Optional[dict[str, dict[str, Any]]] = None
         # The field its editor selected, whose reference it projects (#1330).
         self._selected: Optional[str] = None
@@ -309,7 +312,7 @@ class WorkflowStep(WorkflowPart):
     def subject_reference(self) -> dict[str, Any]:
         """This step as a subject (#1955, #2152): its Workflow supplies its identity; the
         step names itself within it by its authored id."""
-        workflow = None if self.process is None else self.process.workflow
+        workflow = self.workflow
         return {"kind": "workflow_step",
                 "workflow": None if workflow is None else workflow.subject_reference(),
                 "id": self.id}
@@ -392,14 +395,6 @@ class WorkflowStep(WorkflowPart):
             + "; ".join(violations)
         )
 
-    def bind_references(self, read: Callable[[], Any]) -> None:
-        """How its operation's setting references are read (code.reference, #1330).
-
-        Nothing is read here: they are read the first time one of its fields is
-        selected (:meth:`apply_selection`), then held.
-        """
-        self._read_references = read
-
     def apply_selection(self, name: str) -> None:
         """Select one of its fields, whose reference it then projects (#1330).
 
@@ -413,14 +408,24 @@ class WorkflowStep(WorkflowPart):
         if name not in {one["name"] for one in self.fields()}:
             raise AppError(f"step '{self.id}' has no field '{name}'.")
         if self._references is None:
-            read = self._read_references
-            self._references = {str(one.get("setting_path")): dict(one)
-                                for one in (read() if read is not None else None) or []}
+            workflow = self.workflow
+            self._references = {
+                str(one.get("setting_path")): dict(one)
+                for one in (workflow.operation_references(self) if workflow is not None
+                            else None) or []}
         self._selected = name
 
-    def bind_resolution(self, resolve: Callable[[Mapping[str, Any]], dict[str, Any]]) -> None:
-        """How this step's configured settings resolve: its Workflow's paths (#1325)."""
-        self._resolve = resolve
+    def resolve_settings(self) -> None:
+        """Resolve its configured settings through its Workflow's paths (#1325): what a
+        step new to a Workflow does once it is held."""
+        workflow = self.workflow
+        if workflow is not None:
+            self.settings = workflow.resolved_settings(self.configured_settings)
+
+    def _directing(self) -> bool:
+        """Whether its Workflow is running a direction now."""
+        workflow = self.workflow
+        return workflow is not None and workflow.directing
 
     def facts(self) -> list[dict[str, str]]:
         """What this step is, as its editor states it (#1325): label and value, in order.
@@ -459,7 +464,7 @@ class WorkflowStep(WorkflowPart):
           describes (:func:`setting_form`), each editable where the contract allows.
         """
         application = self.process.application.name if self.process is not None else ""
-        subject = f"step:{self.ordinal}"
+        subject = self.key
         references = self._references or {}
 
         def fixed(name: str, label: str, value: Any, hint: str) -> dict[str, Any]:
@@ -498,7 +503,7 @@ class WorkflowStep(WorkflowPart):
 
     def set_enabled(self, enabled: Any) -> None:
         """Edit this step's execution toggle through its existing Workflow editor."""
-        if getattr(self._observer, "directing", False):
+        if self._directing():
             raise AppError(f"step '{self.id}' cannot be edited while its workflow runs.")
         value = _from_text(self.id, "enabled", enabled, {"type": "boolean"})
         if not isinstance(value, bool):
@@ -634,11 +639,11 @@ class WorkflowStep(WorkflowPart):
         try:
             child = self.run(**values, ctx=direction.ctx)
         except AppError as refusal:
-            direction.refused(self, refusal)
+            direction.workflow.record_refusal(self, refusal)
             raise
         if child.status != FAILED:
             return False
-        direction.failed(self, child)
+        direction.workflow.record_failure(self, child)
         return True
 
     def execution_links(self, admitted: Any) -> tuple[list["WorkflowStep"], list["WorkflowStep"],
@@ -668,7 +673,7 @@ class WorkflowStep(WorkflowPart):
         if spec is None:
             raise AppError(
                 f"step '{self.id}': operation '{self.operation.name}' has no setting '{name}'.")
-        if getattr(self._observer, "directing", False):
+        if self._directing():
             raise AppError(f"step '{self.id}' cannot be edited while its workflow runs.")
         configured = deepcopy(self.configured_settings)
         if (spec or {}).get("type") == "array" and isinstance(value, str):
@@ -681,7 +686,8 @@ class WorkflowStep(WorkflowPart):
             _clear_at(configured, path)
         else:
             _set_at(self.id, configured, path, _from_text(self.id, name, value, spec or {}))
-        resolved = (self._resolve(configured) if self._resolve is not None
+        workflow = self.workflow
+        resolved = (workflow.resolved_settings(configured) if workflow is not None
                     else deepcopy(configured))
         before_unknown, before = contract_review(schema, to_plain_data(self.settings))
         after_unknown, after = contract_review(schema, to_plain_data(resolved))
@@ -697,13 +703,6 @@ class WorkflowStep(WorkflowPart):
             raise AppError(f"step '{self.id}': {'; '.join(added)}")
         self.configured_settings = configured
         self.settings = resolved
-
-    def observe(self, observer: Any) -> None:
-        """Be the one object told when this step's state changes (its Workflow).
-
-        The observer's ``step_changed(step)`` is called after each change.
-        """
-        self._observer = observer
 
     def run(
         self,
@@ -753,8 +752,8 @@ class WorkflowStep(WorkflowPart):
     ) -> Run:
         """Record terminal non-release and retain its Run as this Step's outcome.
 
-        Workflow decides eligibility. This Step owns its Run association and
-        state; the existing Run records the unchanged non-release evidence.
+        The step decided it is not released (``releases``). It owns its Run association
+        and state; the existing Run records the unchanged non-release evidence.
         No operation or operation-contract check is performed.
         """
         child = self._start_run(control, parent_run_id, log=log, apply=apply,
@@ -796,10 +795,11 @@ class WorkflowStep(WorkflowPart):
         return child
 
     def _become(self, state: str) -> None:
-        """Take ``state``, and tell the observer this step changed."""
+        """Take ``state``, and tell its Workflow this step changed."""
         self.state = state
-        if self._observer is not None:
-            self._observer.step_changed(self)
+        workflow = self.workflow
+        if workflow is not None:
+            workflow.step_changed(self)
 
 
 def _published_operation(

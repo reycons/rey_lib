@@ -197,11 +197,11 @@ class WorkflowContainer(WorkflowPart, ABC):
             [one for one in self.contained if admitted(one)], start, blocked)
 
     def direct(self, direction: Any, blocked: bool) -> Future:
-        """Direct its members in ``direction`` (#2203): those the direction admits, each
+        """Direct its members in ``direction`` (#2203): those its Workflow admits, each
         directing itself, as its mode coordinates them. ``blocked`` comes from its own
         container; a Future of whether any failed."""
         return self.execute(lambda member, held_back: member.direct(direction, held_back),
-                            direction.admits, blocked)
+                            direction.workflow.admits, blocked)
 
     def execution_links(self, admitted: Any) -> "Contribution":
         """Its execution contribution over the steps in ``admitted`` (#2201): its members'
@@ -308,7 +308,7 @@ class PathContainer(WorkflowContainer):
         workflow = self._editing()
         step = self.application_process.new_step(workflow, operation, name)
         self.place(step, after)
-        workflow.adopt(step)
+        step.resolve_settings()
         workflow.renumber()
         return step
 
@@ -436,7 +436,7 @@ class WorkflowStepGroup(PathContainer):
         """This Step Group as a subject (#1955, #2152): its Workflow supplies its identity;
         the group names itself within it -- its name, unique among the Workflow's steps
         and groups."""
-        workflow = None if self.process is None else self.process.workflow
+        workflow = self.workflow
         return {"kind": "workflow_step_group",
                 "workflow": None if workflow is None else workflow.subject_reference(),
                 "name": self.name}
@@ -482,15 +482,6 @@ class WorkflowStepGroup(PathContainer):
         """Itself, then every group nested in it, in path order."""
         return (self, *super().held_groups)
 
-    @property
-    def steps(self) -> tuple[WorkflowStep, ...]:
-        """Every step it holds, nested ones included, in path order."""
-        return self.held_steps
-
-    @property
-    def groups(self) -> tuple["WorkflowStepGroup", ...]:
-        """Itself and every group nested in it, in path order."""
-        return self.held_groups
 
     def update(self, name: str, value: Any) -> None:
         """Edit this group's execution mode; the Workflow's Save persists it."""
@@ -561,16 +552,17 @@ class WorkflowStepGroup(PathContainer):
 
     def _announce(self) -> None:
         """Tell its Workflow's observers this group changed."""
-        workflow = None if self.process is None else self.process.workflow
+        workflow = self.workflow
         if workflow is not None:
             workflow.group_changed(self)
 
     def _editing(self) -> "Workflow":
         """The Workflow this group is edited within, while it may be edited."""
-        if self.process is None or self.process.workflow is None:
+        workflow = self.workflow
+        if workflow is None:
             raise AppError(f"step group '{self.name}' belongs to no workflow to edit it in.")
-        self.process.workflow.refuse_edit_while_directing()
-        return self.process.workflow
+        workflow.refuse_edit_while_directing()
+        return workflow
 
 
 #: One part's execution contribution (#2201): the participating steps a line enters it
@@ -810,7 +802,7 @@ class WorkflowProcess(PathContainer):
         # under it, belongs to this Application through its containers.
         self.path: tuple[Any, ...] = ()
         self._contain(given)
-        for step in self.steps:
+        for step in self.held_steps:
             if not any(step.operation is one for one in published):
                 raise AppError(
                     f"process '{name}': step '{step.id}' instantiates operation "
@@ -823,11 +815,6 @@ class WorkflowProcess(PathContainer):
     #: What it answers to an operate command (#2132, #2165): its On/Off and its path.
     operations = ("set_enabled", "add_step", "remove_step", "move_step", "add_group",
                   "remove_group", "move_group")
-
-    @property
-    def workflow(self) -> Optional["Workflow"]:
-        """The Workflow holding it -- its container -- None before one holds it."""
-        return self.container
 
     @property
     def member_name(self) -> str:
@@ -862,15 +849,6 @@ class WorkflowProcess(PathContainer):
         """Itself: the Application instance whose steps its path holds."""
         return self
 
-    @property
-    def steps(self) -> tuple[WorkflowStep, ...]:
-        """Every step of its path, those in groups included, in path order."""
-        return self.held_steps
-
-    @property
-    def groups(self) -> tuple[WorkflowStepGroup, ...]:
-        """Every Step Group of its path, nested ones included, in path order."""
-        return self.held_groups
 
     def projection(self) -> dict[str, Any]:
         """What it shows (#2204): who it is, its Application and its mark, its On/Off, its
@@ -891,14 +869,14 @@ class WorkflowProcess(PathContainer):
             "facts": self.facts(),
             "fields": self.fields(),
             "form": self.form(),
-            "steps": [step.projection() for step in self.steps],
+            "steps": [step.projection() for step in self.held_steps],
         }
 
     def domain_read(self) -> dict[str, Any]:
         """Itself and its steps' domain reads, without presentation (#1199 S3, #2204)."""
         return {"ordinal": self.ordinal, "name": self.name,
                 "application": self.application.name, "enabled": self.enabled,
-                "steps": [step.domain_read() for step in self.steps]}
+                "steps": [step.domain_read() for step in self.held_steps]}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""

@@ -223,7 +223,7 @@ class Workflow(WorkflowContainer):
         # path of steps and groups.
         self.processes: tuple[WorkflowProcess, ...] = ()
         self._contain(processes)
-        steps = [step for process in self.processes for step in process.steps]
+        steps = [step for process in self.processes for step in process.held_steps]
         seen: dict[int, str] = {}
         for step in steps:
             if step.ordinal in seen:
@@ -247,12 +247,11 @@ class Workflow(WorkflowContainer):
         self._selected: dict[str, str] = {}
         # Told when this Workflow or one of its steps changes.
         self._observers: list[Any] = []
-        for one in self.steps.values():
-            one.observe(self)
-            # A step's edited settings resolve through this Workflow's paths (#1325).
-            one.bind_resolution(self._resolved_settings)
         # One direction at a time: held for the whole of ``direct``.
         self._running = threading.Lock()
+        # The running direction's first failure, what RUN_COMPLETE reports (#2203).
+        self._first_failure: Optional[dict[str, Any]] = None
+        self._failure_guard = threading.Lock()
         # One act at a time: an operation, and the snapshot answering it (the
         # same contract as Source, Transform and Target).
         self._acting = threading.RLock()
@@ -272,15 +271,6 @@ class Workflow(WorkflowContainer):
         governed id -- the reference workflow_app has always published for it."""
         return {"kind": "workflow", "workflow_id": self.workflow_id}
 
-    @property
-    def groups(self) -> tuple[WorkflowStepGroup, ...]:
-        """Every Step Group of its Application paths, nested ones included, in order.
-
-        Each group is owned by the Application path, or the group, that holds it
-        (#2132); this is a reading of them, not a second membership.
-        """
-        return self.held_groups
-
     def toggle_group(self, ordinal: Any) -> None:
         """Show or hide a Step Group's members on its map, the group's +/- (#2131).
 
@@ -298,7 +288,7 @@ class Workflow(WorkflowContainer):
 
     def group(self, name: str) -> WorkflowStepGroup:
         """The held group of this name, without constructing another object."""
-        found = next((one for one in self.groups if one.name == name), None)
+        found = next((one for one in self.held_groups if one.name == name), None)
         if found is None:
             raise AppError(f"workflow '{self.name}' holds no step group '{name}'.")
         return found
@@ -435,15 +425,6 @@ class Workflow(WorkflowContainer):
                 process_rows, application=application,
                 approved=approved.get(application_name) or {},
             ))
-        # How each step reads its operation's setting references (#1330), through
-        # Control where it offers them: nothing is read until a field is selected.
-        read = getattr(control, "references", None)
-        if callable(read):
-            for process in processes:
-                for step in process.steps:
-                    step.bind_references(
-                        lambda application=process.application.name,
-                        operation=step.operation.name: read(application, operation))
         return cls(
             workflow_id=first.get("workflow_id"),
             name=name,
@@ -650,14 +631,14 @@ class Workflow(WorkflowContainer):
             fixed_field("workflow.processors", "Processors", self.processors,
                         "How many steps execute at once, across all groups."),
             *setting_form(self.configured_config, self.config),
-        ]), *[section for group in self.groups for section in group.form()]]
+        ]), *[section for group in self.held_groups for section in group.form()]]
 
     @property
     def directing(self) -> bool:
         """Whether a direction is running: its definition is not edited meanwhile (#1325)."""
         return self._running.locked()
 
-    def _resolved_settings(self, configured: Mapping[str, Any]) -> dict[str, Any]:
+    def resolved_settings(self, configured: Mapping[str, Any]) -> dict[str, Any]:
         """Settings resolved as hydration resolves them, through this Workflow's paths."""
         tree = Namespace({"settings": deepcopy(dict(configured))})
         resolve_config_paths(tree, (self.configured_config or {}).get("paths") or [])
@@ -812,7 +793,7 @@ class Workflow(WorkflowContainer):
         """
         if not str(name or "").strip():
             raise AppError(f"{what} needs a name.")
-        if name in self.steps or any(one.name == name for one in self.groups):
+        if name in self.steps or any(one.name == name for one in self.held_groups):
             raise AppError(f"workflow '{self.name}' already has a step or group '{name}'.")
 
     def refuse_edit_while_directing(self) -> None:
@@ -828,18 +809,12 @@ class Workflow(WorkflowContainer):
         """The approved implementation catalog of one application, as hydration had it."""
         return self._approved.get(application) or {}
 
-    def adopt(self, step: WorkflowStep) -> None:
-        """Take a step added while editing as hydration takes each step: observed,
-        its configured settings resolved through this Workflow's paths, its setting
-        references read through Control where it offers them (#1325, #1330)."""
-        step.observe(self)
-        step.bind_resolution(self._resolved_settings)
-        step.settings = self._resolved_settings(step.configured_settings)
+    def operation_references(self, step: WorkflowStep) -> Any:
+        """The setting references of ``step``'s operation, read through its Control where
+        it offers them (code.reference, #1330); None where it does not. A step asks."""
         read = getattr(self.control, "references", None)
-        if callable(read):
-            step.bind_references(
-                lambda application=step.process.application.name,
-                operation=step.operation.name: read(application, operation))
+        return (read(step.process.application.name, step.operation.name)
+                if callable(read) else None)
 
     def renumber(self) -> None:
         """Restate the order after a structural edit, and tell the observers.
@@ -956,7 +931,7 @@ class Workflow(WorkflowContainer):
         if control is not None and control.binds("get_config_connections"):
             owner = connection_owner()
             for process in self.processes:
-                for step in process.steps:
+                for step in process.held_steps:
                     added = workflow_connection_names(step.settings) - step.initial_connection_names
                     for name in added:
                         try:
@@ -968,7 +943,7 @@ class Workflow(WorkflowContainer):
         execution = config["execution"]
         saved = self.control.update_workflow(self.workflow_id, definition)
         steps = list(self.steps.values())
-        groups = list(self.groups)
+        groups = list(self.held_groups)
         saved_groups = list(saved.get("groups") or [])
         if (len(saved["processes"]) != len(self.processes)
                 or len(saved["steps"]) != len(steps) or len(saved_groups) != len(groups)):
@@ -1186,6 +1161,8 @@ class Workflow(WorkflowContainer):
         """Its projection key: ``workflow``."""
         return "workflow"
 
+    #: What it is: the top of its containers, which its parts find as their Workflow.
+    member_kind = "workflow"
     #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).
     operations = ("set_enabled", "add_process", "remove_process", "move_process", "save",
                   "select", "toggle_group", "save_cli_command")
@@ -1244,7 +1221,7 @@ class Workflow(WorkflowContainer):
                 "actions": self.declared_actions(),
                 "relationships": self.relationships(),
                 # Each group and each Application as it projects itself (#2204).
-                "groups": [group.projection() for group in self.groups],
+                "groups": [group.projection() for group in self.held_groups],
                 "state": self.state,
                 # On the path Run releases (#1735, #2165).
                 "on_path": self.on_path(self),
@@ -1272,7 +1249,7 @@ class Workflow(WorkflowContainer):
                 "name": self.name,
                 "enabled": self.enabled,
                 "state": self.state,
-                "groups": [group.projection() for group in self.groups],
+                "groups": [group.projection() for group in self.held_groups],
                 # Each Application's own domain read, its steps' within it (#2204).
                 "processes": [process.domain_read() for process in self.processes],
             }
@@ -1400,19 +1377,19 @@ class Workflow(WorkflowContainer):
             # direction it is given.
             with ThreadPoolExecutor(max_workers=self.processors,
                                     thread_name_prefix=f"workflow-{name}") as pool:
+                self._first_failure = None
                 direction = Direction(self, ctx, apply=apply, data=data,
-                                      metadata=shared_metadata,
-                                      chosen=set(self._direction_steps), pool=pool)
+                                      metadata=shared_metadata, pool=pool)
                 self.direct(direction, False).result()
 
             # One completion, after the whole declared order has been walked.
             run_log.set_nest_level("workflow")
-            if direction.first_failure is None:
+            if self._first_failure is None:
                 log_run_complete(run_log, "success")
             else:
-                log_run_complete(run_log, "failed", **direction.first_failure)
+                log_run_complete(run_log, "failed", **self._first_failure)
             run_log.enter_phase("close")
-            return SUCCEEDED if direction.first_failure is None else FAILED
+            return SUCCEEDED if self._first_failure is None else FAILED
         finally:
             clear_run()
 
@@ -1532,7 +1509,7 @@ class Workflow(WorkflowContainer):
         """
         if identifier == self.name:
             return self
-        named = next((one for one in (*self.processes, *self.groups)
+        named = next((one for one in (*self.processes, *self.held_groups)
                       if one.member_name == identifier and one.held_steps), None)
         return named if named is not None else steps[self._resolve_index(steps, identifier)]
 
@@ -1583,7 +1560,26 @@ class Workflow(WorkflowContainer):
         finally:
             clear_run()
 
-    def _pre_execution_failure(self, one: WorkflowStep, error: AppError) -> None:
+    def admits(self, member: Any) -> bool:
+        """Whether ``member`` holds a step of the direction it is running (#2203): the
+        selection is its own."""
+        return any(one in self._direction_steps for one in member.held_steps)
+
+    def record_failure(self, step: WorkflowStep, child: Any) -> None:
+        """A released step's Run failed: kept as the run's failure when it is the first,
+        what RUN_COMPLETE reports. Parallel steps settle at once, so under a lock."""
+        message = child.error or child.detail or f"workflow step '{step.id}' failed."
+        with self._failure_guard:
+            if self._first_failure is None:
+                self._first_failure = {
+                    "message": message,
+                    "failure_record_id": child.failure_record_id,
+                    "failed_step_id": step.id,
+                    "failed_step_name": step.label,
+                    "failure_message": message,
+                }
+
+    def record_refusal(self, one: WorkflowStep, error: AppError) -> None:
         """Record a released step's contract refusal as this direction's failure.
 
         The evidence is the originating error's own, through the canonical
@@ -1629,34 +1625,26 @@ def _governed_id(value: Any) -> int | None:
 
 
 class Direction:
-    """One direction of a Workflow (#2203): the execution context its parts are directed
-    in. Each step is given it and releases itself from it -- Control, the Application Run,
-    the log, apply, the data and metadata the direction's steps share, the runtime and the
-    Workflow's name; the steps chosen; the one bounded executor; and the direction's first
-    failure, recorded once."""
+    """The execution context of one direction of a Workflow (#2203): what its parts are
+    directed with, and nothing they decide. Each step is given it and releases itself
+    from it: its Workflow, the runtime, apply, the data and metadata the direction's
+    steps share, and the one bounded executor its steps run on. Which steps are directed,
+    whether a step is released and how the run's failure is recorded are the Workflow's
+    and the step's own."""
 
     def __init__(self, workflow: "Workflow", ctx: Any, *, apply: bool, data: dict[str, Any],
-                 metadata: dict[str, Any], chosen: set[WorkflowStep], pool: Any) -> None:
+                 metadata: dict[str, Any], pool: Any) -> None:
         self.workflow = workflow
         self.ctx = ctx
         self.apply = apply
         self.data = data
         self.metadata = metadata
-        self.chosen = chosen
         self._pool = pool
-        #: The first failure, what RUN_COMPLETE reports; a later one records itself
-        #: without replacing it. Parallel steps settle at once, so it is set under a lock.
-        self.first_failure: Optional[dict[str, Any]] = None
-        self._guard = threading.Lock()
 
     @property
     def log(self) -> Any:
         """The Workflow's log, which every step's Run writes through."""
         return self.workflow.log
-
-    def admits(self, member: Any) -> bool:
-        """Whether ``member`` holds a step this direction chose."""
-        return any(one in self.chosen for one in member.held_steps)
 
     def submit(self, release: Callable[..., bool], *arguments: Any) -> Future:
         """Run ``release`` on one of the Workflow's Processors workers."""
@@ -1667,23 +1655,6 @@ class Direction:
         return {"control": self.workflow.control, "parent_run_id": self.workflow.run_id,
                 "log": self.log, "apply": self.apply, "data": self.data,
                 "metadata": self.metadata, "workflow_name": self.workflow.name}
-
-    def refused(self, step: WorkflowStep, refusal: AppError) -> None:
-        """A step refused before any Run existed: the Workflow records the consequence."""
-        self.workflow._pre_execution_failure(step, refusal)
-
-    def failed(self, step: WorkflowStep, child: Any) -> None:
-        """A step's Run failed: kept as the direction's failure when it is the first."""
-        message = child.error or child.detail or f"workflow step '{step.id}' failed."
-        with self._guard:
-            if self.first_failure is None:
-                self.first_failure = {
-                    "message": message,
-                    "failure_record_id": child.failure_record_id,
-                    "failed_step_id": step.id,
-                    "failed_step_name": step.label,
-                    "failure_message": message,
-                }
 
 
 def _configured_rows(governed: Mapping[str, Any],
