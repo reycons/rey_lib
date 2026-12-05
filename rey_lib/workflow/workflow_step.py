@@ -130,9 +130,8 @@ class WorkflowPart(ABC):
         (#2302): each child's own; empty for a part that holds none."""
         return tuple(child.state for child in self.children)
 
-    #: Its execution state (#2302): PENDING, unless the part provides its own -- a step
-    #: holds its own; a Step Group sets its own as it executes.
-    state: str = PENDING
+    #: Its execution state.
+    state: str
     #: The ordered collection of its immediate children admitted to the current run.
     participating: tuple[Any, ...]
     #: Whether it is blocked from normal execution.
