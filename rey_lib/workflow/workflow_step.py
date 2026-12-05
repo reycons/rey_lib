@@ -412,7 +412,7 @@ class WorkflowStep(WorkflowPart):
         if not isinstance(enabled, bool):
             raise AppError(f"step '{id}': enabled must be a boolean.")
         self.enabled = enabled
-        self.state = PENDING
+        self._state = PENDING
         self.current_run: Optional[Run] = None
         # Its operation's setting references by setting path, read through its Workflow
         # (#1330): None until a field is first selected.
@@ -636,6 +636,12 @@ class WorkflowStep(WorkflowPart):
     def _switch(self, enabled: bool) -> None:
         """Take ``enabled`` as its own setting."""
         self.enabled = enabled
+
+    @property
+    def state(self) -> str:
+        """Its execution state in the current run: the one it holds itself -- PENDING,
+        RUNNING or its outcome."""
+        return self._state
 
     @property
     def switch_state(self) -> str:
@@ -1012,7 +1018,7 @@ class WorkflowStep(WorkflowPart):
 
     def _become(self, state: str) -> None:
         """Take ``state``, and report it to its owner."""
-        self.state = state
+        self._state = state
         self._changed()
 
 
