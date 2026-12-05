@@ -1015,7 +1015,7 @@ class Workflow(WorkflowContainer):
         # compose them (#2201, #2202): unlit over every step, then lit over the path Run
         # releases -- its included steps only, so a step that is Off is never on it.
         for steps, lit in ((set(self.steps.values()), False),
-                           ({one for one in self._path_steps() if one.included}, True)):
+                           (self._lit_path(), True)):
             entries, _exits, links = self.execution_links(steps)
             for entered in entries:
                 follows(None, entered, lit)
@@ -1042,10 +1042,10 @@ class Workflow(WorkflowContainer):
         return {"member_kind": "workflow", "label": self.name}
 
     def on_path(self, part: Any) -> bool:
-        """Whether ``part`` is on the path Run releases (#1735, #2165): it holds an
-        included step of it -- the selected path, else the default. A part asks."""
-        path = self._path_steps()
-        return any(one.included and one in path for one in part.held_steps)
+        """Whether ``part`` is on the path Run releases (#1735, #2165, #2220): it holds a
+        step of the lit path. A part asks."""
+        lit = self._lit_path()
+        return any(one in lit for one in part.held_steps)
 
     def shows_members(self, group: WorkflowStepGroup) -> bool:
         """Whether its map shows ``group``'s members (#2131): the map state it holds."""
@@ -1099,10 +1099,17 @@ class Workflow(WorkflowContainer):
         return self
 
     def _path_steps(self) -> tuple[WorkflowStep, ...]:
-        """The steps of the path Run releases (#1735, #2165): the direction selected or
-        running, else the default path -- every step, as Run with no selection directs
-        it. Which of them execute is each step's inclusion."""
+        """THE PATH (#1735, #2165, #2220): the steps of the direction selected or running,
+        else the default path -- every step, as Run with no selection directs it. The one
+        path membership: a direction admits what it holds (:meth:`admits`), and the map
+        lights what of it each step includes (:meth:`_lit_path`)."""
         return self._direction_steps or tuple(self.steps.values())
+
+    def _lit_path(self) -> set[WorkflowStep]:
+        """The path's steps that take part in execution, each by its own inclusion
+        (#2165, #2220): what a direction releases and the map lights; a step that is Off
+        is held back and records NOT RUN."""
+        return {one for one in self._path_steps() if one.included}
 
     def projection(self, ctx: Any) -> dict[str, Any]:
         """What this Workflow shows: one snapshot of the hydrated graph.
@@ -1478,9 +1485,11 @@ class Workflow(WorkflowContainer):
             clear_run()
 
     def admits(self, member: Any) -> bool:
-        """Whether ``member`` holds a step of the direction it is running (#2203): the
-        selection is its own."""
-        return any(one in self._direction_steps for one in member.held_steps)
+        """Whether ``member`` holds a step of the path (#2203, #2220): the one path
+        membership the map lights from (:meth:`_path_steps`); each admitted step then
+        decides its own release."""
+        path = self._path_steps()
+        return any(one in path for one in member.held_steps)
 
     def record_failure(self, step: WorkflowStep, child: Any) -> None:
         """A released step's Run failed: kept as the run's failure when it is the first,
