@@ -157,13 +157,14 @@ class WorkflowStepGroup(OnOffContainer):
         #: Its own execution state: PENDING, RUNNING, then SUCCEEDED or FAILED.
         self.state = "PENDING"
 
-    @property
-    def canonical_identity(self) -> dict[str, Any]:
-        """Its canonical identity, stated by itself (#1925, #2152): its name, unique among
-        its Workflow's steps and groups, in that Workflow."""
+    def subject_reference(self) -> dict[str, Any]:
+        """This Step Group as a subject (#1955, #2152): its Workflow supplies its identity;
+        the group names itself within it -- its name, unique among the Workflow's steps
+        and groups."""
         workflow = None if self.process is None else self.process.workflow
         return {"kind": "workflow_step_group",
-                "workflow": None if workflow is None else workflow.name, "name": self.name}
+                "workflow": None if workflow is None else workflow.subject_reference(),
+                "name": self.name}
 
     @property
     def mode_hint(self) -> str:
@@ -228,7 +229,7 @@ class WorkflowStepGroup(OnOffContainer):
 
     def projection(self) -> dict[str, Any]:
         """What it is and holds, by the keys the Workflow projects its parts under."""
-        return {"identity": self.canonical_identity,
+        return {"subject_reference": self.subject_reference(),
                 "name": self.name, "ordinal": self.ordinal, "mode": self.mode,
                 "mode_hint": self.mode_hint, "enabled": self.enabled,
                 "included": self.included, "state": self.state,
@@ -592,12 +593,11 @@ class WorkflowProcess(OnOffContainer):
             group.process = self
         self.workflow: Optional["Workflow"] = None
 
-    @property
-    def canonical_identity(self) -> dict[str, Any]:
-        """Its canonical identity, stated by itself (#1925, #2152): its governed name in
-        its Workflow."""
+    def subject_reference(self) -> dict[str, Any]:
+        """This Application path as a subject (#1955, #2152): its Workflow supplies its
+        identity; the process names itself within it by its governed name."""
         return {"kind": "workflow_process",
-                "workflow": None if self.workflow is None else self.workflow.name,
+                "workflow": None if self.workflow is None else self.workflow.subject_reference(),
                 "name": self.name}
 
     @property

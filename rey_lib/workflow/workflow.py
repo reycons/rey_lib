@@ -262,10 +262,10 @@ class Workflow(OnOffContainer):
         # held beside its map layout; every group shows its members until collapsed.
         self._collapsed: set[WorkflowStepGroup] = set()
 
-    @property
-    def canonical_identity(self) -> dict[str, Any]:
-        """Its canonical identity, stated by itself (#1925, #2152): its governed name."""
-        return {"kind": "workflow", "name": self.name}
+    def subject_reference(self) -> dict[str, Any]:
+        """This Workflow as a subject (#1955, #2152), stated by the Workflow itself: its
+        governed id -- the reference workflow_app has always published for it."""
+        return {"kind": "workflow", "workflow_id": self.workflow_id}
 
     @property
     def groups(self) -> tuple[WorkflowStepGroup, ...]:
@@ -1290,8 +1290,8 @@ class Workflow(OnOffContainer):
             # No presentation (#1215): the governed subject's, resolved by
             # Projection.for_subject in the host.
             return {
-                # Each part's canonical identity, as the part states it (#2152).
-                "identity": self.canonical_identity,
+                # Each part's subject reference, as the part states it (#2152).
+                "subject_reference": self.subject_reference(),
                 "name": self.name,
                 # Its map's title (#1720): its own name and the type of map it is, presented
                 # by the shared MapPanel as every map's title is.
@@ -1325,7 +1325,7 @@ class Workflow(OnOffContainer):
                 },
                 "processes": [
                     {
-                        "identity": process.canonical_identity,
+                        "subject_reference": process.subject_reference(),
                         "ordinal": process.ordinal,
                         "name": process.name,
                         "application": process.application.name,
@@ -1343,7 +1343,7 @@ class Workflow(OnOffContainer):
                         "form": process.form(),
                         "steps": [
                             {
-                                "identity": step.canonical_identity,
+                                "subject_reference": step.subject_reference(),
                                 "ordinal": step.ordinal,
                                 "id": step.id,
                                 "operation": step.operation.name,
