@@ -293,13 +293,12 @@ class WorkflowContainer(WorkflowPart, ABC):
         held.insert(position_at(position, len(held) + 1, f"{self.switch_label}: member"), member)
         self._contain(held)
 
-    def take(self, member: Any) -> Any:
-        """Let go of ``member`` -- one of its own, or the one its name names -- and answer it.
+    def take(self, held: Any) -> Any:
+        """Let go of ``held``, one of its own members, and answer it.
 
         Raises:
             AppError: When it holds no such member.
         """
-        held = member if not isinstance(member, str) else self.member(member)
         if not any(one is held for one in self.contained):
             raise AppError(f"{self.switch_label} holds no such member.")
         self._contain([one for one in self.contained if one is not held])
@@ -379,13 +378,13 @@ class PathContainer(WorkflowContainer):
             AppError: While the Workflow runs, or when it holds no step of that name.
         """
         workflow = self._editing()
-        self.take(self._member_of_kind(name, WorkflowStep.member_kind))
+        self.take(self.member_of_kind(name, WorkflowStep.member_kind))
         workflow.renumber()
 
     def move_step(self, name: str, to: int) -> None:
         """Move one of its own member steps to position ``to`` (0-based)."""
         workflow = self._editing()
-        self.move(self._member_of_kind(name, WorkflowStep.member_kind).member_name, to)
+        self.move(self.member_of_kind(name, WorkflowStep.member_kind).member_name, to)
         workflow.renumber()
 
     def add_group(self, name: str, mode: str = "sequential",
@@ -409,16 +408,32 @@ class PathContainer(WorkflowContainer):
     def remove_group(self, name: str) -> None:
         """Remove one of its own member groups, with the members it holds."""
         workflow = self._editing()
-        self.take(self._member_of_kind(name, WorkflowStepGroup.member_kind))
+        self.take(self.member_of_kind(name, WorkflowStepGroup.member_kind))
         workflow.renumber()
 
     def move_group(self, name: str, to: int) -> None:
         """Move one of its own member groups to position ``to`` (0-based)."""
         workflow = self._editing()
-        self.move(self._member_of_kind(name, WorkflowStepGroup.member_kind).member_name, to)
+        self.move(self.member_of_kind(name, WorkflowStepGroup.member_kind).member_name, to)
         workflow.renumber()
 
-    def _member_of_kind(self, name: str, kind: str) -> Any:
+    def move_in(self, source: "PathContainer", name: str, to: int) -> None:
+        """Take its source's member step ``name`` into its own members at position ``to``
+        (0-based), the step itself -- its identity, settings and references kept (#1325,
+        #2217). The step refuses this container first where its Application does not
+        publish the step's operation, and the position is checked before the source lets
+        it go, so a refused move changes nothing.
+
+        Raises:
+            AppError: When the source holds no such step, the step refuses this
+                container, or ``to`` names no position.
+        """
+        moved = source.member_of_kind(name, WorkflowStep.member_kind)
+        moved.belongs_with(self)
+        position_at(to, len(self.contained) + 1, f"{self.switch_label}: step")
+        self.insert(source.take(moved), to)
+
+    def member_of_kind(self, name: str, kind: str) -> Any:
         """Its immediate member of that name, which must be a ``kind`` (step or group).
 
         Raises:
@@ -884,21 +899,13 @@ class WorkflowProcess(PathContainer):
         self.configured_config: Optional[dict[str, Any]] = (
             None if stated is None else deepcopy(dict(stated))
         )
-        # By identity: a step is bound to the operation object its Application
-        # published, so an equal operation another Application publishes is not it.
-        published = application.workflow_operations
         # Its path, held as its own (#2199): each member, and so each step and group
         # under it, belongs to this Application through its containers; a member another
-        # container holds refuses (WorkflowPart.held_by, #2216).
+        # container holds refuses (WorkflowPart.held_by, #2216), and a step refuses an
+        # Application that does not publish its operation (WorkflowStep.belongs_with,
+        # #2217).
         self.path: tuple[Any, ...] = ()
         self._contain(tuple(path))
-        for step in self.held_steps:
-            if not any(step.operation is one for one in published):
-                raise AppError(
-                    f"process '{name}': step '{step.id}' instantiates operation "
-                    f"'{step.operation.name}', which application "
-                    f"'{application.name}' does not publish."
-                )
 
     #: What it is among a Workflow's members (#2199).
     member_kind = "process"

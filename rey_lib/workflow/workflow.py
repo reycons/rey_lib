@@ -65,7 +65,7 @@ from rey_lib.logs import (
 from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_process import (
-    WorkflowContainer, WorkflowProcess, WorkflowStepGroup, position_at,
+    WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
     RUNNING, WorkflowStep, configured_and_resolved, definition_section, fixed_field,
@@ -181,9 +181,8 @@ class Workflow(WorkflowContainer):
         Raises
         ------
         AppError
-            When the governed id or the name is missing, a process already
-            belongs to another workflow, or two steps share a workflow-wide
-            ordinal.
+            When the governed id or the name is missing, or a process already
+            belongs to another workflow.
         """
         governed = _governed_id(workflow_id)
         if governed is None:
@@ -217,15 +216,8 @@ class Workflow(WorkflowContainer):
         # path of steps and groups; one another Workflow holds refuses (held_by, #2216).
         self.processes: tuple[WorkflowProcess, ...] = ()
         self._contain(processes)
-        steps = [step for process in self.processes for step in process.held_steps]
-        seen: dict[int, str] = {}
-        for step in steps:
-            if step.ordinal in seen:
-                raise AppError(
-                    f"workflow '{name}': steps '{seen[step.ordinal]}' and '{step.id}' "
-                    f"share ordinal {step.ordinal}."
-                )
-            seen[step.ordinal] = step.id
+        # Each part takes its number in the order it is held (#2216, #2217).
+        self.number_members(0)
         self.state = IDLE
         #: The step this Workflow last released, None before it has released one.
         #: The held process, and step, this Workflow is opened at (backlog 1126):
@@ -279,13 +271,6 @@ class Workflow(WorkflowContainer):
             raise AppError(f"workflow '{self.name}' holds no step group {ordinal!r}.")
         self._collapsed ^= {group}
         self._changed()
-
-    def group(self, name: str) -> WorkflowStepGroup:
-        """The held group of this name, without constructing another object."""
-        found = next((one for one in self.held_groups if one.name == name), None)
-        if found is None:
-            raise AppError(f"workflow '{self.name}' holds no step group '{name}'.")
-        return found
 
     @property
     def processors(self) -> int:
@@ -668,29 +653,21 @@ class Workflow(WorkflowContainer):
         self.renumber()
         return process
 
-    def remove_process(self, name: str | WorkflowProcess) -> None:
+    def remove_process(self, name: str) -> None:
         """Remove one process, and the steps it holds, from the working definition.
 
         Nothing is written: the governed rows go when the Workflow is saved. The
         steps after it close up, keeping the Workflow-wide order.
 
         Args:
-            name: The process by name, or the process itself -- the one a caller
-                already resolved, removed as it is and not looked up again by name,
-                so one of two processes that share a name can be removed (#1325).
+            name: The process, by its name -- unique in a Workflow, as
+                control.workflow_update requires.
 
         Raises:
-            AppError: While a direction runs, when no process has that name, or
-                when the process given is not one of this Workflow's.
+            AppError: While a direction runs, or when no process has that name.
         """
         self.refuse_edit_while_directing()
-        if isinstance(name, WorkflowProcess):
-            process = name
-            if not any(one is process for one in self.processes):
-                raise AppError(
-                    f"workflow '{self.name}' holds no such process '{process.name}'.")
-        else:
-            process = self.member(name)
+        process = self.member(name)
         self.take(process)
         if self.focused_process is process:
             self.focused_process, self.focused_step = None, None
@@ -743,20 +720,9 @@ class Workflow(WorkflowContainer):
             raise AppError(
                 f"workflow '{self.name}': step '{step}' is already in process "
                 f"'{source.name}'; a step moves within its process with move_step.")
-        moved = source.member(step)
-        if moved.member_kind != WorkflowStep.member_kind:
-            raise AppError(f"process '{source.name}': '{step}' is a group, not a step.")
-        # By identity, as WorkflowProcess binds a step: the destination's application
-        # must publish the very operation the step instantiates.
-        if not any(moved.operation is one for one in destination.application.workflow_operations):
-            raise AppError(
-                f"workflow '{self.name}': process '{destination.name}' instantiates "
-                f"application '{destination.application.name}', which does not publish "
-                f"step '{step}''s operation '{moved.operation.name}'.")
-        # Each container moves it through its own operations (#2199): the source lets it
-        # go, the destination holds it at the position given among its path members.
-        position_at(to, len(destination.contained) + 1, f"process '{destination.name}': step")
-        destination.insert(source.take(moved), to)
+        # The destination takes it in from the source (#2217): the step refuses an
+        # Application that does not publish its operation, before anything moves.
+        destination.move_in(source, step, to)
         self.renumber()
 
     def require_free_name(self, name: str, what: str) -> None:

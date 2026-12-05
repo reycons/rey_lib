@@ -575,6 +575,32 @@ class WorkflowStep(WorkflowPart):
     #: What it answers to an operate command (#1325, #1330, #2165).
     operations = ("update", "apply_selection", "set_enabled")
 
+    def belongs_with(self, container: Any) -> None:
+        """Refuse a container whose Application does not publish its operation (#2217):
+        a step instantiates its own Application's operation, by identity. A container
+        not yet within an Application instance accepts it.
+
+        Raises:
+            AppError: When the container's Application does not publish its operation.
+        """
+        process = container.application_process
+        if process is not None and not any(self.operation is one
+                                           for one in process.application.workflow_operations):
+            raise AppError(
+                f"{container.switch_label} instantiates application "
+                f"'{process.application.name}', which does not publish step '{self.id}''s "
+                f"operation '{self.operation.name}'.")
+
+    def held_by(self, container: Any) -> None:
+        """Be held by ``container`` (#2216), which must be of its Application (#2217).
+
+        Raises:
+            AppError: When another container holds it, or ``container`` is of another
+                Application.
+        """
+        self.belongs_with(container)
+        super().held_by(container)
+
     def check_connections(self, owner: Any, runtime: Any) -> None:
         """Refuse a connection its settings newly name that ``owner`` cannot resolve in
         ``runtime`` (#2211): the connections it was constructed with stand.
