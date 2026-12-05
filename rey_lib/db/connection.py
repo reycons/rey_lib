@@ -192,6 +192,11 @@ class Connection:
         """The configured connection name. Immutable identity."""
         return self._name
 
+    def subject_reference(self) -> dict[str, Any]:
+        """This configured connection as a subject (#1955, #2181): its immutable name,
+        under the part name every database identity names it by (``connection``)."""
+        return {"kind": "connection", "connection": self._name}
+
     @property
     def provider(self) -> Optional[str]:
         """The configured provider, or None when the config names none."""
