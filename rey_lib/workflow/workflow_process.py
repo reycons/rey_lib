@@ -214,10 +214,6 @@ class WorkflowContainer(WorkflowPart, ABC):
         states while it holds no member, and only then."""
         self._setting = enabled
 
-    def member_changed(self, member: Any) -> None:
-        """One of its immediate members reported its own state: it reports its own."""
-        self._changed()
-
     def set_enabled(self, enabled: Any) -> None:
         """Switch it On or Off explicitly, and every member with it, recursively (#2200).
 
