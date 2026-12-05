@@ -642,12 +642,7 @@ class Workflow(WorkflowContainer):
     def form(self) -> list[dict[str, Any]]:
         """Its definition and its groups' controls through the existing editor."""
         # Its On/Off, edited as every container's is (#2168).
-        enabled = fixed_field("workflow.enabled", "On", self.enabled,
-                              "Switching it sets every member; a member may then be "
-                              "switched on its own.")
-        enabled["command"] = {"command": "operate", "object": "workflow",
-                              "operation": "set_enabled", "arguments": {}}
-        enabled["value_input"] = "arguments.enabled"
+        enabled = self.switch_field()
         # The command Save as CLI Command last wrote (#2174), once it has been pressed.
         command = ([fixed_field("workflow.cli_command", "CLI command", self._cli_command,
                                 "Runs this execution configuration unattended, as saved.")]
@@ -707,7 +702,7 @@ class Workflow(WorkflowContainer):
         if any(one.name == name for one in self.processes):
             raise AppError(f"workflow '{self.name}' already has a process '{name}'.")
         landed = (len(self.processes) if after is None
-                  else self.processes.index(self._process_named(after)) + 1)
+                  else self.processes.index(self.member(after)) + 1)
         instantiated = self._applications.get(application)
         if instantiated is None:
             raise AppError(
@@ -741,7 +736,7 @@ class Workflow(WorkflowContainer):
                 raise AppError(
                     f"workflow '{self.name}' holds no such process '{process.name}'.")
         else:
-            process = self._process_named(name)
+            process = self.member(name)
         self.take(process)
         if self.focused_process is process:
             self.focused_process, self.focused_step = None, None
@@ -758,7 +753,7 @@ class Workflow(WorkflowContainer):
                 ``to`` names no position.
         """
         self.refuse_edit_while_directing()
-        self.move(self._process_named(name).name, to)
+        self.move(name, to)
         self.renumber()
 
     def move_step_to_process(self, step: str, source: WorkflowProcess,
@@ -823,17 +818,6 @@ class Workflow(WorkflowContainer):
             raise AppError(f"{what} needs a name.")
         if name in self.steps or any(one.name == name for one in self.groups):
             raise AppError(f"workflow '{self.name}' already has a step or group '{name}'.")
-
-    def _process_named(self, name: str) -> WorkflowProcess:
-        """This Workflow's process of that name.
-
-        Raises:
-            AppError: When it holds none.
-        """
-        process = next((one for one in self.processes if one.name == name), None)
-        if process is None:
-            raise AppError(f"workflow '{self.name}' holds no process '{name}'.")
-        return process
 
     def refuse_edit_while_directing(self) -> None:
         """Refuse an edit of the definition while a direction runs (#1325).

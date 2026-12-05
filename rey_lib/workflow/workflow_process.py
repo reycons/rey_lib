@@ -59,22 +59,21 @@ class WorkflowContainer(WorkflowPart, ABC):
     (``_hold``), says how a refusal names it (``switch_label``) and the Workflow it is
     edited within (``_editing``).
 
-    ITS ON/OFF STATE IS DERIVED (#2200): On when every member is On, Off when every
-    member is Off, Partial otherwise -- a member's own state, a group's included. It is
-    reassessed when a member's state or the membership changes, and the change rises to
-    its own container; reassessing never switches anything below. Only an explicit
-    switch (``set_enabled``) propagates down. An empty container states its own setting.
+    ITS ON/OFF STATE IS DERIVED (#2200), never held: asked, it asks its members -- On
+    when every member is On, Off when every member is Off, Partial otherwise -- so it is
+    always what its members are, and a member's change is its containers' change with
+    nothing to notify and nothing to keep in step. Only an explicit switch
+    (``set_enabled``) propagates down. Its own setting is kept for one case alone: while
+    it holds no member, it is what it was last switched to, or governed as.
 
     Attributes
     ----------
-    enabled : bool
-        Its own explicit setting: what it was last switched to, or governed as.
     container : WorkflowContainer | None
         The container holding it; None for the Workflow.
     """
 
-    enabled: bool
-    _switch_state: Optional[str] = None
+    #: Its own setting, stated only while it holds no member (see ``switch_state``).
+    _setting: bool = True
 
     @property
     @abstractmethod
@@ -86,9 +85,8 @@ class WorkflowContainer(WorkflowPart, ABC):
         """Store exactly ``members`` as its own collection, in that order."""
 
     def _contain(self, members: Sequence[Any]) -> None:
-        """Hold exactly ``members``, in that order, as its own, and reassess its state."""
+        """Hold exactly ``members``, in that order, as its own."""
         self._hold(self._adopt(members))
-        self.reassess()
 
     @property
     @abstractmethod
@@ -122,12 +120,6 @@ class WorkflowContainer(WorkflowPart, ABC):
         """Whether it takes part in execution: it holds a step that does."""
         return any(step.included for step in self.held_steps)
 
-    @property
-    def shows_its_members(self) -> bool:
-        """Whether its Workflow's map shows its members (#2206): always, unless it says
-        otherwise."""
-        return True
-
     def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
         """Its own controls and every member's, each by its projection key (#2204)."""
         return {self.key: self.actions(),
@@ -152,31 +144,29 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     @property
     def switch_state(self) -> str:
-        """Its derived On/Off state: On, Off or Partial (#2200)."""
-        if self._switch_state is None:
-            self.reassess()
-        return self._switch_state
-
-    def reassess(self) -> None:
-        """Derive its state from its members' states, and, when it changed, let its own
-        container reassess too (#2200). Upward only: no member is switched."""
+        """Its On/Off state, derived from its members' (#2200): On, Off or Partial."""
         states = {member.switch_state for member in self.contained}
         if not states:
-            derived = SWITCH_ON if self.enabled else SWITCH_OFF
-        elif states == {SWITCH_ON}:
-            derived = SWITCH_ON
-        elif states == {SWITCH_OFF}:
-            derived = SWITCH_OFF
-        else:
-            derived = SWITCH_PARTIAL
-        changed = derived != self._switch_state
-        self._switch_state = derived
-        if changed and self.container is not None:
-            self.container.reassess()
+            return SWITCH_ON if self._setting else SWITCH_OFF
+        if states == {SWITCH_ON}:
+            return SWITCH_ON
+        if states == {SWITCH_OFF}:
+            return SWITCH_OFF
+        return SWITCH_PARTIAL
+
+    @property
+    def enabled(self) -> bool:
+        """Whether it is On or Partial: its state, as its definition stores it."""
+        return self.switch_state != SWITCH_OFF
+
+    @enabled.setter
+    def enabled(self, enabled: bool) -> None:
+        """Its own setting, as governed or switched -- what it states while it holds no
+        member."""
+        self._setting = enabled
 
     def set_enabled(self, enabled: Any) -> None:
-        """Switch it On or Off explicitly, and every member with it, recursively; its
-        state, and its containers', are then reassessed upward (#2200).
+        """Switch it On or Off explicitly, and every member with it, recursively (#2200).
 
         Raises:
             AppError: While its Workflow runs, outside a Workflow, or when ``enabled``
@@ -190,7 +180,6 @@ class WorkflowContainer(WorkflowPart, ABC):
         self.enabled = enabled
         for member in self.contained:
             member.set_enabled(enabled)
-        self.reassess()
         workflow.renumber()
 
     # -- its execution (#2201) -----------------------------------------------------------
@@ -516,12 +505,7 @@ class WorkflowStepGroup(PathContainer):
     def form(self) -> list[dict[str, Any]]:
         """Its On/Off and mode, through the existing object editor."""
         subject = f"group:{self.ordinal}"
-        enabled = fixed_field("group.enabled", "On", self.enabled,
-                              "Switching it sets every member; a member may then be "
-                              "switched on its own.")
-        enabled["command"] = {"command": "operate", "object": subject,
-                              "operation": "set_enabled", "arguments": {}}
-        enabled["value_input"] = "arguments.enabled"
+        enabled = self.switch_field()
         mode = fixed_field("group.mode", "Execution", self.mode,
                            "Sequential runs members in order; parallel runs them at once.")
         mode.update(control="select", choices=list(GROUP_MODES),
@@ -541,16 +525,10 @@ class WorkflowStepGroup(PathContainer):
                 "members": [member.key for member in self.members],
                 "form": self.form(),
                 # Its participation in the path its Workflow releases, whether its
-                # Workflow's map shows its members, and where it sits (#2131, #2204, #2206).
+                # Workflow's map shows its members, and its container (#2131, #2204, #2206).
                 "on_path": self.root.on_path(self),
-                "expanded": self.shows_its_members,
-                **self.placement()}
-
-    @property
-    def shows_its_members(self) -> bool:
-        """Whether its Workflow's map shows its members: its +/- (#2131), the map state
-        its Workflow holds."""
-        return self.root.shows_members(self)
+                "expanded": self.root.shows_members(self),
+                "container": self.container_key}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204)."""
@@ -902,7 +880,7 @@ class WorkflowProcess(PathContainer):
             "subject_reference": self.subject_reference(),
             "ordinal": self.ordinal,
             "name": self.name,
-            **self.placement(),
+            "container": self.container_key,
             "application": self.application.name,
             "application_icon": self.application.icon,
             "enabled": self.enabled,
@@ -1044,12 +1022,7 @@ class WorkflowProcess(PathContainer):
         """Its settings as its editor presents them (#1325): what the workflow defines
         for this process -- its On/Off edited as a group's is (#2165) -- then its
         application's configuration, shown, not edited."""
-        enabled = fixed_field("process.enabled", "On", self.enabled,
-                              "Switching it sets every member; a member may then be "
-                              "switched on its own.")
-        enabled["command"] = {"command": "operate", "object": f"process:{self.ordinal}",
-                              "operation": "set_enabled", "arguments": {}}
-        enabled["value_input"] = "arguments.enabled"
+        enabled = self.switch_field()
         return [
             definition_section("Workflow", [
                 enabled,

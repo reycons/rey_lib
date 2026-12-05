@@ -104,22 +104,32 @@ class WorkflowPart:
         return self if self.container is None else self.container.root
 
     @property
-    def shown_at(self) -> str:
-        """The key its Workflow's map draws it at (#2206): its own, unless a container
-        holding it does not show its members -- then that container's, as the container
-        is itself drawn."""
-        if self.container is None:
-            return self.key
-        drawn = self.container.shown_at
-        if drawn != self.container.key or not self.container.shows_its_members:
-            return drawn
-        return self.key
+    def container_key(self) -> Optional[str]:
+        """The projection key of the container holding it, None for the Workflow (#2206):
+        the containment it states, not where any map draws it."""
+        return None if self.container is None else self.container.key
 
-    def placement(self) -> dict[str, Any]:
-        """Where it sits, as its projection states it (#2206): the key of its container
-        and the key its map draws it at."""
-        return {"container": None if self.container is None else self.container.key,
-                "shown_at": self.shown_at}
+    def switch_field(self, subject: Optional[str] = None, selected: Optional[str] = None,
+                     references: Optional[Mapping[str, Mapping[str, Any]]] = None
+                     ) -> dict[str, Any]:
+        """Its On/Off in its Settings (#2206): the very state its switch shows -- On, Off
+        or Partial -- edited by the same explicit switch. Partial is shown, never chosen:
+        it is derived."""
+        state = self.switch_state
+        field = fixed_field(f"{self.member_kind or 'workflow'}.enabled", "On",
+                            {SWITCH_ON: "true", SWITCH_OFF: "false"}.get(state, SWITCH_PARTIAL),
+                            "Switching a container sets everything in it; anything may then "
+                            "be switched on its own. Partial: what it holds differs.",
+                            subject, selected, references)
+        field.update(
+            control="select",
+            choices=[{"value": "true", "label": "On"}, {"value": "false", "label": "Off"},
+                     *([{"value": SWITCH_PARTIAL, "label": "Partial"}]
+                       if state == SWITCH_PARTIAL else [])],
+            command={"command": "operate", "object": self.key, "operation": "set_enabled",
+                     "arguments": {}},
+            value_input="arguments.enabled")
+        return field
 
     def switch_action(self) -> dict[str, Any]:
         """Its On/Off as its state says (#2131, #2200): pressed while On, mixed while
@@ -459,11 +469,7 @@ class WorkflowStep(WorkflowPart):
         settings = setting_form(self.configured_settings, self.settings,
                                 self.operation.contract_definition, subject,
                                 references, self._selected)
-        enabled = fixed("step.enabled", "On", self.enabled,
-                        "Off steps are not released for execution.")
-        enabled["command"] = {"command": "operate", "object": subject,
-                              "operation": "set_enabled", "arguments": {}}
-        enabled["value_input"] = "arguments.enabled"
+        enabled = self.switch_field(subject, self._selected, references)
         # A feed is one of the feeds this step's own sanitization configures.
         feeds = (self.configured_settings.get("sanitization") or {}).get("feeds")
         if isinstance(feeds, Mapping):
@@ -497,10 +503,9 @@ class WorkflowStep(WorkflowPart):
         value = _from_text(self.id, "enabled", enabled, {"type": "boolean"})
         if not isinstance(value, bool):
             raise AppError(f"step '{self.id}': enabled must be a boolean.")
+        # Its own setting only: its containers' state is derived from it when asked
+        # (#2200); nothing else changes.
         self.enabled = value
-        # Its container reassesses its own state upward (#2200); nothing below changes.
-        if self.container is not None:
-            self.container.reassess()
 
     @property
     def switch_state(self) -> str:
@@ -566,7 +571,7 @@ class WorkflowStep(WorkflowPart):
             "subject_reference": self.subject_reference(),
             "ordinal": self.ordinal,
             "id": self.id,
-            **self.placement(),
+            "container": self.container_key,
             "operation": self.operation.name,
             "settings": configured_and_resolved(self.configured_settings, self.settings),
             "facts": self.facts(),
