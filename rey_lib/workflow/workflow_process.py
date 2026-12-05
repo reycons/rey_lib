@@ -267,6 +267,18 @@ class WorkflowContainer(WorkflowPart, ABC):
             sequence = member.number(sequence)
         return sequence
 
+    def position(self, to: Any, *, arriving: bool) -> int:
+        """``to`` as a 0-based position among its members (#1325, #2228): one more place
+        for a member ``arriving``, the places it has for one moving among them.
+
+        Raises:
+            AppError: When ``to`` is not a whole number naming one of those places.
+        """
+        count = len(self.contained) + (1 if arriving else 0)
+        if isinstance(to, bool) or not isinstance(to, int) or not 0 <= to < count:
+            raise AppError(f"{self.switch_label}: member: no position {to!r} among {count}.")
+        return to
+
     def position_of(self, member: Any) -> int:
         """Where ``member`` stands among its members, counted from 1 (#2216)."""
         return self.contained.index(member) + 1
@@ -308,7 +320,7 @@ class WorkflowContainer(WorkflowPart, ABC):
             AppError: When ``position`` names no place among them.
         """
         held = list(self.contained)
-        held.insert(position_at(position, len(held) + 1, f"{self.switch_label}: member"), member)
+        held.insert(self.position(position, arriving=True), member)
         self._contain(held)
 
     def take(self, held: Any) -> Any:
@@ -331,7 +343,7 @@ class WorkflowContainer(WorkflowPart, ABC):
         """
         moved = self.member(name)
         held = self.contained
-        position = position_at(to, len(held), f"{self.switch_label}: member")
+        position = self.position(to, arriving=False)
         if held.index(moved) == position:
             return
         reordered = [one for one in held if one is not moved]
@@ -448,7 +460,7 @@ class PathContainer(WorkflowContainer):
         """
         moved = source.member_of_kind(name, WorkflowStep.member_kind)
         moved.belongs_with(self)
-        position_at(to, len(self.contained) + 1, f"{self.switch_label}: step")
+        self.position(to, arriving=True)
         self.insert(source.take(moved), to)
 
     def member_of_kind(self, name: str, kind: str) -> Any:
@@ -835,17 +847,6 @@ EXECUTION_MODES: dict[str, ExecutionMode] = {
 SEQUENTIAL = EXECUTION_MODES["sequential"]
 #: The mode names a Step Group may be set to.
 GROUP_MODES = tuple(EXECUTION_MODES)
-
-
-def position_at(to: Any, count: int, what: str) -> int:
-    """``to`` as a 0-based position among ``count`` parts, or a refusal (#1325).
-
-    Raises:
-        AppError: When ``to`` is not a whole number naming one of the positions.
-    """
-    if isinstance(to, bool) or not isinstance(to, int) or not 0 <= to < count:
-        raise AppError(f"{what}: no position {to!r} among {count}.")
-    return to
 
 
 class WorkflowProcess(PathContainer):

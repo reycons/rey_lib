@@ -139,7 +139,6 @@ class Workflow(WorkflowContainer):
         log: Any = None,
         run_id: Optional[int] = None,
         configured_config: Optional[Mapping[str, Any]] = None,
-        approved: Optional[Mapping[str, Mapping[str, Callable[..., Any]]]] = None,
         applications: Optional[Iterable[Application]] = None,
     ) -> None:
         """Hold the workflow's governed state and take ownership of its processes.
@@ -170,13 +169,10 @@ class Workflow(WorkflowContainer):
         run_id : int | None
             The Application Run id of the application creating this Workflow,
             as that application passes it.
-        approved : Mapping[str, Mapping[str, Callable]] | None
-            Each application's approved implementation catalog, by application
-            name, as hydration was given it: what a step added while editing is
-            bound through (#1325). None where none was given.
         applications : Iterable[Application] | None
             The applications hydration was given: what a process added while
-            editing instantiates (#1325). None where none was given.
+            editing instantiates (#1325), each answering the operations it publishes
+            and the implementations it approves (#2228). None where none was given.
 
         Raises
         ------
@@ -184,13 +180,7 @@ class Workflow(WorkflowContainer):
             When the governed id or the name is missing, or a process already
             belongs to another workflow.
         """
-        governed = _governed_id(workflow_id)
-        if governed is None:
-            raise AppError(
-                f"a workflow is missing its governed id (control.workflow id); "
-                f"given {workflow_id!r}."
-            )
-        self.workflow_id = governed
+        self.workflow_id = self._identity(workflow_id)
         if not name:
             raise AppError("a workflow is missing required 'name'.")
         self.name = name
@@ -206,9 +196,6 @@ class Workflow(WorkflowContainer):
         self.runtime = runtime
         self.log = log
         self.run_id = run_id
-        # The approved implementation catalogs a step added while editing is bound
-        # through (#1325), by application name.
-        self._approved: dict[str, Mapping[str, Callable[..., Any]]] = dict(approved or {})
         # The applications a process added while editing instantiates (#1325), by name.
         self._applications: dict[str, Application] = {
             one.name: one for one in (applications or ())}
@@ -251,6 +238,31 @@ class Workflow(WorkflowContainer):
         self._collapsed: set[WorkflowStepGroup] = set()
         # The command line Save as CLI Command last wrote (#2174); None until it is pressed.
         self._cli_command: Optional[str] = None
+
+    @staticmethod
+    def _identity(workflow_id: Any) -> int:
+        """Its persisted identity, the control.workflow id ``workflow_id`` denotes (#2228):
+        an int, or a non-empty string of the ASCII digits 0-9 exactly as given -- no
+        surrounding space, sign or other digit script. A bool is not an id.
+
+        Raises:
+            AppError: When ``workflow_id`` denotes no id.
+        """
+        if isinstance(workflow_id, bool):
+            identity = None
+        elif isinstance(workflow_id, int):
+            identity = workflow_id
+        elif (isinstance(workflow_id, str) and workflow_id
+              and all(char in "0123456789" for char in workflow_id)):
+            identity = int(workflow_id)
+        else:
+            identity = None
+        if identity is None:
+            raise AppError(
+                f"a workflow is missing its governed id (control.workflow id); "
+                f"given {workflow_id!r}."
+            )
+        return identity
 
     def subject_reference(self) -> dict[str, Any]:
         """This Workflow as a subject (#1955, #2152), stated by the Workflow itself: its
@@ -331,7 +343,6 @@ class Workflow(WorkflowContainer):
         workflow_id: Any,
         name: str,
         applications: Iterable[Application],
-        approved: Mapping[str, Mapping[str, Callable[..., Any]]],
         control: Any,
         runtime: Any = None,
         log: Any = None,
@@ -373,7 +384,6 @@ class Workflow(WorkflowContainer):
             runtime=runtime,
             log=log,
             run_id=run_id,
-            approved=approved,
             applications=by_name.values(),
         )
         workflow.config = None if configured is None else workflow.resolved_settings(configured)
@@ -527,10 +537,6 @@ class Workflow(WorkflowContainer):
             workflow_id=governed["workflow_id"],
             name=str(governed["workflow_name"]),
             applications=ctx.applications,
-            approved={
-                application.name: application.approved_implementations
-                for application in ctx.applications
-            },
             control=governed["control"],
             runtime=ctx,
             log=log,
@@ -746,10 +752,6 @@ class Workflow(WorkflowContainer):
         """
         if self.directing:
             raise AppError(f"workflow '{self.name}' cannot be edited while it runs.")
-
-    def approved_for(self, application: str) -> Mapping[str, Callable[..., Any]]:
-        """The approved implementation catalog of one application, as hydration had it."""
-        return self._approved.get(application) or {}
 
     def operation_references(self, application: str, operation: str) -> Any:
         """The setting references of one Application operation, read through its Control
@@ -1537,21 +1539,6 @@ class Workflow(WorkflowContainer):
             failed_step_name=evidence["failed_step_name"],
             failure_message=evidence["message"],
         )
-
-
-def _governed_id(value: Any) -> int | None:
-    """The control.workflow id ``value`` denotes, or None when it denotes none.
-
-    An int, or a non-empty string of the ASCII digits 0-9 exactly as given --
-    no surrounding space, sign or other digit script. A bool is not an id.
-    """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value and all(char in "0123456789" for char in value):
-        return int(value)
-    return None
 
 
 class Direction:

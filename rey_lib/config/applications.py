@@ -532,6 +532,16 @@ class Application:
     _run: dict[str, Any] = field(default_factory=dict, init=False,
                                  repr=False, compare=False, hash=False)
 
+    def workflow_operation(self, name: str) -> ApplicationOperation | None:
+        """The workflow operation it publishes under ``name``, by identity (#2228); None
+        where it publishes none."""
+        return next((one for one in self.workflow_operations if one.name == name), None)
+
+    def approved_implementation(self, name: str) -> Callable[..., Any] | None:
+        """The implementation it approves for its workflow operation ``name`` (#2228);
+        None where it approves none -- never resolved by importing a name."""
+        return self.approved_implementations.get(name)
+
     def application_map(self, ctx: Any) -> Any:
         """This live Application's retained, independently navigable input map."""
         if "flow" not in self._maps:

@@ -29,9 +29,9 @@ import json
 import re
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional
 
-from rey_lib.config.applications import Application, ApplicationOperation
+from rey_lib.config.applications import Application
 from rey_lib.config.inventory import to_plain_data
 from rey_lib.config.operation_contract import contract_review, settings_shape
 from rey_lib.content import Content
@@ -323,7 +323,6 @@ class WorkflowStep(WorkflowPart):
         ordinal: int,
         application: Application,
         operation_name: str,
-        approved: Mapping[str, Callable[..., Any]],
         settings: Mapping[str, Any],
         apply_only: bool = False,
         always_run: bool = False,
@@ -340,9 +339,9 @@ class WorkflowStep(WorkflowPart):
         application : Application
             The application the step's process instantiates.
         operation_name : str
-            The name of the operation, as the application publishes it.
-        approved : Mapping[str, Callable]
-            The application's approved implementation catalog.
+            The name of the operation, as the application publishes it; the
+            application answers the operation and the implementation it approves
+            for it (``Application.workflow_operation``, ``approved_implementation``).
         settings : Mapping[str, Any]
             The step's composed settings for this operation instance.
         apply_only, always_run : bool
@@ -365,10 +364,21 @@ class WorkflowStep(WorkflowPart):
         self.process_name = process_name
         self.label = label or id
         self.ordinal = ordinal
-        self.operation = _published_operation(application, operation_name, id)
-        self.implementation = _approved_implementation(
-            application, approved, operation_name, id
-        )
+        # Bound through its Application's own answers (#2228): the operation it publishes,
+        # by identity, and the implementation it approves for it; the step refuses a
+        # binding its Application does not give.
+        operation = application.workflow_operation(operation_name)
+        if operation is None:
+            raise AppError(
+                f"step '{id}' names operation '{operation_name}', which application "
+                f"'{application.name}' does not publish.")
+        implementation = application.approved_implementation(operation_name)
+        if implementation is None:
+            raise AppError(
+                f"step '{id}': operation '{operation_name}' is published by "
+                f"'{application.name}' but is not in its approved implementation catalog.")
+        self.operation = operation
+        self.implementation = implementation
         # Deep-copied: a handler mutating a nested setting must not reach the
         # mapping hydration passed in, or any other holder of it.
         self.settings: dict[str, Any] = deepcopy(dict(settings))
@@ -424,8 +434,9 @@ class WorkflowStep(WorkflowPart):
 
         Its settings are resolved by the step itself, through ``workflow``'s paths
         (``Workflow.resolved_settings``), before it is made -- its configured object is
-        made with it and reads them. It is bound through ``workflow``'s approved
-        implementation catalog for ``application``. ``apply_only`` and ``always_run``
+        made with it and reads them. It is bound through ``application``'s own answers:
+        the operation it publishes and the implementation it approves (#2228).
+        ``apply_only`` and ``always_run``
         are its own and must be booleans: a missing or invalid value is refused, never
         filled from this constructor's defaults; ``enabled`` is On where the entry
         states none. Its governed id is the entry's ``workflow_step_id``, None where the
@@ -447,7 +458,6 @@ class WorkflowStep(WorkflowPart):
             ordinal=0,
             application=application,
             operation_name=str(entry.get("operation") or ""),
-            approved=workflow.approved_for(application.name),
             settings=workflow.resolved_settings(configured),
             configured_settings=configured,
             apply_only=entry["apply_only"],
@@ -510,14 +520,14 @@ class WorkflowStep(WorkflowPart):
                     process_name: str) -> dict[str, Any]:
         """The definition entry of a step new to a Workflow (#2215): its operation's
         contract_sample as its settings, apply_only and always_run false, On -- what
-        :meth:`hydrate` then constructs it from, as it constructs every step.
-
-        Raises:
-            AppError: When ``application`` does not publish ``operation``.
+        :meth:`hydrate` then constructs it from, as it constructs every step; an
+        operation ``application`` does not publish has no sample, and the construction
+        refuses it.
         """
-        published = _published_operation(application, operation, name)
+        published = application.workflow_operation(operation)
+        sample = {} if published is None else dict(published.contract_sample or {})
         return {"name": name, "operation": operation, "process_name": process_name,
-                "label": "", "settings": deepcopy(dict(published.contract_sample or {})),
+                "label": "", "settings": deepcopy(sample),
                 "apply_only": False, "always_run": False, "enabled": True}
 
     def _directing(self) -> bool:
@@ -973,42 +983,6 @@ class WorkflowStep(WorkflowPart):
         if workflow is not None:
             workflow.step_changed(self)
 
-
-def _published_operation(
-    application: Application, operation_name: str, step_id: str
-) -> ApplicationOperation:
-    """The operation the application publishes under that name, or a refusal.
-
-    Read from the application's own published operations; an operation another
-    application publishes is not found here, so it is refused the same way.
-    """
-    for operation in application.workflow_operations:
-        if operation.name == operation_name:
-            return operation
-    raise AppError(
-        f"step '{step_id}' names operation '{operation_name}', which application "
-        f"'{application.name}' does not publish."
-    )
-
-
-def _approved_implementation(
-    application: Application,
-    approved: Mapping[str, Callable[..., Any]],
-    operation_name: str,
-    step_id: str,
-) -> Callable[..., Any]:
-    """The implementation the application approves for the operation, or a refusal.
-
-    Published but not approved is a gap in the application's own answer, never
-    something to resolve by importing a name.
-    """
-    implementation = approved.get(operation_name)
-    if implementation is None:
-        raise AppError(
-            f"step '{step_id}': operation '{operation_name}' is published by "
-            f"'{application.name}' but is not in its approved implementation catalog."
-        )
-    return implementation
 
 
 def _as_text(value: Any) -> str:
