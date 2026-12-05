@@ -55,12 +55,6 @@ class MapRelationship:
         """Its canonical identity: its kind, then what distinguishes it within it."""
         raise NotImplementedError
 
-    def subject_reference(self) -> dict[str, Any]:
-        """This relationship as a subject (#1955, #2150), stated by the relationship itself:
-        its kind and its published identity. A line or a relationship pill only exposes
-        it; its ends are subjects of their own."""
-        raise NotImplementedError
-
     @property
     def source(self) -> Any:
         """The canonical identity of the end it starts at."""
@@ -110,10 +104,6 @@ class IndexReference(MapRelationship):
     @property
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.reference_id
-
-    def subject_reference(self) -> dict[str, Any]:
-        # Index-only: its published index identity, the read's own id for it.
-        return {"kind": self.KIND, "reference_id": self.reference_id}
 
     @property
     def source(self) -> str:
@@ -236,10 +226,6 @@ class Derivation(MapRelationship):
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.reference_id
 
-    def subject_reference(self) -> dict[str, Any]:
-        # Index-only: its published index identity, the index's own id for the step.
-        return {"kind": self.KIND, "reference_id": self.reference_id}
-
     @property
     def source(self) -> str:
         return self.from_node
@@ -290,9 +276,10 @@ class ArchitectureRelationship(MapRelationship):
         return self.KIND, self.object_id, self.linked_object_id
 
     def subject_reference(self) -> dict[str, Any]:
-        # Its published identity: the two canonical objects it links, in its direction.
-        return {"kind": self.KIND, "canonical_object_id": self.object_id,
-                "linked_canonical_object_id": self.linked_object_id}
+        # Its durable identity: the keys of the two logical objects it links, in its
+        # direction -- never their publication-scoped claim ids.
+        return {"kind": self.KIND, "object_key": self.object_key,
+                "linked_object_key": self.linked_object_key}
 
     @property
     def source(self) -> tuple[str, int]:
@@ -330,11 +317,6 @@ class ArgumentPass(MapRelationship):
     @property
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.code_relationship_id, self.argument.ordinal
-
-    def subject_reference(self) -> dict[str, Any]:
-        # Its published call relationship and the argument's place in it identify it.
-        return {"kind": self.KIND, "code_relationship_id": self.code_relationship_id,
-                "ordinal": self.argument.ordinal}
 
     @property
     def source(self) -> Any:
@@ -382,11 +364,6 @@ class AreaLink(MapRelationship):
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.from_area_id, self.to_area_id
 
-    def subject_reference(self) -> dict[str, Any]:
-        # Its published identity: the two areas it joins, in its direction.
-        return {"kind": self.KIND, "from_area_id": self.from_area_id,
-                "to_area_id": self.to_area_id}
-
     @property
     def source(self) -> tuple[str, int]:
         return ArchitectureArea.KIND, self.from_area_id
@@ -427,11 +404,6 @@ class StructureDependency(MapRelationship):
     @property
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.source_node_id, self.target_node_id, self.edge_kind
-
-    def subject_reference(self) -> dict[str, Any]:
-        # Its published identity: the structure read's two node ids and the edge kind.
-        return {"kind": self.KIND, "source_node_id": self.source_node_id,
-                "target_node_id": self.target_node_id, "edge_kind": self.edge_kind}
 
     @property
     def source(self) -> tuple[str, str]:
