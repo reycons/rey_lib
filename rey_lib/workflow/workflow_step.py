@@ -55,6 +55,11 @@ _STEP_SUBJECT = "step"
 PENDING = "PENDING"
 #: A step's state while its Run executes.
 RUNNING = "RUNNING"
+#: A part's lifecycle once its execution has completed (#2234): its state is then its
+#: outcome.
+SETTLED = "SETTLED"
+#: A step's outcome when its settings do not satisfy its operation's contract (#2234).
+REFUSED = "REFUSED"
 
 #: The On/Off states of a Workflow part (#2200): a step is On or Off; a container is On
 #: (every member On), Off (every member Off) or Partial (any other mix) -- derived.
