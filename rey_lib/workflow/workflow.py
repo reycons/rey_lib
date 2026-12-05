@@ -1360,12 +1360,18 @@ class Workflow(WorkflowContainer):
             # mode coordinates them, holding no worker while it waits; each step decides
             # and performs its own release on one of the Processors workers, from the
             # direction it is given.
-            with ThreadPoolExecutor(max_workers=self.processors,
-                                    thread_name_prefix=f"workflow-{name}") as pool:
-                self._first_failure = None
-                direction = Direction(self, ctx, apply=apply, data=data,
-                                      metadata=shared_metadata, pool=pool)
-                self.perform(direction, False).result()
+            # TERMINATION (#2322): once every worker has finished -- leaving the executor
+            # waits for them -- whatever of the direction is still PENDING settles itself
+            # NOT_RUN, however execution ended, before any outcome is recorded or announced.
+            try:
+                with ThreadPoolExecutor(max_workers=self.processors,
+                                        thread_name_prefix=f"workflow-{name}") as pool:
+                    self._first_failure = None
+                    direction = Direction(self, ctx, apply=apply, data=data,
+                                          metadata=shared_metadata, pool=pool)
+                    self.perform(direction, False).result()
+            finally:
+                self.settle_pending()
 
             # One completion, after the whole declared order has been walked.
             run_log.set_nest_level("workflow")
