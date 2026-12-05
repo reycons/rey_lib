@@ -1120,6 +1120,33 @@ class Workflow:
             execution(self._direction_steps, True)
         return list(relationships.values())
 
+    def explain(self, node_id: str) -> dict[str, Any] | None:
+        """The selection an explain gesture on its map names (#1925, #2142): the object of
+        this Workflow drawn as ``node_id`` -- the Workflow itself, an Application path, a
+        Step Group or a step, by the key its projection gives it -- as itself, from what
+        it holds. None when it holds no such object.
+        """
+        with self._acting:
+            held: dict[str, dict[str, Any]] = {
+                "workflow": {"member_kind": "workflow", "label": self.name},
+                **{f"process:{process.ordinal}": {
+                    "member_kind": "process", "label": process.name,
+                    "application": process.application.name, "ordinal": process.ordinal}
+                   for process in self.processes},
+                **{f"group:{group.ordinal}": {
+                    "member_kind": "step_group", "label": group.name, "mode": group.mode,
+                    "ordinal": group.ordinal}
+                   for group in self.groups},
+                **{f"step:{step.ordinal}": {
+                    "member_kind": "step", "label": step.id,
+                    "operation": step.operation.name, "ordinal": step.ordinal}
+                   for step in self.steps.values()},
+            }
+            named = held.get(str(node_id or ""))
+            if named is None:
+                return None
+            return {"identity": {"member": str(node_id), "workflow": self.name, **named}}
+
     def _path_state(self, step: WorkflowStep) -> str:
         """A release-path endpoint's state in this direction, owned by its Step."""
         return step.state if step in self._observed_steps else "PENDING"
