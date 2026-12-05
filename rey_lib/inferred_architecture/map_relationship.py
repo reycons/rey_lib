@@ -56,6 +56,13 @@ class MapRelationship:
         raise NotImplementedError
 
     @property
+    def canonical_identity(self) -> dict[str, Any]:
+        """Its canonical identity, stated by the relationship itself (#1925, #2150): its
+        kind, what distinguishes it, and its ends where it holds them -- named as the end
+        objects name themselves. A line or a relationship pill only exposes it."""
+        raise NotImplementedError
+
+    @property
     def source(self) -> Any:
         """The canonical identity of the end it starts at."""
         raise NotImplementedError
@@ -106,6 +113,12 @@ class IndexReference(MapRelationship):
         return self.KIND, self.reference_id
 
     @property
+    def canonical_identity(self) -> dict[str, Any]:
+        return {"kind": self.KIND, "reference_id": self.reference_id,
+                "relationship": self.kind, "source": {"node": self.from_node},
+                "target": {"node": self.to_node}}
+
+    @property
     def source(self) -> str:
         return self.from_node
 
@@ -138,6 +151,14 @@ class ForeignKey(MapRelationship):
     @property
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.key.table.schema, self.key.table.name, self.key.name
+
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        return {"kind": self.KIND, "constraint": self.key.name,
+                "source": {"kind": "database_object", "schema": self.key.table.schema,
+                           "name": self.key.table.name},
+                "target": {"kind": "database_object", "schema": self.key.referenced_schema,
+                           "name": self.key.referenced_table}}
 
     @property
     def source(self) -> tuple[str, str]:
@@ -174,6 +195,15 @@ class ForeignKeyColumn(MapRelationship):
     def identity(self) -> tuple[Any, ...]:
         return (self.KIND, self.key.table.schema, self.key.table.name, self.key.name,
                 self.column, self.referenced_column)
+
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        return {"kind": self.KIND, "constraint": self.key.name,
+                "source": {"schema": self.key.table.schema, "object": self.key.table.name,
+                           "column": self.column},
+                "target": {"schema": self.key.referenced_schema,
+                           "object": self.key.referenced_table,
+                           "column": self.referenced_column}}
 
     @property
     def source(self) -> tuple[str, str, str]:
@@ -215,6 +245,12 @@ class Derivation(MapRelationship):
     @property
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.reference_id
+
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        return {"kind": self.KIND, "reference_id": self.reference_id,
+                "reference_kind": self.reference_kind, "source": {"node": self.from_node},
+                "target": {"node": self.to_node}}
 
     @property
     def source(self) -> str:
@@ -266,6 +302,12 @@ class ArchitectureRelationship(MapRelationship):
         return self.KIND, self.object_id, self.linked_object_id
 
     @property
+    def canonical_identity(self) -> dict[str, Any]:
+        return {"kind": self.KIND,
+                "source": {"kind": ArchitectureObject.KIND, "object_id": self.object_id},
+                "target": {"kind": ArchitectureObject.KIND, "object_id": self.linked_object_id}}
+
+    @property
     def source(self) -> tuple[str, int]:
         return ArchitectureObject.KIND, self.object_id
 
@@ -301,6 +343,12 @@ class ArgumentPass(MapRelationship):
     @property
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.code_relationship_id, self.argument.ordinal
+
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        # Its published call relationship and the argument's place in it identify it.
+        return {"kind": self.KIND, "code_relationship_id": self.code_relationship_id,
+                "ordinal": self.argument.ordinal}
 
     @property
     def source(self) -> Any:
@@ -349,6 +397,12 @@ class AreaLink(MapRelationship):
         return self.KIND, self.from_area_id, self.to_area_id
 
     @property
+    def canonical_identity(self) -> dict[str, Any]:
+        return {"kind": self.KIND,
+                "source": {"kind": ArchitectureArea.KIND, "area_id": self.from_area_id},
+                "target": {"kind": ArchitectureArea.KIND, "area_id": self.to_area_id}}
+
+    @property
     def source(self) -> tuple[str, int]:
         return ArchitectureArea.KIND, self.from_area_id
 
@@ -388,6 +442,12 @@ class StructureDependency(MapRelationship):
     @property
     def identity(self) -> tuple[Any, ...]:
         return self.KIND, self.source_node_id, self.target_node_id, self.edge_kind
+
+    @property
+    def canonical_identity(self) -> dict[str, Any]:
+        return {"kind": self.KIND, "edge_kind": self.edge_kind,
+                "source": {"kind": "code_structure", "node_id": self.source_node_id},
+                "target": {"kind": "code_structure", "node_id": self.target_node_id}}
 
     @property
     def source(self) -> tuple[str, str]:
