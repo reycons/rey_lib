@@ -78,8 +78,6 @@ def configured_applications(ctx: Any) -> list[dict[str, Any]]:
             "node_type": row.node_type,
             # The installation this context is: carried, never chosen here.
             "installation": installation,
-            # The Application's own reference, as it states it (#2182).
-            "subject_reference": row.subject_reference(),
         }
         for row in _ctx_applications(ctx)
     ]
@@ -129,8 +127,7 @@ def configured_tools(ctx: Any) -> list[dict[str, Any]]:
     enabled are the registry's answers; this only shapes what it returns.
     """
     return [
-        # The tool's own reference, as it states it (#2182): a tool is an object.
-        {"id": tool.name, "label": tool.label, "subject_reference": tool.subject_reference()}
+        {"id": tool.name, "label": tool.label}
         for tool in ToolRegistry.from_configuration(ctx.tools).all_tools()
     ]
 
@@ -243,8 +240,6 @@ class CollectionDataObject:
             "refreshable": False,
             "tree_object_key": None,
             "tree_configuration": {},
-            # The member's own reference, as it stated it (#2182).
-            "subject_reference": entry.get("subject_reference"),
             **self._identity(collection, entry),
             **({"subject_key": _MEMBER_SUBJECT_KEY[node_type]}
                if node_type in _MEMBER_SUBJECT_KEY else {}),

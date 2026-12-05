@@ -103,11 +103,6 @@ class ToolEntry:
         except OSError as exc:
             raise AppError(f"Editor '{self.name}' could not be opened: {exc}") from exc
 
-    def subject_reference(self) -> dict[str, Any]:
-        """This tool as a subject (#1955, #2182): its configured name, by which the
-        registry holds it."""
-        return {"kind": "tool", "name": self.name}
-
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict representation, including runtime availability."""
         return {
