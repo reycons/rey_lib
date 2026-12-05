@@ -1119,11 +1119,6 @@ class Workflow(WorkflowContainer):
         return self
 
     @property
-    def halted(self) -> bool:
-        """Whether it may start nothing more in the current run: when it refused."""
-        return self.refused
-
-    @property
     def blocked(self) -> bool:
         """Whether its container blocks it: held by no container, never."""
         return False

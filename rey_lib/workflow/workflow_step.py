@@ -147,12 +147,6 @@ class WorkflowPart(ABC):
 
     #: Whether it is blocked from normal execution.
     blocked: bool
-    #: Whether execution must stop at it.
-    halted: bool
-    #: Whether its execution has been refused.
-    refused: bool
-    #: Whether it executes despite a preceding failure.
-    always_run: bool
 
     @property
     @abstractmethod
