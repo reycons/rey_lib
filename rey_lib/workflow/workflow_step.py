@@ -162,6 +162,12 @@ class WorkflowPart:
         """Its controls, by its projection key."""
         return {self.key: self.actions()}
 
+    def presented_settings(self) -> list[dict[str, Any]]:
+        """The Settings sections it contributes where a container presents its members'
+        Settings (#2213): a step contributes none -- its own are shown where it is
+        selected."""
+        return []
+
     def part(self, key: str) -> Any:
         """Itself when ``key`` is its projection key, else None; a container also asks
         its members."""

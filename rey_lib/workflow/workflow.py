@@ -595,7 +595,9 @@ class Workflow(WorkflowContainer):
         return form_fields(self.form())
 
     def form(self) -> list[dict[str, Any]]:
-        """Its definition and its groups' controls through the existing editor."""
+        """Its definition, then its members' Settings as they present them (#2213) -- each
+        Step Group's form, composed through the containers holding it -- through the
+        existing editor."""
         # Its On/Off, edited as every container's is (#2168).
         enabled = self.switch_field()
         # The command Save as CLI Command last wrote (#2174), once it has been pressed.
@@ -609,7 +611,7 @@ class Workflow(WorkflowContainer):
             fixed_field("workflow.processors", "Processors", self.processors,
                         "How many steps execute at once, across all groups."),
             *setting_form(self.configured_config, self.config),
-        ]), *[section for group in self.held_groups for section in group.form()]]
+        ]), *self.members_settings()]
 
     @property
     def directing(self) -> bool:

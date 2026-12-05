@@ -135,6 +135,16 @@ class WorkflowContainer(WorkflowPart, ABC):
         return next((found for found in (member.part(key) for member in self.contained)
                      if found is not None), None)
 
+    def members_settings(self) -> list[dict[str, Any]]:
+        """The Settings sections its immediate members contribute, in order, each as the
+        member states them (#2213)."""
+        return [section for member in self.contained for section in member.presented_settings()]
+
+    def presented_settings(self) -> list[dict[str, Any]]:
+        """What it contributes where its container presents its members' Settings
+        (#2213): its members' contributions."""
+        return self.members_settings()
+
     def answers_to(self, identifier: str) -> bool:
         """Whether a selector naming ``identifier`` names it (#2165, #2212): its name, while
         it holds a step to select."""
@@ -564,6 +574,11 @@ class WorkflowStepGroup(PathContainer):
                              "operation": "update", "arguments": {"name": "mode"}},
                     value_input="arguments.value")
         return [definition_section(self.name, [enabled, mode])]
+
+    def presented_settings(self) -> list[dict[str, Any]]:
+        """What it contributes where its container presents its members' Settings
+        (#2213): its own form, then its members' contributions."""
+        return [*self.form(), *self.members_settings()]
 
     def projection(self) -> dict[str, Any]:
         """What it is and holds, by the keys the Workflow projects its parts under."""
