@@ -2290,6 +2290,13 @@ class DatabaseSchema(DatabaseObject):
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseSchemaIdentity
 
+    @property
+    def identity(self) -> DatabaseSchemaIdentity:
+        """Its identity (#2181): the connection and catalog it is in, and its name -- so its
+        subject reference is the one construction's (``DatabaseObject.subject_reference``)."""
+        return DatabaseSchemaIdentity(connection=self.connection, catalog=self.catalog,
+                                      schema=self.schema)
+
     @classmethod
     def _from_inventory(
         cls, row: dict[str, Any], connection: str, catalog: str,
