@@ -228,10 +228,7 @@ class WorkflowContainer(WorkflowPart, ABC):
                 is not a boolean.
         """
         workflow = self._editing()
-        if isinstance(enabled, str) and enabled.strip().lower() in ("true", "false"):
-            enabled = enabled.strip().lower() == "true"
-        if not isinstance(enabled, bool):
-            raise AppError(f"{self.switch_label}: enabled must be a boolean.")
+        enabled = self.switched_to(enabled)
         self.enabled = enabled
         for member in self.contained:
             member.set_enabled(enabled)
@@ -623,7 +620,7 @@ class WorkflowStepGroup(PathContainer):
 
     def form(self) -> list[dict[str, Any]]:
         """Its On/Off and mode, through the existing object editor."""
-        subject = f"group:{self.ordinal}"
+        subject = self.key
         enabled = self.switch_field()
         mode = fixed_field("group.mode", "Execution", self.mode,
                            "Sequential runs members in order; parallel runs them at once.")

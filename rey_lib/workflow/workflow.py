@@ -1082,6 +1082,11 @@ class Workflow(WorkflowContainer):
         """Its projection key: ``workflow``."""
         return "workflow"
 
+    @property
+    def workflow(self) -> "Workflow":
+        """Itself: the Workflow its parts belong to, as their containers answer (#2221)."""
+        return self
+
     #: What it is: the top of its containers, which its parts find as their Workflow.
     member_kind = "workflow"
     #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).

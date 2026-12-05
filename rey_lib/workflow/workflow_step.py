@@ -119,10 +119,23 @@ class WorkflowPart(ABC):
 
     @property
     def workflow(self) -> Any:
-        """The Workflow it belongs to, through its containers; None while no Workflow
-        holds it (#2165)."""
-        root = self.root
-        return root if root.member_kind == "workflow" else None
+        """The Workflow it belongs to, as its container answers it (#2165, #2221); None
+        while no container holds it. The Workflow answers itself."""
+        return None if self.container is None else self.container.workflow
+
+    def switched_to(self, enabled: Any) -> bool:
+        """The On/Off an explicit switch states (#2221): a boolean, or the text
+        ``true`` or ``false`` its Settings select sends -- one reading for every part.
+
+        Raises:
+            AppError: For anything else, Partial included: Partial is never chosen.
+        """
+        if isinstance(enabled, str) and enabled in ("true", "false"):
+            return enabled == "true"
+        if not isinstance(enabled, bool):
+            raise AppError(f"{self.member_kind} '{self.member_name}': enabled must be a "
+                           f"boolean.")
+        return enabled
 
     @property
     def container_key(self) -> Optional[str]:
@@ -567,12 +580,9 @@ class WorkflowStep(WorkflowPart):
         """Edit this step's execution toggle through its existing Workflow editor."""
         if self._directing():
             raise AppError(f"step '{self.id}' cannot be edited while its workflow runs.")
-        value = _from_text(self.id, "enabled", enabled, {"type": "boolean"})
-        if not isinstance(value, bool):
-            raise AppError(f"step '{self.id}': enabled must be a boolean.")
         # Its own setting only: its containers' state is derived from it when asked
         # (#2200); nothing else changes.
-        self.enabled = value
+        self.enabled = self.switched_to(enabled)
 
     @property
     def switch_state(self) -> str:
