@@ -1594,10 +1594,4 @@ class Direction:
         """Run ``release`` on one of the Workflow's Processors workers."""
         return self._pool.submit(release, *arguments)
 
-    def step_values(self) -> dict[str, Any]:
-        """What a step's Run is created and recorded with, in this direction."""
-        return {"control": self.workflow.control, "parent_run_id": self.workflow.run_id,
-                "log": self.log, "apply": self.apply, "data": self.data,
-                "metadata": self.metadata, "workflow_name": self.workflow.name}
-
 

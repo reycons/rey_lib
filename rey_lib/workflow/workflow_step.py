@@ -980,13 +980,13 @@ class WorkflowStep(WorkflowPart):
         """
         # Its indent level: workflow-step semantic level 5.
         direction.log.set_nest_level("workflow_step")
-        values = direction.step_values()
         if not self.releases(apply=direction.apply):
-            _logger.info("workflow '%s' step '%s' not released.", values["workflow_name"], self.id)
-            self.not_released(**values)
+            _logger.info("workflow '%s' step '%s' not released.", direction.workflow.name,
+                         self.id)
+            self.not_released(direction)
             return
         try:
-            child = self.run(**values, ctx=direction.ctx)
+            child = self.run(direction)
         except AppError as refusal:
             evidence = self.refusal_evidence(refusal)
             self._refusal = evidence
@@ -1073,89 +1073,62 @@ class WorkflowStep(WorkflowPart):
         self.configured_settings = configured
         self.settings = resolved
 
-    def run(
-        self,
-        *,
-        control: Any,
-        parent_run_id: Optional[int],
-        log: Any,
-        apply: bool,
-        data: dict[str, Any],
-        metadata: dict[str, Any],
-        ctx: Any,
-        workflow_name: str,
-    ) -> Run:
+    def run(self, direction: Any) -> Run:
         """Run this released step through its own Run, and return that Run.
 
         In the released step's order (backlog 964/965): check its contract, create
-        its Run as a child of ``parent_run_id`` (the Application Run), become
-        RUNNING, execute through that Run, then take the Run's outcome as its
-        state. A refused contract raises before any Run exists and leaves the
-        state unchanged. ``control`` and the execution values -- ``log``,
-        ``apply``, and the ``data`` and ``metadata`` the direction's steps share --
-        are the releasing Workflow's; the step does not find or keep them.
+        its Run as a child of its Workflow's Application Run, become RUNNING, execute
+        through that Run in the direction's runtime, then take the Run's outcome as its
+        state. A refused contract raises before any Run exists and leaves the state
+        unchanged. The execution context -- its Workflow, ``log``, ``apply``, and the
+        ``data`` and ``metadata`` the direction's steps share -- is ``direction``'s
+        (#2341); the step does not keep it.
 
         Raises:
             AppError: When the step's settings do not satisfy its contract.
         """
+        workflow_name = direction.workflow.name
         refusal = self.contract_refusal(workflow_name)
         if refusal:
             raise AppError(refusal)
-        child = self._start_run(control, parent_run_id, log=log, apply=apply,
-                                data=data, metadata=metadata)
+        child = self._start_run(direction)
         self._become(RUNNING)
-        child.execute(self, ctx, sequence=self.ordinal, workflow_name=workflow_name)
+        child.execute(self, direction.ctx, sequence=self.ordinal, workflow_name=workflow_name)
         self._become(child.status)
         return child
 
-    def not_released(
-        self,
-        *,
-        control: Any,
-        parent_run_id: Optional[int],
-        log: Any,
-        apply: bool,
-        data: dict[str, Any],
-        metadata: dict[str, Any],
-        workflow_name: str,
-    ) -> Run:
+    def not_released(self, direction: Any) -> Run:
         """Record terminal non-release and retain its Run as this Step's outcome.
 
         The step decided it is not released (``releases``). It owns its Run association
         and state; the existing Run records the unchanged non-release evidence.
         No operation or operation-contract check is performed.
         """
-        child = self._start_run(control, parent_run_id, log=log, apply=apply,
-                                data=data, metadata=metadata)
-        child.not_released(step=self, sequence=self.ordinal, workflow_name=workflow_name)
+        child = self._start_run(direction)
+        child.not_released(step=self, sequence=self.ordinal,
+                           workflow_name=direction.workflow.name)
         self._become(child.status)
         return child
 
-    def _start_run(
-        self,
-        control: Any,
-        parent_run_id: Optional[int],
-        *,
-        log: Any,
-        apply: bool,
-        data: dict[str, Any],
-        metadata: dict[str, Any],
-    ) -> Run:
-        """Create this step's own Run, a child of ``parent_run_id``, and keep it.
+    def _start_run(self, direction: Any) -> Run:
+        """Create this step's own Run, a child of its Workflow's Application Run, and keep
+        it.
 
-        The Run works in the execution values it is given: the same ``data`` and
+        The Run works in ``direction``'s execution inputs: the same ``data`` and
         ``metadata`` objects, not copies, so what one step writes a later step of
         the same direction reads.
         """
+        workflow = direction.workflow
         child = Run.start(
-            control,
+            workflow.control,
             subject_type=_STEP_SUBJECT,
             subject_id=self.id,
             subject_name=self.label,
             app_name=self.process.application.name if self.process is not None else "",
             settings=self.settings,
-            parent_run_id=parent_run_id,
-            log=log, apply=apply, data=data, metadata=metadata,
+            parent_run_id=workflow.run_id,
+            log=direction.log, apply=direction.apply, data=direction.data,
+            metadata=direction.metadata,
         )
         self.current_run = child
         return child
