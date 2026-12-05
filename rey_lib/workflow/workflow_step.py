@@ -62,6 +62,12 @@ SWITCH_ON = "on"
 SWITCH_OFF = "off"
 SWITCH_PARTIAL = "partial"
 
+#: The run boundary a part may be designated (#2306): run from it, run only it, or run
+#: through it; a part that is no boundary has None.
+FROM = "FROM"
+ONLY = "ONLY"
+TO = "TO"
+
 
 def configured_and_resolved(
     configured: Optional[Mapping[str, Any]], resolved: Optional[Mapping[str, Any]],
@@ -100,12 +106,11 @@ class WorkflowPart(ABC):
     # -- the common contract of a Workflow execution object (#2300) ----------------------
     # Declared here, as ``ordinal`` is; each part implements what it owns.
 
-    #: Whether it is the designated starting point of the run.
-    run_from: bool
-    #: Whether it is the designated exclusive subject of the run.
-    run_only: bool
-    #: Whether it is the designated ending point of the run.
-    run_to: bool
+    @property
+    def run_boundary(self) -> Optional[str]:
+        """Its designated run boundary (#2306): FROM, ONLY, TO, or None -- as its Workflow,
+        which owns the run selection, answers for it."""
+        return self.workflow.run_boundary_of(self)
     #: Whether it is enabled.
     enabled: bool
     @property

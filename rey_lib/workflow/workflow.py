@@ -68,8 +68,8 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    PENDING, RUNNING, WorkflowStep, configured_and_resolved, definition_section, fixed_field,
-    form_fields, setting_form,
+    FROM, ONLY, PENDING, RUNNING, TO, WorkflowStep, configured_and_resolved,
+    definition_section, fixed_field, form_fields, setting_form,
 )
 
 __all__ = ["Workflow", "WorkflowStepGroup"]
@@ -961,6 +961,24 @@ class Workflow(WorkflowContainer):
                  "command": {"command": "operate", "object": self.key, "operation": "select",
                              "arguments": {} if pressed else {selector: name}}})
         return offered
+
+    def run_boundary_of(self, part: Any) -> Optional[str]:
+        """The run boundary its selection designates ``part`` (#2306): ONLY when ``step``
+        names it, or when ``from_step`` and ``to_step`` both name it; FROM when
+        ``from_step`` names it; TO when ``to_step`` does; else None. Each selector names
+        its part as the path resolves it (:meth:`_part_named`)."""
+        selected = self._selected
+        if "step" in selected and self._part_named(selected["step"]) is part:
+            return ONLY
+        is_from = "from_step" in selected and self._part_named(selected["from_step"]) is part
+        is_to = "to_step" in selected and self._part_named(selected["to_step"]) is part
+        if is_from and is_to:
+            return ONLY
+        if is_from:
+            return FROM
+        if is_to:
+            return TO
+        return None
 
     def save_actions(self) -> list[dict[str, Any]]:
         """Save (#1325), on every part while the working definition is unsaved."""
