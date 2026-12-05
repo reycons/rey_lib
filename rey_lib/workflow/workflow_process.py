@@ -807,34 +807,16 @@ class ParallelMode(ExecutionMode):
     name = "parallel"
     hint = "Parallel: Members may execute concurrently."
 
-    def startable(self, container: Any) -> list[Any]:
-        """The members that may start now (see :meth:`_startable`)."""
-        return self._startable(container.participating)
-
-    def blocks(self, container: Any, member: Any) -> bool:
-        """Whether ``member`` is blocked (see :meth:`_blocks`)."""
-        return self._blocks(container.participating, member)
-
-    def _startable(self, members: Sequence[Any]) -> list[Any]:
-        """THE CONCURRENCY: every member still PENDING starts at once."""
-        return [member for member in members if member.state == PENDING]
-
-    def _blocks(self, members: Sequence[Any], member: Any) -> bool:
-        """THE BLOCKING: none -- no member depends on another."""
-        return False
-
     def execute(self, members: Sequence[Any], start: Callable[[Any, bool], Future],
                 blocked: bool) -> Future:
-        """Start every member its policy allows at once, telling each whether it is blocked;
-        a Future finished when every one has, of whether any failed.
+        """Start them all; a Future finished when every one has, of whether any failed.
 
         A refusal raised by any member is the result once all have finished.
         """
-        futures = [start(one, blocked or self._blocks(members, one))
-                   for one in self._startable(members)]
+        futures = [start(one, blocked) for one in members]
         done: Future = Future()
         if not futures:
-            done.set_result(any(one.state == FAILED for one in members))
+            done.set_result(False)
             return done
 
         def check(_finished: Future) -> None:
@@ -846,7 +828,7 @@ class ParallelMode(ExecutionMode):
                 if refusal is not None:
                     done.set_exception(refusal)
                 else:
-                    done.set_result(any(one.state == FAILED for one in members))
+                    done.set_result(any(bool(one.result()) for one in futures))
             except InvalidStateError:
                 # Another member's finish settled it first.
                 pass
