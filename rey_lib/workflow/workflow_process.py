@@ -35,7 +35,7 @@ from rey_lib.config.config_namespace import Namespace
 from rey_lib.errors.error_utils import AppError
 from rey_lib.run.run import FAILED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
-    RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
+    PENDING, RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
     configured_and_resolved, definition_section, fixed_field, form_fields, setting_form,
 )
 
@@ -535,7 +535,7 @@ class WorkflowStepGroup(PathContainer):
         self.members: tuple[Any, ...] = ()
         self._contain(members)
         #: Its own execution state: PENDING, RUNNING, then SUCCEEDED or FAILED.
-        self.state = "PENDING"
+        self.state = PENDING
 
     @classmethod
     def hydrate(cls, entry: Mapping[str, Any], *, application: Application,
