@@ -20,7 +20,9 @@ DataFile.
 
 from __future__ import annotations
 
+import base64
 import importlib
+import mimetypes
 import pkgutil
 import re
 import threading
@@ -28,6 +30,7 @@ import threading
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Callable, Final, Mapping
+from urllib.parse import unquote, urlsplit
 
 from rey_lib.errors.error_utils import AppError
 from rey_lib.content import Content
@@ -498,6 +501,37 @@ class File:
                     )
             return Content(name=self.path.name, text="", language=self.language(),
                            refusal=refused)
+
+    def resource(self, reference: str, *, paths: Any, root: str,
+                 relative_path: str) -> str:
+        """Read a relative image beneath this document's authorized directory.
+
+        The host supplies its retained opening identity and PathResolver. The
+        requester supplies only a URL reference. Both the configured document
+        identity and the resource's real path are authorized, so traversal and
+        symlinks cannot escape the document directory or installation roots.
+        Image bytes travel as a data URI over the existing JSON transport;
+        they are never inserted into the persisted Markdown.
+        """
+        if not isinstance(reference, str) or not reference.strip():
+            raise AppError("An image resource requires a relative reference.")
+        location = urlsplit(reference)
+        image_path = Path(unquote(location.path))
+        if location.scheme or location.netloc or image_path.is_absolute() or image_path.anchor:
+            raise AppError("An image resource must be relative to its document.")
+        document = paths.authorize_configured_file(root, relative_path)
+        if document != self.path.resolve():
+            raise AppError("The resource context does not identify this document.")
+        path = paths.authorize_configured_file(str(document.parent), str(image_path))
+        image = File.for_path(path)
+        refusal = image.display_refusal()
+        if refusal:
+            raise AppError(refusal)
+        media_type, _encoding = mimetypes.guess_type(path.name)
+        if media_type is None or not media_type.startswith("image/"):
+            raise AppError("The referenced resource is not an image.")
+        content = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f"data:{media_type};base64,{content}"
 
     def editing_projection(self, max_bytes: int) -> dict[str, Any]:
         """Declare text editing only for a complete, display-safe current file."""
