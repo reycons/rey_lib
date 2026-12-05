@@ -64,7 +64,7 @@ from rey_lib.logs import (
 from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_process import (
-    WorkflowProcess, WorkflowStepGroup, in_order, position_at,
+    OnOffContainer, WorkflowProcess, WorkflowStepGroup, in_order, position_at,
 )
 from rey_lib.workflow.workflow_step import (
     RUNNING, WorkflowStep, definition_section, fixed_field, form_fields, setting_form,
@@ -88,7 +88,7 @@ _LAYOUT_SCOPE = MapLayoutScope.of("workflow", {})
 _STEP_OUTCOMES = frozenset({SUCCEEDED, FAILED, SKIPPED, NOT_RUN})
 
 
-class Workflow:
+class Workflow(OnOffContainer):
     """A fully hydrated workflow: its governed state, groups, applications and steps.
 
     Attributes
@@ -372,9 +372,8 @@ class Workflow:
         released, and no Run is created.
 
         Raises:
-            AppError: When the rows are empty, the workflow is disabled, a
-                process names an Application that is not present, or any
-                object of the graph is refused.
+            AppError: When the rows are empty, a process names an Application
+                that is not present, or any object of the graph is refused.
         """
         if not rows:
             raise AppError("a workflow was hydrated from no rows.")
@@ -387,10 +386,8 @@ class Workflow:
                 f"workflow '{name}' was hydrated from rows of more than one workflow: "
                 f"{', '.join(sorted(ids))}."
             )
-        # As HttpOperation.hydrate refuses a disabled job: a disabled workflow
-        # is never offered as a hydrated runnable workflow.
-        if not first.get("workflow_enabled"):
-            raise AppError(f"workflow '{name}' is disabled.")
+        # Its own On/Off is a container's (#2168): an Off Workflow is hydrated like any
+        # other, and a step switched On after it still executes.
         config = first.get("workflow_config")
         # THE CONFIGURED VALUES, taken before resolution substitutes in place: each
         # object holds them live beside the resolved ones the run uses (#1325).
@@ -585,9 +582,16 @@ class Workflow:
 
     def form(self) -> list[dict[str, Any]]:
         """Its definition and its groups' controls through the existing editor."""
+        # Its On/Off, edited as every container's is (#2168).
+        enabled = fixed_field("workflow.enabled", "On", self.enabled,
+                              "Switching it sets every member; a member may then be "
+                              "switched on its own.")
+        enabled["command"] = {"command": "operate", "object": "workflow",
+                              "operation": "set_enabled", "arguments": {}}
+        enabled["value_input"] = "arguments.enabled"
         return [definition_section("Workflow", [
             fixed_field("workflow.name", "name", self.name, "The workflow's name."),
-            fixed_field("workflow.enabled", "enabled", self.enabled, "Whether it may run."),
+            enabled,
             fixed_field("workflow.processors", "Processors", self.processors,
                         "How many steps execute at once, across all groups."),
             *setting_form(self.configured_config, self.config),
@@ -855,7 +859,8 @@ class Workflow:
                 "settings": deepcopy(member.configured_settings),
             }
 
-        return {"config": config, "processes": [
+        # Its own On/Off (#2168): control.workflow_update stores it.
+        return {"config": config, "enabled": self.enabled, "processes": [
             {
                 "workflow_process_id": process.governed_id,
                 "name": process.name,
@@ -1031,7 +1036,7 @@ class Workflow:
             return offered + save
 
         return {
-            "workflow": commands(),
+            "workflow": [*commands(), switch("workflow", self.enabled)],
             **{f"process:{process.ordinal}": [
                 *commands(process.name),
                 switch(f"process:{process.ordinal}", process.enabled),
@@ -1162,10 +1167,27 @@ class Workflow:
         """A release-path endpoint's state in this direction, owned by its Step."""
         return step.state if step in self._observed_steps else "PENDING"
 
+    # -- its On/Off, as every container switches (OnOffContainer, #2168) -------
+
     @property
-    def included(self) -> bool:
-        """Whether it takes part in execution (#2165): it holds a step that does."""
-        return any(step.included for step in self.steps.values())
+    def switched_members(self) -> Sequence[Any]:
+        """Its Applications."""
+        return self.processes
+
+    @property
+    def held_steps(self) -> Iterable[WorkflowStep]:
+        """Every step it holds."""
+        return self.steps.values()
+
+    @property
+    def switch_label(self) -> str:
+        """How a refusal names it."""
+        return f"workflow '{self.name}'"
+
+    def _editing(self) -> "Workflow":
+        """Itself, while it may be edited."""
+        self.refuse_edit_while_directing()
+        return self
 
     def _on_path(self, steps: Iterable[WorkflowStep]) -> bool:
         """Whether any of ``steps`` is on the selected path (#1735, #2165): one Run
@@ -1352,8 +1374,8 @@ class Workflow:
         -------
         str | None
             The direction's outcome: ``SUCCEEDED``, or ``FAILED`` when a released
-            step failed; None for a disabled Workflow, which is recorded as
-            refused and releases nothing.
+            step failed; None for an Off Workflow holding no step that is On,
+            which is recorded as refused and releases nothing (#2168).
 
         Raises
         ------
@@ -1397,8 +1419,9 @@ class Workflow:
     ) -> Optional[str]:
         """The release itself, while this Workflow is RUNNING (see :meth:`direct`)."""
         name = self.name
-        # Being switched off is a governed outcome, reported as a refused run.
-        if self.enabled is False:
+        # Off, with no step switched On since (#2168): a governed outcome, reported as a
+        # refused run. An Off Workflow holding a step that is On directs it.
+        if self.enabled is False and not self.included:
             return self._refused(ctx, apply=apply)
 
         steps = list(self.steps.values())
@@ -1667,8 +1690,8 @@ class Workflow:
         """
         name = self.name
         message = (
-            f"workflow '{name}' is disabled and was not executed. Set "
-            f"'enabled: true' on the workflow definition to run it."
+            f"workflow '{name}' is Off and holds no step that is On; it was not "
+            f"executed. Switch it, or one of its steps, On to run it."
         )
         try:
             ctx.workflow_name = name

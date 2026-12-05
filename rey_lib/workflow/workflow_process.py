@@ -24,9 +24,10 @@ WorkflowProcess    A configured Application instance and its steps.
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from concurrent.futures import Future, InvalidStateError
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from rey_lib.config.applications import Application
 from rey_lib.config.config_namespace import Namespace
@@ -45,7 +46,71 @@ __all__ = ["WorkflowProcess", "WorkflowStepGroup"]
 GROUP_MODES = ("sequential", "parallel")
 
 
-class WorkflowStepGroup:
+class OnOffContainer(ABC):
+    """The one On/Off behaviour every Workflow container shares (#2165, #2168): the
+    Workflow, an Application and a Step Group.
+
+    Switching a container sets its own setting and every member's, recursively,
+    replacing theirs. A member switched afterwards keeps its own setting, and its
+    containers' settings are not changed by it. A container takes part in execution
+    while it holds a step that does -- so an Off container never keeps a step that was
+    switched On after it from executing.
+
+    Each container states its members (``switched_members``), the steps it holds
+    (``held_steps``), how a refusal names it (``switch_label``) and the Workflow it is
+    edited within (``_editing``).
+
+    Attributes
+    ----------
+    enabled : bool
+        Its own On/Off.
+    """
+
+    enabled: bool
+
+    @property
+    @abstractmethod
+    def switched_members(self) -> Sequence[Any]:
+        """Its immediate members, each switched with it."""
+
+    @property
+    @abstractmethod
+    def held_steps(self) -> Iterable[WorkflowStep]:
+        """Every step it holds, nested ones included."""
+
+    @property
+    @abstractmethod
+    def switch_label(self) -> str:
+        """How a refusal of its switch names it."""
+
+    @abstractmethod
+    def _editing(self) -> "Workflow":
+        """The Workflow it is edited within, while it may be edited."""
+
+    @property
+    def included(self) -> bool:
+        """Whether it takes part in execution: it holds a step that does."""
+        return any(step.included for step in self.held_steps)
+
+    def set_enabled(self, enabled: Any) -> None:
+        """Switch it On or Off, and every member with it, recursively.
+
+        Raises:
+            AppError: While its Workflow runs, outside a Workflow, or when ``enabled``
+                is not a boolean.
+        """
+        workflow = self._editing()
+        if isinstance(enabled, str) and enabled.strip().lower() in ("true", "false"):
+            enabled = enabled.strip().lower() == "true"
+        if not isinstance(enabled, bool):
+            raise AppError(f"{self.switch_label}: enabled must be a boolean.")
+        self.enabled = enabled
+        for member in self.switched_members:
+            member.set_enabled(enabled)
+        workflow.renumber()
+
+
+class WorkflowStepGroup(OnOffContainer):
     """One ordered position in an Application's path, holding Steps and Step Groups.
 
     A Step Group belongs to one WorkflowProcess (the Application instance) and
@@ -117,26 +182,22 @@ class WorkflowStepGroup:
         return (self, *(group for member in self.members
                         if isinstance(member, WorkflowStepGroup) for group in member.groups))
 
+    # -- its On/Off, as every container switches (OnOffContainer, #2168) ---------
+
     @property
-    def included(self) -> bool:
-        """Whether it takes part in execution (#2165): it holds a step that does."""
-        return any(step.included for step in self.steps)
+    def switched_members(self) -> Sequence[Any]:
+        """Its immediate members."""
+        return self.members
 
-    def set_enabled(self, enabled: Any) -> None:
-        """Turn this group On or Off, and every member it holds with it (#2165).
+    @property
+    def held_steps(self) -> Iterable[WorkflowStep]:
+        """Every step it holds."""
+        return self.steps
 
-        The setting replaces each member's own, nested groups and their members included;
-        a member switched afterwards keeps its own, and this group's is not changed by it.
-        """
-        workflow = self._editing()
-        if isinstance(enabled, str) and enabled.strip().lower() in ("true", "false"):
-            enabled = enabled.strip().lower() == "true"
-        if not isinstance(enabled, bool):
-            raise AppError(f"step group '{self.name}': enabled must be a boolean.")
-        self.enabled = enabled
-        for member in self.members:
-            member.set_enabled(enabled)
-        workflow.renumber()
+    @property
+    def switch_label(self) -> str:
+        """How a refusal names it."""
+        return f"step group '{self.name}'"
 
     def update(self, name: str, value: Any) -> None:
         """Edit this group's execution mode; the Workflow's Save persists it."""
@@ -422,7 +483,7 @@ def position_at(to: Any, count: int, what: str) -> int:
     return to
 
 
-class WorkflowProcess:
+class WorkflowProcess(OnOffContainer):
     """One Application instantiated in a workflow, with its configuration and steps.
 
     Attributes
@@ -550,30 +611,22 @@ class WorkflowProcess:
         return tuple(group for member in self.path
                      if isinstance(member, WorkflowStepGroup) for group in member.groups)
 
+    # -- its On/Off, as every container switches (OnOffContainer, #2168) ---------
+
     @property
-    def included(self) -> bool:
-        """Whether it takes part in execution (#2165): its path holds a step that does."""
-        return any(step.included for step in self.steps)
+    def switched_members(self) -> Sequence[Any]:
+        """The members of its path."""
+        return self.path
 
-    def set_enabled(self, enabled: Any) -> None:
-        """Turn this Application On or Off, and every member of its path with it (#2165).
+    @property
+    def held_steps(self) -> Iterable[WorkflowStep]:
+        """Every step of its path."""
+        return self.steps
 
-        The setting replaces each member's own, groups, nested groups and steps alike;
-        a member switched afterwards keeps its own, and this setting is not changed by it.
-
-        Raises:
-            AppError: While the Workflow runs, outside a Workflow, or when ``enabled``
-                is not a boolean.
-        """
-        workflow = self._editing()
-        if isinstance(enabled, str) and enabled.strip().lower() in ("true", "false"):
-            enabled = enabled.strip().lower() == "true"
-        if not isinstance(enabled, bool):
-            raise AppError(f"process '{self.name}': enabled must be a boolean.")
-        self.enabled = enabled
-        for member in self.path:
-            member.set_enabled(enabled)
-        workflow.renumber()
+    @property
+    def switch_label(self) -> str:
+        """How a refusal names it."""
+        return f"process '{self.name}'"
 
     # -- editing its steps (#1325) -------------------------------------------
 
