@@ -294,7 +294,7 @@ class Workflow(WorkflowContainer):
         Raises:
             AppError: When no group has that ordinal.
         """
-        group = next((one for one in self.groups if str(one.ordinal) == str(ordinal)), None)
+        group = self.part(f"{WorkflowStepGroup.member_kind}:{ordinal}")
         if group is None:
             raise AppError(f"workflow '{self.name}' holds no step group {ordinal!r}.")
         self._collapsed ^= {group}
@@ -1200,6 +1200,10 @@ class Workflow(WorkflowContainer):
     def key(self) -> str:
         """Its projection key: ``workflow``."""
         return "workflow"
+
+    #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).
+    operations = ("set_enabled", "add_process", "remove_process", "move_process", "save",
+                  "select", "toggle_group", "save_cli_command")
 
     @property
     def member_name(self) -> str:

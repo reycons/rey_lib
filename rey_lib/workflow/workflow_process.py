@@ -422,6 +422,10 @@ class WorkflowStepGroup(PathContainer):
 
     #: What it is among a path's members (#2199): a group, beside steps.
     member_kind = "group"
+    #: What it answers to an operate command (#2132, #2165): its mode, its On/Off and
+    #: its own members.
+    operations = ("update", "set_enabled", "add_step", "remove_step", "move_step",
+                  "add_group", "remove_group", "move_group")
 
     @property
     def member_name(self) -> str:
@@ -825,6 +829,9 @@ class WorkflowProcess(PathContainer):
 
     #: What it is among a Workflow's members (#2199).
     member_kind = "process"
+    #: What it answers to an operate command (#2132, #2165): its On/Off and its path.
+    operations = ("set_enabled", "add_step", "remove_step", "move_step", "add_group",
+                  "remove_group", "move_group")
 
     @property
     def workflow(self) -> Optional["Workflow"]:

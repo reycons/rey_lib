@@ -132,6 +132,20 @@ class WorkflowPart:
         its members."""
         return self if self.key == key else None
 
+    #: The operations it answers to an operate command (#2205), each its own method.
+    operations: tuple[str, ...] = ()
+
+    def operate(self, operation: Any, arguments: Mapping[str, Any]) -> None:
+        """Answer an operate command with its own method of that name (#2205).
+
+        Raises:
+            AppError: When it declares no such operation.
+        """
+        if operation not in self.operations:
+            raise AppError(f"{self.member_kind or 'workflow'} {self.key} answers "
+                           f"{', '.join(self.operations)}, not {operation!r}.")
+        getattr(self, operation)(**dict(arguments))
+
 
 class WorkflowStep(WorkflowPart):
     """One ApplicationOperation instantiated in a workflow, with its own settings.
@@ -485,6 +499,8 @@ class WorkflowStep(WorkflowPart):
 
     #: What it is among a path's members: a step, beside groups.
     member_kind = "step"
+    #: What it answers to an operate command (#1325, #1330, #2165).
+    operations = ("update", "apply_selection", "set_enabled")
 
     @property
     def process(self) -> Optional["WorkflowProcess"]:
