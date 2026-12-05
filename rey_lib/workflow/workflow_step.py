@@ -263,12 +263,6 @@ class WorkflowPart(ABC):
         """Be let go by the container holding it (#2216): it belongs to none."""
         self.container = None
 
-    def _changed(self) -> None:
-        """Report its own state to its immediate owner, the container holding it; the
-        owner derives and reports its own. Nothing while no container holds it."""
-        if self.container is not None:
-            self.container.member_changed(self)
-
     #: The key the persistence contract answers its saved id under (#2211):
     #: ``processes``, ``groups`` or ``steps``.
     saved_ids_key: str = ""
