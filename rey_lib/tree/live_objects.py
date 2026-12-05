@@ -41,6 +41,8 @@ class LiveObjectsDataObject:
              'label': entry['label'] + (' *' if entry['modified'] else ''),
              'has_children': False, 'is_enabled': True, 'selectable': True,
              'subject_id': entry['id'],
+             # The live object's own reference, as its host published it (#2183).
+             'subject_reference': entry.get('subject_reference'),
              'actionable_in': 'clean' if entry['can_close'] else 'modified',
              'selected': entry['id'] == selected}
             for entry in sorted(entries, key=lambda entry: (entry['label'].casefold(), entry['id']))
