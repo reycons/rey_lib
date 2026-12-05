@@ -52,8 +52,8 @@ class WorkflowStepGroup:
     owns its immediate members in order: Steps of that Application and nested
     Step Groups. It owns how they execute -- ``sequential``, in order, or
     ``parallel``, concurrently within the Workflow's Processors limit -- and its
-    own On/Off. Turning it Off excludes its members without changing their own
-    On/Off (#2132).
+    own On/Off. Switching it sets every member it holds, nested ones included, to the
+    same setting; a member switched afterwards keeps its own (#2165).
 
     Attributes
     ----------
@@ -117,14 +117,25 @@ class WorkflowStepGroup:
         return (self, *(group for member in self.members
                         if isinstance(member, WorkflowStepGroup) for group in member.groups))
 
+    @property
+    def included(self) -> bool:
+        """Whether it takes part in execution (#2165): it holds a step that does."""
+        return any(step.included for step in self.steps)
+
     def set_enabled(self, enabled: Any) -> None:
-        """Turn this group On or Off; its members keep their own On/Off."""
+        """Turn this group On or Off, and every member it holds with it (#2165).
+
+        The setting replaces each member's own, nested groups and their members included;
+        a member switched afterwards keeps its own, and this group's is not changed by it.
+        """
         workflow = self._editing()
         if isinstance(enabled, str) and enabled.strip().lower() in ("true", "false"):
             enabled = enabled.strip().lower() == "true"
         if not isinstance(enabled, bool):
             raise AppError(f"step group '{self.name}': enabled must be a boolean.")
         self.enabled = enabled
+        for member in self.members:
+            member.set_enabled(enabled)
         workflow.renumber()
 
     def update(self, name: str, value: Any) -> None:
@@ -141,7 +152,8 @@ class WorkflowStepGroup:
         """Its On/Off and mode, through the existing object editor."""
         subject = f"group:{self.ordinal}"
         enabled = fixed_field("group.enabled", "On", self.enabled,
-                              "Off groups release none of their members.")
+                              "Switching it sets every member; a member may then be "
+                              "switched on its own.")
         enabled["command"] = {"command": "operate", "object": subject,
                               "operation": "set_enabled", "arguments": {}}
         enabled["value_input"] = "arguments.enabled"
@@ -157,7 +169,8 @@ class WorkflowStepGroup:
         """What it is and holds, by the keys the Workflow projects its parts under."""
         return {"identity": self.canonical_identity,
                 "name": self.name, "ordinal": self.ordinal, "mode": self.mode,
-                "mode_hint": self.mode_hint, "enabled": self.enabled, "state": self.state,
+                "mode_hint": self.mode_hint, "enabled": self.enabled,
+                "included": self.included, "state": self.state,
                 "process": None if self.process is None else self.process.ordinal,
                 "members": [_member_key(member) for member in self.members],
                 "form": self.form()}
@@ -431,6 +444,9 @@ class WorkflowProcess:
     governed_id : Any
         The governed row this process was hydrated from (control.workflow_process
         id), None for a process built otherwise (backlog 1126).
+    enabled : bool
+        Its own On/Off (#2165). Switching it sets every member of its path, nested
+        ones included; a member switched afterwards keeps its own.
     """
 
     def __init__(
@@ -444,6 +460,7 @@ class WorkflowProcess:
         governed_id: Any = None,
         configured_config: Optional[Mapping[str, Any]] = None,
         path: Optional[Sequence[Any]] = None,
+        enabled: bool = True,
     ) -> None:
         """Hold the Application instance, its configuration and its steps.
 
@@ -466,15 +483,21 @@ class WorkflowProcess:
             holds steps only. Each is made this process's own.
         path : Sequence | None
             Its ordered path of Steps and Step Groups (#2132), instead of ``steps``.
+        enabled : bool
+            Its own On/Off as governed (#2165); On where none is stated.
 
         Raises
         ------
         AppError
             When a step instantiates an operation this process's Application
-            does not publish, or already belongs to another process.
+            does not publish, or already belongs to another process, or ``enabled``
+            is not a boolean.
         """
         if not name:
             raise AppError("a workflow process is missing required 'name'.")
+        if not isinstance(enabled, bool):
+            raise AppError(f"process '{name}': enabled must be a boolean.")
+        self.enabled = enabled
         self.name = name
         self.ordinal = ordinal
         self.governed_id = governed_id
@@ -526,6 +549,31 @@ class WorkflowProcess:
         """Every Step Group of its path, nested ones included, in path order."""
         return tuple(group for member in self.path
                      if isinstance(member, WorkflowStepGroup) for group in member.groups)
+
+    @property
+    def included(self) -> bool:
+        """Whether it takes part in execution (#2165): its path holds a step that does."""
+        return any(step.included for step in self.steps)
+
+    def set_enabled(self, enabled: Any) -> None:
+        """Turn this Application On or Off, and every member of its path with it (#2165).
+
+        The setting replaces each member's own, groups, nested groups and steps alike;
+        a member switched afterwards keeps its own, and this setting is not changed by it.
+
+        Raises:
+            AppError: While the Workflow runs, outside a Workflow, or when ``enabled``
+                is not a boolean.
+        """
+        workflow = self._editing()
+        if isinstance(enabled, str) and enabled.strip().lower() in ("true", "false"):
+            enabled = enabled.strip().lower() == "true"
+        if not isinstance(enabled, bool):
+            raise AppError(f"process '{self.name}': enabled must be a boolean.")
+        self.enabled = enabled
+        for member in self.path:
+            member.set_enabled(enabled)
+        workflow.renumber()
 
     # -- editing its steps (#1325) -------------------------------------------
 
@@ -731,19 +779,27 @@ class WorkflowProcess:
         ]
 
     def fields(self) -> list[dict[str, Any]]:
-        """Its application configuration, configured beside resolved (#1325).
+        """Its On/Off and its application configuration, configured beside resolved (#1325).
 
-        Shown, not edited: no application publishes what a process's configuration
-        may hold (backlog application.configuration_layer), so no field declares a
-        command.
+        Its On/Off declares its command (#2165). The configuration is shown, not
+        edited: no application publishes what a process's configuration may hold
+        (backlog application.configuration_layer), so none of its fields declares one.
         """
         return form_fields(self.form())
 
     def form(self) -> list[dict[str, Any]]:
         """Its settings as its editor presents them (#1325): what the workflow defines
-        for this process, then its application's configuration -- shown, not edited."""
+        for this process -- its On/Off edited as a group's is (#2165) -- then its
+        application's configuration, shown, not edited."""
+        enabled = fixed_field("process.enabled", "On", self.enabled,
+                              "Switching it sets every member; a member may then be "
+                              "switched on its own.")
+        enabled["command"] = {"command": "operate", "object": f"process:{self.ordinal}",
+                              "operation": "set_enabled", "arguments": {}}
+        enabled["value_input"] = "arguments.enabled"
         return [
             definition_section("Workflow", [
+                enabled,
                 fixed_field("process.name", "name", self.name, "The process's name in the workflow."),
                 fixed_field("process.ordinal", "ordinal", self.ordinal,
                             "Its position in the workflow."),
@@ -802,4 +858,6 @@ class WorkflowProcess:
             config=first.get("process_config"),
             configured_config=first.get("configured_process_config"),
             path=sorted(held.get(None, []), key=lambda one: one.ordinal),
+            # Its own On/Off (#2165), On where the governed rows state none.
+            enabled=bool(first.get("process_enabled", True)),
         )

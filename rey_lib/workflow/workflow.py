@@ -860,6 +860,8 @@ class Workflow:
                 "workflow_process_id": process.governed_id,
                 "name": process.name,
                 "application": process.application.name,
+                # Its own On/Off (#2165): control.workflow_update stores it.
+                "enabled": process.enabled,
                 "config": deepcopy(process.configured_config),
                 "steps": [element(one) for one in process.path],
             }
@@ -996,7 +998,8 @@ class Workflow:
                        for member in group.members}
 
         def switch(subject: str, enabled: bool) -> dict[str, Any]:
-            # Its own On/Off (#2131): lit while On; the press sends the opposite.
+            # Its own On/Off (#2131, #2165: an Application's too): lit while On; the press
+            # sends the opposite.
             return {"id": "workflow_enabled", "role": {"act": "toggle", "on": "enabled"},
                     "pressed": enabled,
                     "command": {"command": "operate", "object": subject,
@@ -1029,8 +1032,10 @@ class Workflow:
 
         return {
             "workflow": commands(),
-            **{f"process:{process.ordinal}": commands(process.name)
-               for process in self.processes},
+            **{f"process:{process.ordinal}": [
+                *commands(process.name),
+                switch(f"process:{process.ordinal}", process.enabled),
+            ] for process in self.processes},
             **{f"group:{group.ordinal}": [
                 *commands(group.name, id(group) not in in_parallel),
                 switch(f"group:{group.ordinal}", group.enabled),
@@ -1118,11 +1123,12 @@ class Workflow:
                 if isinstance(one, WorkflowStepGroup):
                     inside(one)
 
-        # With no explicit selection Run directs the whole Workflow; display
-        # exactly that effective path without changing the selection itself.
-        execution(list(self.steps.values()), not self._direction_steps)
+        # The execution order, unlit; then the path Run releases, lit, through its
+        # included steps only (#2165): with no path selected nothing is lit, and a step
+        # that is Off is never on the path.
+        execution(list(self.steps.values()), False)
         if self._direction_steps:
-            execution(self._direction_steps, True)
+            execution([one for one in self._direction_steps if one.included], True)
         return list(relationships.values())
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
@@ -1156,6 +1162,16 @@ class Workflow:
         """A release-path endpoint's state in this direction, owned by its Step."""
         return step.state if step in self._observed_steps else "PENDING"
 
+    @property
+    def included(self) -> bool:
+        """Whether it takes part in execution (#2165): it holds a step that does."""
+        return any(step.included for step in self.steps.values())
+
+    def _on_path(self, steps: Iterable[WorkflowStep]) -> bool:
+        """Whether any of ``steps`` is on the selected path (#1735, #2165): one Run
+        releases, and included -- a step that is Off is never on it."""
+        return any(one.included and one in self._direction_steps for one in steps)
+
     def projection(self, ctx: Any) -> dict[str, Any]:
         """What this Workflow shows: one snapshot of the hydrated graph.
 
@@ -1178,6 +1194,8 @@ class Workflow:
                 # by the shared MapPanel as every map's title is.
                 "title": {"name": self.name, "map_type": "Workflow Map"},
                 "enabled": self.enabled,
+                # Whether it takes part in execution (#2165): it holds an included step.
+                "included": self.included,
                 **({"layout": self.map_layout_projection()} if self._layout is not None else {}),
                 # Its live settings, as configured ({} intact) and as resolved (#1325),
                 # read from the object as every other field here is.
@@ -1188,11 +1206,15 @@ class Workflow:
                 "form": self.form(),
                 "actions": self.actions(),
                 "relationships": self.relationships(),
-                "groups": [{**group.projection(), "expanded": group not in self._collapsed}
+                # Each group on the selected path (#2165) when it holds an included step
+                # Run will release.
+                "groups": [{**group.projection(), "expanded": group not in self._collapsed,
+                            "on_path": self._on_path(group.steps)}
                            for group in self.groups],
                 "state": self.state,
-                # On the selected path (#1735): it holds a step Run will release.
-                "on_path": bool(self._direction_steps),
+                # On the selected path (#1735, #2165): it holds an included step Run will
+                # release.
+                "on_path": self._on_path(self.steps.values()),
                 # The part this Workflow is opened at (backlog 1126), None when whole.
                 "focus": None if self.focused_process is None else {
                     "process": self.focused_process.ordinal,
@@ -1205,9 +1227,12 @@ class Workflow:
                         "name": process.name,
                         "application": process.application.name,
                         "application_icon": process.application.icon,
-                        # On the selected path (#1735): it holds a step Run will release.
-                        "on_path": any(step in self._direction_steps
-                                       for step in process.steps),
+                        # Its own On/Off, and whether it takes part in execution (#2165).
+                        "enabled": process.enabled,
+                        "included": process.included,
+                        # On the selected path (#1735, #2165): it holds an included step
+                        # Run will release.
+                        "on_path": self._on_path(process.steps),
                         "config": _configured_and_resolved(process.configured_config,
                                                            process.config),
                         "facts": process.facts(),
@@ -1228,11 +1253,14 @@ class Workflow:
                                 # The same settings as sections, as the editor presents them.
                                 "form": step.form(),
                                 "enabled": step.enabled,
+                                # Whether it takes part in execution (#2165).
+                                "included": step.included,
                                 "apply_only": step.apply_only,
                                 "always_run": step.always_run,
                                 "state": step.state,
-                                # On the selected path (#1735): a step Run will release.
-                                "on_path": step in self._direction_steps,
+                                # On the selected path (#1735, #2165): an included step
+                                # Run will release.
+                                "on_path": self._on_path((step,)),
                                 "run_id": (step.current_run.run_id
                                            if step.current_run is not None else None),
                             }
@@ -1265,6 +1293,7 @@ class Workflow:
                         "ordinal": process.ordinal,
                         "name": process.name,
                         "application": process.application.name,
+                        "enabled": process.enabled,
                         "steps": [
                             {
                                 "ordinal": step.ordinal,
@@ -1404,9 +1433,6 @@ class Workflow:
             # settle at once, so it is set under a lock.
             first_failure: dict[str, Any] | None = None
             failure_guard = threading.Lock()
-            # Steps under a group that is Off: held back, their own On/Off untouched.
-            switched_off = {id(step) for group in self.groups if not group.enabled
-                            for step in group.steps}
 
             def release(one: WorkflowStep, blocked: bool) -> bool:
                 """Release one step, or hold it back; whether it failed.
@@ -1418,10 +1444,11 @@ class Workflow:
                 # The step's indent level: workflow-step semantic level 5.
                 run_log.set_nest_level("workflow_step")
                 # A terminal run-time rule holds the step back: a failure it depends on
-                # (unless always_run), its own or a containing group's Off, or
-                # apply_only in a dry run. It is never released; the Step records its
-                # NOT RUN transition through its own Run.
-                if not one.enabled or id(one) in switched_off or (
+                # (unless always_run), not being included (#2165: Off, as its container's
+                # switch set it or as it was switched since), or apply_only in a dry run.
+                # It is never released; the Step records its NOT RUN transition through
+                # its own Run.
+                if not one.included or (
                     blocked and not one.always_run
                 ) or (not apply and one.apply_only):
                     _logger.info("workflow '%s' step '%s' not released.", name, one.id)

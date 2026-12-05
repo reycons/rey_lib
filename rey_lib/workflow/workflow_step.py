@@ -391,6 +391,12 @@ class WorkflowStep:
             raise AppError(f"step '{self.id}': enabled must be a boolean.")
         self.enabled = value
 
+    @property
+    def included(self) -> bool:
+        """Whether it takes part in execution (#2165): its own On/Off, which a container's
+        switch has already set and which may since have been switched on its own."""
+        return self.enabled
+
     def update(self, name: str, value: Any) -> None:
         """Edit one configured setting of this live step (#1325); nothing is written.
 
