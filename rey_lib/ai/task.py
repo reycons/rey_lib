@@ -962,16 +962,20 @@ class AITask:
     # -- the lifecycle -----------------------------------------------------
 
     def started(self, run_id: str = "") -> None:
-        """Running, with the previous outcome cleared.
+        """Running, with the previous outcome cleared and the run association kept.
 
         The outcome goes with the run that produced it: keeping it would let a
         reader see the last answer beside a running state as though the new one
-        had already arrived.
+        had already arrived. The run executing this task is not an outcome: the
+        run named for it (``record_run``) stays its run.
 
         Args:
-            run_id: How the execution now under way is addressed.
+            run_id: How the execution now under way is addressed, where it is named
+                here; none keeps the run already named.
         """
-        self._become(status=self.RUNNING, answer=None, saved_answer_path="", error="", run_id=str(run_id or ""))
+        if run_id:
+            self._become(run_id=str(run_id))
+        self._become(status=self.RUNNING, answer=None, saved_answer_path="", error="")
 
     def record_run(self, run_id: str) -> None:
         """Name the run executing this task, and change nothing else.

@@ -979,7 +979,7 @@ class AI:
 
     def _continuing(self, task: AITask, conversation: AIConversation, session: dict[str, Any],
                     prompt: str, toolset: AIToolSet, runtime: Any = None,
-                    run_log: Any = None, served: str = "",
+                    run_log: Any = None,
                     ) -> tuple[str, int, dict[str, Any]]:
         """The request a conversation's session is sent, the sequence it brings it to,
         and what of Rey's history it carries (#1849).
@@ -1065,7 +1065,7 @@ class AI:
                     task.installation, task.task_key, remaining, measure, retrieve_with,
                     output_tokens):
                 produced.append(self._condense(condenser, conversation, segment, task,
-                                               runtime, run_log, served))
+                                               runtime, run_log, task.run_id))
         supplied["condensation"] = {
             "task": None if condenser is None else condenser.task_key,
             "productions": produced,
@@ -1119,12 +1119,11 @@ class AI:
         return "\n\n".join(parts), seen, supplied
 
     @staticmethod
-    def _continued(task: AITask, session: dict[str, Any], seen: int | None,
-                   served: str) -> None:
+    def _continued(task: AITask, session: dict[str, Any], seen: int | None) -> None:
         """What a session now has: the conversation as it stood, this run, and -- on an
         engine whose session carries them -- the task's instructions it was given."""
         session["seen"] = seen
-        session["runs"].add(served)
+        session["runs"].add(task.run_id)
         if task.execution_mechanism == "claude_agent_sdk":
             session["instructions"] = task.task_instructions()
         session.pop("delivered", None)
@@ -1470,8 +1469,6 @@ class AI:
         # and lock acquisition included, so nothing failed is left running.
         try:
             session = self._session(task, conversation, retained)
-            # The run this execution serves, as its caller named it: started() clears it.
-            served = str(task.run_id or "")
             task.started()
             tell(AIEvent.started(execution_id))
             started = datetime.now(timezone.utc)
@@ -1508,8 +1505,7 @@ class AI:
                             asked = prompt
                             was_held = session["seen"] is not None
                             prompt, seen, supplied = self._continuing(
-                                task, conversation, session, asked, toolset, runtime, run_log,
-                                served)
+                                task, conversation, session, asked, toolset, runtime, run_log)
                             if AI._keeps_session(task):
                                 # RETAINED WHILE IT FITS (#2078): the context the engine holds
                                 # and the whole next request, against the budget; otherwise the
@@ -1521,7 +1517,7 @@ class AI:
                                     self._renew(session)
                                     prompt, seen, supplied = self._continuing(
                                         task, conversation, session, asked, toolset, runtime,
-                                        run_log, served)
+                                        run_log)
                                 supplied["session"] = {
                                     "decision": ("renewed" if reason is not None
                                                  else "retained" if was_held else "established"),
@@ -1557,10 +1553,10 @@ class AI:
                                 self._release_session(conversation if conversation is not None
                                                       else retained, session)
                             elif conversation is not None and session.pop("delivered", False):
-                                self._continued(task, session, seen, served)
+                                self._continued(task, session, seen)
                         raise
                     if session is not None and conversation is not None:
-                        self._continued(task, session, seen, served)
+                        self._continued(task, session, seen)
                 except AIOutputError as invalid:
                     # THE CONTRACT GOVERNS DELIVERY, NOT WHETHER THE READER IS ANSWERED
                     # (#1714): an enveloped answer still incompatible after its correction
@@ -1717,7 +1713,6 @@ class AI:
         import time
 
         parent = recording.origin_of(task)
-        task_run_id = task.run_id
         if evidence is None:
             # No run log, no record: refused before the engine, never run unrecorded.
             raise AIRequestError(
@@ -1813,7 +1808,7 @@ class AI:
                     phases.enter("model")
             if not task.tools:
                 return
-            payload = recording.trace_of(task, event, task_run_id=task_run_id)
+            payload = recording.trace_of(task, event, task_run_id=task.run_id)
             if payload is None:
                 return
             payload["elapsed_ms"] = elapsed_ms
@@ -1844,7 +1839,7 @@ class AI:
 
         record(recording.PACKAGE_RECORD,
                **recording.package_of(task, source, source_record_type, runtime,
-                                      task_run_id=task_run_id))
+                                      task_run_id=task.run_id))
         phases.enter("model")
         try:
             result = self.execute_task(task, operations, observe=observer, **tracing,
@@ -1856,7 +1851,7 @@ class AI:
         except AICancelled as withdrawn:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "cancelled", str(withdrawn),
-                                          task_run_id=task_run_id,
+                                          task_run_id=task.run_id,
                                           execution_id=getattr(withdrawn, "execution_id", ""),
                                           usage=getattr(withdrawn, "usage", None)),
                    timing=timing())
@@ -1865,7 +1860,7 @@ class AI:
             record(recording.FAILURE_RECORD,
                    **recording.failure_of(task, "failed", str(error),
                                           getattr(error, "attempts", ()),
-                                          task_run_id=task_run_id,
+                                          task_run_id=task.run_id,
                                           execution_id=getattr(error, "execution_id", ""),
                                           usage=getattr(error, "usage", None)),
                    timing=timing())
@@ -1873,7 +1868,7 @@ class AI:
         record_type = (recording.INTERPRETATION_RECORD
                        if task.task_key == recording.INTERPRETATION_TASK
                        else recording.RESULT_RECORD)
-        record(record_type, **recording.result_of(task, result, task_run_id=task_run_id), timing=timing())
+        record(record_type, **recording.result_of(task, result, task_run_id=task.run_id), timing=timing())
         return result
 
     def _run_pydantic_ai(
