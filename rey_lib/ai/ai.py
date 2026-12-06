@@ -1466,169 +1466,173 @@ class AI:
             self._running[task.id] = token
             attempts: list[AIAttempt] = []
             self._attempts[task.id] = attempts
-        session = self._session(task, conversation, retained)
-        # The run this execution serves, as its caller named it: started() clears it.
-        served = str(task.run_id or "")
-        task.started()
-        tell(AIEvent.started(execution_id))
-        started = datetime.now(timezone.utc)
-        if session is not None:
-            # One execution at a time on a session: a request continues the one before.
-            session["lock"].acquire()
+        # Registered until this execution leaves, whatever ends it: session setup
+        # and lock acquisition included, so nothing failed is left running.
         try:
-            steps = {
-                "pydantic_ai": self._run_pydantic_ai,
-                "claude_agent_sdk": self._run_claude_agent_sdk,
-            }
-            step = steps.get(task.execution_mechanism)
-            if step is None:
-                raise AIConfigurationError(
-                    f"AI task '{key}' names execution mechanism "
-                    f"'{task.execution_mechanism or '(none)'}', which AI does not run."
-                )
-            # What the task's governed connection was composed with, then what
-            # this caller binds: the connection selects, the caller may add.
-            bound = {
-                **self._connection_operations.get(task.connection, {}),
-                **(operations or {}),
-            }
-            toolset = AIToolSet(task.tools, bound, contextual)
-            # Streamed only for an observer: without one the run is exactly the
-            # unstreamed request it always was.
-            try:
-                # What Rey gave the engine's session (#1849), told once the step ends,
-                # answered or not, so it never stands in for the first response.
-                supplied: dict[str, Any] = {"supplied": "none", "reason": "no conversation"}
-                try:
-                    seen = None
-                    if session is not None and conversation is not None:
-                        asked = prompt
-                        was_held = session["seen"] is not None
-                        prompt, seen, supplied = self._continuing(
-                            task, conversation, session, asked, toolset, runtime, run_log,
-                            served)
-                        if AI._keeps_session(task):
-                            # RETAINED WHILE IT FITS (#2078): the context the engine holds
-                            # and the whole next request, against the budget; otherwise the
-                            # session is replaced and established again from the context
-                            # Rey prepares -- never history resent into a held session.
-                            need = AI._held_need(task, session, prompt)
-                            reason = AI._session_replacement(session, session["engine"], need)
-                            if reason is not None:
-                                self._renew(session)
-                                prompt, seen, supplied = self._continuing(
-                                    task, conversation, session, asked, toolset, runtime,
-                                    run_log, served)
-                            supplied["session"] = {
-                                "decision": ("renewed" if reason is not None
-                                             else "retained" if was_held else "established"),
-                                "reason": reason, **need}
-                    try:
-                        # The engine's events always reach the sinks (#1849); only an
-                        # observer or record streams the run.
-                        output, usage, (tool_calls, tool_results) = step(
-                            task, prompt, schema, toolset, token, tell, execution_id,
-                            session, streamed=observe is not None or record is not None,
-                        )
-                    finally:
-                        tell(AIEvent.engine_session(execution_id, {
-                            "history": supplied,
-                            "tools_offered": [tool.name for tool in toolset.tools()],
-                            # What Rey submitted, by component (#2043): measured only.
-                            "submitted": _measured(lambda: _rey_submission(
-                                task, toolset, prompt, envelope, supplied,
-                                conversing=(task.execution_mechanism == "claude_agent_sdk"
-                                            and session is not None
-                                            and conversation is not None
-                                            and not session["stateless"]))),
-                        }))
-                except BaseException:
-                    # A FAILED REQUEST ENDS ITS SESSION ONLY WHERE THE SESSION IS GONE
-                    # (#1725): the engine's process or connection lost, or a failure Rey
-                    # cannot place. Rey's own refusals -- an output contract never met, a
-                    # turn limit, a withdrawal, the engine's error result -- leave the
-                    # session as the engine keeps it, with the request in it where it was
-                    # delivered.
-                    if session is not None:
-                        if session.pop("broken", False):
-                            self._release_session(conversation if conversation is not None
-                                                  else retained, session)
-                        elif conversation is not None and session.pop("delivered", False):
-                            self._continued(task, session, seen, served)
-                    raise
-                if session is not None and conversation is not None:
-                    self._continued(task, session, seen, served)
-            except AIOutputError as invalid:
-                # THE CONTRACT GOVERNS DELIVERY, NOT WHETHER THE READER IS ANSWERED
-                # (#1714): an enveloped answer still incompatible after its correction
-                # reaches the conversation as markdown saying why, never its destination.
-                if not enveloped or not attempts or not attempts[-1].raw_output:
-                    raise
-                output = _undelivered(task, attempts[-1])
-                # What the engine measured is kept (#1754); unknown when it gave none.
-                usage = getattr(invalid, "usage", None) or AIUsage()
-                tool_calls, tool_results = (), ()
-            else:
-                # A DECLINED ARTIFACT IS A FAILED TASK, never a completed one: the
-                # model's REJECTED note is its refusal, said as the task's failure.
-                declined = rejection_reason_from_notes(list(output.notes))
-                if declined is not None:
-                    self._attempt(task, failed=True, error=f"declined: {declined}",
-                                  raw_output=output.raw)
-                    refusal = AIOutputError(f"AI task '{key}' declined: {declined}")
-                    # The engine measured this answer; its consumption goes with it.
-                    refusal.usage = usage
-                    raise refusal
-                self._attempt(task, raw_output=output.raw)
-        except AICancelled as withdrawn:
-            # A withdrawal, not a fault: the task records it as its own outcome
-            # and nothing is reported at ERROR. It names this execution (#1748 S2).
-            withdrawn.execution_id = execution_id
-            task.cancelled()
-            tell(AIEvent.cancelled(execution_id))
-            raise
-        except AIError as error:
-            # The tries go with the failure, so its record keeps what was answered,
-            # and so does the execution it ended (#1748 S2).
-            error.attempts = tuple(attempts)
-            error.execution_id = execution_id
-            task.failed(str(error))
-            tell(AIEvent.failed(execution_id, str(error)))
-            raise
-        except Exception as cause:
-            error = AIExecutionError(f"AI task '{key}' execution failed.", cause=cause)
-            error.attempts = tuple(attempts)
-            error.execution_id = execution_id
-            # What the engine measured before the unexpected failure (#1748 S2).
-            error.usage = getattr(cause, "usage", None)
-            task.failed(str(error))
-            tell(AIEvent.failed(execution_id, str(error)))
-            raise error from cause
-        else:
-            result = AIResult(
-                output=output,
-                execution=AIExecutionInfo(
-                    execution_id=execution_id,
-                    profile_id=task.profile_key,
-                    model=task.model_identifier,
-                    instruction_id=task.instruction_key,
-                    started_at=started.isoformat(),
-                    ended_at=datetime.now(timezone.utc).isoformat(),
-                    attempts=tuple(attempts),
-                    finish_reason=AIFinishReason.COMPLETED,
-                ),
-                usage=usage,
-                # The run's tool exchange, as the engine reported it, whether or
-                # not anyone observed the run: beside the payload, never in it.
-                tool_calls=tool_calls,
-                tool_results=tool_results,
-            )
-            task.answered(result)
-            tell(AIEvent.completed(execution_id, result))
-            return result
-        finally:
+            session = self._session(task, conversation, retained)
+            # The run this execution serves, as its caller named it: started() clears it.
+            served = str(task.run_id or "")
+            task.started()
+            tell(AIEvent.started(execution_id))
+            started = datetime.now(timezone.utc)
             if session is not None:
-                session["lock"].release()
+                # One execution at a time on a session: a request continues the one before.
+                session["lock"].acquire()
+            try:
+                steps = {
+                    "pydantic_ai": self._run_pydantic_ai,
+                    "claude_agent_sdk": self._run_claude_agent_sdk,
+                }
+                step = steps.get(task.execution_mechanism)
+                if step is None:
+                    raise AIConfigurationError(
+                        f"AI task '{key}' names execution mechanism "
+                        f"'{task.execution_mechanism or '(none)'}', which AI does not run."
+                    )
+                # What the task's governed connection was composed with, then what
+                # this caller binds: the connection selects, the caller may add.
+                bound = {
+                    **self._connection_operations.get(task.connection, {}),
+                    **(operations or {}),
+                }
+                toolset = AIToolSet(task.tools, bound, contextual)
+                # Streamed only for an observer: without one the run is exactly the
+                # unstreamed request it always was.
+                try:
+                    # What Rey gave the engine's session (#1849), told once the step ends,
+                    # answered or not, so it never stands in for the first response.
+                    supplied: dict[str, Any] = {"supplied": "none", "reason": "no conversation"}
+                    try:
+                        seen = None
+                        if session is not None and conversation is not None:
+                            asked = prompt
+                            was_held = session["seen"] is not None
+                            prompt, seen, supplied = self._continuing(
+                                task, conversation, session, asked, toolset, runtime, run_log,
+                                served)
+                            if AI._keeps_session(task):
+                                # RETAINED WHILE IT FITS (#2078): the context the engine holds
+                                # and the whole next request, against the budget; otherwise the
+                                # session is replaced and established again from the context
+                                # Rey prepares -- never history resent into a held session.
+                                need = AI._held_need(task, session, prompt)
+                                reason = AI._session_replacement(session, session["engine"], need)
+                                if reason is not None:
+                                    self._renew(session)
+                                    prompt, seen, supplied = self._continuing(
+                                        task, conversation, session, asked, toolset, runtime,
+                                        run_log, served)
+                                supplied["session"] = {
+                                    "decision": ("renewed" if reason is not None
+                                                 else "retained" if was_held else "established"),
+                                    "reason": reason, **need}
+                        try:
+                            # The engine's events always reach the sinks (#1849); only an
+                            # observer or record streams the run.
+                            output, usage, (tool_calls, tool_results) = step(
+                                task, prompt, schema, toolset, token, tell, execution_id,
+                                session, streamed=observe is not None or record is not None,
+                            )
+                        finally:
+                            tell(AIEvent.engine_session(execution_id, {
+                                "history": supplied,
+                                "tools_offered": [tool.name for tool in toolset.tools()],
+                                # What Rey submitted, by component (#2043): measured only.
+                                "submitted": _measured(lambda: _rey_submission(
+                                    task, toolset, prompt, envelope, supplied,
+                                    conversing=(task.execution_mechanism == "claude_agent_sdk"
+                                                and session is not None
+                                                and conversation is not None
+                                                and not session["stateless"]))),
+                            }))
+                    except BaseException:
+                        # A FAILED REQUEST ENDS ITS SESSION ONLY WHERE THE SESSION IS GONE
+                        # (#1725): the engine's process or connection lost, or a failure Rey
+                        # cannot place. Rey's own refusals -- an output contract never met, a
+                        # turn limit, a withdrawal, the engine's error result -- leave the
+                        # session as the engine keeps it, with the request in it where it was
+                        # delivered.
+                        if session is not None:
+                            if session.pop("broken", False):
+                                self._release_session(conversation if conversation is not None
+                                                      else retained, session)
+                            elif conversation is not None and session.pop("delivered", False):
+                                self._continued(task, session, seen, served)
+                        raise
+                    if session is not None and conversation is not None:
+                        self._continued(task, session, seen, served)
+                except AIOutputError as invalid:
+                    # THE CONTRACT GOVERNS DELIVERY, NOT WHETHER THE READER IS ANSWERED
+                    # (#1714): an enveloped answer still incompatible after its correction
+                    # reaches the conversation as markdown saying why, never its destination.
+                    if not enveloped or not attempts or not attempts[-1].raw_output:
+                        raise
+                    output = _undelivered(task, attempts[-1])
+                    # What the engine measured is kept (#1754); unknown when it gave none.
+                    usage = getattr(invalid, "usage", None) or AIUsage()
+                    tool_calls, tool_results = (), ()
+                else:
+                    # A DECLINED ARTIFACT IS A FAILED TASK, never a completed one: the
+                    # model's REJECTED note is its refusal, said as the task's failure.
+                    declined = rejection_reason_from_notes(list(output.notes))
+                    if declined is not None:
+                        self._attempt(task, failed=True, error=f"declined: {declined}",
+                                      raw_output=output.raw)
+                        refusal = AIOutputError(f"AI task '{key}' declined: {declined}")
+                        # The engine measured this answer; its consumption goes with it.
+                        refusal.usage = usage
+                        raise refusal
+                    self._attempt(task, raw_output=output.raw)
+            except AICancelled as withdrawn:
+                # A withdrawal, not a fault: the task records it as its own outcome
+                # and nothing is reported at ERROR. It names this execution (#1748 S2).
+                withdrawn.execution_id = execution_id
+                task.cancelled()
+                tell(AIEvent.cancelled(execution_id))
+                raise
+            except AIError as error:
+                # The tries go with the failure, so its record keeps what was answered,
+                # and so does the execution it ended (#1748 S2).
+                error.attempts = tuple(attempts)
+                error.execution_id = execution_id
+                task.failed(str(error))
+                tell(AIEvent.failed(execution_id, str(error)))
+                raise
+            except Exception as cause:
+                error = AIExecutionError(f"AI task '{key}' execution failed.", cause=cause)
+                error.attempts = tuple(attempts)
+                error.execution_id = execution_id
+                # What the engine measured before the unexpected failure (#1748 S2).
+                error.usage = getattr(cause, "usage", None)
+                task.failed(str(error))
+                tell(AIEvent.failed(execution_id, str(error)))
+                raise error from cause
+            else:
+                result = AIResult(
+                    output=output,
+                    execution=AIExecutionInfo(
+                        execution_id=execution_id,
+                        profile_id=task.profile_key,
+                        model=task.model_identifier,
+                        instruction_id=task.instruction_key,
+                        started_at=started.isoformat(),
+                        ended_at=datetime.now(timezone.utc).isoformat(),
+                        attempts=tuple(attempts),
+                        finish_reason=AIFinishReason.COMPLETED,
+                    ),
+                    usage=usage,
+                    # The run's tool exchange, as the engine reported it, whether or
+                    # not anyone observed the run: beside the payload, never in it.
+                    tool_calls=tool_calls,
+                    tool_results=tool_results,
+                )
+                task.answered(result)
+                tell(AIEvent.completed(execution_id, result))
+                return result
+            finally:
+                if session is not None:
+                    session["lock"].release()
+        finally:
             with self._running_lock:
                 del self._running[task.id]
                 del self._attempts[task.id]
