@@ -591,6 +591,12 @@ class ApplicationAI:
         One instance for as long as this application serves (rey_bff's
         ``held_operation`` is the precedent); one that has ended is launched again.
 
+        Launching is the transports' own (``AppTransports.application``): one instance
+        per context, a concurrent caller handed the same transport. It runs with no
+        lock of this AI held, since the transports tell their watchers -- ``_watched``
+        among them -- on the launching thread (#2486). What is this AI's own is
+        attaching to that transport, once: subscribing and opening its AI.
+
         Raises:
             AIUnavailableError: When ai_app cannot be launched, does not attach, or
                 opens no AI within the IO bound.
@@ -598,21 +604,27 @@ class ApplicationAI:
         with self._guard:
             if self._transport is not None and not self._transport.ended():
                 return self._transport
+        try:
+            ref, transport = self._transports.application(
+                runtime, _AI_APPLICATION, _AI_OPERATION)
+        except AppError as refused:
+            raise AIUnavailableError(f"ai_app could not be launched: {refused}") from refused
+        with self._guard:
+            # Another call already attached this very transport: it is held, not reopened.
+            if self._transport is transport and not transport.ended():
+                return transport
             self._ai_object = ""
-            try:
-                ref, transport = self._transports.application(
-                    runtime, _AI_APPLICATION, _AI_OPERATION)
-                transport.subscribe(self._pushed)
-            except AppError as refused:
-                raise AIUnavailableError(f"ai_app could not be launched: {refused}") from refused
+            transport.subscribe(self._pushed)
             answer = transport.request({"command": "open", "subject": _AI_SUBJECT,
                                         "identity": {"kind": "ai"}})
-            if answer.get("error") or not answer.get("object") or not isinstance(answer.get("projection"), dict):
-                self._transports.close(ref)
-                raise AIUnavailableError(str(answer.get("error") or "ai_app opened no AI."))
-            self._ai_object = str(answer["object"])
-            self._transport, self._ref = transport, ref
-            return transport
+            if not (answer.get("error") or not answer.get("object")
+                    or not isinstance(answer.get("projection"), dict)):
+                self._ai_object = str(answer["object"])
+                self._transport, self._ref = transport, ref
+                return transport
+        # Closed with no lock of this AI held: closing tells the watchers too.
+        self._transports.close(ref)
+        raise AIUnavailableError(str(answer.get("error") or "ai_app opened no AI."))
 
     def _watched(self, running: Sequence[Any]) -> None:
         """End every relayed task once this AI's ai_app is no longer running (#1896).
