@@ -210,6 +210,103 @@ class ApplicationAISubject(Protocol):
         """
 
 
+class AITaskCall:
+    """One call of an AI task through ApplicationAI, relayed to its observer (#2364).
+
+    It begins when ai_app answers the call's task request with the object it holds
+    the task under, and lasts while that task is edited and run once. It ends at
+    exactly one of: the run's ending (``_task_ended``: a refusal of the run, or the
+    task's projection past idle and running), the transport-ending notice
+    (``transport_ended``), or withdrawal (``withdraw``). It is not the task: ai_app
+    may hold the task after this call's run has ended, and a refused edit or invoke
+    does not end the call. ApplicationAI holds it in its collection of calls,
+    routes its messages to it and releases it; the call owns its lifecycle.
+
+    Delivery to the observer. Each message is relayed to ``relay`` as given, with no
+    lock held. Relaying a message is COMMITTED under the call's own lock, and only
+    while the call has not ended; ending and withdrawal take the same lock. So once
+    the call has ended or been withdrawn, no further relaying is committed. A relaying
+    committed before then is EXECUTED after the lock is released: it may begin
+    executing, and finish, after ``withdraw`` or ``transport_ended`` has returned.
+    Nothing waits for it. Messages reach a call one at a time: the calling thread
+    delivers the opened answer before the call is registered, and only the transport's
+    events pump delivers after that. A notice that falls due while a message is being
+    relayed is relayed by that delivering thread once the relay returns, so it is the
+    call's last message; a run's ending relayed meanwhile supersedes it.
+    """
+
+    def __init__(self, object_id: str, relay: Relay) -> None:
+        self._object_id = str(object_id)
+        self._relay = relay
+        self._lock = threading.Lock()
+        self._ended = False
+        self._delivering = False
+        self._notice_owed = False
+
+    @property
+    def object_id(self) -> str:
+        """The object ai_app holds the task under: what its own per-task cancel names (#1897)."""
+        return self._object_id
+
+    @property
+    def ended(self) -> bool:
+        """Whether this call has ended: its run's ending relayed, its transport ended, or
+        withdrawn. A relaying committed before may still be executing."""
+        with self._lock:
+            return self._ended
+
+    def deliver(self, message: Mapping[str, Any]) -> None:
+        """Relay one message ai_app emitted about this call's task, unless the call has ended.
+
+        The run's ending ends the call once it has been relayed. A transport-ending
+        notice that fell due meanwhile is relayed after it on this thread, unless the
+        message was the run's ending or the call was withdrawn.
+        """
+        with self._lock:
+            if self._ended:
+                return
+            self._delivering = True
+        ending = _task_ended(message)
+        try:
+            self._relay(dict(message))
+        finally:
+            with self._lock:
+                self._delivering = False
+                if ending:
+                    self._ended, self._notice_owed = True, False
+                owed, self._notice_owed = self._notice_owed, False
+            if owed:
+                self._relay({"object": self._object_id, _TRANSPORT_ENDED: True})
+
+    def transport_ended(self) -> None:
+        """This call's ai_app transport ended before its task did (#1896, #1900).
+
+        Relays the transport-ending notice (``_TRANSPORT_ENDED``) once, unless the call
+        has already ended: a transport outcome, not the task's -- no error, no
+        projection -- so its outcome is unknown, never its failure or refusal (#2363).
+        Where a message is being relayed, the notice is left to the delivering thread
+        and nothing waits for it.
+        """
+        with self._lock:
+            if self._ended:
+                return
+            self._ended = True
+            if self._delivering:
+                self._notice_owed = True
+                return
+        self._relay({"object": self._object_id, _TRANSPORT_ENDED: True})
+
+    def withdraw(self) -> None:
+        """Its waiter stopped waiting: the call ends with no notice, waiting for nothing.
+
+        No relaying is committed afterwards and an owed notice is not relayed. A
+        relaying already committed is not waited for and may still execute.
+        """
+        with self._lock:
+            self._ended = True
+            self._notice_owed = False
+
+
 class ApplicationAI:
     """The AI tasks one application may run, and its own transport to ai_app.
 
@@ -250,9 +347,9 @@ class ApplicationAI:
         # The object id ai_app holds its live AI under: its opening's first message,
         # {"object", "projection"} (HostedObjects.serve), and what the task command names.
         self._ai_object = ""
-        # Where each held task's messages go, by the object id ai_app holds it under:
-        # the call that opened it, until its task's ending is relayed (#2364).
-        self._relays: dict[str, Relay] = {}
+        # The calls this AI relays, by the object id ai_app holds each task under, from
+        # registration until each is released (#2364): the call owns its lifecycle.
+        self._calls: dict[str, AITaskCall] = {}
         # Told when the applications these transports hold stop running (#1896): an
         # ai_app that ends ends every task it still relays.
         transports.watch(self._watched)
@@ -365,7 +462,7 @@ class ApplicationAI:
              coordinates: Mapping[str, Any] | None = None,
              engine: str | None = None,
              requested_by_task_run_id: str | None = None,
-             subject: "ApplicationAISubject | None" = None) -> str:
+             subject: "ApplicationAISubject | None" = None) -> AITaskCall:
         """Run one available task on ai_app's live AI with ``text`` as its input.
 
         The AI's own sequence over its hosted commands: ``task`` opens the governed
@@ -399,12 +496,14 @@ class ApplicationAI:
         any work that outlives a command runs.
 
         Returns:
-            The object ai_app holds the task under: what its own cancel names.
+            The call (``AITaskCall``), which relays the task's messages to ``relay``
+            until it ends; its ``object_id`` is what ai_app's own cancel names.
 
         Raises:
             AIRequestError: When the task is not available to this application, or
                 ai_app refuses to open it.
-            AIUnavailableError: When ai_app cannot be launched or does not attach.
+            AIUnavailableError: When ai_app cannot be launched or does not attach, or
+                its transport stopped running before the call was registered.
         """
         key = str(task_key or "")
         if key and key not in self._task_keys:
@@ -461,17 +560,27 @@ class ApplicationAI:
         object_id = str((opened.get("opened") or {}).get("object") or "")
         if not object_id:
             raise AIRequestError("ai_app opened the task under no object.")
+        task_call = AITaskCall(object_id, relay)
+        # The opened answer first, before registration: until then nothing else reaches
+        # the call, so this thread alone delivers it and it precedes any notice.
+        task_call.deliver(opened)
         with self._guard:
-            self._relays[object_id] = relay
-        relay(dict(opened))
+            # Registered only against the transport its task was opened on, while this AI
+            # still holds it running (#2364 R3): any later change reaches the call through
+            # _watched; an earlier one leaves nothing to register against.
+            registered = self._transport is transport and bool(self._ref)
+            if registered:
+                self._calls[task_call.object_id] = task_call
+        if not registered:
+            task_call.withdraw()
+            raise AIUnavailableError("ai_app stopped running before the task could be followed.")
         changes: dict[str, Any] = {"prompt": text}
         if context is not None:
             changes["context"] = dict(context)
         transport.send({"command": "edit", "object": object_id, "changes": changes})
         transport.send({"command": "run", "object": object_id,
                         **({"coordinates": dict(coordinates)} if coordinates is not None else {})})
-        # The task's own object in ai_app: what its existing per-task cancel names (#1897).
-        return object_id
+        return task_call
 
     def seat(self, subject: ApplicationAISubject | None = None) -> dict[str, Any]:
         """This application's AI facts, for its projection (#1369).
@@ -528,6 +637,13 @@ class ApplicationAI:
         ``alive`` answers for stopped running. None is a transport outcome, never the
         execution's: how long a task may take is AI's (#1286, #2363).
 
+        Stopping without an ending withdraws its call (``AITaskCall.withdraw``): no
+        ``observe`` invocation is committed afterwards, while one committed before may
+        still be executing -- or begin executing -- after this returns. It waits for
+        neither that invocation nor any transport join. It notices that it should stop
+        at its next poll (``_ALIVE_POLL_SECONDS``), once ``alive`` and this AI's own state
+        have answered; how long they take to answer is not bounded here.
+
         Raises:
             AIRequestError: As ``call`` refuses.
             AIUnavailableError: When ai_app cannot be launched or does not attach.
@@ -549,17 +665,18 @@ class ApplicationAI:
             if observe is not None:
                 observe(message)
 
-        object_id = self.call(runtime, task_key, text, relay, context=context, origin=origin,
+        task_call = self.call(runtime, task_key, text, relay, context=context, origin=origin,
                               **({"subject_reference": subject_reference}
                                  if subject_reference is not None else {}),
                               **({"coordinates": coordinates} if coordinates is not None else {}))
         while not ended.wait(_ALIVE_POLL_SECONDS):
-            if self.ended() or (alive is not None and not alive()):
-                # The caller stops waiting, so its call has ended: its relay is withdrawn
-                # and nothing more reaches it (#2364). An ending already delivered stands.
-                if object_id:
-                    with self._guard:
-                        self._relays.pop(str(object_id), None)
+            if task_call.ended or self.ended() or (alive is not None and not alive()):
+                # The caller stops waiting: its call is withdrawn and released (#2364). An
+                # ending already relayed stands; a notice still owed is not relayed.
+                task_call.withdraw()
+                with self._guard:
+                    if self._calls.get(task_call.object_id) is task_call:
+                        del self._calls[task_call.object_id]
                 break
         # Empty where no ending was heard: the transport-ending notice, or a wait given up.
         return dict(outcome) if outcome else None
@@ -572,17 +689,19 @@ class ApplicationAI:
     def close(self) -> None:
         """The application stops serving: the ai_app it launched ends with it.
 
-        Every task it still relays is ended first (#1900), as when its ai_app ends
-        (``_ended_relays``, #1896): each routed request gets its ending and releases
-        its cancellation registration. Only this AI's own tasks -- another hosted
-        object's AI on the same channel is its own ApplicationAI, untouched.
+        Every call it still relays is ended first (#1900), as when its ai_app ends
+        (``AITaskCall.transport_ended``, #1896): each routed request gets its ending and
+        releases its cancellation registration. Only this AI's own calls -- another
+        hosted object's AI on the same channel is its own ApplicationAI, untouched.
+        No call's notice is waited for; closing the transports then joins their pumps.
         """
         with self._guard:
             self._transport = None
             self._ref = ""
             self._ai_object = ""
-            ended, self._relays = dict(self._relays), {}
-        self._ended_relays(ended)
+            calls, self._calls = list(self._calls.values()), {}
+        for task_call in calls:
+            task_call.transport_ended()
         self._transports.close_all()
 
     def _ai_app(self, runtime: Any) -> AppTransport:
@@ -617,41 +736,41 @@ class ApplicationAI:
             transport.subscribe(self._pushed)
             answer = transport.request({"command": "open", "subject": _AI_SUBJECT,
                                         "identity": {"kind": "ai"}})
-            if not (answer.get("error") or not answer.get("object")
-                    or not isinstance(answer.get("projection"), dict)):
+            opened = not (answer.get("error") or not answer.get("object")
+                          or not isinstance(answer.get("projection"), dict))
+            # Recorded only while the transports still hold it running (#2364 R3): a
+            # change before this is in their running list; one after it is told to
+            # _watched, which runs once this section has recorded the ref.
+            running = opened and any(getattr(one, "ref", "") == ref
+                                     for one in self._transports.held())
+            if running:
                 self._ai_object = str(answer["object"])
                 self._transport, self._ref = transport, ref
                 return transport
         # Closed with no lock of this AI held: closing tells the watchers too.
         self._transports.close(ref)
+        if opened:
+            raise AIUnavailableError("ai_app stopped running before its AI was attached.")
         raise AIUnavailableError(str(answer.get("error") or "ai_app opened no AI."))
 
     def _watched(self, running: Sequence[Any]) -> None:
-        """End every relayed task once this AI's ai_app is no longer running (#1896).
+        """End every call once this AI's ai_app is no longer running (#1896).
 
         The transports' own running list (``AppTransports.watch``) says when the
-        launched ai_app has ended. No task it held can end by itself any more, so
-        each one still relayed is told so, once, by the transport-ending notice
-        (``_ended_relays``): its outcome is unknown, never a failure or a refusal
-        (#2363). A requester never waits on an execution that has ended.
+        launched ai_app has stopped running. No task it held can end by itself any
+        more, so each call is told so, once (``AITaskCall.transport_ended``): its
+        outcome is unknown, never a failure or a refusal (#2363). The ref is retired
+        with them, so no call registers against it afterwards (#2364 R3). A requester
+        never waits on an execution that has ended.
         """
         with self._guard:
             ref = self._ref
             if not ref or any(getattr(one, "ref", "") == ref for one in running):
                 return
-            ended, self._relays = dict(self._relays), {}
-        self._ended_relays(ended)
-
-    @staticmethod
-    def _ended_relays(ended: Mapping[str, Relay]) -> None:
-        """Tell each relayed task, once, that its AI ended before it did (#1896, #1900).
-
-        By the transport-ending notice (``_TRANSPORT_ENDED``): a transport outcome,
-        not the task's -- no error, no projection -- so each wait ends with the
-        task's outcome unknown, never as its failure or refusal (#2363).
-        """
-        for object_id, relay in ended.items():
-            relay({"object": object_id, _TRANSPORT_ENDED: True})
+            self._ref = ""
+            calls, self._calls = list(self._calls.values()), {}
+        for task_call in calls:
+            task_call.transport_ended()
 
     def _pushed(self, message: dict[str, Any]) -> None:
         """Relay only messages of a task this caller opened.
@@ -659,18 +778,20 @@ class ApplicationAI:
         The AI's own identity comes exclusively from its correlated open answer.
         Unrelated objects on the retained application's channel cannot select it.
 
-        Each relay is one call's (``call``): the task it opened under its own object
-        id, edited and run once. Its task's ending (``_task_ended``) is relayed and the
-        relay retires with it (#2364), so a call that has ended is never told of a later
-        transport ending, and what ai_app emits for that object afterwards is not
-        relayed. An operation's error is not an ending and retires nothing.
+        Each message goes to the call that opened its task (``AITaskCall``), which
+        relays it unless it has ended; a call that has ended is released (#2364), so
+        what ai_app emits for that object afterwards reaches no one. An operation's
+        error is not an ending and releases nothing.
         """
         if not isinstance(message, Mapping):
             return
         object_id = str(message.get("object") or "")
         with self._guard:
-            relay = self._relays.get(object_id)
-            if relay is not None and _task_ended(message):
-                del self._relays[object_id]
-        if relay is not None:
-            relay(dict(message))
+            task_call = self._calls.get(object_id)
+        if task_call is None:
+            return
+        task_call.deliver(message)
+        if task_call.ended:
+            with self._guard:
+                if self._calls.get(object_id) is task_call:
+                    del self._calls[object_id]
