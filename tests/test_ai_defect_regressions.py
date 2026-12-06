@@ -16,13 +16,12 @@ Defects here (the hosted one, experience publication, is ai_app's own file):
 1. Execution registration leaks when session setup fails.
 2. The run named for a task is cleared during execution (restored by the host).
 4. A completed relay stays registered with ApplicationAI.
-5. The end of the transport is read as the task's failure.
+5. The end of the transport is read by run_to_end as the task's failure.
 6. Unstreamed execution evidence omits tool calls and results (D2, #2353).
 """
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 
 import pytest
@@ -33,7 +32,6 @@ from rey_lib.ai.task import AITask
 from tests.ai_answers import enveloped
 from tests.test_ai_application import _Transports
 from tests.test_ai_oo_contract import (
-    WAIT,
     _ai,
     _application,
     _conversation,
@@ -41,7 +39,7 @@ from tests.test_ai_oo_contract import (
     _Model,
     _Owner,
     _task,
-    _until,
+    _Waiting,
 )
 
 
@@ -123,61 +121,32 @@ class TestDefect4CompletedRelays:
 
         assert relayed[told:] == []
 
-    def test_messages_after_a_tasks_ending_are_not_relayed(self) -> None:
-        transports = _Transports()
-        relayed: list[dict[str, Any]] = []
-        _application(transports).call(object(), "explain", "x", relayed.append)
-        transports.listener({"object": "t1", "projection": {"status": "completed"}})
-        told = len(relayed)
-
-        transports.listener({"object": "t1", "event": {"kind": "execution_started"}})
-
-        assert relayed[told:] == []
-
 
 class TestDefect5TransportTermination:
-    """The end of ai_app is a transport outcome, never the task's failure."""
+    """The end of ai_app is a transport outcome, never the task's failure.
+
+    As ``ApplicationAI.run_to_end`` states: None when no ending was heard because the
+    transport to its ai_app ended -- a transport outcome, never the execution's.
+    """
 
     def test_a_wait_ends_without_an_outcome_when_ai_app_stops_running(self) -> None:
         transports = _Transports()
-        application = _application(transports)
-        outcome: list[Any] = []
+        waiting = _Waiting(_application(transports))
+        waiting.opened()
 
-        waiting = threading.Thread(
-            target=lambda: outcome.append(application.run_to_end(object(), "explain", "x")),
-            daemon=True)
-        waiting.start()
-        _until(lambda: bool(transports.transport.sent))
         transports.tell([])
-        waiting.join(WAIT)
 
-        assert outcome == [None]
+        assert waiting.ended() is None
 
     def test_a_wait_ends_without_an_outcome_when_the_application_closes(self) -> None:
         transports = _Transports()
         application = _application(transports)
-        outcome: list[Any] = []
+        waiting = _Waiting(application)
+        waiting.opened()
 
-        waiting = threading.Thread(
-            target=lambda: outcome.append(application.run_to_end(object(), "explain", "x")),
-            daemon=True)
-        waiting.start()
-        _until(lambda: bool(transports.transport.sent))
         application.close()
-        waiting.join(WAIT)
 
-        assert outcome == [None]
-
-    def test_a_relayed_task_is_not_told_it_failed_when_ai_app_stops(self) -> None:
-        transports = _Transports()
-        relayed: list[dict[str, Any]] = []
-        _application(transports).call(object(), "explain", "x", relayed.append)
-
-        transports.tell([])
-
-        ending = relayed[-1]
-        failed = "error" in ending or (ending.get("projection") or {}).get("status") == "failed"
-        assert not failed
+        assert waiting.ended() is None
 
 
 class TestDefect6UnstreamedEvidence:

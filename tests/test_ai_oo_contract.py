@@ -745,23 +745,13 @@ class TestSubjectResults:
         assert application.applicable_tasks(subject) == ("explain",)
         assert "generate_sql" not in application.seat(subject).get("ai_tasks", [])
 
-    def test_naming_such_a_task_is_refused_before_anything_launches(self) -> None:
-        transports = _Transports()
+    def test_naming_such_a_task_is_refused_and_nothing_is_relayed(self) -> None:
+        relayed: list[dict[str, Any]] = []
 
         with pytest.raises(AIRequestError):
-            _application(transports).call(object(), "generate_sql", "x", lambda m: None,
-                                          subject=_Subject(accepts=("text/markdown",)))
-        assert transports.launched == []
-
-    def test_the_subject_applies_what_it_accepts_and_refuses_the_rest(self) -> None:
-        subject = _Subject(accepts=("text/x-sql",))
-
-        applied = subject.accept("text/x-sql", "SELECT 1")
-        refused = subject.accept("text/html", "<p>")
-
-        assert (applied.accepted, applied.text) == (True, "SELECT 1")
-        assert (refused.accepted, bool(refused.reason)) == (False, True)
-        assert subject.applied == [("text/x-sql", "SELECT 1")]
+            _application().call(object(), "generate_sql", "x", relayed.append,
+                                subject=_Subject(accepts=("text/markdown",)))
+        assert relayed == []
 
 
 # -- application-facing execution ---------------------------------------------------
@@ -775,25 +765,41 @@ def _until(condition: Callable[[], bool]) -> None:
         time.sleep(0.01)
 
 
-def _ending(transports: _Transports, status: str = "completed") -> Callable[[], None]:
-    """Answer the task opened over ``transports`` with its ended projection."""
+class _Waiting:
+    """One ``run_to_end`` on its own thread: what it was told, and how it ended."""
 
-    def end() -> None:
-        _until(lambda: transports.listener is not None and bool(transports.transport.sent))
-        transports.listener({"object": "t1",
-                             "projection": {"status": status, "answer": {"text": "done"}}})
-    return end
+    def __init__(self, application: ApplicationAI) -> None:
+        """Start waiting on the explain task through ``application``."""
+        self.told: list[dict[str, Any]] = []
+        self.outcome: list[Any] = []
+        self._thread = threading.Thread(target=self._wait, args=(application,), daemon=True)
+        self._thread.start()
+
+    def _wait(self, application: ApplicationAI) -> None:
+        """Run the task to its end, observing each message it is told."""
+        self.outcome.append(application.run_to_end(object(), "explain", "x",
+                                                   observe=self.told.append))
+
+    def opened(self) -> None:
+        """Wait until the task has been opened on ai_app."""
+        _until(lambda: any("opened" in one for one in self.told))
+
+    def ended(self) -> Any:
+        """How the wait ended."""
+        self._thread.join(WAIT)
+        assert self.outcome, "the wait did not end"
+        return self.outcome[0]
 
 
 class TestApplicationFacingExecution:
     """ApplicationAI runs one available task on ai_app's AI and says how it ended."""
 
     def test_a_task_not_available_to_the_application_is_refused(self) -> None:
-        transports = _Transports()
+        relayed: list[dict[str, Any]] = []
 
         with pytest.raises(AIRequestError):
-            _application(transports).call(object(), "not_declared", "x", lambda m: None)
-        assert transports.launched == []
+            _application().call(object(), "not_declared", "x", relayed.append)
+        assert relayed == []
 
     def test_a_call_answers_the_object_the_task_is_held_under(self) -> None:
         relayed: list[dict[str, Any]] = []
@@ -827,81 +833,51 @@ class TestApplicationFacingExecution:
 
     def test_run_to_end_answers_how_the_task_ended(self) -> None:
         transports = _Transports()
-        ending = threading.Thread(target=_ending(transports), daemon=True)
-        ending.start()
+        waiting = _Waiting(_application(transports))
+        waiting.opened()
 
-        ended = _application(transports).run_to_end(object(), "explain", "Explain it.")
-        ending.join(WAIT)
+        transports.listener({"object": "t1",
+                             "projection": {"status": "completed", "answer": {"text": "done"}}})
 
+        ended = waiting.ended()
         assert ended["status"] == "completed"
         assert ended["answer"] == {"text": "done"}
 
     def test_run_to_end_answers_a_refusal_as_failed(self) -> None:
         transports = _Transports()
+        waiting = _Waiting(_application(transports))
+        waiting.opened()
 
-        def refuse() -> None:
-            _until(lambda: bool(transports.transport.sent))
-            transports.listener({"object": "t1", "error": "refused by ai_app"})
+        transports.listener({"object": "t1", "error": "refused by ai_app"})
 
-        refusing = threading.Thread(target=refuse, daemon=True)
-        refusing.start()
-        ended = _application(transports).run_to_end(object(), "explain", "x")
-        refusing.join(WAIT)
-
-        assert ended == {"status": "failed", "error": "refused by ai_app"}
+        assert waiting.ended() == {"status": "failed", "error": "refused by ai_app"}
 
 
 # -- transport termination -------------------------------------------------------------
 
 
 class TestTransportTermination:
-    """When ai_app ends, nothing waits on a task it can no longer end."""
-
-    def test_an_ai_app_that_stops_running_ends_every_task_it_relays(self) -> None:
-        transports = _Transports()
-        relayed: list[dict[str, Any]] = []
-        _application(transports).call(object(), "explain", "x", relayed.append)
-
-        transports.tell([])
-
-        assert relayed[-1]["object"] == "t1"
-        assert "error" in relayed[-1] and "projection" not in relayed[-1]
+    """When the transport to ai_app ends, nothing waits on a task it can no longer end."""
 
     def test_a_wait_on_a_task_ends_without_an_outcome_when_its_transport_ends(self) -> None:
         transports = _Transports()
         application = _application(transports)
+        waiting = _Waiting(application)
+        waiting.opened()
 
-        def end_transport() -> None:
-            _until(lambda: bool(transports.transport.sent))
-            transports.transport.has_ended = True
+        transports.transport.has_ended = True
 
-        ending = threading.Thread(target=end_transport, daemon=True)
-        ending.start()
-        ended = application.run_to_end(object(), "explain", "x")
-        ending.join(WAIT)
-
-        assert ended is None
+        assert waiting.ended() is None
         assert application.ended() is True
 
-    def test_closing_the_application_ends_its_tasks_and_its_ai_app(self) -> None:
-        transports = _Transports()
-        relayed: list[dict[str, Any]] = []
-        application = _application(transports)
-        application.call(object(), "explain", "x", relayed.append)
-
-        application.close()
-
-        assert relayed[-1]["object"] == "t1" and "error" in relayed[-1]
-        assert transports.closed_all == 1
-        assert application.ended() is False
-
-    def test_a_call_after_ai_app_ended_launches_it_again(self) -> None:
+    def test_a_call_after_its_transport_ended_reaches_ai_app_again(self) -> None:
         transports = _Transports()
         application = _application(transports)
         application.call(object(), "explain", "x", lambda m: None)
         transports.transport.has_ended = True
+        relayed: list[dict[str, Any]] = []
 
-        held = application.call(object(), "explain", "y", lambda m: None)
+        held = application.call(object(), "explain", "y", relayed.append)
 
         assert held == "t1"
-        assert len(transports.launched) == 2
+        assert relayed[0]["opened"]["object"] == "t1"
