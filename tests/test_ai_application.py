@@ -643,7 +643,7 @@ def test_running_to_the_end_answers_a_refusal_as_failed() -> None:
     class _Refused(_Lifecycle):
         def call(self, runtime: Any, task_key: str, text: str, relay: Any,
                  context: Any = None, origin: Any = None, **_: Any) -> None:
-            relay({"error": "the engine refused"})
+            relay({"error": "the engine refused", "command": "run"})
 
     assert _Refused().run_to_end(object(), "comment_code", "x") == {
         "status": "failed", "error": "the engine refused"}

@@ -848,7 +848,7 @@ class TestApplicationFacingExecution:
         waiting = _Waiting(_application(transports))
         waiting.opened()
 
-        transports.listener({"object": "t1", "error": "refused by ai_app"})
+        transports.listener({"object": "t1", "error": "refused by ai_app", "command": "run"})
 
         assert waiting.ended() == {"status": "failed", "error": "refused by ai_app"}
 
