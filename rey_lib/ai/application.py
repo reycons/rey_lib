@@ -549,14 +549,19 @@ class ApplicationAI:
             if observe is not None:
                 observe(message)
 
-        self.call(runtime, task_key, text, relay, context=context, origin=origin,
-                  **({"subject_reference": subject_reference}
-                     if subject_reference is not None else {}),
-                  **({"coordinates": coordinates} if coordinates is not None else {}))
+        object_id = self.call(runtime, task_key, text, relay, context=context, origin=origin,
+                              **({"subject_reference": subject_reference}
+                                 if subject_reference is not None else {}),
+                              **({"coordinates": coordinates} if coordinates is not None else {}))
         while not ended.wait(_ALIVE_POLL_SECONDS):
             if self.ended() or (alive is not None and not alive()):
-                return None
-        # Empty only where the wait ended on the transport-ending notice.
+                # The caller stops waiting, so its call has ended: its relay is withdrawn
+                # and nothing more reaches it (#2364). An ending already delivered stands.
+                if object_id:
+                    with self._guard:
+                        self._relays.pop(str(object_id), None)
+                break
+        # Empty where no ending was heard: the transport-ending notice, or a wait given up.
         return dict(outcome) if outcome else None
 
     def ended(self) -> bool:
