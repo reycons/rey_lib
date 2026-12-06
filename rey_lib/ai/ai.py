@@ -2886,6 +2886,9 @@ class AI:
         task = AITask.from_governed(
             control, current.installation, task_id=current.id, **facts, **choices,
         )
+        # The replacement is the same task: its Run association carries over (#2361).
+        if current.run_id:
+            task.record_run(current.run_id)
         self._tasks[task.id] = task
         return task
 
