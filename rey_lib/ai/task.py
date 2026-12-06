@@ -134,8 +134,12 @@ class AITask:
             governed rows its hydration read and checked its choices against:
             the enabled engines, the instructions, and the representations its
             engine may receive. Read once, with everything else.
-        status, answer, error, run_id: The lifecycle. Read-only to callers and
-            changed only by this task's transitions.
+        status, answer, error, refusal, run_id: The lifecycle. Read-only to callers
+            and changed only by this task's transitions. ``refusal`` is what the
+            AI refused this task's request with (``refused``, #2363): the task is
+            failed, as a refused run is (#1341), and ``refusal`` says it was the AI's
+            refusal rather than an ordinary failure. Every other transition clears
+            it, so no refusal outlives the execution it ended.
     """
 
     IDLE: ClassVar[str] = "idle"
@@ -231,6 +235,7 @@ class AITask:
     answer: Any = field(default=None, init=False)
     saved_answer_path: str = field(default="", init=False)
     error: str = field(default="", init=False)
+    refusal: str = field(default="", init=False)
     run_id: str = field(default="", init=False)
 
     def __post_init__(self) -> None:
@@ -975,7 +980,8 @@ class AITask:
         """
         if run_id:
             self._become(run_id=str(run_id))
-        self._become(status=self.RUNNING, answer=None, saved_answer_path="", error="")
+        self._become(status=self.RUNNING, answer=None, saved_answer_path="", error="",
+                     refusal="")
 
     def record_run(self, run_id: str) -> None:
         """Name the run executing this task, and change nothing else.
@@ -988,15 +994,27 @@ class AITask:
 
     def answered(self, answer: Any) -> None:
         """Completed, carrying what came back."""
-        self._become(status=self.COMPLETED, answer=answer, saved_answer_path="", error="")
+        self._become(status=self.COMPLETED, answer=answer, saved_answer_path="", error="",
+                     refusal="")
 
     def failed(self, message: str) -> None:
-        """Failed, carrying why."""
-        self._become(status=self.FAILED, answer=None, error=str(message))
+        """Failed, carrying why. Not a refusal."""
+        self._become(status=self.FAILED, answer=None, error=str(message), refusal="")
+
+    def refused(self, message: str) -> None:
+        """Failed because the AI refused the request, carrying what it said (#2363).
+
+        A refused run is a failed one (#1341): the status is FAILED and ``error``
+        carries the message, as ``failed`` would. ``refusal`` carries it too, so the
+        refusal is this task's own outcome -- what the exchange records as the AI's
+        answer -- and never a value its host keeps beside it.
+        """
+        self._become(status=self.FAILED, answer=None, error=str(message),
+                     refusal=str(message))
 
     def cancelled(self) -> None:
         """Cancelled. Not a failure, and not an answer."""
-        self._become(status=self.CANCELLED, answer=None, error="")
+        self._become(status=self.CANCELLED, answer=None, error="", refusal="")
 
     def _become(self, **lifecycle: Any) -> None:
         """Write the lifecycle -- the only place it is written.
@@ -1005,7 +1023,8 @@ class AITask:
         lifecycle is this object's own, so its transitions write it here. A
         governed fact is never written, even from inside.
         """
-        facts = set(lifecycle) - {"status", "answer", "saved_answer_path", "error", "run_id"}
+        facts = set(lifecycle) - {"status", "answer", "saved_answer_path", "error", "refusal",
+                                  "run_id"}
         if facts:
             raise AttributeError(f"AITask facts are fixed: {', '.join(sorted(facts))}")
         for name, value in lifecycle.items():
