@@ -71,13 +71,16 @@ _TRANSPORT_ENDED = "transport_ended"
 def _task_ended(message: Mapping[str, Any]) -> bool:
     """Whether one message ai_app emitted about a task is that task's ending.
 
-    A refusal ai_app answered (an error with no projection), or the task's own
-    projection once its status is past idle and running. The test a wait for a
-    task (``run_to_end``) uses. ApplicationAI's transport-ending notice
-    (``_TRANSPORT_ENDED``) is not one: the task's outcome is unknown.
+    A refusal or failure of the task's run, as ai_app answers it (an error with no
+    projection, answering ``run``), or the task's own projection once its status is
+    past idle and running. An error answering any other command -- a refused edit
+    or invoke -- is that operation's, not the task's ending: the task goes on
+    (#2364). The test a wait for a task (``run_to_end``) and a call's relay
+    (``_pushed``) use. ApplicationAI's transport-ending notice (``_TRANSPORT_ENDED``)
+    is not one: the task's outcome is unknown.
     """
     if "error" in message and "projection" not in message:
-        return True
+        return message.get("command") == "run"
     projection = message.get("projection")
     return isinstance(projection, Mapping) and \
         str(projection.get("status") or "") not in ("", "idle", "running")
@@ -247,7 +250,8 @@ class ApplicationAI:
         # The object id ai_app holds its live AI under: its opening's first message,
         # {"object", "projection"} (HostedObjects.serve), and what the task command names.
         self._ai_object = ""
-        # Where each held task's messages go, by the object id ai_app holds it under.
+        # Where each held task's messages go, by the object id ai_app holds it under:
+        # the call that opened it, until its task's ending is relayed (#2364).
         self._relays: dict[str, Relay] = {}
         # Told when the applications these transports hold stop running (#1896): an
         # ai_app that ends ends every task it still relays.
@@ -637,11 +641,19 @@ class ApplicationAI:
 
         The AI's own identity comes exclusively from its correlated open answer.
         Unrelated objects on the retained application's channel cannot select it.
+
+        Each relay is one call's (``call``): the task it opened under its own object
+        id, edited and run once. Its task's ending (``_task_ended``) is relayed and the
+        relay retires with it (#2364), so a call that has ended is never told of a later
+        transport ending, and what ai_app emits for that object afterwards is not
+        relayed. An operation's error is not an ending and retires nothing.
         """
         if not isinstance(message, Mapping):
             return
         object_id = str(message.get("object") or "")
         with self._guard:
             relay = self._relays.get(object_id)
+            if relay is not None and _task_ended(message):
+                del self._relays[object_id]
         if relay is not None:
             relay(dict(message))
