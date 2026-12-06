@@ -61,13 +61,20 @@ _AI_APPLICATION = "ai_app"
 _AI_OPERATION = "serve"
 _AI_SUBJECT = "ai.settings"
 
+#: ApplicationAI's own notice to a task it relays that its ai_app ended before the
+#: task did (#1896, #1900): ``{"object", "transport_ended": True}``. A transport
+#: outcome, never the task's (#1286, #2363): it carries no error and no projection,
+#: so it is never read as the task's failure or refusal.
+_TRANSPORT_ENDED = "transport_ended"
+
 
 def _task_ended(message: Mapping[str, Any]) -> bool:
     """Whether one message ai_app emitted about a task is that task's ending.
 
     A refusal ai_app answered (an error with no projection), or the task's own
     projection once its status is past idle and running. The test a wait for a
-    task (``run_to_end``) uses.
+    task (``run_to_end``) uses. ApplicationAI's transport-ending notice
+    (``_TRANSPORT_ENDED``) is not one: the task's outcome is unknown.
     """
     if "error" in message and "projection" not in message:
         return True
@@ -512,9 +519,10 @@ class ApplicationAI:
         Returns the task's own ended projection, or ``{"status": "failed", "error"}``
         for a refusal ai_app answered. Each message also goes to ``observe``, where
         given. Returns None when no ending was heard: the transport to this AI's
-        ai_app ended, or -- where ``alive`` is given -- an application ``alive``
-        answers for stopped running. None is a transport outcome, never the
-        execution's: how long a task may take is AI's (#1286).
+        ai_app ended or this application closed (its transport-ending notice,
+        ``_TRANSPORT_ENDED``), or -- where ``alive`` is given -- an application
+        ``alive`` answers for stopped running. None is a transport outcome, never the
+        execution's: how long a task may take is AI's (#1286, #2363).
 
         Raises:
             AIRequestError: As ``call`` refuses.
@@ -524,7 +532,11 @@ class ApplicationAI:
         outcome: dict[str, Any] = {}
 
         def relay(message: dict[str, Any]) -> None:
-            if _task_ended(message):
+            if message.get(_TRANSPORT_ENDED):
+                # The transport ended before the task did: no outcome was heard, and
+                # none is made up (#2363). The wait ends with nothing recorded.
+                ended.set()
+            elif _task_ended(message):
                 if "projection" in message:
                     outcome.update(message["projection"])
                 else:
@@ -540,7 +552,8 @@ class ApplicationAI:
         while not ended.wait(_ALIVE_POLL_SECONDS):
             if self.ended() or (alive is not None and not alive()):
                 return None
-        return dict(outcome)
+        # Empty only where the wait ended on the transport-ending notice.
+        return dict(outcome) if outcome else None
 
     def ended(self) -> bool:
         """Whether this invocation's already-open AI application has ended."""
@@ -597,9 +610,9 @@ class ApplicationAI:
 
         The transports' own running list (``AppTransports.watch``) says when the
         launched ai_app has ended. No task it held can end by itself any more, so
-        each one still relayed is told so, once, as an ai_app refusal is -- an error
-        with no projection, the ending ``run_to_end`` reads
-        (``_task_ended``). A requester never waits on an execution that has ended.
+        each one still relayed is told so, once, by the transport-ending notice
+        (``_ended_relays``): its outcome is unknown, never a failure or a refusal
+        (#2363). A requester never waits on an execution that has ended.
         """
         with self._guard:
             ref = self._ref
@@ -612,11 +625,12 @@ class ApplicationAI:
     def _ended_relays(ended: Mapping[str, Relay]) -> None:
         """Tell each relayed task, once, that its AI ended before it did (#1896, #1900).
 
-        As an ai_app refusal is -- an error with no projection, the ending ``run_to_end``
-        reads (``_task_ended``) -- so each wait ends.
+        By the transport-ending notice (``_TRANSPORT_ENDED``): a transport outcome,
+        not the task's -- no error, no projection -- so each wait ends with the
+        task's outcome unknown, never as its failure or refusal (#2363).
         """
         for object_id, relay in ended.items():
-            relay({"error": "The AI ended before this task ended.", "object": object_id})
+            relay({"object": object_id, _TRANSPORT_ENDED: True})
 
     def _pushed(self, message: dict[str, Any]) -> None:
         """Relay only messages of a task this caller opened.
