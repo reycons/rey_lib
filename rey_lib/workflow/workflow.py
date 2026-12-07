@@ -1129,11 +1129,12 @@ class Workflow(WorkflowContainer):
         return self
 
     def _path_steps(self) -> tuple[WorkflowStep, ...]:
-        """THE PATH (#1735, #2165, #2220): the steps of the direction selected or running,
-        else the default path -- every step, as Run with no selection directs it. The one
-        path membership: a direction admits what it holds (:meth:`admits`), and the map
-        lights what of it each step includes (:meth:`_lit_path`)."""
-        return self._direction_steps or tuple(self.steps.values())
+        """THE PATH (#1735, #2165, #2220): the steps of the direction selected or running --
+        none, when what it selects holds no step -- else the default path: every step, as
+        Run with no selection directs it. The one path membership: a direction admits what
+        it holds (:meth:`admits`), and the map lights what of it each step includes
+        (:meth:`_lit_path`)."""
+        return self._direction_steps if self._direction_selected else tuple(self.steps.values())
 
     def _lit_path(self) -> set[WorkflowStep]:
         """The path's steps that take part in execution, each by its own inclusion
@@ -1281,7 +1282,6 @@ class Workflow(WorkflowContainer):
         try:
             self._direction_selected = {}
             self._direction_steps = ()
-            self._become(RUNNING)
             outcome = self._direct(self.runtime, apply=apply, step=step,
                                    from_step=from_step, to_step=to_step,
                                    metadata=metadata)
@@ -1304,11 +1304,14 @@ class Workflow(WorkflowContainer):
         to_step: Optional[str],
         metadata: Optional[dict[str, Any]],
     ) -> Optional[str]:
-        """The release itself, while this Workflow is RUNNING (see :meth:`direct`)."""
+        """The release itself, while this Workflow is RUNNING (see :meth:`direct`): it
+        becomes RUNNING once the selection is resolved and installed, so what it tells
+        its observers first already states the requested path."""
         name = self.name
         # Off, with no step switched On since (#2168): a governed outcome, reported as a
         # refused run. An Off Workflow holding a step that is On directs it.
         if self.enabled is False and not self.included:
+            self._become(RUNNING)
             return self._refused(ctx, apply=apply)
 
         steps = list(self.steps.values())
@@ -1318,6 +1321,7 @@ class Workflow(WorkflowContainer):
                                     (("step", step), ("from_step", from_step),
                                      ("to_step", to_step)) if value is not None}
         self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
+        self._become(RUNNING)
         self.reset()
         self._changed(self, None)
 
