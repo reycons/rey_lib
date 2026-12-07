@@ -703,7 +703,7 @@ class WorkflowStepGroup(PathContainer):
         if value not in GROUP_MODES:
             raise AppError(f"step group '{self.name}': invalid mode {value!r}.")
         self.mode = value
-        self._changed(self, None)
+        self._completed()
 
     def form(self) -> list[dict[str, Any]]:
         """Its On/Off and mode, through the existing object editor."""

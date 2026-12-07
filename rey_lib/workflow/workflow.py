@@ -213,10 +213,10 @@ class Workflow(WorkflowContainer):
         self.focused_process: Optional[WorkflowProcess] = None
         self.focused_step: Optional[WorkflowStep] = None
         # THE APPLICABLE PATH (#2343): the latest of the reviewed selection and the
-        # executed direction -- the running one while it runs -- as its selectors and the
-        # steps they resolve to; empty, the whole Workflow. Outcomes stay on the Steps.
+        # executed direction -- the running one while it runs -- as its selectors; empty,
+        # the whole Workflow. The steps they name are resolved from the Workflow as it is
+        # (:meth:`_path_steps`), never held (#2519). Outcomes stay on the Steps.
         self._direction_selected: dict[str, str] = {}
-        self._direction_steps: tuple[WorkflowStep, ...] = ()
         # The run path selected for review (#1735), as its selectors: what Run directs;
         # empty -- the whole Workflow -- until a path is selected. A direction given its
         # own selectors does not change it (#2343).
@@ -757,7 +757,8 @@ class Workflow(WorkflowContainer):
         The numbers are already taken: a container numbers the Workflow as it holds its
         members (``WorkflowContainer._contain``, #2216), so ``steps`` follows. What a
         removed step or process leaves behind is this Workflow's own focus, which is
-        cleared here. The observers are told by the edit itself, which reports its own
+        cleared here, and a selection the edit leaves unresolvable, which is cleared too
+        (#2519). The observers are told by the edit itself, which reports its own
         change as it completes (``_completed``, #2513, #2325).
         """
         if self.focused_process is not None and not any(
@@ -765,6 +766,14 @@ class Workflow(WorkflowContainer):
             self.focused_process, self.focused_step = None, None
         if self.focused_step is not None and self.focused_step.id not in self.steps:
             self.focused_step = None
+        # What an edit leaves a selection naming no longer resolves (#2519): it is cleared,
+        # here, before the edit reports its own change once -- no report of its own.
+        steps = list(self.steps.values())
+        for held in (self._selected, self._direction_selected):
+            try:
+                self._select(steps, **held)
+            except AppError:
+                held.clear()
 
     # -- saving its definition (#1325) ---------------------------------------
 
@@ -1122,12 +1131,14 @@ class Workflow(WorkflowContainer):
         return self
 
     def _path_steps(self) -> tuple[WorkflowStep, ...]:
-        """THE PATH (#1735, #2165, #2220): the steps of the direction selected or running --
-        none, when what it selects holds no step -- else the default path: every step, as
-        Run with no selection directs it. The one path membership: a direction admits what
-        it holds (:meth:`admits`), and the map lights what of it each step includes
-        (:meth:`_lit_path`)."""
-        return self._direction_steps if self._direction_selected else tuple(self.steps.values())
+        """THE PATH (#1735, #2165, #2220, #2519): the steps the applicable selectors name in
+        the Workflow as it is -- none, when what they select holds no step -- else the
+        default path: every step, as Run with no selection directs it. One resolution
+        (:meth:`_select`) for both, whenever it is asked: while a direction runs the
+        Workflow cannot be edited, so what it admits stays what it was directed with. The
+        one path membership: a direction admits what it holds (:meth:`admits`), and the
+        map lights what of it each step includes (:meth:`_lit_path`)."""
+        return self._select(list(self.steps.values()), **self._direction_selected)
 
     def _lit_path(self) -> set[WorkflowStep]:
         """The path's steps that take part in execution, each by its own inclusion
@@ -1278,8 +1289,6 @@ class Workflow(WorkflowContainer):
             raise AppError(f"workflow '{self.name}' is already running.")
         outcome: Optional[str] = FAILED
         try:
-            self._direction_selected = {}
-            self._direction_steps = ()
             outcome = self._direct(self.runtime, apply=apply, step=step,
                                    from_step=from_step, to_step=to_step,
                                    metadata=metadata)
@@ -1312,13 +1321,15 @@ class Workflow(WorkflowContainer):
         if self.enabled is False and not self.included:
             return self._refused(ctx, apply=apply)
 
-        steps = list(self.steps.values())
-        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
+        # Fails closed, changing nothing, before the selection it resolves is held (#2519): a
+        # direction refused for its selection, or as a run, leaves the applicable path as it
+        # was.
+        self._select(list(self.steps.values()), step=step, from_step=from_step,
+                     to_step=to_step)
         # The executed direction is the applicable path from here on (#2343).
         self._direction_selected = {key: value for key, value in
                                     (("step", step), ("from_step", from_step),
                                      ("to_step", to_step)) if value is not None}
-        self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._become(RUNNING)
         self.reset()
         self._changed(self, None)
@@ -1400,31 +1411,25 @@ class Workflow(WorkflowContainer):
         """
         if self.directing:
             raise AppError(f"workflow '{self.name}' is running: no path is selected meanwhile.")
-        steps = list(self.steps.values())
-        if step is None and from_step is None and to_step is None:
-            self._selected = {}
-            self._direction_selected = {}
-            self._direction_steps = ()
-            self._changed(self, None)
-            return
-        selected = self._select(steps, step=step, from_step=from_step, to_step=to_step)
-        # The reviewed selection, and with it the applicable path (#2343).
+        self._select(list(self.steps.values()), step=step, from_step=from_step,
+                     to_step=to_step)
+        # The reviewed selection, and with it the applicable path (#2343): no selector
+        # clears both.
         self._selected = {key: value for key, value in
                           (("step", step), ("from_step", from_step), ("to_step", to_step))
                           if value is not None}
         self._direction_selected = dict(self._selected)
-        self._direction_steps = tuple(one for index, one in enumerate(steps) if index in selected)
         self._changed(self, None)
 
     def _select(
         self,
         steps: list[WorkflowStep],
         *,
-        step: Optional[str],
-        from_step: Optional[str],
-        to_step: Optional[str],
-    ) -> set[int]:
-        """Resolve the set of step indices to execute (fail closed).
+        step: Optional[str] = None,
+        from_step: Optional[str] = None,
+        to_step: Optional[str] = None,
+    ) -> tuple[WorkflowStep, ...]:
+        """Resolve the steps to execute, in the order of ``steps`` (fail closed, #2519).
 
         ``step`` selects one step; ``from_step`` runs to the end; ``to_step`` runs
         from the start; both is the inclusive ordered range. ``step`` cannot
@@ -1441,49 +1446,42 @@ class Workflow(WorkflowContainer):
         that runs concurrently with it, at each Parallel level that holds it.
         """
         name = self.name
-        total = len(steps)
         if step is not None and (from_step is not None or to_step is not None):
             raise AppError(
                 f"workflow '{name}': 'step' cannot be combined with 'from_step'/'to_step'."
             )
         if step is None and from_step is None and to_step is None:
-            return set(range(total))
+            return tuple(steps)
 
         if step is not None:
             held = set(self._part_named(step).held_steps)
-            return {index for index, one in enumerate(steps) if one in held}
+            return tuple(one for one in steps if one in held)
 
         # A range follows the execution dependencies the containers and their modes
         # state (#2202), never row order: to a part, it and what precedes it; from a part,
         # it and what follows it. A Parallel sibling neither precedes nor follows.
         _entries, _exits, links = self.execution_links(set(steps))
-        after: dict[WorkflowStep, set[WorkflowStep]] = {}
-        before: dict[WorkflowStep, set[WorkflowStep]] = {}
-        for earlier, later in links:
-            after.setdefault(earlier, set()).add(later)
-            before.setdefault(later, set()).add(earlier)
-
-        def reached(start: set[WorkflowStep],
-                    onward: dict[WorkflowStep, set[WorkflowStep]]) -> set[WorkflowStep]:
-            found, frontier = set(start), list(start)
+        chosen = set(steps)
+        for anchor, key, value in ((from_step, 0, 1), (to_step, 1, 0)):
+            if anchor is None:
+                continue
+            onward: dict[WorkflowStep, set[WorkflowStep]] = {}
+            for link in links:
+                onward.setdefault(link[key], set()).add(link[value])
+            found = set(self._part_named(anchor).held_steps)
+            frontier = list(found)
             while frontier:
                 for one in onward.get(frontier.pop(), ()):
                     if one not in found:
                         found.add(one)
                         frontier.append(one)
-            return found
-
-        chosen = set(steps)
-        if from_step is not None:
-            chosen &= reached(set(self._part_named(from_step).held_steps), after)
-        if to_step is not None:
-            chosen &= reached(set(self._part_named(to_step).held_steps), before)
+            chosen &= found
         if not chosen:
             raise AppError(
                 f"workflow '{name}': from_step '{from_step}' does not lead to to_step "
                 f"'{to_step}' (empty range)."
             )
-        return {index for index, one in enumerate(steps) if one in chosen}
+        return tuple(one for one in steps if one in chosen)
 
     def _part_named(self, identifier: str) -> Any:
         """The part a selector names (#2165, #2225): every part answers whether the

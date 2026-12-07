@@ -1205,6 +1205,88 @@ def test_removing_the_focused_process_resets_its_focus_before_the_one_report(
     assert seen == [(None, None)]
 
 
+# --- The applicable path follows the Workflow it names (#2519) ---------------------------
+
+
+def test_a_selection_follows_the_workflow_as_it_is_edited(build: _Build) -> None:
+    build.step("d")
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+    process = workflow.processes[0]
+
+    workflow.select(from_step="b")
+
+    assert [workflow.on_path(one) for one in (a, b, c)] == [False, True, True]
+
+    added = process.add_step("d", "new")
+
+    assert workflow.on_path(added) is True
+
+    process.move_step("c", 0)
+
+    assert [workflow.on_path(one) for one in (a, b, c, added)] == [False, True, False, True]
+
+
+def test_a_selection_an_edit_leaves_unresolvable_is_cleared_and_reported_once(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+    process = workflow.processes[0]
+    workflow.select(step="a")
+    seen: list[dict[str, Any]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda told, notification=None: seen.append(told.run_action()["command"])))
+
+    process.remove_step("a")
+
+    assert seen == [{"command": "direct"}]
+    assert workflow.on_path(b) is True
+
+
+def test_a_group_mode_edit_that_leaves_a_range_empty_clears_it_and_reports_once(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a, b])
+    workflow, _events = build.workflow(group)
+    workflow.select(from_step="a", to_step="b")
+    seen: list[dict[str, Any]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda told, notification=None: seen.append(told.run_action()["command"])))
+
+    group.update("mode", "parallel")
+
+    assert seen == [{"command": "direct"}]
+    assert [workflow.on_path(one) for one in (a, b)] == [True, True]
+
+
+def test_a_direction_refused_for_its_selection_leaves_the_valid_selection_as_it_was(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+    workflow.select(step="a")
+
+    with pytest.raises(AppError):
+        workflow.direct(step="missing")
+
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "a"}
+    assert [workflow.on_path(one) for one in (a, b)] == [True, False]
+
+
+def test_a_direction_refused_as_a_run_leaves_the_valid_selection_as_it_was(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+    workflow.select(step="a")
+    workflow.set_enabled(False)
+
+    assert workflow.direct() is None
+
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "a"}
+    assert workflow.path_selections("a")[2]["pressed"] is True
+    assert workflow.run_boundary_of(a) is not None
+    assert workflow.run_boundary_of(b) is None
+
+
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
 
 
