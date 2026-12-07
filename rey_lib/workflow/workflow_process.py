@@ -107,7 +107,31 @@ class WorkflowContainer(WorkflowPart, ABC):
         """The Workflow it is edited within, while it may be edited."""
 
     def _adopt(self, members: Sequence[Any]) -> tuple[Any, ...]:
-        """Make each of ``members`` its own: each is held by it (#2216)."""
+        """Make each of ``members`` its own: each is held by it (#2216).
+
+        One identifier names one part (#2507): its immediate members state distinct
+        names, and what a member new to it holds -- itself, its steps and its groups --
+        states none that the Workflow it belongs to (itself, while it belongs to none)
+        already holds, nor one another new member states. Steps and Step Groups share
+        one namespace, as ``Workflow.require_free_name`` guards it when one is added.
+        Every member is accepted before any is held, so a refusal changes nothing.
+
+        Raises:
+            AppError: For two members of one name, or a name already held.
+        """
+        names = [member.member_name for member in members]
+        twice = next((name for name in names if names.count(name) > 1), None)
+        if twice is not None:
+            raise AppError(f"{self.switch_label} cannot hold two members named '{twice}'.")
+        workflow = self.workflow
+        scope = self if workflow is None else workflow
+        held = [one.member_name for one in (*scope.held_steps, *scope.held_groups)]
+        arriving = [one.member_name for member in members if member.container is None
+                    for one in (*member.held_steps, *member.held_groups)]
+        taken = next((name for name in arriving
+                      if name in held or arriving.count(name) > 1), None)
+        if taken is not None:
+            raise AppError(f"{scope.switch_label} already has a step or group '{taken}'.")
         for member in members:
             member.held_by(self)
         return tuple(members)

@@ -597,3 +597,136 @@ def test_the_state_table_and_its_classifications_cannot_be_changed(build: _Build
     assert (table[FAILED]["settled"], table[FAILED]["successful"]) == (True, False)
     assert (table[PENDING]["active"], table[PENDING]["settled"]) == (False, False)
     assert a.state_table is WorkflowPart.state_table
+
+
+# --- Identifier integrity (#2507) -----------------------------------------------------------
+
+
+def _workflow_of(tmp_path: Path, *processes: WorkflowProcess) -> Workflow:
+    """A Workflow holding ``processes``, built through its public constructor."""
+    return Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                    processes=list(processes), control=RecordingControl(),
+                    runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1)
+
+
+def _process(build: _Build, name: str, *path: Any) -> WorkflowProcess:
+    """One Application instance holding ``path``, through its public constructor."""
+    return WorkflowProcess(name=name, application=build.application, config={}, path=list(path))
+
+
+def test_two_steps_of_one_id_are_refused_where_the_workflow_is_built(build: _Build) -> None:
+    first, second = build.step("x"), build.step("x")
+    first.label, second.label = "first", "second"
+
+    with pytest.raises(AppError, match="'x'"):
+        build.workflow(first, second)
+
+    # Nothing was held: the refusal came before either step was given to a container.
+    assert first.container is None and second.container is None
+
+
+def test_a_step_and_a_group_of_one_name_are_refused_in_one_workflow(build: _Build) -> None:
+    inside = build.step("g")
+    outside = build.step("g")
+
+    with pytest.raises(AppError, match="'g'"):
+        WorkflowStepGroup(name="g", members=[inside])
+    group = WorkflowStepGroup(name="g", members=[build.step("a")])
+    with pytest.raises(AppError, match="'g'"):
+        build.workflow(group, outside)
+
+    assert inside.container is None and outside.container is None and group.container is None
+
+
+def test_one_identifier_names_one_part_across_the_processes_of_a_workflow(
+        build: _Build, tmp_path: Path) -> None:
+    first, second = build.step("a"), build.step("a")
+    one, other = _process(build, "p1", first), _process(build, "p2", second)
+
+    with pytest.raises(AppError, match="'a'"):
+        _workflow_of(tmp_path, one, other)
+    with pytest.raises(AppError, match="'p1'"):
+        _workflow_of(tmp_path, one, _process(build, "p1"))
+
+    # Each process still holds its own step; neither was taken into a Workflow.
+    assert first.container is one and second.container is other
+    assert one.container is None and other.container is None
+
+
+def test_a_hydrated_workflow_refuses_a_second_part_of_one_identifier(
+        build: _Build, tmp_path: Path) -> None:
+    build.step("a"), build.step("b")
+
+    def entry(name: str) -> dict[str, Any]:
+        """The definition entry of one step of the operation of the same name."""
+        return {"name": name, "operation": name, "process_name": "p", "label": "",
+                "settings": {}, "apply_only": False, "always_run": False, "enabled": True}
+
+    def hydrated(*processes: dict[str, Any]) -> Workflow:
+        """The Workflow its definition states, through its own hydration."""
+        return Workflow.hydrate(
+            {"enabled": True, "config": None, "processes": list(processes)},
+            workflow_id=1, name="wf", applications=[build.application],
+            control=RecordingControl(), runtime=SimpleNamespace(),
+            log=make_db_run_log(tmp_path), run_id=1)
+
+    def process(name: str, *steps: dict[str, Any]) -> dict[str, Any]:
+        """The definition entry of one Application instance holding ``steps``."""
+        return {"name": name, "application": "app", "enabled": True, "config": None,
+                "steps": list(steps)}
+
+    with pytest.raises(AppError, match="'a'"):
+        hydrated(process("p1", entry("a"), entry("a")))
+    with pytest.raises(AppError, match="'a'"):
+        hydrated(process("p1", entry("a")), process("p2", entry("a")))
+    with pytest.raises(AppError, match="'a'"):
+        hydrated(process("p1", {"type": "group", "name": "a", "mode": "sequential",
+                                "enabled": True, "steps": [entry("b")]}, entry("a")))
+
+    workflow = hydrated(process("p1", entry("a")), process("p2", entry("b")))
+    assert list(workflow.steps) == ["a", "b"]
+
+
+def test_a_refused_edit_leaves_the_parts_and_the_workflows_view_of_them_unchanged(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group, b)
+    process = workflow.processes[0]
+    before = (process.contained, group.contained, dict(workflow.steps))
+    same_id, same_group = build.step("b"), WorkflowStepGroup(name="a")
+    nested = WorkflowStepGroup(name="n", members=[build.step("g")])
+
+    with pytest.raises(AppError, match="'b'"):
+        group.insert(same_id, 0)
+    with pytest.raises(AppError, match="'a'"):
+        process.place(same_group)
+    with pytest.raises(AppError, match="'g'"):
+        process.place(nested)
+    with pytest.raises(AppError, match="already has a step or group 'a'"):
+        process.add_step("a", "a")
+
+    assert (process.contained, group.contained, dict(workflow.steps)) == before
+    assert same_id.container is None and same_group.container is None
+    assert nested.container is None
+    assert workflow.steps["a"] is a and workflow.step_named("b") is b
+
+
+def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
+        build: _Build, tmp_path: Path) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    one, other = _process(build, "p1", a, b), _process(build, "p2", c)
+    workflow = _workflow_of(tmp_path, one, other)
+
+    # Its identifier is free once its step is let go, and the step may be held again.
+    one.remove_step("a")
+    assert list(workflow.steps) == ["b", "c"]
+    one.place(a)
+    workflow.move_step_to_process("b", one, other, 0)
+    workflow.renumber()
+
+    assert list(workflow.steps) == ["a", "b", "c"]
+    assert [one.id for one in workflow.steps.values()] == ["a", "b", "c"]
+    assert b.container is other and workflow.steps["b"] is b
+    workflow.direct()
+    assert build.calls.names == ["a", "b", "c"]
