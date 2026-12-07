@@ -23,7 +23,7 @@ from tests.support.workflow_runs import RecordingControl
 
 from rey_lib.config.applications import Application, ApplicationOperation
 from rey_lib.errors.error_utils import AppError
-from rey_lib.run.run import FAILED, NOT_RUN, SUCCEEDED
+from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow import Workflow
 from rey_lib.workflow.workflow_process import WorkflowProcess, WorkflowStepGroup
 from rey_lib.workflow.workflow_step import FROM, ONLY, PENDING, TO, WorkflowPart, WorkflowStep
@@ -82,18 +82,21 @@ class _Build:
         self._implementations[name] = implementation
 
     def step(self, step_id: str, *, fails: bool = False, refuses: bool = False,
-             always_run: bool = False, enabled: bool = True,
+             always_run: bool = False, enabled: bool = True, apply_only: bool = False,
+             skips: bool = False,
              during: Optional[Callable[[Any], None]] = None) -> WorkflowStep:
-        """A step that records its execution, and fails or is refused when told to;
+        """A step that records its execution, and fails, skips or is refused when told to;
         ``during`` is told its Run while it executes."""
         calls = self.calls
 
-        def implementation(_ctx: Any, _log: Any, _settings: Any, run: Any, _step: Any) -> None:
+        def implementation(_ctx: Any, _log: Any, _settings: Any, run: Any, _step: Any) -> Any:
             calls.record(step_id)
             if during is not None:
                 during(run)
             if fails:
                 raise RuntimeError(f"{step_id} failed")
+            if skips:
+                return SimpleNamespace(status="skipped", detail="skipped")
 
         self._operation(step_id, implementation, required=("needed",) if refuses else ())
         self.application = Application(
@@ -102,13 +105,15 @@ class _Build:
         self._ordinal += 1
         return WorkflowStep(id=step_id, process_name="p", label=step_id, ordinal=self._ordinal,
                             application=self.application, operation_name=step_id,
-                            settings={}, always_run=always_run, enabled=enabled)
+                            settings={}, always_run=always_run, enabled=enabled,
+                            apply_only=apply_only)
 
-    def workflow(self, *path: Any, name: str = "wf") -> tuple[Workflow, _Events]:
+    def workflow(self, *path: Any, name: str = "wf", enabled: bool = True,
+                 config: Optional[dict[str, Any]] = None) -> tuple[Workflow, _Events]:
         """A Workflow of one process holding ``path``, with an event observer."""
         process = WorkflowProcess(name="p", application=self.application, config={},
                                   path=list(path))
-        workflow = Workflow(workflow_id=1, name=name, enabled=True, config={},
+        workflow = Workflow(workflow_id=1, name=name, enabled=enabled, config=config or {},
                             processes=[process], control=RecordingControl(),
                             runtime=SimpleNamespace(),
                             log=make_db_run_log(self._tmp_path), run_id=1)
@@ -730,3 +735,162 @@ def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
     assert b.container is other and workflow.steps["b"] is b
     workflow.direct()
     assert build.calls.names == ["a", "b", "c"]
+
+
+# --- The direction's outcome is the Workflow's own state (#2500) ----------------------------
+
+
+def _completions(workflow: Workflow) -> list[str]:
+    """The status of each RUN_COMPLETE record the Workflow's log holds."""
+    return [str(one.get("status")) for one in workflow.log.records()
+            if str(one.get("record_type") or "").upper() == "RUN_COMPLETE"]
+
+
+def _reports_its_own_state(workflow: Workflow, outcome: Optional[str]) -> bool:
+    """Whether the direction's outcome, the lifecycle it left and the Workflow's derived
+    state are one."""
+    return outcome == workflow.run_state == workflow.state
+
+
+def test_a_selected_step_that_is_off_is_not_run_and_the_direction_says_so(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", enabled=False)
+    workflow, events = build.workflow(a, b)
+
+    outcome = workflow.direct(step="b")
+
+    assert outcome == NOT_RUN and _reports_its_own_state(workflow, outcome)
+    assert build.calls.names == []
+    assert b.state == NOT_RUN and a.state == PENDING
+    assert events.events[-1] == "Workflow state: NOT RUN"
+    assert _completions(workflow) == ["not run"]
+
+
+def test_a_selected_apply_only_step_in_a_dry_run_is_not_run_but_a_broader_direction_succeeds(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", apply_only=True)
+    workflow, _events = build.workflow(a, b, config={"execution": {"dry_run": True}})
+
+    outcome = workflow.direct(step="b", apply=False)
+
+    assert outcome == NOT_RUN and _reports_its_own_state(workflow, outcome)
+    assert build.calls.names == [] and b.state == NOT_RUN
+
+    # A broader direction: what is eligible runs, the rest is held back, and it succeeds.
+    outcome = workflow.direct(apply=False)
+
+    assert outcome == SUCCEEDED and _reports_its_own_state(workflow, outcome)
+    assert build.calls.names == ["a"] and _states(a, b) == [SUCCEEDED, NOT_RUN]
+    assert _completions(workflow) == ["not run", "success"]
+
+
+def test_a_selected_group_of_off_steps_is_not_run(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b", enabled=False), build.step("c", enabled=False)
+    group = WorkflowStepGroup(name="g", members=[b, c])
+    workflow, _events = build.workflow(a, group)
+
+    outcome = workflow.direct(step="g")
+
+    assert outcome == NOT_RUN and _reports_its_own_state(workflow, outcome)
+    assert build.calls.names == []
+    assert group.state == NOT_RUN and _states(b, c) == [NOT_RUN, NOT_RUN]
+    assert _completions(workflow) == ["not run"]
+
+
+def test_a_broader_direction_succeeds_while_a_step_is_held_back(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", enabled=False)
+    workflow, _events = build.workflow(a, b)
+
+    outcome = workflow.direct()
+
+    assert outcome == SUCCEEDED and _reports_its_own_state(workflow, outcome)
+    assert build.calls.names == ["a"] and _states(a, b) == [SUCCEEDED, NOT_RUN]
+    assert _completions(workflow) == ["success"]
+
+
+def test_an_enabled_workflow_whose_steps_are_all_held_back_is_not_run(build: _Build) -> None:
+    a, b = build.step("a", apply_only=True), build.step("b", apply_only=True)
+    workflow, events = build.workflow(a, b, config={"execution": {"dry_run": True}})
+
+    outcome = workflow.direct(apply=False)
+
+    assert workflow.enabled and outcome == NOT_RUN and _reports_its_own_state(workflow, outcome)
+    assert build.calls.names == [] and _states(a, b) == [NOT_RUN, NOT_RUN]
+    assert events.events[0] == "Workflow state: RUNNING"
+    assert events.events[-1] == "Workflow state: NOT RUN"
+    assert _completions(workflow) == ["not run"]
+
+
+def test_a_workflow_holding_no_step_is_not_run(build: _Build) -> None:
+    build.step("a")
+    workflow, events = build.workflow()
+
+    outcome = workflow.direct()
+
+    assert outcome == NOT_RUN and _reports_its_own_state(workflow, outcome)
+    assert events.events == ["Workflow state: RUNNING", "Workflow state: NOT RUN"]
+    assert _completions(workflow) == ["not run"]
+
+
+def test_a_direction_whose_steps_all_skip_is_skipped_and_never_translated(
+        build: _Build) -> None:
+    a, b = build.step("a", skips=True), build.step("b", skips=True)
+    workflow, events = build.workflow(a, b)
+
+    outcome = workflow.direct()
+
+    assert outcome == SKIPPED and _reports_its_own_state(workflow, outcome)
+    assert build.calls.names == ["a", "b"] and _states(a, b) == [SKIPPED, SKIPPED]
+    assert events.events[-1] == "Workflow state: SKIPPED"
+    assert _completions(workflow) == ["skipped"]
+
+
+def test_skipped_and_held_back_steps_together_are_not_run(build: _Build) -> None:
+    a, b = build.step("a", skips=True), build.step("b", enabled=False)
+    workflow, _events = build.workflow(a, b)
+
+    outcome = workflow.direct()
+
+    assert outcome == NOT_RUN and _reports_its_own_state(workflow, outcome)
+    assert _states(a, b) == [SKIPPED, NOT_RUN] and _completions(workflow) == ["not run"]
+
+
+def test_a_failure_still_fails_the_direction_with_its_evidence_beside_held_back_steps(
+        build: _Build) -> None:
+    a, b = build.step("a", fails=True), build.step("b", enabled=False)
+    workflow, _events = build.workflow(a, b)
+
+    outcome = workflow.direct()
+
+    assert outcome == FAILED and _reports_its_own_state(workflow, outcome)
+    assert _states(a, b) == [FAILED, NOT_RUN]
+    assert _completions(workflow) == ["failed"]
+    complete = next(one for one in workflow.log.records()
+                    if str(one.get("record_type") or "").upper() == "RUN_COMPLETE")
+    assert complete.get("failed_step_id") == "a" and complete.get("failure_record_id")
+
+
+def test_a_selector_that_cannot_be_resolved_ends_failed_with_no_running_before_it(
+        build: _Build) -> None:
+    a = build.step("a")
+    workflow, events = build.workflow(a)
+
+    with pytest.raises(AppError, match="no step matches identifier 'nope'"):
+        workflow.direct(step="nope")
+
+    assert events.events == ["Workflow state: FAILED"]
+    assert workflow.run_state == FAILED and build.calls.names == []
+    assert a.state == PENDING
+
+
+def test_an_off_workflow_holding_no_step_that_is_on_is_refused_and_stays_idle(
+        build: _Build) -> None:
+    a = build.step("a", enabled=False)
+    workflow, events = build.workflow(a, enabled=False)
+
+    outcome = workflow.direct()
+
+    assert outcome is None and workflow.run_state == "IDLE"
+    assert "Workflow state: RUNNING" not in events.events
+    assert build.calls.names == [] and a.state == PENDING
+    assert _completions(workflow) == ["refused"]

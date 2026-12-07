@@ -21,7 +21,8 @@ step changes the step's own state; it stays in the graph, so the Workflow is
 reusable and a later ``direct`` releases its steps again. The Workflow is RUNNING
 while ``direct`` executes, and refuses a second ``direct`` until it returns. It tells
 its observers each time it or one of its steps changes. ``direct`` returns the
-direction's outcome.
+direction's outcome: the Workflow's own state, derived from the members the direction
+admitted (#2500).
 
 The existing logging is consumed exactly as it is.
 
@@ -117,9 +118,12 @@ class Workflow(WorkflowContainer):
         workflow-wide ordinal order.
     run_state : str
         Its run lifecycle, published as ``state``:
-        ``RUNNING`` while ``direct`` executes; then the direction's outcome,
-        ``SUCCEEDED`` or ``FAILED``, until the next one. ``IDLE`` before the first
-        direction and after a refused one.
+        ``RUNNING`` while ``direct`` executes; then the direction's outcome, the
+        Workflow's own state once the steps it admitted have settled -- ``SUCCEEDED``,
+        ``FAILED``, ``SKIPPED`` or ``NOT RUN`` (#2500) -- until the next one. ``IDLE``
+        before the first direction and after a refused one. A selector that cannot be
+        resolved ends ``FAILED`` with no ``RUNNING`` announced before it; a refused
+        direction announces no ``RUNNING`` at all.
     run_id : int | None
         The Application Run of the application that created this Workflow: its
         link to its live application execution. None where no application did.
@@ -1261,9 +1265,14 @@ class Workflow(WorkflowContainer):
         Returns
         -------
         str | None
-            The direction's outcome: ``SUCCEEDED``, or ``FAILED`` when a released
-            step failed; None for an Off Workflow holding no step that is On,
-            which is recorded as refused and releases nothing (#2168).
+            The direction's outcome, which is the Workflow's own state once the steps
+            it admitted have settled (#2500): ``FAILED`` when a released step failed;
+            ``SUCCEEDED`` when one succeeded; ``SKIPPED`` when every one was skipped;
+            ``NOT RUN`` when none was released (every admitted step held back, or none
+            admitted, as in a Workflow holding no step). A selected step that is held
+            back is not executed and so is not a success. None for an Off Workflow
+            holding no step that is On, which is recorded as refused and releases
+            nothing (#2168).
 
         Raises
         ------
@@ -1304,14 +1313,14 @@ class Workflow(WorkflowContainer):
         to_step: Optional[str],
         metadata: Optional[dict[str, Any]],
     ) -> Optional[str]:
-        """The release itself, while this Workflow is RUNNING (see :meth:`direct`): it
-        becomes RUNNING once the selection is resolved and installed, so what it tells
-        its observers first already states the requested path."""
+        """The release itself (see :meth:`direct`): it becomes RUNNING once the selection
+        is resolved and installed, so what it tells its observers first already states
+        the requested path. A refused direction announces no RUNNING: it runs nothing and
+        the Workflow stays IDLE."""
         name = self.name
         # Off, with no step switched On since (#2168): a governed outcome, reported as a
         # refused run. An Off Workflow holding a step that is On directs it.
         if self.enabled is False and not self.included:
-            self._become(RUNNING)
             return self._refused(ctx, apply=apply)
 
         steps = list(self.steps.values())
@@ -1365,14 +1374,17 @@ class Workflow(WorkflowContainer):
             finally:
                 self.settle_pending()
 
-            # One completion, after the whole declared order has been walked.
+            # One completion, after the whole declared order has been walked. The outcome
+            # is this Workflow's own state, derived from the members the direction
+            # admitted once each has settled (#2500); its record is that state's word.
             run_log.set_nest_level("workflow")
-            if self._first_failure is None:
-                log_run_complete(run_log, "success")
-            else:
+            outcome = self.state
+            if outcome == FAILED:
                 log_run_complete(run_log, "failed", **self._first_failure)
+            else:
+                log_run_complete(run_log, "success" if outcome == SUCCEEDED else outcome.lower())
             run_log.enter_phase("close")
-            return SUCCEEDED if self._first_failure is None else FAILED
+            return outcome
         finally:
             clear_run()
 
