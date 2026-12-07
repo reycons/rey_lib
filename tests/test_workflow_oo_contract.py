@@ -1355,6 +1355,37 @@ def test_each_part_states_its_settings_as_configured_beside_resolved_and_detache
     assert not hasattr(step_module, "configured_and_resolved")
 
 
+# --- The relationships a Workflow states, composed from what its parts state (#2524) -----
+
+
+def test_the_relationships_join_every_line_of_the_whole_and_light_those_of_the_path(
+        build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+    b.set_enabled(False)
+
+    held = workflow.relationships()
+    precedes = [edge for edge in held if edge["kind"] == "precedes"]
+
+    assert [(edge["source"], edge["target"], edge["on_path"]) for edge in precedes] == [
+        (workflow.key, a.key, True), (a.key, b.key, False), (b.key, c.key, False),
+        (a.key, c.key, True)]
+    assert [edge["state"] for edge in precedes if edge["on_path"]] == [a.state, c.state]
+    assert all("state" not in edge for edge in precedes if not edge["on_path"])
+    assert [(edge["source"], edge["target"]) for edge in held if edge["kind"] == "contains"] \
+        == list(dict.fromkeys(workflow.containment()))
+    assert all(edge["on_path"] is False for edge in held if edge["kind"] == "contains")
+
+
+def test_the_relationships_are_composed_by_the_workflow_without_nested_functions() -> None:
+    from types import CodeType
+
+    nested = [one.co_name for one in Workflow.relationships.__code__.co_consts
+              if isinstance(one, CodeType) and not one.co_name.startswith("<")]
+
+    assert nested == []
+
+
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
 
 

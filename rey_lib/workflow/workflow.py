@@ -1002,36 +1002,23 @@ class Workflow(WorkflowContainer):
         converging; a Sequential container's lines follow its participating steps in
         order. This describes execution; it does not run it.
         """
-        relationships: dict[tuple[str, str, str], dict[str, Any]] = {}
-
-        def link(source: str, target: str, kind: str) -> dict[str, Any]:
-            return relationships.setdefault((source, target, kind),
-                                            {"source": source, "target": target, "kind": kind,
-                                             "on_path": False})
-
-        # The hierarchy, as each container states its own members (#2199).
-        for source, target in self.containment():
-            link(source, target, "contains")
-
-        def follows(before: Optional[WorkflowStep], after: WorkflowStep, lit: bool) -> None:
-            edge = link(self.key if before is None else before.key, after.key, "precedes")
-            if lit:
-                edge["on_path"] = True
-                edge["state"] = (NOT_RUN if before is not None
-                                 and before.state == NOT_RUN
-                                 else after.state)
-
         # The execution dependencies between steps, as the containers and their modes
-        # compose them (#2201, #2202): unlit over every step, then lit over the path Run
-        # releases -- its included steps only, so a step that is Off is never on it.
-        for steps, lit in ((set(self.steps.values()), False),
-                           (self._lit_path(), True)):
-            entries, _exits, links = self.execution_links(steps)
-            for entered in entries:
-                follows(None, entered, lit)
-            for before, after in links:
-                follows(before, after, lit)
-        return list(relationships.values())
+        # compose them (#2201, #2202): over every step, and over the path Run releases --
+        # its included steps only, so a step that is Off is never on it. A line is a pair
+        # of steps, None before the first; the path may join steps the whole does not.
+        entries, _exits, links = self.execution_links(set(self.steps.values()))
+        lit_entries, _lit_exits, lit_links = self.execution_links(self._lit_path())
+        lit = dict.fromkeys([*((None, entered) for entered in lit_entries), *lit_links])
+        lines = dict.fromkeys([*((None, entered) for entered in entries), *links, *lit])
+        return [
+            # The hierarchy, as each container states its own members (#2199).
+            *({"source": source, "target": target, "kind": "contains", "on_path": False}
+              for source, target in dict.fromkeys(self.containment())),
+            *({"source": self.key if before is None else before.key, "target": after.key,
+               "kind": "precedes", "on_path": (before, after) in lit,
+               **({"state": NOT_RUN if before is not None and before.state == NOT_RUN
+                   else after.state} if (before, after) in lit else {})}
+              for before, after in lines)]
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
         """The selection an explain gesture on its map names (#1925, #2142): the object of
