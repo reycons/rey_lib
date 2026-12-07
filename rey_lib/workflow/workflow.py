@@ -379,7 +379,7 @@ class Workflow(WorkflowContainer):
         workflow = cls(
             workflow_id=workflow_id,
             name=name,
-            enabled=bool(definition.get("enabled", True)),
+            enabled=definition.get("enabled", True),
             config=configured,
             configured_config=configured,
             processes=(),

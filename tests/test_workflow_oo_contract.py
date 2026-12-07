@@ -1117,6 +1117,63 @@ def test_a_refused_structural_edit_reports_nothing(build: _Build) -> None:
     assert notified == []
 
 
+# --- One reading of On/Off for every part (#2517) ----------------------------------------
+
+
+def test_every_part_reads_an_on_off_as_one_part_reads_it_and_refuses_what_is_no_boolean(
+        build: _Build, tmp_path: Path) -> None:
+    build.step("a")
+    application = build.application
+    parts = (
+        ("step", "s", lambda enabled: WorkflowStep(
+            id="s", process_name="p", label="s", ordinal=0, application=application,
+            operation_name="a", settings={}, enabled=enabled)),
+        ("group", "g", lambda enabled: WorkflowStepGroup(name="g", enabled=enabled)),
+        ("process", "p", lambda enabled: WorkflowProcess(
+            name="p", application=application, config={}, enabled=enabled)),
+        ("workflow", "wf", lambda enabled: Workflow(
+            workflow_id=1, name="wf", enabled=enabled, config={}, processes=[],
+            control=RecordingControl(), runtime=SimpleNamespace(),
+            log=make_db_run_log(tmp_path), run_id=1)),
+    )
+
+    for kind, name, make in parts:
+        assert make(" False ").enabled is False
+        assert make("TRUE").enabled is True
+        for refused in (1, 0, None, "maybe", ""):
+            with pytest.raises(AppError, match=f"{kind} '{name}': enabled must be a boolean"):
+                make(refused)
+
+
+def test_a_container_refuses_an_on_off_that_is_no_boolean_whenever_it_is_set(
+        build: _Build) -> None:
+    group = WorkflowStepGroup(name="g")
+
+    group.enabled = "false"
+
+    assert group.enabled is False
+    with pytest.raises(AppError, match="group 'g': enabled must be a boolean"):
+        group.enabled = "maybe"
+    assert group.enabled is False
+
+
+def test_a_hydrated_workflow_refuses_an_on_off_that_is_no_boolean_instead_of_converting_it(
+        build: _Build, tmp_path: Path) -> None:
+    build.step("a")
+
+    for refused in (1, 0, None, "maybe"):
+        with pytest.raises(AppError, match="workflow 'wf': enabled must be a boolean"):
+            Workflow.hydrate({"enabled": refused, "processes": []}, workflow_id=1, name="wf",
+                             applications=[build.application], control=RecordingControl(),
+                             runtime=SimpleNamespace(), log=make_db_run_log(tmp_path),
+                             run_id=1)
+    workflow = Workflow.hydrate({"enabled": False, "processes": []}, workflow_id=1, name="wf",
+                                applications=[build.application], control=RecordingControl(),
+                                runtime=SimpleNamespace(), log=make_db_run_log(tmp_path),
+                                run_id=1)
+    assert workflow.enabled is False
+
+
 # --- The direction's outcome is the Workflow's own state (#2500) ----------------------------
 
 

@@ -598,9 +598,7 @@ class WorkflowStep(WorkflowPart):
                                          if governed_id is not None else frozenset())
         self.apply_only = apply_only
         self.always_run = always_run
-        if not isinstance(enabled, bool):
-            raise AppError(f"step '{id}': enabled must be a boolean.")
-        self.enabled = enabled
+        self.enabled = self.switched_to(enabled)
         self._state = PENDING
         # Its refusal evidence in the current run (#2283): None unless it refused.
         self._refusal: Optional[dict[str, Any]] = None

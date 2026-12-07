@@ -232,10 +232,15 @@ class WorkflowContainer(WorkflowPart, ABC):
         return self.switch_state != SWITCH_OFF
 
     @enabled.setter
-    def enabled(self, enabled: bool) -> None:
+    def enabled(self, enabled: Any) -> None:
         """Its empty-container setting (``_setting``), as governed or switched -- what it
-        states while it holds no member, and only then."""
-        self._setting = enabled
+        states while it holds no member, and only then. Read as every part reads an
+        On/Off (``switched_to``, #2221): the one place a container refuses what is no boolean.
+
+        Raises:
+            AppError: When ``enabled`` is not a boolean, or the text of one.
+        """
+        self._setting = self.switched_to(enabled)
 
     def member_changed(self, member: Any, origin: WorkflowPart,
                        event: Optional[str]) -> None:
@@ -590,8 +595,6 @@ class WorkflowStepGroup(PathContainer):
             raise AppError("A Workflow step group requires a name.")
         if mode not in GROUP_MODES:
             raise AppError(f"step group '{name}': mode must be sequential or parallel.")
-        if not isinstance(enabled, bool):
-            raise AppError(f"step group '{name}': enabled must be a boolean.")
         self.name = name
         self.mode = mode
         self.enabled = enabled
@@ -1001,10 +1004,8 @@ class WorkflowProcess(PathContainer):
         """
         if not name:
             raise AppError("a workflow process is missing required 'name'.")
-        if not isinstance(enabled, bool):
-            raise AppError(f"process '{name}': enabled must be a boolean.")
-        self.enabled = enabled
         self.name = name
+        self.enabled = enabled
         self.governed_id = governed_id
         self.application = application
         self.config: Optional[dict[str, Any]] = (
