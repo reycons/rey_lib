@@ -68,22 +68,43 @@ _AI_SUBJECT = "ai.settings"
 _TRANSPORT_ENDED = "transport_ended"
 
 
-def _task_ended(message: Mapping[str, Any]) -> bool:
+def _run_under_way(message: Mapping[str, Any]) -> bool | None:
+    """Whether the Run a task's projection states is still under way; None where it states none.
+
+    The Run is AppExecute's own projection of the run the task executes in, carried in the
+    task's projection as ``run``. Its status is the Run's (``RUNNING`` until it finishes),
+    never the task's.
+    """
+    projection = message.get("projection")
+    run = projection.get("run") if isinstance(projection, Mapping) else None
+    if not isinstance(run, Mapping):
+        return None
+    return str(run.get("status") or "").lower() == "running"
+
+
+def _task_ended(message: Mapping[str, Any], run_under_way: bool = False) -> bool:
     """Whether one message ai_app emitted about a task is that task's ending.
 
     A refusal or failure of the task's run, as ai_app answers it (an error with no
     projection, answering ``run``), or the task's own projection once its status is
     past idle and running. An error answering any other command -- a refused edit
     or invoke -- is that operation's, not the task's ending: the task goes on
-    (#2364). The test a wait for a task (``run_to_end``) and a call's relay
-    (``_pushed``) use. ApplicationAI's transport-ending notice (``_TRANSPORT_ENDED``)
-    is not one: the task's outcome is unknown.
+    (#2364). The test a call (``AITaskCall``) applies to what it hears.
+    ApplicationAI's transport-ending notice (``_TRANSPORT_ENDED``) is not one: the
+    task's outcome is unknown.
+
+    The task's ending is not its Run's: the task's status is past running once its
+    execution has answered, while its Run is still written to and then finished. Where a
+    projection states a Run still under way, or ``run_under_way`` -- the call has heard
+    a Run under way -- an error answering ``run``, the ending is the final Run
+    projection that follows, and what comes before it is evidence the call relays.
     """
     if "error" in message and "projection" not in message:
-        return message.get("command") == "run"
+        return message.get("command") == "run" and not run_under_way
     projection = message.get("projection")
     return isinstance(projection, Mapping) and \
-        str(projection.get("status") or "") not in ("", "idle", "running")
+        str(projection.get("status") or "") not in ("", "idle", "running") and \
+        not _run_under_way(message)
 
 
 def resolved_destination(declared: Mapping[str, Sequence[str]],
@@ -242,6 +263,12 @@ class AITaskCall:
         self._ended = False
         self._delivering = False
         self._notice_owed = False
+        # Whether the Run its task executes in has been heard under way (#2364): the
+        # call's ending is the Run's final projection, not the task's earlier status.
+        self._run_under_way = False
+        # How the task ended, as the call heard it: the ending message's projection, or
+        # a refusal of its run. Set when the ending is delivered, before it is relayed.
+        self._outcome: dict[str, Any] | None = None
 
     @property
     def object_id(self) -> str:
@@ -255,18 +282,35 @@ class AITaskCall:
         with self._lock:
             return self._ended
 
+    @property
+    def outcome(self) -> dict[str, Any] | None:
+        """How the task ended, once its ending has been delivered: its ended projection, or
+        ``{"status": "failed", "error"}`` for a refusal ai_app answered; None until then, and
+        where the call ended with no ending heard."""
+        with self._lock:
+            return None if self._outcome is None else dict(self._outcome)
+
     def deliver(self, message: Mapping[str, Any]) -> None:
         """Relay one message ai_app emitted about this call's task, unless the call has ended.
 
-        The run's ending ends the call once it has been relayed. A transport-ending
-        notice that fell due meanwhile is relayed after it on this thread, unless the
-        message was the run's ending or the call was withdrawn.
+        The run's ending ends the call once it has been relayed: the final projection of the
+        Run the task executed in, or a refusal of the run where none was under way. What
+        precedes it -- the task's own completed status while its Run is still written to, an
+        error while its Run is still to be finished -- is relayed and the call goes on. A
+        transport-ending notice that fell due meanwhile is relayed after it on this thread,
+        unless the message was the run's ending or the call was withdrawn.
         """
         with self._lock:
             if self._ended:
                 return
             self._delivering = True
-        ending = _task_ended(message)
+            ending = _task_ended(message, self._run_under_way)
+            under_way = _run_under_way(message)
+            if under_way is not None:
+                self._run_under_way = under_way
+            if ending:
+                self._outcome = (dict(message["projection"]) if "projection" in message else
+                                 {"status": "failed", "error": str(message.get("error") or "")})
         try:
             self._relay(dict(message))
         finally:
@@ -629,8 +673,10 @@ class ApplicationAI:
                    alive: Callable[[], bool] | None = None) -> dict[str, Any] | None:
         """Run one task (``call``) and wait for it to end; how it ended.
 
-        Returns the task's own ended projection, or ``{"status": "failed", "error"}``
-        for a refusal ai_app answered. Each message also goes to ``observe``, where
+        Returns the task's own ended projection -- where it states its Run, the projection
+        that states the Run finished (#2364) -- or ``{"status": "failed", "error"}`` for a
+        refusal ai_app answered with no Run under way (``AITaskCall.outcome``). Each
+        message also goes to ``observe``, where
         given. Returns None when no ending was heard: the transport to this AI's
         ai_app ended or this application closed (its transport-ending notice,
         ``_TRANSPORT_ENDED``), or -- where ``alive`` is given -- an application
@@ -648,20 +694,13 @@ class ApplicationAI:
             AIRequestError: As ``call`` refuses.
             AIUnavailableError: When ai_app cannot be launched or does not attach.
         """
-        ended = threading.Event()
-        outcome: dict[str, Any] = {}
+        heard = threading.Event()
 
         def relay(message: dict[str, Any]) -> None:
-            if message.get(_TRANSPORT_ENDED):
-                # The transport ended before the task did: no outcome was heard, and
-                # none is made up (#2363). The wait ends with nothing recorded.
-                ended.set()
-            elif _task_ended(message):
-                if "projection" in message:
-                    outcome.update(message["projection"])
-                else:
-                    outcome.update(status="failed", error=str(message.get("error") or ""))
-                ended.set()
+            # Whether it is the task's ending, or the transport's notice that no outcome
+            # was heard (#2363), is the call's to say (AITaskCall.outcome, .ended): this
+            # only wakes the wait for whatever it just heard.
+            heard.set()
             if observe is not None:
                 observe(message)
 
@@ -670,7 +709,11 @@ class ApplicationAI:
                                  if subject_reference is not None else {}),
                               **({"coordinates": coordinates} if coordinates is not None else {}))
         try:
-            while not ended.wait(_ALIVE_POLL_SECONDS):
+            while task_call.outcome is None:
+                if heard.wait(_ALIVE_POLL_SECONDS):
+                    heard.clear()
+                if task_call.outcome is not None:
+                    break
                 if task_call.ended or self.ended() or (alive is not None and not alive()):
                     break
         finally:
@@ -683,7 +726,7 @@ class ApplicationAI:
                 if self._calls.get(task_call.object_id) is task_call:
                     del self._calls[task_call.object_id]
         # Empty where no ending was heard: the transport-ending notice, or a wait given up.
-        return dict(outcome) if outcome else None
+        return task_call.outcome
 
     def ended(self) -> bool:
         """Whether this invocation's already-open AI application has ended."""

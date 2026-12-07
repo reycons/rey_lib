@@ -238,6 +238,72 @@ class TestDefect4TerminationIsReleased:
         assert relayed[-1]["projection"]["status"] == "completed"
 
 
+class TestDefect4FinalRunEvidence:
+    """A call is relayed through the final Run projection, not the task's earlier status (#2364).
+
+    The task's own status is past running once its execution has answered, while the Run it
+    executes in is still written to and then finished; ai_app projects both, the Run under
+    its ``run``. Everything up to the Run's final projection is evidence the call relays."""
+
+    @staticmethod
+    def _projection(status: str, run: str, **more: Any) -> dict[str, Any]:
+        """The task's projection as ai_app emits it: its status, and its Run's."""
+        return {"object": "t1", "projection": {"status": status, "run": {"status": run, **more}}}
+
+    def test_a_completed_task_whose_run_is_still_under_way_is_not_the_calls_ending(self) -> None:
+        transports = _Transports()
+        relayed: list[dict[str, Any]] = []
+        application = _application(transports)
+        application.call(object(), "explain", "x", relayed.append)
+
+        transports.transport.emit(self._projection("running", "RUNNING"))
+        transports.transport.emit(self._projection("completed", "RUNNING", stdout="applied\n"))
+        final = self._projection("completed", "SUCCEEDED", stdout="applied\nfinished\n")
+        transports.transport.emit(final)
+        transports.transport.emit(self._projection("completed", "SUCCEEDED", stdout="later\n"))
+        transports.transport.end()
+        _until(application.ended)
+
+        # The opened answer, then each projection up to the Run's final one: none after it.
+        assert relayed[1:] == [self._projection("running", "RUNNING"),
+                               self._projection("completed", "RUNNING", stdout="applied\n"),
+                               final]
+
+    def test_an_error_while_the_run_is_under_way_is_not_the_calls_ending(self) -> None:
+        transports = _Transports()
+        relayed: list[dict[str, Any]] = []
+        application = _application(transports)
+        application.call(object(), "explain", "x", relayed.append)
+        refusal = {"object": "t1", "error": "the run failed", "command": "run"}
+        final = self._projection("failed", "FAILED", stdout="✗ the run failed\n")
+
+        transports.transport.emit(self._projection("running", "RUNNING"))
+        transports.transport.emit(refusal)
+        transports.transport.emit(final)
+        transports.transport.emit(self._projection("failed", "FAILED", stdout="later\n"))
+        transports.transport.end()
+        _until(application.ended)
+
+        assert relayed[1:] == [self._projection("running", "RUNNING"), refusal, final]
+
+    def test_a_wait_returns_the_projection_that_states_the_run_finished(self) -> None:
+        transports = _Transports()
+        application = _application(transports)
+        told: list[dict[str, Any]] = []
+        outcome: list[Any] = []
+        waiting = threading.Thread(target=lambda: outcome.append(application.run_to_end(
+            object(), "explain", "x", observe=told.append)), daemon=True)
+        waiting.start()
+        _until(lambda: any("opened" in one for one in told))
+        final = self._projection("completed", "SUCCEEDED", stdout="finished\n")
+
+        transports.transport.emit(self._projection("completed", "RUNNING", stdout="applied\n"))
+        transports.transport.emit(final)
+        waiting.join(WAIT)
+
+        assert outcome == [final["projection"]]
+
+
 class TestDefect5TransportTermination:
     """The end of ai_app is a transport outcome, never the task's failure.
 
