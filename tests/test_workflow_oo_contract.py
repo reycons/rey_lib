@@ -998,6 +998,125 @@ def test_every_edit_still_tells_the_observers_once_with_the_order_restated(
             == expected
 
 
+# --- A structural edit is reported by the container that changed (#2515) -------------------
+
+
+def test_a_structural_edit_is_reported_through_its_owners_by_the_container_that_changed(
+        build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
+    build.step("d")
+    group = WorkflowStepGroup(name="g", members=[build.step("a")])
+    workflow, _events = build.workflow(group)
+    process = workflow.processes[0]
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+    by_process: list[tuple[Any, Any, Optional[str]]] = []
+    by_workflow: list[tuple[Any, Any, Optional[str]]] = []
+    process_passes_on = process.member_changed
+    workflow_passes_on = workflow.member_changed
+
+    def process_spy(member: Any, origin: Any, event: Optional[str]) -> None:
+        """Keep what the process is told, then pass it on as it always does."""
+        by_process.append((member, origin, event))
+        process_passes_on(member, origin, event)
+
+    def workflow_spy(member: Any, origin: Any, event: Optional[str]) -> None:
+        """Keep what the Workflow is told, then pass it on as it always does."""
+        by_workflow.append((member, origin, event))
+        workflow_passes_on(member, origin, event)
+
+    monkeypatch.setattr(process, "member_changed", process_spy)
+    monkeypatch.setattr(workflow, "member_changed", workflow_spy)
+
+    group.add_step("d", "d")
+
+    assert by_process == [(group, group, None)]
+    assert by_workflow == [(process, group, None)]
+    assert notified == [None]
+
+    by_process.clear()
+    by_workflow.clear()
+    process.remove_group("g")
+
+    assert by_process == []
+    assert by_workflow == [(process, process, None)]
+    assert notified == [None, None]
+
+
+def test_the_workflow_reports_its_own_structural_edit_at_the_root_and_renumber_reports_none(
+        build: _Build, tmp_path: Path) -> None:
+    one = _process(build, "p1", build.step("a"))
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+
+    workflow.renumber()
+
+    assert notified == []
+
+    workflow.add_process("app", "p2")
+
+    assert notified == [None]
+
+
+def test_a_removal_tells_the_observers_after_the_focus_it_leaves_is_reset(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+    process = workflow.processes[0]
+    workflow.focused_step, workflow.focused_process = a, process
+    seen: list[tuple[Any, tuple[str, ...]]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda told, notification=None: seen.append(
+            (told.focused_step, tuple(told.steps)))))
+
+    process.remove_step("a")
+
+    assert seen == [(None, ("b",))]
+
+
+def test_a_step_moved_between_processes_is_reported_once_and_as_held_by_its_destination(
+        build: _Build, tmp_path: Path) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    one, two = _process(build, "p1", a, b), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+    seen: list[tuple[str, list[tuple[str, int]]]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda told, notification=None: seen.append(
+            (a.process.name, [(part.member_name, part.ordinal) for part in sorted(
+                told.held_steps, key=lambda held: held.ordinal)]))))
+
+    workflow.move_step_to_process("a", one, two, 0)
+
+    assert seen == [("p2", [("b", 1), ("a", 2), ("c", 3)])]
+
+
+def test_a_refused_structural_edit_reports_nothing(build: _Build) -> None:
+    build.step("d")
+    workflow, _events = build.workflow(build.step("a"))
+    process = workflow.processes[0]
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+
+    for refused in (lambda: process.add_step("d", "a"),
+                    lambda: process.remove_step("missing"),
+                    lambda: process.move_step("a", 5),
+                    lambda: workflow.add_process("app", ""),
+                    lambda: workflow.move_step_to_process("a", process, process, 0)):
+        with pytest.raises(AppError):
+            refused()
+
+    assert notified == []
+
+
 # --- The direction's outcome is the Workflow's own state (#2500) ----------------------------
 
 

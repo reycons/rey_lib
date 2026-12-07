@@ -657,6 +657,7 @@ class Workflow(WorkflowContainer):
         process = self.member_from(WorkflowProcess.first_entry(name, application))
         self.place(process, after)
         self.renumber()
+        self._changed(self, None)
         return process
 
     def remove_process(self, name: str) -> None:
@@ -678,6 +679,7 @@ class Workflow(WorkflowContainer):
         if self.focused_process is process:
             self.focused_process, self.focused_step = None, None
         self.renumber()
+        self._changed(self, None)
 
     def move_process(self, name: str, to: int) -> None:
         """Move one process to position ``to`` (0-based) among the processes.
@@ -692,6 +694,7 @@ class Workflow(WorkflowContainer):
         self._editing()
         self.move(name, to)
         self.renumber()
+        self._changed(self, None)
 
     def move_step_to_process(self, step: str, source: WorkflowProcess,
                              destination: WorkflowProcess, to: int) -> None:
@@ -730,6 +733,7 @@ class Workflow(WorkflowContainer):
         # Application that does not publish its operation, before anything moves.
         destination.move_in(source, step, to)
         self.renumber()
+        self._changed(self, None)
 
     def require_free_name(self, name: str, what: str) -> None:
         """Refuse a blank name.
@@ -761,15 +765,15 @@ class Workflow(WorkflowContainer):
         return read(application, operation) if callable(read) else None
 
     def renumber(self) -> None:
-        """Restate what a structural edit leaves, and tell the observers.
+        """Restate what a structural edit leaves.
 
         The numbers are already taken: a container numbers the Workflow as it holds its
         members (``WorkflowContainer._contain``, #2216), so ``steps`` follows. What a
         removed step leaves behind is this Workflow's own focus, which is cleared here.
+        The observers are told by the edit itself, which reports its own change (#2325).
         """
         if self.focused_step is not None and self.focused_step.id not in self.steps:
             self.focused_step = None
-        self._changed(self, None)
 
     # -- saving its definition (#1325) ---------------------------------------
 

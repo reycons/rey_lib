@@ -472,6 +472,7 @@ class PathContainer(WorkflowContainer):
             application=application, workflow=workflow)
         self.place(step, after)
         workflow.renumber()
+        self._changed(self, None)
         return step
 
     def remove_step(self, name: str) -> None:
@@ -483,12 +484,14 @@ class PathContainer(WorkflowContainer):
         workflow = self._editing()
         self.take(self.member_of_kind(name, WorkflowStep.member_kind))
         workflow.renumber()
+        self._changed(self, None)
 
     def move_step(self, name: str, to: int) -> None:
         """Move one of its own member steps to position ``to`` (0-based)."""
         workflow = self._editing()
         self.move(self.member_of_kind(name, WorkflowStep.member_kind).member_name, to)
         workflow.renumber()
+        self._changed(self, None)
 
     def add_group(self, name: str, mode: str = "sequential",
                   after: Optional[str] = None) -> "WorkflowStepGroup":
@@ -506,6 +509,7 @@ class PathContainer(WorkflowContainer):
                                  workflow=workflow)
         self.place(group, after)
         workflow.renumber()
+        self._changed(self, None)
         return group
 
     def remove_group(self, name: str) -> None:
@@ -513,12 +517,14 @@ class PathContainer(WorkflowContainer):
         workflow = self._editing()
         self.take(self.member_of_kind(name, WorkflowStepGroup.member_kind))
         workflow.renumber()
+        self._changed(self, None)
 
     def move_group(self, name: str, to: int) -> None:
         """Move one of its own member groups to position ``to`` (0-based)."""
         workflow = self._editing()
         self.move(self.member_of_kind(name, WorkflowStepGroup.member_kind).member_name, to)
         workflow.renumber()
+        self._changed(self, None)
 
     def move_in(self, source: "PathContainer", name: str, to: int) -> None:
         """Take its source's member step ``name`` into its own members at position ``to``
