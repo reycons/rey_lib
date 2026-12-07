@@ -31,7 +31,7 @@ from rey_lib.ai.streaming import AIEvent, AIEventKind
 from rey_lib.ai.task import AITask
 
 from tests.ai_answers import enveloped
-from tests.test_ai_application import _launching, _Transports  # noqa: F401
+from tests.test_ai_application import _AiApp, _launching, _Transports  # noqa: F401
 from tests.test_ai_oo_contract import (
     _ai,
     _application,
@@ -129,17 +129,6 @@ class TestDefect4CompletedRelays:
         assert relayed[told:] == []
 
 
-class _WatchedTransports(_Transports):
-    """The real AppTransports, keeping the watchers it is given: what each was told is its
-    own, so a test can have one told a running list late, as the transports' own concurrent
-    tellings may (``AppTransports.watch``: told the list as it stood when told)."""
-
-    def watch(self, watcher: Any) -> Any:
-        """Keep ``watcher``, and watch as AppTransports does."""
-        self.watchers = [*getattr(self, "watchers", []), watcher]
-        return super().watch(watcher)
-
-
 class TestDefect4TerminationIsReleased:
     """A call that ends is released, whatever its observer does and whenever the transports
     tell what they held (#2364, #161)."""
@@ -200,17 +189,51 @@ class TestDefect4TerminationIsReleased:
 
     def test_a_running_list_told_late_does_not_end_the_calls_of_the_transport_attached_since(
             self) -> None:
-        transports = _WatchedTransports()
-        application = _application(transports)
-        relayed: list[dict[str, Any]] = []
-        application.call(object(), "explain", "x", relayed.append)
+        transports = _Transports()
+        armed, held_up, release = threading.Event(), threading.Event(), threading.Event()
+        first = [True]
 
-        # A telling captured before ai_app was running, handed over after it was attached.
-        for watcher in transports.watchers:
-            watcher([])
-        transports.transport.emit({"object": "t1", "projection": {"status": "completed"}})
+        def earlier_watcher(running: Any) -> None:
+            """A watcher of the same transports, told before ApplicationAI is: the first
+            telling after it is armed is held up in it, so ApplicationAI is told the list
+            that telling captured only once it is released."""
+            if armed.is_set() and first:
+                first.clear()
+                held_up.set()
+                release.wait(WAIT)
+
+        told: list[list[str]] = []
+        transports.watch(earlier_watcher)
+        application = _application(transports)
+        transports.watch(lambda running: told.append([one.ref for one in running]))
+        application.call(object(), "explain", "x", [].append)
+        first_ref = transports.held()[0].ref
+
+        # Another application is held: the transports tell the list as it stands -- ai_app
+        # running -- and that telling is held up.
+        armed.set()
+        opener = threading.Thread(target=lambda: transports.open(_AiApp(), "other"),
+                                  daemon=True)
+        opener.start()
+        assert held_up.wait(WAIT)
+
+        # Meanwhile ai_app ends, is told to have, and the application launches it again and
+        # follows a task on the new one.
+        relayed: list[dict[str, Any]] = []
+        transports.transport.opened = {"opened": {"object": "t2"}}
+        transports.transport.end()
+        _until(application.ended)
+        application.call(object(), "explain", "y", relayed.append)
+        told_before = len(told)
+        release.set()
+        opener.join(WAIT)
+        # The held-up telling reaches ApplicationAI: the list as it stood, before the new
+        # ai_app was held.
+        _until(lambda: any(first_ref in refs for refs in told[told_before:]))
+        transports.transport.emit({"object": "t2", "projection": {"status": "completed"}})
         _until(lambda: len(relayed) == 2)
 
+        # The late telling -- a running list without the new ai_app -- ends nothing of it.
         assert [one for one in relayed if one.get("transport_ended")] == []
         assert relayed[-1]["projection"]["status"] == "completed"
 
