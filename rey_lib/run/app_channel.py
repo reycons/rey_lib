@@ -299,6 +299,21 @@ class LaunchedApp:
         self._loop.call(self._channel.send, message)
         self._mark("command sent")
 
+    def disconnect(self) -> None:
+        """End this launcher's channel to the application and nothing else.
+
+        The application process, its output and any Run it is executing are left
+        as they are; the application sees its channel end. The channel's own
+        close does the ending, on the loop that owns it.
+
+        Raises:
+            StateError: Before the application has attached.
+        """
+        if self._channel is None:
+            raise StateError("the launched application has not attached yet.")
+        self._loop.call(self._channel.close)
+        self._mark("channel disconnected")
+
     def events(self, timeout: Optional[float] = None) -> Iterator[dict[str, Any]]:
         """The application's events, in order, until its channel closes."""
         while True:
@@ -368,18 +383,24 @@ class LaunchedApp:
         (``{"command": "close"}``) and given ``_CLOSE_GRACE_SECONDS`` to end on its
         own; one that has not ended by then, or never attached, is stopped, and
         killed if it has not ended ``_KILL_GRACE_SECONDS`` after that. One
-        that has already ended is not asked.
+        that has already ended is not asked, nor is one whose channel has ended.
         """
         if self._uncarry is not None:
             self._uncarry()
             self._uncarry = None
         if self.run_id is not None and self.exit_code is None:
-            self.send({"command": "close"})
             try:
-                self.wait(timeout=_CLOSE_GRACE_SECONDS)
-            except TimeoutError:
-                # It did not end when asked; it is stopped below.
+                self.send({"command": "close"})
+            except async_runtime.CLOSED_ERRORS:
+                # Its channel has ended (:meth:`disconnect`, or the application's own end
+                # of it): there is no one to ask, so it is stopped below.
                 pass
+            else:
+                try:
+                    self.wait(timeout=_CLOSE_GRACE_SECONDS)
+                except TimeoutError:
+                    # It did not end when asked; it is stopped below.
+                    pass
         self.stop()
         if self.exit_code is None:
             # SIGTERM is cooperative where its application declared a termination
