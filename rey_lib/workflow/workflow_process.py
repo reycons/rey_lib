@@ -144,11 +144,6 @@ class WorkflowContainer(WorkflowPart, ABC):
         return tuple(step for member in self.contained for step in member.held_steps)
 
     @property
-    def held_groups(self) -> tuple["WorkflowStepGroup", ...]:
-        """Every Step Group it holds, nested ones included, in path order."""
-        return tuple(group for member in self.contained for group in member.held_groups)
-
-    @property
     def included(self) -> bool:
         """Whether it takes part in execution: a step it holds is On (#2212, #2338). An
         empty container takes no part, whatever its own empty-container setting."""
@@ -210,12 +205,6 @@ class WorkflowContainer(WorkflowPart, ABC):
         """Have each immediate member check the connections it newly names (#2211)."""
         for member in self.contained:
             member.check_connections(owner, runtime)
-
-    def containment(self) -> list[tuple[str, str]]:
-        """Its containment, by projection key: itself to each member, then what each
-        member contains (#2202)."""
-        return [pair for member in self.contained
-                for pair in ((self.key, member.key), *member.containment())]
 
     # -- its On/Off -------------------------------------------------------------------
 
@@ -657,9 +646,7 @@ class WorkflowStepGroup(PathContainer):
         """This Step Group as a subject (#1955, #2152): its Workflow supplies its identity;
         the group names itself within it -- its name, unique among the Workflow's steps
         and groups."""
-        workflow = self.workflow
-        return {"kind": "workflow_step_group",
-                "workflow": None if workflow is None else workflow.subject_reference(),
+        return {"kind": "workflow_step_group", **super().subject_reference(),
                 "name": self.name}
 
     @property
@@ -687,11 +674,6 @@ class WorkflowStepGroup(PathContainer):
     def switch_label(self) -> str:
         """How a refusal names it."""
         return f"step group '{self.name}'"
-
-    @property
-    def process(self) -> Optional["WorkflowProcess"]:
-        """The Application instance whose path holds it: its container's; None until held."""
-        return None if self.container is None else self.container.application_process
 
     @property
     def application_process(self) -> "WorkflowProcess":
@@ -1062,9 +1044,7 @@ class WorkflowProcess(PathContainer):
     def subject_reference(self) -> dict[str, Any]:
         """This Application path as a subject (#1955, #2152): its Workflow supplies its
         identity; the process names itself within it by its governed name."""
-        return {"kind": "workflow_process",
-                "workflow": None if self.workflow is None else self.workflow.subject_reference(),
-                "name": self.name}
+        return {"kind": "workflow_process", **super().subject_reference(), "name": self.name}
 
     # -- the container contract (#2199) -------------------------------------------
 

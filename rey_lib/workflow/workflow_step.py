@@ -217,6 +217,19 @@ class WorkflowPart(ABC):
         while no container holds it. The Workflow answers itself."""
         return None if self.container is None else self.container.workflow
 
+    @property
+    def process(self) -> Optional["WorkflowProcess"]:
+        """The Application instance it belongs to, as its container answers it: the one
+        whose path holds it; None while no container holds it."""
+        return None if self.container is None else self.container.application_process
+
+    def subject_reference(self) -> dict[str, Any]:
+        """What every part states of itself as a subject (#1955, #2152): its Workflow, which
+        supplies its identity -- None while none holds it. Each part states its kind and
+        the name it carries within that Workflow beside it."""
+        workflow = self.workflow
+        return {"workflow": None if workflow is None else workflow.subject_reference()}
+
     def switched_to(self, enabled: Any) -> bool:
         """The On/Off an explicit switch states (#2221, #2229): a boolean, or the text
         ``true`` or ``false`` in any case, surrounding space ignored -- every input a part
@@ -339,6 +352,18 @@ class WorkflowPart(ABC):
     def contained(self) -> tuple[Any, ...]:
         """Its immediate members: none; a container states its own (#2199, #2225)."""
         return ()
+
+    @property
+    def held_groups(self) -> tuple[Any, ...]:
+        """Every Step Group it holds, nested ones included, in path order: what its members
+        hold, composed; none for a part that holds no members."""
+        return tuple(group for member in self.contained for group in member.held_groups)
+
+    def containment(self) -> list[tuple[str, str]]:
+        """Its containment, by projection key: itself to each member, then what each member
+        contains (#2202); none for a part that holds no members."""
+        return [pair for member in self.contained
+                for pair in ((self.key, member.key), *member.containment())]
 
     def governed(self, kind: str, governed_id: Any) -> Any:
         """Itself when it is a ``kind`` persisted under ``governed_id``, else None; a
@@ -583,10 +608,7 @@ class WorkflowStep(WorkflowPart):
     def subject_reference(self) -> dict[str, Any]:
         """This step as a subject (#1955, #2152): its Workflow supplies its identity; the
         step names itself within it by its authored id."""
-        workflow = self.workflow
-        return {"kind": "workflow_step",
-                "workflow": None if workflow is None else workflow.subject_reference(),
-                "id": self.id}
+        return {"kind": "workflow_step", **super().subject_reference(), "id": self.id}
 
     @classmethod
     def hydrate(
@@ -851,11 +873,6 @@ class WorkflowStep(WorkflowPart):
                 raise ConfigError("A workflow edit names an unavailable connection.") from None
 
     @property
-    def process(self) -> Optional["WorkflowProcess"]:
-        """The Application instance it belongs to: its container's; None until held."""
-        return None if self.container is None else self.container.application_process
-
-    @property
     def member_name(self) -> str:
         """The name a container finds it by: its id."""
         return self.id
@@ -865,20 +882,11 @@ class WorkflowStep(WorkflowPart):
         """The steps it stands for: itself."""
         return (self,)
 
-    @property
-    def held_groups(self) -> tuple[Any, ...]:
-        """The Step Groups it holds: none."""
-        return ()
-
     def number(self, sequence: int) -> int:
         """Take the next number after ``sequence`` as its own (#2216); it holds nothing to
         number. Answers the number it took."""
         self.ordinal = sequence + 1
         return self.ordinal
-
-    def containment(self) -> list[tuple[str, str]]:
-        """What it contains: nothing."""
-        return []
 
     #: A step names weakest (#2225): after the Workflow, an Application and a Step Group.
     selector_precedence = 3

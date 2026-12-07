@@ -25,7 +25,8 @@ from rey_lib.config.applications import Application, ApplicationOperation
 from rey_lib.errors.error_utils import AppError
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow import Workflow
-from rey_lib.workflow.workflow_process import WorkflowProcess, WorkflowStepGroup
+from rey_lib.workflow.workflow_process import (WorkflowContainer, WorkflowProcess,
+                                               WorkflowStepGroup)
 from rey_lib.workflow.workflow_step import FROM, ONLY, PENDING, TO, WorkflowPart, WorkflowStep
 
 _SCHEMA = "https://json-schema.org/draft/2020-12/schema"
@@ -162,6 +163,58 @@ def test_parent_and_children_state_the_containment(build: _Build) -> None:
     assert process.children == (a, group) and group.children == (b,)
     assert process.has_children and not a.has_children
     assert process.children_states == (PENDING, PENDING)
+
+
+def test_every_part_states_its_containment_and_its_held_groups_through_its_members(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[b])
+    workflow, _events = build.workflow(a, group)
+    process = workflow.processes[0]
+
+    assert a.containment() == [] and a.held_groups == ()
+    assert workflow.containment() == [(workflow.key, process.key), (process.key, a.key),
+                                      (process.key, group.key), (group.key, b.key)]
+    assert workflow.held_groups == process.held_groups == group.held_groups == (group,)
+    # One implementation, inherited from the part: no class below it states its own.
+    for owner in (WorkflowContainer, Workflow, WorkflowProcess, WorkflowStepGroup, WorkflowStep):
+        assert "containment" not in vars(owner)
+    for owner in (WorkflowContainer, Workflow, WorkflowProcess, WorkflowStep):
+        assert "held_groups" not in vars(owner)
+
+
+def test_every_part_answers_its_application_instance_as_its_container_answers_it(
+        build: _Build) -> None:
+    a, b, loose = build.step("a"), build.step("b"), build.step("c")
+    group = WorkflowStepGroup(name="g", members=[b])
+    workflow, _events = build.workflow(a, group)
+    process = workflow.processes[0]
+
+    assert a.process is process and group.process is process and b.process is process
+    assert group.application_process is process
+    assert loose.process is None and workflow.process is None
+    for owner in (WorkflowStepGroup, WorkflowStep):
+        assert "process" not in vars(owner)
+
+
+def test_every_part_states_its_subject_through_its_workflow_and_names_itself(
+        build: _Build) -> None:
+    a, b, loose = build.step("a"), build.step("b"), build.step("c")
+    group = WorkflowStepGroup(name="g", members=[b])
+    workflow, _events = build.workflow(a, group)
+    process = workflow.processes[0]
+    subject = {"kind": "workflow", "workflow_id": 1}
+
+    assert workflow.subject_reference() == subject
+    assert a.subject_reference() == {"kind": "workflow_step", "workflow": subject, "id": "a"}
+    assert b.subject_reference() == {"kind": "workflow_step", "workflow": subject, "id": "b"}
+    assert group.subject_reference() == {"kind": "workflow_step_group", "workflow": subject,
+                                         "name": "g"}
+    assert process.subject_reference() == {"kind": "workflow_process", "workflow": subject,
+                                           "name": "p"}
+    assert list(a.subject_reference()) == ["kind", "workflow", "id"]
+    assert list(group.subject_reference()) == ["kind", "workflow", "name"]
+    assert loose.subject_reference() == {"kind": "workflow_step", "workflow": None, "id": "c"}
 
 
 # --- Step execution and state transitions ----------------------------------------------
