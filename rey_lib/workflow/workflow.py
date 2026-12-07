@@ -370,8 +370,7 @@ class Workflow(WorkflowContainer):
             AppError: When an Application entry names an Application that is not
                 present, or any object of the graph is refused.
         """
-        if not isinstance(definition, Mapping):
-            raise AppError(f"workflow '{name}': its definition is not an object.")
+        cls.require_object(definition)
         by_name = {application.name: application for application in applications}
         configured = definition.get("config")
         # Its own On/Off is a container's (#2168): an Off Workflow is constructed like
@@ -405,8 +404,7 @@ class Workflow(WorkflowContainer):
             AppError: When the entry is not an object, or names an Application this
                 Workflow was not constructed with.
         """
-        if not isinstance(entry, Mapping):
-            raise AppError(f"workflow '{self.name}': a process entry is not an object.")
+        self.require_object(entry)
         application = self._applications.get(str(entry.get("application") or ""))
         if application is None:
             raise AppError(

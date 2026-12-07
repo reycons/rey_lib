@@ -1174,6 +1174,53 @@ def test_a_hydrated_workflow_refuses_an_on_off_that_is_no_boolean_instead_of_con
     assert workflow.enabled is False
 
 
+# --- One statement that a definition entry is an object (#2520) --------------------------
+
+
+def test_every_part_inherits_the_one_statement_that_a_definition_entry_is_an_object(
+        build: _Build) -> None:
+    classes = (WorkflowStep, WorkflowStepGroup, WorkflowProcess, Workflow)
+
+    for part in classes:
+        assert "require_object" not in vars(part)
+        assert part.require_object.__func__ is WorkflowStep.require_object.__func__
+        part.require_object({})
+        with pytest.raises(AppError):
+            part.require_object([])
+
+
+def test_the_three_consumers_refuse_what_is_no_object_in_the_one_wording(
+        build: _Build, tmp_path: Path) -> None:
+    workflow, _events = build.workflow(build.step("a"))
+    process = workflow.processes[0]
+
+    for entry in ("text", ["a"], None, 3):
+        said = (f"definition entry {entry!r} is not an object: a definition entry "
+                f"must be an object.")
+        with pytest.raises(AppError) as hydrate:
+            Workflow.hydrate(entry, workflow_id=1, name="wf", applications=[build.application],
+                             control=RecordingControl(), runtime=SimpleNamespace(),
+                             log=make_db_run_log(tmp_path), run_id=1)
+        with pytest.raises(AppError) as member_of_workflow:
+            workflow.member_from(entry)
+        with pytest.raises(AppError) as member_of_path:
+            process.member_from(entry, application=build.application, workflow=workflow)
+        assert said in str(hydrate.value)
+        assert said in str(member_of_workflow.value)
+        assert said in str(member_of_path.value)
+
+
+def test_a_definition_entry_that_is_an_object_is_still_made_into_its_member(
+        build: _Build) -> None:
+    workflow, _events = build.workflow(build.step("a"))
+    process = workflow.processes[0]
+    entry = process.persisted()["path"][0]
+
+    member = process.member_from(entry, application=build.application, workflow=workflow)
+
+    assert isinstance(member, WorkflowStep)
+
+
 # --- The direction's outcome is the Workflow's own state (#2500) ----------------------------
 
 

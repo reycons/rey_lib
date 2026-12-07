@@ -451,8 +451,7 @@ class PathContainer(WorkflowContainer):
         Raises:
             AppError: When the entry is not a mapping, or the member refuses it.
         """
-        if not isinstance(entry, Mapping):
-            raise AppError("A Workflow definition path member is an object.")
+        PathContainer.require_object(entry)
         kind = WorkflowStepGroup if entry.get("type") == "group" else WorkflowStep
         return kind.hydrate(entry, application=application, workflow=workflow)
 

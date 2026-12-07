@@ -245,6 +245,20 @@ class WorkflowPart(ABC):
                            f"boolean.")
         return enabled
 
+    @classmethod
+    def require_object(cls, entry: Any) -> None:
+        """The one statement that a definition entry is an object (#2520): every part
+        reads its definition from entries that are mappings, and every part states the
+        refusal of one that is not in these words, reached from the class or an instance.
+
+        Raises:
+            AppError: When ``entry`` is not a mapping, naming the entry and the
+                requirement.
+        """
+        if not isinstance(entry, Mapping):
+            raise AppError(f"definition entry {entry!r} is not an object: a definition "
+                           f"entry must be an object.")
+
     @property
     def container_key(self) -> Optional[str]:
         """The projection key of the container holding it, None for the Workflow (#2206):
