@@ -780,8 +780,9 @@ class WorkflowStep(WorkflowPart):
         if self._directing():
             raise AppError(f"step '{self.id}' cannot be edited while its workflow runs.")
         # Its own setting only: its containers' state is derived from it when asked
-        # (#2200); nothing else changes.
+        # (#2200); nothing else changes. It reports its own change (#2325).
         self.enabled = self.switched_to(enabled)
+        self._changed(self, None)
 
     @property
     def state(self) -> str:
