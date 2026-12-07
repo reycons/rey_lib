@@ -826,6 +826,82 @@ def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
     assert build.calls.names == ["a", "b", "c"]
 
 
+# --- A taken name is refused where the container holds the member (#2516) ------------------
+
+
+def test_an_added_step_or_group_of_a_taken_name_is_refused_by_the_container_holding_it(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group, b)
+    process = workflow.processes[0]
+    before = (process.contained, group.contained, dict(workflow.steps),
+              [(one.member_name, one.ordinal) for one in (*workflow.held_steps,
+                                                           *workflow.held_groups)])
+
+    # A name a nested part has, one of its own siblings has, and one another container has.
+    with pytest.raises(AppError, match="workflow 'wf' already has a step or group 'a'"):
+        process.add_step("a", "a")
+    with pytest.raises(AppError, match="workflow 'wf' already has a step or group 'a'"):
+        process.add_group("a")
+    with pytest.raises(AppError, match="cannot hold two members named 'b'"):
+        process.add_step("b", "b")
+    with pytest.raises(AppError, match="cannot hold two members named 'g'"):
+        process.add_group("g")
+    with pytest.raises(AppError, match="workflow 'wf' already has a step or group 'b'"):
+        group.add_step("a", "b")
+
+    assert (process.contained, group.contained, dict(workflow.steps),
+            [(one.member_name, one.ordinal) for one in (*workflow.held_steps,
+                                                         *workflow.held_groups)]) == before
+    assert a.container is group and b.container is process and group.container is process
+
+    # A name that is free is held as before.
+    added = process.add_step("b", "c")
+    assert added.container is process and workflow.steps["c"] is added
+
+
+def test_an_added_process_of_a_taken_name_is_refused_by_its_workflow_holding_it(
+        build: _Build, tmp_path: Path) -> None:
+    first = _process(build, "p1", build.step("a"))
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={}, processes=[first],
+                        control=RecordingControl(), runtime=SimpleNamespace(),
+                        log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+    before = (workflow.processes, dict(workflow.steps),
+              [(one.name, one.ordinal) for one in workflow.processes])
+
+    with pytest.raises(AppError, match="workflow 'wf' cannot hold two members named 'p1'"):
+        workflow.add_process("app", "p1")
+
+    assert (workflow.processes, dict(workflow.steps),
+            [(one.name, one.ordinal) for one in workflow.processes]) == before
+    assert first.container is workflow
+
+    # A name that is free is held as before.
+    second = workflow.add_process("app", "p2")
+    assert workflow.processes == (first, second) and second.container is workflow
+
+
+def test_a_blank_name_is_refused_before_any_part_is_made(
+        build: _Build, tmp_path: Path) -> None:
+    a = build.step("a")
+    process = _process(build, "p1", a)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={}, processes=[process],
+                        control=RecordingControl(), runtime=SimpleNamespace(),
+                        log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+
+    with pytest.raises(AppError, match="needs a name"):
+        process.add_step("a", " ")
+    with pytest.raises(AppError, match="needs a name"):
+        process.add_group("")
+    with pytest.raises(AppError, match="a new process needs a name"):
+        workflow.add_process("app", " ")
+
+    assert process.contained == (a,) and workflow.processes == (process,)
+
+
 # --- The direction's outcome is the Workflow's own state (#2500) ----------------------------
 
 

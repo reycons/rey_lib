@@ -653,10 +653,9 @@ class Workflow(WorkflowContainer):
         self._editing()
         if not str(name or "").strip():
             raise AppError(f"workflow '{self.name}': a new process needs a name.")
-        if any(one.name == name for one in self.processes):
-            raise AppError(f"workflow '{self.name}' already has a process '{name}'.")
         # Constructed as every Application instance is (#2215): from its entry; held after
-        # ``after`` or at the end, as every container places a member.
+        # ``after`` or at the end, as every container places a member -- which refuses a
+        # name it already holds (``_adopt``), before it holds the process.
         process = self.member_from(WorkflowProcess.first_entry(name, application))
         self.place(process, after)
         self.renumber()
@@ -735,18 +734,17 @@ class Workflow(WorkflowContainer):
         self.renumber()
 
     def require_free_name(self, name: str, what: str) -> None:
-        """Refuse a blank name, or one a step or group of this Workflow already has.
+        """Refuse a blank name.
 
-        Steps and Step Groups share one namespace in a Workflow: a selection names
-        either (#2132).
+        Whether a name is taken is the container's to refuse where it holds the member
+        (``WorkflowContainer._adopt``, #2507): Steps and Step Groups share one namespace
+        in a Workflow, a selection names either (#2132).
 
         Raises:
-            AppError: For a blank or taken name.
+            AppError: For a blank name.
         """
         if not str(name or "").strip():
             raise AppError(f"{what} needs a name.")
-        if name in self.steps or any(one.name == name for one in self.held_groups):
-            raise AppError(f"workflow '{self.name}' already has a step or group '{name}'.")
 
     def refuse_edit_while_directing(self) -> None:
         """Refuse an edit of the definition while a direction runs (#1325).

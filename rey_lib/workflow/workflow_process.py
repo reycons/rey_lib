@@ -113,8 +113,9 @@ class WorkflowContainer(WorkflowPart, ABC):
         names, and what a member new to it holds -- itself, its steps and its groups --
         states none that the Workflow it belongs to (itself, while it belongs to none)
         already holds, nor one another new member states. Steps and Step Groups share
-        one namespace, as ``Workflow.require_free_name`` guards it when one is added.
-        Every member is accepted before any is held, so a refusal changes nothing.
+        one namespace, which the Workflow owns. This is where a name taken is refused,
+        however a member new to it comes to be held: constructed, hydrated or added. Every
+        member is accepted before any is held, so a refusal changes nothing.
 
         Raises:
             AppError: For two members of one name, or a name already held.

@@ -728,7 +728,7 @@ class TestTheWorkflowDefinitionIsEditedLive:
 
     @pytest.mark.parametrize(("application", "name", "after", "refusal"), [
         ("fixture_app", "", None, "needs a name"),
-        ("fixture_app", "second", None, "already has a process 'second'"),
+        ("fixture_app", "second", None, "cannot hold two members named 'second'"),
         ("fixture_app", "new", "nowhere", "holds no process 'nowhere'"),
         ("other_app", "new", None, "'other_app' is not published for this workflow"),
     ])
