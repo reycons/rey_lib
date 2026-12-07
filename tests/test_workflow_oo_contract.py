@@ -411,6 +411,92 @@ def test_a_new_selection_replaces_the_executed_direction(build: _Build) -> None:
     assert workflow.processes[0].participating == (a,)
 
 
+def test_the_first_running_notification_states_the_requested_selection(
+        build: _Build) -> None:
+    seen: list[tuple[bool, bool, Optional[str]]] = []
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+
+    def probe(told: Workflow, notification: Optional[str] = None) -> None:
+        """Keep the path and boundary the Workflow states as it announces RUNNING."""
+        if notification == "Workflow state: RUNNING":
+            seen.append((told.on_path(a), told.on_path(b), b.run_boundary))
+
+    workflow.observe(SimpleNamespace(changed=probe))
+
+    workflow.direct(step="b")
+
+    assert seen == [(False, True, ONLY)]
+
+
+# --- Edit reports (#2501, #2502) -----------------------------------------------------------
+
+
+def test_a_group_mode_edit_is_reported_through_its_owner_by_the_group(
+        build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
+    group = WorkflowStepGroup(name="g", members=[build.step("a")])
+    workflow, events = build.workflow(group)
+    process = workflow.processes[0]
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+    told: list[tuple[Any, Any, Optional[str]]] = []
+    passed_on = process.member_changed
+
+    def spy(member: Any, origin: Any, event: Optional[str]) -> None:
+        """Keep what the group's owner is told, then pass it on as it always does."""
+        told.append((member, origin, event))
+        passed_on(member, origin, event)
+
+    monkeypatch.setattr(process, "member_changed", spy)
+
+    group.update("mode", "parallel")
+
+    assert group.mode == "parallel"
+    assert told == [(group, group, None)]
+    assert notified == [None]
+    assert events.events == []
+
+
+def test_a_step_switch_is_reported_through_its_owner_by_the_step(
+        build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = build.step("a")
+    workflow, events = build.workflow(a)
+    process = workflow.processes[0]
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+    told: list[tuple[Any, Any, Optional[str]]] = []
+    passed_on = process.member_changed
+
+    def spy(member: Any, origin: Any, event: Optional[str]) -> None:
+        """Keep what the step's owner is told, then pass it on as it always does."""
+        told.append((member, origin, event))
+        passed_on(member, origin, event)
+
+    monkeypatch.setattr(process, "member_changed", spy)
+
+    a.set_enabled(False)
+
+    assert not a.enabled
+    assert told == [(a, a, None)]
+    assert notified == [None]
+    assert events.events == []
+
+
+def test_a_refused_step_switch_changes_and_reports_nothing(build: _Build) -> None:
+    a = build.step("a")
+    workflow, _events = build.workflow(a)
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+
+    with pytest.raises(AppError):
+        a.set_enabled("maybe")
+
+    assert a.enabled and notified == []
+
+
 # --- Current Run association (#2339) -----------------------------------------------------
 
 
