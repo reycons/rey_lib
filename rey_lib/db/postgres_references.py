@@ -1029,7 +1029,8 @@ class _ValueFlow:
     def _assigned(self, kind: str, node: dict[str, Any]) -> tuple[list[int], set[str]]:
         """The datums a statement assigns, and the arguments a CALL only gives back."""
         if kind == "assign":
-            return [int(node["varno"])], set()
+            # The parse library omits a zero: datum 0, the first parameter, has no varno.
+            return [int(node.get("varno", 0))], set()
         if kind == "getdiag":
             return [int((item.get("PLpgSQL_diag_item") or {}).get("target"))
                     for item in node.get("diag_items") or ()
@@ -1057,7 +1058,8 @@ class _ValueFlow:
             return []
         kind, value = next(iter(target.items()))
         if kind == "PLpgSQL_row":
-            return [int(one["varno"]) for one in value.get("fields") or ()]
+            # The parse library omits a zero: datum 0, the first parameter, has no varno.
+            return [int(one.get("varno", 0)) for one in value.get("fields") or ()]
         return [int(value["dno"])] if value.get("dno") is not None else []
 
     def _call_outputs(self, node: dict[str, Any]) -> tuple[list[int], set[str]]:

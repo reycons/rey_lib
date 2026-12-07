@@ -164,3 +164,52 @@ def test_values_are_staged_as_derivations_to_and_from_the_member() -> None:
                and one["to_member_name"] == "v_count")
     assert (row["resolution"], row["to_object_name"], row["evidence"]) == (
         "exact", "p_trace", "routine_definition")
+
+
+# The parse library leaves out an integer field whose value is zero; the first
+# parameter is datum 0, so every reference to it arrives without its varno (#2506).
+INTO_TEXT = (FIXTURES / "first_parameter_procedure.sql").read_text()
+ASSIGNED_TEXT = (FIXTURES / "first_parameter_assigned_procedure.sql").read_text()
+NONZERO_TEXT = (FIXTURES / "second_parameter_procedure.sql").read_text()
+
+
+def test_returning_into_the_first_parameter_is_an_assignment_of_it() -> None:
+    analysis = analyse_routine(INTO_TEXT, "plpgsql")
+    assert analysis.status != "unparsed"
+    statements = _by_path(analysis)
+    assert statements["1"].assigns == {"p_first"}
+    assert statements["1"].uses == {}
+    assert {"p_first", "p_second"} <= analysis.variables
+
+
+def test_direct_assignment_of_the_first_parameter_is_an_assignment_of_it() -> None:
+    analysis = analyse_routine(ASSIGNED_TEXT, "plpgsql")
+    assert analysis.status != "unparsed"
+    statements = _by_path(analysis)
+    at = lambda path: _ordinal(analysis, path)  # noqa: E731
+    assert statements["1"].assigns == {"p_first"}
+    assert statements["1"].uses == {}
+    # Only the assignment before it reaches each use, never the initial value.
+    assert statements["2"].uses == {"p_first": {at("1")}}
+    assert statements["3"].assigns == {"p_first"}
+    assert statements["3"].uses == {"p_first": {at("1")}, "p_second": {at("2")}}
+
+
+def test_an_explicit_nonzero_varno_is_read_as_given() -> None:
+    analysis = analyse_routine(NONZERO_TEXT, "plpgsql")
+    assert analysis.status != "unparsed"
+    statements = _by_path(analysis)
+    at = lambda path: _ordinal(analysis, path)  # noqa: E731
+    assert statements["1"].assigns == {"p_second"}                # RETURNING INTO, varno 1
+    assert statements["1"].uses == {"p_first": {0}}
+    assert statements["2"].assigns == {"p_third"}                 # :=, varno 2
+    assert statements["2"].uses == {"p_second": {at("1")}}
+    assert statements["3"].assigns == {"p_second", "p_third"}     # one INTO, varnos 1 and 2
+
+
+def test_one_into_naming_the_first_and_a_later_parameter_assigns_both() -> None:
+    analysis = analyse_routine(INTO_TEXT, "plpgsql")
+    statements = _by_path(analysis)
+    assert statements["3"].assigns == {"p_first", "p_second"}
+    at = lambda path: _ordinal(analysis, path)  # noqa: E731
+    assert statements["4"].uses == {"p_first": {at("3")}, "p_second": {at("3")}}
