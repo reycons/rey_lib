@@ -689,13 +689,13 @@ class WorkflowStepGroup(PathContainer):
 
     def update(self, name: str, value: Any) -> None:
         """Edit this group's execution mode; the Workflow's Save persists it."""
-        workflow = self._editing()
+        self._editing()
         if name != "mode":
             raise AppError(f"step group '{self.name}': no setting {name!r}.")
         if value not in GROUP_MODES:
             raise AppError(f"step group '{self.name}': invalid mode {value!r}.")
         self.mode = value
-        workflow.definition_changed()
+        self._changed(self, None)
 
     def form(self) -> list[dict[str, Any]]:
         """Its On/Off and mode, through the existing object editor."""
