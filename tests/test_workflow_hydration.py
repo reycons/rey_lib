@@ -598,7 +598,7 @@ class TestALiveStepIsEditedThroughItsContract:
             export.update("colour", "red")
         workflow._running.acquire()
         try:
-            with pytest.raises(AppError, match="while its workflow runs"):
+            with pytest.raises(AppError, match="while it runs"):
                 export.update("limit", "1")
         finally:
             workflow._running.release()

@@ -719,11 +719,6 @@ class WorkflowStep(WorkflowPart):
                 "label": "", "settings": deepcopy(sample),
                 "apply_only": False, "always_run": False, "enabled": True}
 
-    def _directing(self) -> bool:
-        """Whether its Workflow is running a direction now."""
-        workflow = self.workflow
-        return workflow is not None and workflow.directing
-
     def facts(self) -> list[dict[str, str]]:
         """What this step is, as its editor states it (#1325): label and value, in order.
 
@@ -799,8 +794,9 @@ class WorkflowStep(WorkflowPart):
 
     def set_enabled(self, enabled: Any) -> None:
         """Edit this step's execution toggle through its existing Workflow editor."""
-        if self._directing():
-            raise AppError(f"step '{self.id}' cannot be edited while its workflow runs.")
+        workflow = self.workflow
+        if workflow is not None:
+            workflow.refuse_edit_while_directing()
         # Its own setting only: its containers' state is derived from it when asked
         # (#2200); nothing else changes. It reports its own change (#2325).
         self.enabled = self.switched_to(enabled)
@@ -1052,8 +1048,9 @@ class WorkflowStep(WorkflowPart):
         if spec is None:
             raise AppError(
                 f"step '{self.id}': operation '{self.operation.name}' has no setting '{name}'.")
-        if self._directing():
-            raise AppError(f"step '{self.id}' cannot be edited while its workflow runs.")
+        workflow = self.workflow
+        if workflow is not None:
+            workflow.refuse_edit_while_directing()
         configured = deepcopy(self.configured_settings)
         if (spec or {}).get("type") == "array" and isinstance(value, str):
             # A list of single values arrives as one comma-separated line.
@@ -1065,7 +1062,6 @@ class WorkflowStep(WorkflowPart):
             _clear_at(configured, path)
         else:
             _set_at(self.id, configured, path, _from_text(self.id, name, value, spec or {}))
-        workflow = self.workflow
         resolved = (workflow.resolved_settings(configured) if workflow is not None
                     else deepcopy(configured))
         before_unknown, before = contract_review(schema, to_plain_data(self.settings))

@@ -602,6 +602,42 @@ def test_the_steps_of_one_direction_share_its_data_and_metadata(build: _Build) -
     assert a.current_run.parent_run_id == workflow.run_id
 
 
+# --- The edit refusal while a direction runs is the Workflow's alone (#2512) -------------
+
+
+def test_an_attached_step_is_refused_an_edit_by_its_workflow_while_it_directs(
+        build: _Build) -> None:
+    refusals: list[str] = []
+
+    def attempt(_run: Any) -> None:
+        with pytest.raises(AppError) as refused:
+            a.set_enabled(False)
+        refusals.append(str(refused.value))
+
+    a = build.step("a", during=attempt)
+    workflow, _events = build.workflow(a)
+
+    workflow.direct()
+
+    assert refusals == ["workflow 'wf' cannot be edited while it runs."]
+    assert a.enabled is True
+    a.set_enabled(False)
+    assert a.enabled is False
+
+
+def test_a_detached_step_remains_editable(build: _Build) -> None:
+    a = build.step("a")
+
+    a.set_enabled(False)
+
+    assert a.workflow is None
+    assert a.enabled is False
+
+
+def test_a_step_states_no_directing_check_of_its_own(build: _Build) -> None:
+    assert not hasattr(build.step("a"), "_directing")
+
+
 # --- Relationship state (#2344) ----------------------------------------------------------
 
 

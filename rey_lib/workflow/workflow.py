@@ -650,7 +650,7 @@ class Workflow(WorkflowContainer):
                 ``after`` naming no process, or an application this Workflow was
                 not hydrated with.
         """
-        self.refuse_edit_while_directing()
+        self._editing()
         if not str(name or "").strip():
             raise AppError(f"workflow '{self.name}': a new process needs a name.")
         if any(one.name == name for one in self.processes):
@@ -675,7 +675,7 @@ class Workflow(WorkflowContainer):
         Raises:
             AppError: While a direction runs, or when no process has that name.
         """
-        self.refuse_edit_while_directing()
+        self._editing()
         process = self.member(name)
         self.take(process)
         if self.focused_process is process:
@@ -692,7 +692,7 @@ class Workflow(WorkflowContainer):
             AppError: While a direction runs, when no process has that name, or
                 ``to`` names no position.
         """
-        self.refuse_edit_while_directing()
+        self._editing()
         self.move(name, to)
         self.renumber()
 
@@ -720,7 +720,7 @@ class Workflow(WorkflowContainer):
                 step of that name, the destination's application does not publish
                 the step's operation, or ``to`` names no position.
         """
-        self.refuse_edit_while_directing()
+        self._editing()
         for process in (source, destination):
             if not any(one is process for one in self.processes):
                 raise AppError(
@@ -855,7 +855,7 @@ class Workflow(WorkflowContainer):
                 for every process and step.
             ConfigError: When this Workflow holds no Control to save through.
         """
-        self.refuse_edit_while_directing()
+        self._editing()
         if self.control is None:
             raise ConfigError(f"workflow '{self.name}' has no control database to save to.")
         from rey_lib.db.connection import connection_owner
