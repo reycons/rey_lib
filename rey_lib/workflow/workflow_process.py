@@ -37,7 +37,7 @@ from rey_lib.logs import AppLogger
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
     PENDING, RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
-    configured_and_resolved, definition_section, fixed_field, setting_form,
+    definition_section, fixed_field, setting_form,
 )
 
 if TYPE_CHECKING:
@@ -163,7 +163,14 @@ class WorkflowContainer(WorkflowPart, ABC):
     def included(self) -> bool:
         """Whether it takes part in execution: a step it holds is On (#2212, #2338). An
         empty container takes no part, whatever its own empty-container setting."""
-        return any(step.enabled for step in self.held_steps)
+        return any(step.included for step in self.held_steps)
+
+    def configured_and_resolved(self) -> dict[str, Any]:
+        """Its config, as configured and as resolved (#1325, #2523): ``configured`` keeps
+        the {} expressions the configuration states; ``resolved`` is what the run uses.
+        Detached, so the snapshot never holds a path into its state."""
+        return {"configured": deepcopy(dict(self.configured_config or {})),
+                "resolved": deepcopy(dict(self.config or {}))}
 
     def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
         """Its own controls and every member's, each by its projection key (#2204)."""
@@ -752,9 +759,9 @@ class WorkflowStepGroup(PathContainer):
                 "expanded": self.workflow.shows_members(self)}
 
     def explained(self) -> dict[str, Any]:
-        """Itself as an explain gesture names it (#1925, #2204)."""
-        return {"member_kind": "step_group", "label": self.name, "mode": self.mode,
-                "ordinal": self.ordinal}
+        """Itself as an explain gesture names it (#1925, #2204): its mode and number beside
+        what every part states."""
+        return {**super().explained(), "mode": self.mode, "ordinal": self.ordinal}
 
     def persisted(self, identified: bool) -> dict[str, Any]:
         """Its definition entry, its members' entries within it (#2132, #2204): with its
@@ -1094,7 +1101,7 @@ class WorkflowProcess(PathContainer):
             "switch_state": self.switch_state,
             "included": self.included,
             "on_path": self.workflow.on_path(self),
-            "config": configured_and_resolved(self.configured_config, self.config),
+            "config": self.configured_and_resolved(),
             "facts": self.facts(),
             "fields": self.fields(),
             "form": self.form(),
@@ -1109,9 +1116,10 @@ class WorkflowProcess(PathContainer):
                 "steps": self.step_reads()}
 
     def explained(self) -> dict[str, Any]:
-        """Itself as an explain gesture names it (#1925, #2204)."""
-        return {"member_kind": "process", "label": self.name,
-                "application": self.application.name, "ordinal": self.ordinal}
+        """Itself as an explain gesture names it (#1925, #2204): its Application and number
+        beside what every part states."""
+        return {**super().explained(), "application": self.application.name,
+                "ordinal": self.ordinal}
 
     def persisted(self, identified: bool) -> dict[str, Any]:
         """Its definition entry, its path members' entries within it (#2165, #2204): with

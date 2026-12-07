@@ -1287,6 +1287,74 @@ def test_a_direction_refused_as_a_run_leaves_the_valid_selection_as_it_was(
     assert workflow.run_boundary_of(b) is None
 
 
+# --- Explanation, inclusion and settings stated once by their owners (#2523) -------------
+
+
+def test_every_part_is_explained_by_its_own_kind_and_name_beside_what_only_it_states(
+        build: _Build) -> None:
+    a = build.step("a")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group)
+    process = workflow.processes[0]
+
+    assert workflow.explained() == {"member_kind": "workflow", "label": workflow.name}
+    assert process.explained() == {"member_kind": "process", "label": process.name,
+                                   "application": process.application.name,
+                                   "ordinal": process.ordinal}
+    assert group.explained() == {"member_kind": "group", "label": "g", "mode": group.mode,
+                                 "ordinal": group.ordinal}
+    assert a.explained() == {"member_kind": "step", "label": "a",
+                             "operation": a.operation.name, "ordinal": a.ordinal}
+    assert workflow.explain(group.key)["identity"]["member_kind"] == group.member_kind
+
+
+def test_a_step_states_that_it_is_included_and_every_container_follows_its_steps(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group, b)
+    process = workflow.processes[0]
+
+    assert [part.included for part in (a, b, group, process, workflow)] == [True] * 5
+
+    a.set_enabled(False)
+
+    assert a.included is False
+    assert a.projection()["included"] is False
+    assert group.domain_read()["included"] is False
+    assert process.included is True
+
+    b.set_enabled(False)
+
+    assert process.projection()["included"] is False
+    assert workflow.projection(SimpleNamespace())["included"] is False
+
+
+def test_each_part_states_its_settings_as_configured_beside_resolved_and_detached(
+        build: _Build) -> None:
+    import rey_lib.workflow.workflow_step as step_module
+
+    a = build.step("a")
+    workflow, _events = build.workflow(a)
+    process = workflow.processes[0]
+    a.configured_settings, a.settings = {"s": "{x}"}, {"s": "one"}
+    process.configured_config, process.config = {"p": "{y}"}, {"p": "two"}
+    workflow.configured_config, workflow.config = {"w": "{z}"}, {"w": "three"}
+
+    stated = {"step": a.configured_and_resolved(), "process": process.configured_and_resolved(),
+              "workflow": workflow.configured_and_resolved()}
+
+    assert stated == {"step": {"configured": {"s": "{x}"}, "resolved": {"s": "one"}},
+                      "process": {"configured": {"p": "{y}"}, "resolved": {"p": "two"}},
+                      "workflow": {"configured": {"w": "{z}"}, "resolved": {"w": "three"}}}
+    assert a.projection()["settings"] == stated["step"]
+    assert process.projection()["config"] == stated["process"]
+    assert workflow.projection(SimpleNamespace())["config"] == stated["workflow"]
+    stated["step"]["configured"]["s"] = "changed"
+    assert a.configured_settings == {"s": "{x}"}
+    assert not hasattr(step_module, "configured_and_resolved")
+
+
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
 
 

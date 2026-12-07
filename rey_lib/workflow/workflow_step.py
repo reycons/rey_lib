@@ -77,19 +77,6 @@ ONLY = "ONLY"
 TO = "TO"
 
 
-def configured_and_resolved(
-    configured: Optional[Mapping[str, Any]], resolved: Optional[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """One live object's settings, as configured and as resolved (#1325).
-
-    ``configured`` keeps the {} expressions the configuration states; ``resolved``
-    is what the run uses. Read from the object; detached like the rest of the
-    snapshot, so the channel never holds a path into its state.
-    """
-    return {
-        "configured": deepcopy(dict(configured or {})),
-        "resolved": deepcopy(dict(resolved or {})),
-    }
 
 
 class WorkflowPart(ABC):
@@ -317,6 +304,11 @@ class WorkflowPart(ABC):
     def declared_actions(self) -> dict[str, list[dict[str, Any]]]:
         """Its controls, by its projection key."""
         return {self.key: self.actions()}
+
+    def explained(self) -> dict[str, Any]:
+        """Itself as an explain gesture names it (#1925, #2204, #2523): what kind of member
+        it is and the name it is found by. Each part states what else it is beside this."""
+        return {"member_kind": self.member_kind, "label": self.member_name}
 
     def presented_settings(self) -> list[dict[str, Any]]:
         """The Settings sections it contributes where a container presents its members'
@@ -899,6 +891,12 @@ class WorkflowStep(WorkflowPart):
         return self.id
 
     @property
+    def included(self) -> bool:
+        """Whether it takes part in execution (#2338, #2523): exactly when it is On. The one
+        statement of it: a container takes part when a step it holds does."""
+        return self.enabled
+
+    @property
     def held_steps(self) -> tuple["WorkflowStep", ...]:
         """The steps it stands for: itself."""
         return (self,)
@@ -923,6 +921,13 @@ class WorkflowStep(WorkflowPart):
                 # Its own execution settings (#2210): the persistence contract stores them.
                 **self.execution_settings()}
 
+    def configured_and_resolved(self) -> dict[str, Any]:
+        """Its settings, as configured and as resolved (#1325, #2523): ``configured`` keeps
+        the {} expressions the configuration states; ``resolved`` is what the run uses.
+        Detached, so the snapshot never holds a path into its state."""
+        return {"configured": deepcopy(dict(self.configured_settings or {})),
+                "resolved": deepcopy(dict(self.settings or {}))}
+
     def projection(self) -> dict[str, Any]:
         """What it shows (#2204): who it is, its settings configured beside resolved, its
         editor, its On/Off, its participation in execution and in the path its Workflow
@@ -933,14 +938,13 @@ class WorkflowStep(WorkflowPart):
             "id": self.id,
             "container": self.container_key,
             "operation": self.operation.name,
-            "settings": configured_and_resolved(self.configured_settings, self.settings),
+            "settings": self.configured_and_resolved(),
             "facts": self.facts(),
             "fields": self.fields(),
             "form": self.form(),
             "enabled": self.enabled,
             "switch_state": self.switch_state,
-            # A step takes part in execution exactly when it is On (#2338).
-            "included": self.enabled,
+            "included": self.included,
             "apply_only": self.apply_only,
             "always_run": self.always_run,
             "state": self.state,
@@ -972,8 +976,9 @@ class WorkflowStep(WorkflowPart):
                  "settings": to_plain_data(self.configured_settings)}]
 
     def explained(self) -> dict[str, Any]:
-        """Itself as an explain gesture names it (#1925, #2204)."""
-        return {"member_kind": "step", "label": self.id, "operation": self.operation.name,
+        """Itself as an explain gesture names it (#1925, #2204): its operation and number
+        beside what every part states."""
+        return {**super().explained(), "operation": self.operation.name,
                 "ordinal": self.ordinal}
 
     def execution_settings(self) -> dict[str, Any]:

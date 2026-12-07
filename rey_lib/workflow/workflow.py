@@ -69,7 +69,7 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    FROM, ONLY, RUNNING, TO, WorkflowPart, WorkflowStep, configured_and_resolved,
+    FROM, ONLY, RUNNING, TO, WorkflowPart, WorkflowStep,
     definition_section, fixed_field, setting_form,
 )
 
@@ -1047,10 +1047,6 @@ class Workflow(WorkflowContainer):
             return {"identity": {"member": str(node_id), "workflow": self.name,
                                  **part.explained()}}
 
-    def explained(self) -> dict[str, Any]:
-        """Itself as an explain gesture names it (#1925, #2204)."""
-        return {"member_kind": "workflow", "label": self.name}
-
     def on_path(self, part: Any) -> bool:
         """Whether ``part`` is on the path Run releases (#1735, #2165, #2220): it holds a
         step of the lit path. A part asks."""
@@ -1175,7 +1171,7 @@ class Workflow(WorkflowContainer):
                 **({"layout": self.map_layout_projection()} if self._layout is not None else {}),
                 # Its live settings, as configured ({} intact) and as resolved (#1325),
                 # read from the object as every other field here is.
-                "config": configured_and_resolved(self.configured_config, self.config),
+                "config": self.configured_and_resolved(),
                 # What its editor draws, stated whole by the object (#1325).
                 "facts": self.facts(),
                 "fields": self.fields(),
