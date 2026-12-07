@@ -245,6 +245,13 @@ class WorkflowPart(ABC):
                            f"boolean.")
         return enabled
 
+    def fields(self) -> list[dict[str, Any]]:
+        """Its settings as its editor draws them (#1325, #2521): the fields of its own
+        ``form``, each configured beside resolved, with the command that edits it where
+        it may be edited. The one statement for every part that presents a form; nothing
+        is written."""
+        return form_fields(self.form())
+
     @classmethod
     def require_object(cls, entry: Any) -> None:
         """The one statement that a definition entry is an object (#2520): every part
@@ -761,16 +768,6 @@ class WorkflowStep(WorkflowPart):
              "value": self.process.name if self.process is not None else self.process_name},
             *(own() if callable(own) else []),
         ]
-
-    def fields(self) -> list[dict[str, Any]]:
-        """Every setting this step's operation offers, as its editor draws it (#1325).
-
-        One per property of the operation's published ``contract_definition``, in
-        its order, then any configured setting the contract does not name -- each
-        configured beside resolved, with the command that edits it where it may be
-        edited (:func:`setting_fields`). Nothing is written.
-        """
-        return form_fields(self.form())
 
     def form(self) -> list[dict[str, Any]]:
         """Its settings as its editor presents them (#1325), in two sections:

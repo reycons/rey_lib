@@ -70,7 +70,7 @@ from rey_lib.workflow.workflow_process import (
 )
 from rey_lib.workflow.workflow_step import (
     FROM, ONLY, RUNNING, TO, WorkflowPart, WorkflowStep, configured_and_resolved,
-    definition_section, fixed_field, form_fields, setting_form,
+    definition_section, fixed_field, setting_form,
 )
 
 __all__ = ["Workflow", "WorkflowStepGroup"]
@@ -581,11 +581,6 @@ class Workflow(WorkflowContainer):
     def facts(self) -> list[dict[str, str]]:
         """What this Workflow is, as its editor states it (#1325): label and value."""
         return [{"label": "Workflow", "value": self.name}]
-
-    def fields(self) -> list[dict[str, Any]]:
-        """Its configuration, configured beside resolved (#1325); shown, not edited --
-        nothing publishes what a Workflow's configuration may hold."""
-        return form_fields(self.form())
 
     def form(self) -> list[dict[str, Any]]:
         """Its definition, then its members' Settings as they present them (#2213) -- each

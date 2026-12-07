@@ -1221,6 +1221,22 @@ def test_a_definition_entry_that_is_an_object_is_still_made_into_its_member(
     assert isinstance(member, WorkflowStep)
 
 
+# --- One statement of a part's fields (#2521) ---------------------------------------------
+
+
+def test_the_fields_of_every_part_are_one_inherited_statement_over_its_own_form(
+        build: _Build) -> None:
+    workflow, _events = build.workflow(build.step("a"))
+    process = workflow.processes[0]
+    step = next(iter(workflow.steps.values()))
+
+    for part in (workflow, process, step):
+        assert "fields" not in vars(type(part))
+        assert type(part).fields is WorkflowStep.fields
+        assert part.fields()
+    assert workflow.projection(SimpleNamespace())["fields"] == workflow.fields()
+
+
 # --- The direction's outcome is the Workflow's own state (#2500) ----------------------------
 
 

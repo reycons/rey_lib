@@ -37,7 +37,7 @@ from rey_lib.logs import AppLogger
 from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_step import (
     PENDING, RUNNING, SWITCH_OFF, SWITCH_ON, SWITCH_PARTIAL, WorkflowPart, WorkflowStep,
-    configured_and_resolved, definition_section, fixed_field, form_fields, setting_form,
+    configured_and_resolved, definition_section, fixed_field, setting_form,
 )
 
 if TYPE_CHECKING:
@@ -1183,15 +1183,6 @@ class WorkflowProcess(PathContainer):
             {"label": "Process", "value": self.name},
             {"label": "Application", "value": self.application.name},
         ]
-
-    def fields(self) -> list[dict[str, Any]]:
-        """Its On/Off and its application configuration, configured beside resolved (#1325).
-
-        Its On/Off declares its command (#2165). The configuration is shown, not
-        edited: no application publishes what a process's configuration may hold
-        (backlog application.configuration_layer), so none of its fields declares one.
-        """
-        return form_fields(self.form())
 
     def form(self) -> list[dict[str, Any]]:
         """Its settings as its editor presents them (#1325): what the workflow defines
