@@ -102,6 +102,16 @@ class WorkflowContainer(WorkflowPart, ABC):
         if workflow is not None:
             workflow.number_members(0)
 
+    def _completed(self) -> None:
+        """The end of one complete structural operation of it (#2513): the numbering has
+        followed every change of order (``_contain``), the focus its Workflow holds is
+        restated against what the operation left, and the one report of the edit goes out,
+        as its own. The primitives (``place``, ``insert``, ``take``, ``move``) report
+        nothing: an operation made of several passes through states that are not its
+        result, and only its completion is reported."""
+        self.workflow.renumber()
+        self._changed(self, None)
+
     @property
     @abstractmethod
     def switch_label(self) -> str:
@@ -475,8 +485,7 @@ class PathContainer(WorkflowContainer):
             WorkflowStep.first_entry(name, operation, application, self.application_process.name),
             application=application, workflow=workflow)
         self.place(step, after)
-        workflow.renumber()
-        self._changed(self, None)
+        self._completed()
         return step
 
     def remove_step(self, name: str) -> None:
@@ -485,17 +494,15 @@ class PathContainer(WorkflowContainer):
         Raises:
             AppError: While the Workflow runs, or when it holds no step of that name.
         """
-        workflow = self._editing()
+        self._editing()
         self.take(self.member_of_kind(name, WorkflowStep.member_kind))
-        workflow.renumber()
-        self._changed(self, None)
+        self._completed()
 
     def move_step(self, name: str, to: int) -> None:
         """Move one of its own member steps to position ``to`` (0-based)."""
-        workflow = self._editing()
+        self._editing()
         self.move(self.member_of_kind(name, WorkflowStep.member_kind).member_name, to)
-        workflow.renumber()
-        self._changed(self, None)
+        self._completed()
 
     def add_group(self, name: str, mode: str = "sequential",
                   after: Optional[str] = None) -> "WorkflowStepGroup":
@@ -512,23 +519,20 @@ class PathContainer(WorkflowContainer):
                                  application=self.application_process.application,
                                  workflow=workflow)
         self.place(group, after)
-        workflow.renumber()
-        self._changed(self, None)
+        self._completed()
         return group
 
     def remove_group(self, name: str) -> None:
         """Remove one of its own member groups, with the members it holds."""
-        workflow = self._editing()
+        self._editing()
         self.take(self.member_of_kind(name, WorkflowStepGroup.member_kind))
-        workflow.renumber()
-        self._changed(self, None)
+        self._completed()
 
     def move_group(self, name: str, to: int) -> None:
         """Move one of its own member groups to position ``to`` (0-based)."""
-        workflow = self._editing()
+        self._editing()
         self.move(self.member_of_kind(name, WorkflowStepGroup.member_kind).member_name, to)
-        workflow.renumber()
-        self._changed(self, None)
+        self._completed()
 
     def move_in(self, source: "PathContainer", name: str, to: int) -> None:
         """Take its source's member step ``name`` into its own members at position ``to``

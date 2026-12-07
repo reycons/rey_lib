@@ -1117,6 +1117,94 @@ def test_a_refused_structural_edit_reports_nothing(build: _Build) -> None:
     assert notified == []
 
 
+# --- A complete structural operation is stated once, by its owner (#2513) ----------------
+
+
+def test_every_structural_operation_completes_once_through_the_one_inherited_member(
+        build: _Build, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    build.step("d")
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    one, two = _process(build, "p1", a, b), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+    completed: list[Any] = []
+    original = Workflow._completed
+
+    def completing(held: Any) -> None:
+        """Keep which container completed an operation, then complete it as it always does."""
+        completed.append(held)
+        original(held)
+
+    for owner in (Workflow, WorkflowProcess, WorkflowStepGroup):
+        assert "_completed" not in vars(owner)
+        monkeypatch.setattr(owner, "_completed", completing)
+
+    operations = (
+        (one, lambda: one.add_step("d", "x")),
+        (one, lambda: one.move_step("x", 0)),
+        (one, lambda: one.add_group("g")),
+        (one, lambda: one.move_group("g", 0)),
+        (one, lambda: one.remove_group("g")),
+        (one, lambda: one.remove_step("x")),
+        (workflow, lambda: workflow.add_process("app", "p3")),
+        (workflow, lambda: workflow.move_process("p3", 0)),
+        (workflow, lambda: workflow.move_step_to_process("a", one, two, 0)),
+        (workflow, lambda: workflow.remove_process("p3")),
+    )
+    for owner, operate in operations:
+        completed.clear()
+        notified.clear()
+
+        operate()
+
+        assert completed == [owner]
+        assert notified == [None]
+
+
+def test_a_structural_primitive_reports_nothing_until_its_operation_completes(
+        build: _Build, tmp_path: Path) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    one, two = _process(build, "p1", a, b), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+    notified: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notified.append(notification)))
+
+    two.insert(one.take(a), 0)
+
+    assert notified == []
+    assert [(part.member_name, part.ordinal) for part in sorted(
+        workflow.held_steps, key=lambda held: held.ordinal)] == [
+            ("b", 1), ("a", 2), ("c", 3)]
+
+
+def test_removing_the_focused_process_resets_its_focus_before_the_one_report(
+        build: _Build, tmp_path: Path) -> None:
+    a, c = build.step("a"), build.step("c")
+    one, two = _process(build, "p1", a), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+    workflow.focused_process, workflow.focused_step = one, a
+    seen: list[tuple[Any, Any]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda told, notification=None: seen.append(
+            (told.focused_process, told.focused_step))))
+
+    workflow.remove_process("p1")
+
+    assert seen == [(None, None)]
+
+
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
 
 
