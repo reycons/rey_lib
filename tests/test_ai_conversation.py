@@ -202,6 +202,21 @@ class TestRecording:
         assert [(one["role"], one["task_key"]) for one in conversation.messages()] == [
             ("user", None), ("assistant", "rey_assistant")]
 
+    def test_the_answer_names_the_engine_and_model_that_gave_it_when_known_and_the_prompt_neither(
+            self) -> None:
+        # #2439: the engine and model are the answer's, given when known.
+        control = _Control()
+        conversation = _restored(control)
+
+        conversation.record_exchange(prompt="Build it", run_id=11, answer="Proposal",
+                                     engine_key="claude_code", model_identifier="claude-opus-5-5")
+        conversation.record_exchange(prompt="Again", run_id=12, answer="Second")
+
+        assert [(one["role"], one["run_id"], one["engine_key"], one["model_identifier"])
+                for one in control.messages] == [
+            ("user", 11, None, None), ("assistant", 11, "claude_code", "claude-opus-5-5"),
+            ("user", 12, None, None), ("assistant", 12, None, None)]
+
     def test_a_failed_exchange_keeps_its_prompt_and_run_and_no_answer(self) -> None:
         control = _Control(run_statuses={12: "FAILED"})
         conversation = _restored(control)
