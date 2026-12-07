@@ -106,12 +106,15 @@ class _Control:
 
     def append_ai_conversation_message(self, conversation_id: int, *, run_id: Any,
                                        role: str, content: str, profile_key: Any = None,
-                                       task_key: Any = None) -> int:
+                                       task_key: Any = None, engine_key: Any = None,
+                                       model_identifier: Any = None) -> int:
         sequence = 1 + sum(one["conversation_id"] == conversation_id for one in self.messages)
         self.messages.append({"message_id": len(self.messages) + 1,
                               "conversation_id": conversation_id, "run_id": run_id,
                               "sequence": sequence, "role": role, "content": content,
-                              "profile_key": profile_key, "task_key": task_key})
+                              "profile_key": profile_key, "task_key": task_key,
+                              "engine_key": engine_key,
+                              "model_identifier": model_identifier})
         return len(self.messages)
 
     def update_ai_conversation_status(self, conversation_id: int, status: str) -> None:
