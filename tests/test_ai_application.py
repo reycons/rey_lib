@@ -1,15 +1,19 @@
 """An application's AI (#1301): its tasks resolved at load, and one call on ai_app.
 
-The transports are stand-ins with the surface ApplicationAI uses -- launch, a
-transport's request / send / connected / ended, close -- so these tests launch
-nothing. They prove the object reads the two governed declarations once, calls
-ai_app in the AI's own sequence over its own transports, and relays exactly what
+The transports are the real AppTransports and AppTransport; only the process they
+launch is substituted (#2364): an in-process ai_app speaking ai_app's message
+contracts stands where ``LaunchedApp.launch_operation``'s process stands, so these
+tests launch nothing. They prove the object reads the two governed declarations once,
+calls ai_app in the AI's own sequence over its own transports, and relays exactly what
 ai_app says about the task, reading none of it.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable
+import queue
+import threading
+import time
+from typing import Any, Iterator
 
 import pytest
 
@@ -18,6 +22,8 @@ from rey_lib.ai.application import (
 )
 from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailableError
 from rey_lib.errors.error_utils import ConfigError
+from rey_lib.run.app_channel import LaunchedApp
+from rey_lib.run.app_transports import AppTransports
 
 
 class _Control:
@@ -110,99 +116,134 @@ class TestTheTasksAreResolvedAtLoad:
         assert control.asked == []
 
 
-class _Transport:
-    """A stand-in AppTransport to ai_app: what was sent, and what it answers."""
+class _AiApp:
+    """The launched ai_app, in process: the one boundary these tests substitute (#2364).
 
-    def __init__(self, opened: dict[str, Any] | None = None, attaches: bool = True) -> None:
+    It stands where the process ``LaunchedApp.launch_operation`` launches stands, with
+    the surface AppTransport uses (events, output, send, connected, exit_code, close),
+    and speaks ai_app's published message contracts: ``open`` answers the live AI and
+    ``task`` answers its opening, each under the request's own request_id; a command
+    sent without one (``edit``, ``run``) is recorded, and ``run`` emits what the task's
+    run emits (``on_run``). What it emits reaches the real AppTransport's pumps;
+    ``end`` is the process ending.
+    """
+
+    run_id = None
+
+    def __init__(self, opened: dict[str, Any] | None = None, attaches: bool = True,
+                 on_run: list[dict[str, Any]] | None = None, ends_on_run: bool = False) -> None:
         self.opened = opened if opened is not None else {"opened": {"object": "t1"}}
         self.attaches = attaches
-        self.sent: list[dict[str, Any]] = []
+        self.on_run = list(on_run or ())
+        self.ends_on_run = ends_on_run
+        self.root_openings: list[dict[str, Any]] = []
         self.requested: list[dict[str, Any]] = []
-        self.has_ended = False
+        self.sent: list[dict[str, Any]] = []
+        self.closed = False
+        self.exit_code: int | None = None
+        self._events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._ending = threading.Lock()
+        if not attaches:
+            self.end(1)
 
     def connected(self, timeout: float | None = None) -> bool:
         return self.attaches
 
-    def ended(self) -> bool:
-        return self.has_ended
-
-    def request(self, command: dict[str, Any], timeout: float = 0.0) -> dict[str, Any]:
-        if command["command"] == "open":
-            self.root_openings.append(dict(command))
-            return {"object": "ai", "projection": {"the": "AI itself"}}
-        self.requested.append(dict(command))
-        return dict(self.opened, request_id="made-here")
-
-    def subscribe(self, listener):
-        self.owner.listener = listener
-        return lambda: None
-
     def send(self, command: dict[str, Any]) -> None:
-        self.sent.append(dict(command))
+        command = dict(command)
+        request_id = command.pop("request_id", None)
+        if request_id is None:
+            self.sent.append(command)
+            if command.get("command") == "run":
+                for message in self.on_run:
+                    self.emit(message)
+                if self.ends_on_run:
+                    self.end()
+        elif command.get("command") == "open":
+            self.root_openings.append(command)
+            self.emit({"object": "ai", "projection": {"the": "AI itself"},
+                       "request_id": request_id})
+        else:
+            self.requested.append(command)
+            self.emit(dict(self.opened, request_id=request_id))
+
+    def emit(self, message: dict[str, Any]) -> None:
+        """One message on ai_app's events channel."""
+        self._events.put(message)
+
+    def say(self, line: str) -> None:
+        """One line on ai_app's standard output."""
+        self._lines.put(line)
+
+    def events(self) -> Iterator[dict[str, Any]]:
+        while (message := self._events.get()) is not None:
+            yield message
+
+    def output(self) -> Iterator[str]:
+        while (line := self._lines.get()) is not None:
+            yield line
+
+    def end(self, exit_code: int = 0) -> None:
+        """The process ends: its exit code, then the end of both of its channels."""
+        with self._ending:
+            if self.exit_code is not None:
+                return
+            self.exit_code = exit_code
+        self._events.put(None)
+        self._lines.put(None)
+
+    def close(self) -> None:
+        self.closed = True
+        self.end()
+
+    def wait(self) -> int | None:
+        return self.exit_code
 
 
-class _Watching:
-    """The running-list watch every AppTransports offers (AppTransports.watch).
+class _Transports(AppTransports):
+    """The real AppTransports: nothing of it is replaced (#2364).
 
-    ApplicationAI registers with it when made (#1896): the watcher is told the list
-    at once and again on every change -- here, whenever a test says so (``tell``).
+    Only the process its launches start is: ``LaunchedApp.launch_operation`` (the
+    ``_launching`` fixture) hands out ``transport``, the in-process ai_app -- a fresh
+    one for a launch after the last has ended -- or raises ``refuses``, and records
+    what each launch was asked in ``launched``.
     """
 
-    def __init__(self) -> None:
-        self.watchers: list[Callable[[list[Any]], None]] = []
-        self.running: list[Any] = []
-
-    def watch(self, watcher: Callable[[list[Any]], None]) -> Callable[[], None]:
-        self.watchers.append(watcher)
-        watcher(list(self.running))
-        return lambda: self.watchers.remove(watcher)
-
-    def tell(self, running: list[Any]) -> None:
-        self.running = list(running)
-        for watcher in list(self.watchers):
-            watcher(list(self.running))
-
-
-class _Transports(_Watching):
-    """A stand-in AppTransports: records each launch and keeps the listener it was given."""
-
-    def __init__(self, transport: _Transport | None = None,
+    def __init__(self, transport: _AiApp | None = None,
                  refuses: Exception | None = None) -> None:
         super().__init__()
-        self.transport = transport or _Transport()
+        self.transport = transport or _AiApp()
         self.refuses = refuses
         self.launched: list[tuple[Any, str, str, dict[str, Any]]] = []
-        self.listener: Callable[[dict[str, Any]], None] | None = None
-        self.closed: list[str] = []
-        self.closed_all = 0
-        self.transport.owner = self
-        self.transport.root_openings = []
+        _LAUNCHING.append(self)
 
-    def application(self, runtime, application, operation):
-        if self.refuses is not None:
-            raise self.refuses
-        self.launched.append((runtime, application, operation, {}))
-        if not self.transport.attaches:
-            self.closed.append(f"ref{len(self.launched)}")
-            raise ConfigError("ai_app did not attach.")
-        return f"ref{len(self.launched)}", self.transport
 
-    def launch(self, runtime: Any, application: str, operation: str, inputs: dict[str, Any],
-               listener: Callable[[dict[str, Any]], None]) -> tuple[str, _Transport, Any]:
-        if self.refuses is not None:
-            raise self.refuses
-        self.launched.append((runtime, application, operation, dict(inputs)))
-        self.listener = listener
-        if self.transport.attaches:
-            # ai_app's first message: its live AI's opening (HostedObjects.serve).
-            listener({"object": "ai", "projection": {"the": "AI itself"}})
-        return f"ref{len(self.launched)}", self.transport, lambda: None
+#: The transports made in the running test, the latest last: whose ai_app a launch starts.
+_LAUNCHING: list[_Transports] = []
 
-    def close(self, ref: str) -> None:
-        self.closed.append(ref)
 
-    def close_all(self) -> None:
-        self.closed_all += 1
+@pytest.fixture(autouse=True)
+def _launching(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The process boundary: a launch starts the latest transports' in-process ai_app."""
+
+    def launch(runtime: Any, application: str, operation: str,
+               inputs: dict[str, Any]) -> _AiApp:
+        transports = _LAUNCHING[-1]
+        if transports.refuses is not None:
+            raise transports.refuses
+        transports.launched.append((runtime, application, operation, dict(inputs)))
+        if transports.transport.attaches and transports.transport.exit_code is not None:
+            transports.transport = _AiApp(transports.transport.opened,
+                                          on_run=transports.transport.on_run)
+        return transports.transport
+
+    _LAUNCHING.clear()
+    monkeypatch.setattr(LaunchedApp, "launch_operation", staticmethod(launch))
+    yield
+    for transports in _LAUNCHING:
+        transports.close_all()
+    _LAUNCHING.clear()
 
 
 class TestACallOnAiApp:
@@ -231,7 +272,8 @@ class TestACallOnAiApp:
             {"command": "run", "object": "t1"},
         ]
         # The opening's answer is the first thing relayed, as ai_app answered it.
-        assert relayed[0] == {"opened": {"object": "t1"}, "request_id": "made-here"}
+        assert relayed[0] == dict(transports.transport.opened,
+                                  request_id=relayed[0]["request_id"])
 
     def test_a_context_the_application_supplies_travels_with_the_prompt(self) -> None:
         """#1301: what the live object already holds goes beside the prompt, in the
@@ -286,14 +328,16 @@ class TestACallOnAiApp:
         ai = ApplicationAI(("comment_code",), transports)
         relayed: list[dict[str, Any]] = []
         ai.call(object(), "comment_code", "SELECT 1", relayed.append)
-        assert transports.listener is not None
 
-        transports.listener({"event": {"kind": "started"}, "object": "t1"})
-        transports.listener({"stdout": "ai_app log line"})
-        transports.listener({"object": "ai", "projection": {"the": "AI again"}})
-        transports.listener({"event": {"kind": "other task"}, "object": "t2"})
-        transports.listener({"projection": {"lifecycle": "ended"}, "object": "t1"})
-        transports.listener({"error": "refused", "command": "run", "object": "t1"})
+        transports.transport.emit({"event": {"kind": "started"}, "object": "t1"})
+        transports.transport.say("ai_app log line")
+        transports.transport.emit({"object": "ai", "projection": {"the": "AI again"}})
+        transports.transport.emit({"event": {"kind": "other task"}, "object": "t2"})
+        transports.transport.emit({"projection": {"lifecycle": "ended"}, "object": "t1"})
+        transports.transport.emit({"error": "refused", "command": "run", "object": "t1"})
+        deadline = time.monotonic() + 10
+        while len(relayed) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
 
         assert relayed[1:] == [
             {"event": {"kind": "started"}, "object": "t1"},
@@ -311,7 +355,7 @@ class TestACallOnAiApp:
 
     def test_ai_apps_refusal_to_open_the_task_is_the_calls_refusal(self) -> None:
         transports = _Transports(
-            _Transport(opened={"error": "AI task 'comment_code' is disabled."}))
+            _AiApp(opened={"error": "AI task 'comment_code' is disabled."}))
         ai = ApplicationAI(("comment_code",), transports)
 
         with pytest.raises(AIRequestError, match="is disabled"):
@@ -324,23 +368,27 @@ class TestACallOnAiApp:
             ApplicationAI(("comment_code",), refusing).call(object(), "comment_code", "x",
                                                              lambda message: None)
 
-        detached = _Transports(_Transport(attaches=False))
+        detached = _Transports(_AiApp(attaches=False))
         with pytest.raises(AIUnavailableError, match="did not attach"):
             ApplicationAI(("comment_code",), detached).call(object(), "comment_code", "x",
                                                              lambda message: None)
-        assert detached.closed == ["ref1"]
+        # The launch that never attached is closed and no longer held.
+        assert detached.transport.closed and detached.held() == []
 
     def test_an_ended_ai_app_is_launched_again_and_close_ends_them_all(self) -> None:
         transports = _Transports()
         ai = ApplicationAI(("comment_code",), transports)
         ai.call(object(), "comment_code", "x", lambda message: None)
-        transports.transport.has_ended = True
+        transports.transport.end()
+        deadline = time.monotonic() + 10
+        while not ai.ended() and time.monotonic() < deadline:
+            time.sleep(0.01)
 
         ai.call(object(), "comment_code", "y", lambda message: None)
         assert len(transports.launched) == 2
 
         ai.close()
-        assert transports.closed_all == 1
+        assert transports.transport.closed and transports.held() == []
 
 
 def test_hosted_subject_and_coordinates_share_the_existing_call_without_persistence():
@@ -525,47 +573,6 @@ class TestTheSubjectResolvesItsDestination:
 
 # -- the one AI lifecycle every application uses (#1369) -----------------------------
 
-class _Lifecycle(ApplicationAI):
-    """ApplicationAI with only ai_app's side standing in: what each call was given,
-    and the messages ai_app would emit about the task. ``seat``, ``origin`` and
-    ``run_to_end`` are the real ones."""
-
-    def __init__(self, ends: str = "completed", answer: Any = None,
-                 refuses: Exception | None = None, chose: str = "",
-                 tasks: tuple[str, ...] = ("comment_code", "analyze_data")) -> None:
-        super().__init__(tasks, _Watching(),  # type: ignore[arg-type]
-                         engines=("local", "remote"))
-        self.ends = ends
-        self.answer_given = answer if answer is not None else {
-            "text": "the commented statement", "media_type": "text/x-sql"}
-        self.refuses = refuses
-        self.chose = chose
-        self.calls: list[dict[str, Any]] = []
-        self.silent = False
-
-    def call(self, runtime: Any, task_key: str, text: str, relay: Any,
-             context: Any = None, origin: Any = None, *, subject_reference: Any = None,
-             coordinates: Any = None, engine: Any = None,
-             requested_by_task_run_id: Any = None, subject: Any = None) -> None:
-        # The real applicability rule is exercised in TestApplicability, not here.
-        del subject
-        self.calls.append({"task_key": task_key, "text": text, "context": context,
-                           "origin": origin, "subject_reference": subject_reference,
-                           "coordinates": coordinates, "engine": engine,
-                           **({"requested_by_task_run_id": requested_by_task_run_id}
-                              if requested_by_task_run_id is not None else {})})
-        if self.refuses is not None:
-            raise self.refuses
-        if self.silent:
-            return
-        relay({"opened": {"object": "t1"}})
-        relay({"projection": {"status": "running"}, "object": "t1"})
-        relay({"projection": {"status": self.ends, "run_id": 42, "error": "",
-                              "answer": self.answer_given if self.ends == "completed" else None,
-                              **({"task_key": self.chose} if self.chose else {})},
-               "object": "t1"})
-
-
 #: What the subject's live object holds, as its context.
 _HELD = {"definition": "the object's own"}
 
@@ -615,9 +622,11 @@ class _Place:
 
 
 def test_the_seat_carries_tasks_and_engines_and_no_disposition_before_any_run() -> None:
-    assert _Lifecycle().seat() == {"ai_tasks": ["comment_code", "analyze_data"],
-                                   "ai_engines": ["local", "remote"]}
-    assert ApplicationAI((), _Watching()).seat() == {}  # type: ignore[arg-type]
+    ai = ApplicationAI(("comment_code", "analyze_data"), _Transports(),
+                       engines=("local", "remote"))
+    assert ai.seat() == {"ai_tasks": ["comment_code", "analyze_data"],
+                         "ai_engines": ["local", "remote"]}
+    assert ApplicationAI((), AppTransports()).seat() == {}
 
 
 @pytest.mark.parametrize("parent, origin", [
@@ -632,7 +641,13 @@ def test_the_origin_is_the_runs_place_and_never_a_made_up_parent(parent: Any,
 
 
 def test_running_to_the_end_returns_the_ended_projection_and_observes_each_message() -> None:
-    ai, seen = _Lifecycle(), []
+    ending = {"status": "completed", "run_id": 42, "error": "",
+              "answer": {"text": "the commented statement", "media_type": "text/x-sql"}}
+    ai = ApplicationAI(("comment_code", "analyze_data"), _Transports(_AiApp(on_run=[
+        {"projection": {"status": "running"}, "object": "t1"},
+        {"projection": ending, "object": "t1"},
+    ])), engines=("local", "remote"))
+    seen: list[dict[str, Any]] = []
     ended = ai.run_to_end(object(), "comment_code", "x", observe=seen.append)
 
     assert ended is not None and ended["status"] == "completed" and ended["run_id"] == 42
@@ -640,27 +655,23 @@ def test_running_to_the_end_returns_the_ended_projection_and_observes_each_messa
 
 
 def test_running_to_the_end_answers_a_refusal_as_failed() -> None:
-    class _Refused(_Lifecycle):
-        def call(self, runtime: Any, task_key: str, text: str, relay: Any,
-                 context: Any = None, origin: Any = None, **_: Any) -> None:
-            relay({"error": "the engine refused", "command": "run"})
+    refused = _AiApp(on_run=[{"error": "the engine refused", "command": "run",
+                              "object": "t1"}])
 
-    assert _Refused().run_to_end(object(), "comment_code", "x") == {
+    ai = ApplicationAI(("comment_code", "analyze_data"), _Transports(refused),
+                       engines=("local", "remote"))
+    assert ai.run_to_end(object(), "comment_code", "x") == {
         "status": "failed", "error": "the engine refused"}
 
 
 def test_running_to_the_end_hears_no_ending_when_the_transport_or_an_application_stops() -> None:
     """#1286: a transport outcome (None), never an execution outcome; no local wait limit."""
-    class _TransportEnded(_Lifecycle):
-        def ended(self) -> bool:
-            return True
-
-    ended = _TransportEnded()
-    ended.silent = True
+    ended = ApplicationAI(("comment_code", "analyze_data"), _Transports(_AiApp(ends_on_run=True)),
+                          engines=("local", "remote"))
     assert ended.run_to_end(object(), "comment_code", "x") is None
 
-    ai = _Lifecycle()
-    ai.silent = True
+    ai = ApplicationAI(("comment_code", "analyze_data"), _Transports(),
+                       engines=("local", "remote"))
     assert ai.run_to_end(object(), "comment_code", "x", alive=lambda: False) is None
 
 

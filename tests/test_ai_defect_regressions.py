@@ -30,7 +30,7 @@ from rey_lib.ai.streaming import AIEvent, AIEventKind
 from rey_lib.ai.task import AITask
 
 from tests.ai_answers import enveloped
-from tests.test_ai_application import _Transports
+from tests.test_ai_application import _launching, _Transports  # noqa: F401
 from tests.test_ai_oo_contract import (
     _ai,
     _application,
@@ -39,6 +39,7 @@ from tests.test_ai_oo_contract import (
     _Model,
     _Owner,
     _task,
+    _until,
     _Waiting,
 )
 
@@ -101,11 +102,14 @@ class TestDefect4CompletedRelays:
     def test_an_ended_task_is_not_told_again_when_its_ai_app_stops(self) -> None:
         transports = _Transports()
         relayed: list[dict[str, Any]] = []
-        _application(transports).call(object(), "explain", "x", relayed.append)
-        transports.listener({"object": "t1", "projection": {"status": "completed"}})
+        application = _application(transports)
+        application.call(object(), "explain", "x", relayed.append)
+        transports.transport.emit({"object": "t1", "projection": {"status": "completed"}})
+        _until(lambda: len(relayed) == 2)
         told = len(relayed)
 
-        transports.tell([])
+        transports.transport.end()
+        _until(application.ended)
 
         assert relayed[told:] == []
 
@@ -114,7 +118,8 @@ class TestDefect4CompletedRelays:
         relayed: list[dict[str, Any]] = []
         application = _application(transports)
         application.call(object(), "explain", "x", relayed.append)
-        transports.listener({"object": "t1", "projection": {"status": "completed"}})
+        transports.transport.emit({"object": "t1", "projection": {"status": "completed"}})
+        _until(lambda: len(relayed) == 2)
         told = len(relayed)
 
         application.close()
@@ -134,7 +139,7 @@ class TestDefect5TransportTermination:
         waiting = _Waiting(_application(transports))
         waiting.opened()
 
-        transports.tell([])
+        transports.transport.end()
 
         assert waiting.ended() is None
 

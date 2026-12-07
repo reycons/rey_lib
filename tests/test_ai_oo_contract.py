@@ -56,7 +56,7 @@ from rey_lib.ai.tools import AITool, AIToolSet
 from rey_lib.errors.error_utils import AppError
 
 from tests.ai_answers import enveloped
-from tests.test_ai_application import _Transport, _Transports
+from tests.test_ai_application import _AiApp, _launching, _Transports  # noqa: F401
 from tests.test_ai_conversation import _Control as _ConversationControl
 from tests.test_ai_task_holding import _Control as _GovernedControl
 from tests.test_ai_tools import _hydrated, _Owner
@@ -806,11 +806,11 @@ class TestApplicationFacingExecution:
 
         held = _application().call(object(), "explain", "Explain it.", relayed.append)
 
-        assert held == "t1"
+        assert held.object_id == "t1"
         assert relayed[0]["opened"]["object"] == "t1"
 
     def test_ai_apps_refusal_to_open_the_task_is_the_calls_refusal(self) -> None:
-        transports = _Transports(_Transport(opened={"error": "task is disabled"}))
+        transports = _Transports(_AiApp(opened={"error": "task is disabled"}))
 
         with pytest.raises(AIRequestError, match="task is disabled"):
             _application(transports).call(object(), "explain", "x", lambda m: None)
@@ -826,8 +826,11 @@ class TestApplicationFacingExecution:
         relayed: list[dict[str, Any]] = []
         _application(transports).call(object(), "explain", "x", relayed.append)
 
-        transports.listener({"object": "t1", "event": {"kind": "execution_started"}})
-        transports.listener({"object": "other", "event": {"kind": "execution_started"}})
+        # Emitted in this order on ai_app's one events channel: once the caller's has
+        # been relayed, the other task's message has been routed too.
+        transports.transport.emit({"object": "other", "event": {"kind": "execution_started"}})
+        transports.transport.emit({"object": "t1", "event": {"kind": "execution_started"}})
+        _until(lambda: len(relayed) >= 2)
 
         assert [one.get("object") for one in relayed[1:]] == ["t1"]
 
@@ -836,8 +839,9 @@ class TestApplicationFacingExecution:
         waiting = _Waiting(_application(transports))
         waiting.opened()
 
-        transports.listener({"object": "t1",
-                             "projection": {"status": "completed", "answer": {"text": "done"}}})
+        transports.transport.emit({"object": "t1",
+                                   "projection": {"status": "completed",
+                                                  "answer": {"text": "done"}}})
 
         ended = waiting.ended()
         assert ended["status"] == "completed"
@@ -848,7 +852,8 @@ class TestApplicationFacingExecution:
         waiting = _Waiting(_application(transports))
         waiting.opened()
 
-        transports.listener({"object": "t1", "error": "refused by ai_app", "command": "run"})
+        transports.transport.emit({"object": "t1", "error": "refused by ai_app",
+                                   "command": "run"})
 
         assert waiting.ended() == {"status": "failed", "error": "refused by ai_app"}
 
@@ -865,19 +870,20 @@ class TestTransportTermination:
         waiting = _Waiting(application)
         waiting.opened()
 
-        transports.transport.has_ended = True
+        transports.transport.end()
 
         assert waiting.ended() is None
-        assert application.ended() is True
+        _until(application.ended)
 
     def test_a_call_after_its_transport_ended_reaches_ai_app_again(self) -> None:
         transports = _Transports()
         application = _application(transports)
         application.call(object(), "explain", "x", lambda m: None)
-        transports.transport.has_ended = True
+        transports.transport.end()
+        _until(application.ended)
         relayed: list[dict[str, Any]] = []
 
         held = application.call(object(), "explain", "y", relayed.append)
 
-        assert held == "t1"
+        assert held.object_id == "t1"
         assert relayed[0]["opened"]["object"] == "t1"
