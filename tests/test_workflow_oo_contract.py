@@ -902,6 +902,102 @@ def test_a_blank_name_is_refused_before_any_part_is_made(
     assert process.contained == (a,) and workflow.processes == (process,)
 
 
+# --- A container numbers the Workflow as it holds its members (#2514) ----------------------
+
+
+def test_a_container_numbers_the_workflow_as_it_holds_its_members(build: _Build) -> None:
+    a, b, c, d = build.step("a"), build.step("b"), build.step("c"), build.step("d")
+    group = WorkflowStepGroup(name="g", members=[b])
+    workflow, _events = build.workflow(a, group)
+    process = workflow.processes[0]
+    assert [(one.member_name, one.ordinal) for one in sorted(
+        (*workflow.held_steps, *workflow.held_groups), key=lambda part: part.ordinal)] == [
+        ("a", 1), ("g", 2), ("b", 3)]
+
+    # Each of these holds, or lets go, directly: nothing asks the Workflow to renumber.
+    process.place(c, after="a")
+    assert [(one.member_name, one.ordinal) for one in sorted(
+        (*workflow.held_steps, *workflow.held_groups), key=lambda part: part.ordinal)] == [
+        ("a", 1), ("c", 2), ("g", 3), ("b", 4)]
+    group.insert(d, 0)
+    assert [(one.member_name, one.ordinal) for one in sorted(
+        (*workflow.held_steps, *workflow.held_groups), key=lambda part: part.ordinal)] == [
+        ("a", 1), ("c", 2), ("g", 3), ("d", 4), ("b", 5)]
+    process.move("g", 0)
+    assert [(one.member_name, one.ordinal) for one in sorted(
+        (*workflow.held_steps, *workflow.held_groups), key=lambda part: part.ordinal)] == [
+        ("g", 1), ("d", 2), ("b", 3), ("a", 4), ("c", 5)]
+    process.take(c)
+    assert [(one.member_name, one.ordinal) for one in sorted(
+        (*workflow.held_steps, *workflow.held_groups), key=lambda part: part.ordinal)] == [
+        ("g", 1), ("d", 2), ("b", 3), ("a", 4)]
+
+
+def test_a_workflow_numbers_the_parts_it_is_built_with_as_it_holds_them(
+        build: _Build, tmp_path: Path) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    group = WorkflowStepGroup(name="g", members=[b])
+    one, two = _process(build, "p1", a, group), _process(build, "p2", c)
+
+    # Held by no Workflow, a part holds the number it was given.
+    assert (a.ordinal, group.ordinal, b.ordinal, c.ordinal) == (1, 0, 2, 3)
+
+    workflow = _workflow_of(tmp_path, one, two)
+
+    assert (one.ordinal, two.ordinal) == (1, 2)
+    assert (a.ordinal, group.ordinal, b.ordinal, c.ordinal) == (1, 2, 3, 4)
+    assert list(workflow.steps) == ["a", "b", "c"]
+
+
+def test_a_step_and_a_group_take_their_number_through_the_one_inherited_member(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[b])
+
+    assert WorkflowStep.number is WorkflowPart.number
+    assert WorkflowStepGroup.number is WorkflowPart.number
+    assert WorkflowStep.number_members is WorkflowPart.number_members
+    assert WorkflowContainer.number_members is WorkflowPart.number_members
+    assert a.number(4) == 5 and a.ordinal == 5
+    assert group.number(0) == 2 and (group.ordinal, b.ordinal) == (1, 2)
+
+
+def test_every_edit_still_tells_the_observers_once_with_the_order_restated(
+        build: _Build, tmp_path: Path) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    build.step("d")
+    group = WorkflowStepGroup(name="g", members=[b])
+    one, two = _process(build, "p1", a, group), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1,
+                        applications=[build.application])
+    told: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _workflow, notification=None: told.append(notification)))
+
+    edits = (
+        (lambda: one.add_step("d", "d"), [("a", 1), ("g", 2), ("b", 3), ("d", 4), ("c", 5)]),
+        (lambda: one.remove_step("d"), [("a", 1), ("g", 2), ("b", 3), ("c", 4)]),
+        (lambda: one.move_step("a", 1), [("g", 1), ("b", 2), ("a", 3), ("c", 4)]),
+        (lambda: one.add_group("h"), [("g", 1), ("b", 2), ("a", 3), ("h", 4), ("c", 5)]),
+        (lambda: one.move_group("h", 0), [("h", 1), ("g", 2), ("b", 3), ("a", 4), ("c", 5)]),
+        (lambda: one.remove_group("h"), [("g", 1), ("b", 2), ("a", 3), ("c", 4)]),
+        (lambda: workflow.move_step_to_process("a", one, two, 0),
+         [("g", 1), ("b", 2), ("a", 3), ("c", 4)]),
+        (lambda: workflow.add_process("app", "p3"), [("g", 1), ("b", 2), ("a", 3), ("c", 4)]),
+        (lambda: workflow.move_process("p3", 0), [("g", 1), ("b", 2), ("a", 3), ("c", 4)]),
+        (lambda: workflow.remove_process("p3"), [("g", 1), ("b", 2), ("a", 3), ("c", 4)]),
+    )
+    for edit, expected in edits:
+        before = len(told)
+        edit()
+        assert len(told) - before == 1
+        assert [(part.member_name, part.ordinal) for part in sorted(
+            (*workflow.held_steps, *workflow.held_groups), key=lambda held: held.ordinal)] \
+            == expected
+
+
 # --- The direction's outcome is the Workflow's own state (#2500) ----------------------------
 
 

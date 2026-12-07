@@ -94,8 +94,13 @@ class WorkflowContainer(WorkflowPart, ABC):
         """Store exactly ``members`` as its own collection, in that order."""
 
     def _contain(self, members: Sequence[Any]) -> None:
-        """Hold exactly ``members``, in that order, as its own."""
+        """Hold exactly ``members``, in that order, as its own -- and, where a Workflow
+        holds it, have that Workflow number the order that now results (#2216): the one
+        place any container's order changes, so the one place numbering follows it."""
         self._hold(self._adopt(members))
+        workflow = self.workflow
+        if workflow is not None:
+            workflow.number_members(0)
 
     @property
     @abstractmethod
@@ -321,14 +326,6 @@ class WorkflowContainer(WorkflowPart, ABC):
         return self.execution_mode.compose(parts)
 
     # -- its order --------------------------------------------------------------------
-
-    def number_members(self, sequence: int) -> int:
-        """Have its members number themselves on from ``sequence``, in order, each before
-        what it holds -- the one sequence steps and groups share, as
-        control.workflow_update stores it (#2132, #2216). Answers the last number taken."""
-        for member in self.contained:
-            sequence = member.number(sequence)
-        return sequence
 
     def position(self, to: Any, *, arriving: bool) -> int:
         """``to`` as a 0-based position among its members (#1325, #2228): one more place
@@ -685,14 +682,6 @@ class WorkflowStepGroup(PathContainer):
     def held_groups(self) -> tuple["WorkflowStepGroup", ...]:
         """Itself, then every group nested in it, in path order."""
         return (self, *super().held_groups)
-
-    def number(self, sequence: int) -> int:
-        """Take the next number after ``sequence`` as its own, then have its members
-        number themselves after it (#2132, #2216): a group comes before its members.
-        Answers the last number taken."""
-        self.ordinal = sequence + 1
-        return self.number_members(self.ordinal)
-
 
     def update(self, name: str, value: Any) -> None:
         """Edit this group's execution mode; the Workflow's Save persists it."""

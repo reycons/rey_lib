@@ -206,8 +206,6 @@ class Workflow(WorkflowContainer):
         # path of steps and groups; one another Workflow holds refuses (held_by, #2216).
         self.processes: tuple[WorkflowProcess, ...] = ()
         self._contain(processes)
-        # Each part takes its number in the order it is held (#2216, #2217).
-        self.number_members(0)
         self.run_state = IDLE
         #: The step this Workflow last released, None before it has released one.
         #: The held process, and step, this Workflow is opened at (backlog 1126):
@@ -763,14 +761,12 @@ class Workflow(WorkflowContainer):
         return read(application, operation) if callable(read) else None
 
     def renumber(self) -> None:
-        """Restate the order after a structural edit, and tell the observers.
+        """Restate what a structural edit leaves, and tell the observers.
 
-        A process's number is its position, where it is held. Steps and Step Groups
-        share one sequence across the Workflow, depth first through each Application
-        path, a group before its members -- as control.workflow_update stores them
-        (#2132); each part takes its own (#2216). ``steps`` follows.
+        The numbers are already taken: a container numbers the Workflow as it holds its
+        members (``WorkflowContainer._contain``, #2216), so ``steps`` follows. What a
+        removed step leaves behind is this Workflow's own focus, which is cleared here.
         """
-        self.number_members(0)
         if self.focused_step is not None and self.focused_step.id not in self.steps:
             self.focused_step = None
         self._changed(self, None)

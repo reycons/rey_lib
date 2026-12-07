@@ -353,6 +353,22 @@ class WorkflowPart(ABC):
         """Its immediate members: none; a container states its own (#2199, #2225)."""
         return ()
 
+    def number_members(self, sequence: int) -> int:
+        """Have its members number themselves on from ``sequence``, in order, each before
+        what it holds -- the one sequence steps and groups share, as
+        control.workflow_update stores it (#2132, #2216). Answers the last number taken:
+        ``sequence`` itself for a part that holds no members."""
+        for member in self.contained:
+            sequence = member.number(sequence)
+        return sequence
+
+    def number(self, sequence: int) -> int:
+        """Take the next number after ``sequence`` as its own, then have its members
+        number themselves after it (#2132, #2216): a part comes before its members.
+        Answers the last number taken."""
+        self.ordinal = sequence + 1
+        return self.number_members(self.ordinal)
+
     @property
     def held_groups(self) -> tuple[Any, ...]:
         """Every Step Group it holds, nested ones included, in path order: what its members
@@ -877,12 +893,6 @@ class WorkflowStep(WorkflowPart):
     def held_steps(self) -> tuple["WorkflowStep", ...]:
         """The steps it stands for: itself."""
         return (self,)
-
-    def number(self, sequence: int) -> int:
-        """Take the next number after ``sequence`` as its own (#2216); it holds nothing to
-        number. Answers the number it took."""
-        self.ordinal = sequence + 1
-        return self.ordinal
 
     #: A step names weakest (#2225): after the Workflow, an Application and a Step Group.
     selector_precedence = 3
