@@ -669,15 +669,19 @@ class ApplicationAI:
                               **({"subject_reference": subject_reference}
                                  if subject_reference is not None else {}),
                               **({"coordinates": coordinates} if coordinates is not None else {}))
-        while not ended.wait(_ALIVE_POLL_SECONDS):
-            if task_call.ended or self.ended() or (alive is not None and not alive()):
-                # The caller stops waiting: its call is withdrawn and released (#2364). An
-                # ending already relayed stands; a notice still owed is not relayed.
-                task_call.withdraw()
-                with self._guard:
-                    if self._calls.get(task_call.object_id) is task_call:
-                        del self._calls[task_call.object_id]
-                break
+        try:
+            while not ended.wait(_ALIVE_POLL_SECONDS):
+                if task_call.ended or self.ended() or (alive is not None and not alive()):
+                    break
+        finally:
+            # However the wait ends -- an ending heard, or the caller giving up -- it is over:
+            # its call is withdrawn and released (#2364), not left registered while its
+            # observer still runs. An ending already relayed stands; a notice still owed is
+            # not relayed.
+            task_call.withdraw()
+            with self._guard:
+                if self._calls.get(task_call.object_id) is task_call:
+                    del self._calls[task_call.object_id]
         # Empty where no ending was heard: the transport-ending notice, or a wait given up.
         return dict(outcome) if outcome else None
 
@@ -765,7 +769,11 @@ class ApplicationAI:
         """
         with self._guard:
             ref = self._ref
-            if not ref or any(getattr(one, "ref", "") == ref for one in running):
+            # What is running now, asked of the transports under this lock: ``running`` is the
+            # list as it stood when this was told, and a telling can reach here after a newer
+            # ref was attached (#2364). A ref still running is not ended by a late telling.
+            if not ref or any(getattr(one, "ref", "") == ref
+                              for one in self._transports.held()):
                 return
             self._ref = ""
             calls, self._calls = list(self._calls.values()), {}
@@ -780,8 +788,9 @@ class ApplicationAI:
 
         Each message goes to the call that opened its task (``AITaskCall``), which
         relays it unless it has ended; a call that has ended is released (#2364), so
-        what ai_app emits for that object afterwards reaches no one. An operation's
-        error is not an ending and releases nothing.
+        what ai_app emits for that object afterwards reaches no one -- even where its
+        observer failed on the ending, which the call has already recorded. An
+        operation's error is not an ending and releases nothing.
         """
         if not isinstance(message, Mapping):
             return
@@ -790,8 +799,10 @@ class ApplicationAI:
             task_call = self._calls.get(object_id)
         if task_call is None:
             return
-        task_call.deliver(message)
-        if task_call.ended:
-            with self._guard:
-                if self._calls.get(object_id) is task_call:
-                    del self._calls[object_id]
+        try:
+            task_call.deliver(message)
+        finally:
+            if task_call.ended:
+                with self._guard:
+                    if self._calls.get(object_id) is task_call:
+                        del self._calls[object_id]

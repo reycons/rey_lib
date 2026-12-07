@@ -22,6 +22,7 @@ Defects here (the hosted one, experience publication, is ai_app's own file):
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
@@ -41,6 +42,7 @@ from tests.test_ai_oo_contract import (
     _task,
     _until,
     _Waiting,
+    WAIT,
 )
 
 
@@ -125,6 +127,92 @@ class TestDefect4CompletedRelays:
         application.close()
 
         assert relayed[told:] == []
+
+
+class _WatchedTransports(_Transports):
+    """The real AppTransports, keeping the watchers it is given: what each was told is its
+    own, so a test can have one told a running list late, as the transports' own concurrent
+    tellings may (``AppTransports.watch``: told the list as it stood when told)."""
+
+    def watch(self, watcher: Any) -> Any:
+        """Keep ``watcher``, and watch as AppTransports does."""
+        self.watchers = [*getattr(self, "watchers", []), watcher]
+        return super().watch(watcher)
+
+
+class TestDefect4TerminationIsReleased:
+    """A call that ends is released, whatever its observer does and whenever the transports
+    tell what they held (#2364, #161)."""
+
+    def test_a_terminal_relay_that_raises_still_releases_the_call(self) -> None:
+        transports = _Transports()
+        application = _application(transports)
+        told: list[dict[str, Any]] = []
+
+        def observer(message: dict[str, Any]) -> None:
+            told.append(message)
+            if message.get("projection", {}).get("status") == "completed":
+                raise RuntimeError("the observer failed")
+
+        application.call(object(), "explain", "x", observer)
+        transports.transport.emit({"object": "t1", "projection": {"status": "completed"}})
+        _until(lambda: len(told) == 2)
+
+        # The call ended with its terminal relaying, which failed: it is released all the
+        # same (the registry's own state), and is told nothing when ai_app ends or the
+        # application closes.
+        _until(lambda: application._calls == {})  # noqa: SLF001
+        transports.transport.end()
+        _until(application.ended)
+        application.close()
+
+        assert told[2:] == []
+
+    def test_a_wait_that_has_heard_its_ending_leaves_nothing_registered_behind_its_observer(
+            self) -> None:
+        transports = _Transports()
+        application = _application(transports)
+        entered, release = threading.Event(), threading.Event()
+        told: list[dict[str, Any]] = []
+        outcome: list[Any] = []
+
+        def observe(message: dict[str, Any]) -> None:
+            told.append(message)
+            if message.get("projection", {}).get("status") == "completed":
+                entered.set()
+                release.wait(WAIT)
+
+        waiting = threading.Thread(target=lambda: outcome.append(application.run_to_end(
+            object(), "explain", "x", observe=observe)), daemon=True)
+        waiting.start()
+        _until(lambda: any("opened" in one for one in told))
+        transports.transport.emit({"object": "t1", "projection": {"status": "completed"}})
+        assert entered.wait(WAIT)
+        waiting.join(WAIT)
+
+        # The wait ended with the task's ending while its terminal relay is still running:
+        # the call it began is no longer one ApplicationAI relays.
+        try:
+            assert outcome == [{"status": "completed"}]
+            assert application._calls == {}  # noqa: SLF001 -- the registry's own state
+        finally:
+            release.set()
+
+    def test_a_running_list_told_late_does_not_end_the_calls_of_the_transport_attached_since(
+            self) -> None:
+        transports = _WatchedTransports()
+        application = _application(transports)
+        relayed: list[dict[str, Any]] = []
+        application.call(object(), "explain", "x", relayed.append)
+
+        # A telling captured before ai_app was running, handed over after it was attached.
+        for watcher in transports.watchers:
+            watcher([])
+        transports.transport.emit({"object": "t1", "projection": {"status": "completed"}})
+        _until(lambda: len(relayed) == 2)
+
+        assert [one for one in relayed if one.get("transport_ended")] == []
+        assert relayed[-1]["projection"]["status"] == "completed"
 
 
 class TestDefect5TransportTermination:
