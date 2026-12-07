@@ -1897,7 +1897,10 @@ class AI:
         Builds the task's model, runs it once and returns the validated output,
         what it used, and its tool exchange -- each function tool call and its
         result, read from the run's own messages, so it is kept whether or not
-        the run was streamed. Every failure leaves as its AIError.
+        the run was streamed. Unstreamed, that same reading is what ``tell`` is
+        told of the tools (#2487): each call and result in order, except the
+        answer given through an output tool the response's own request offered.
+        Every failure leaves as its AIError.
 
         STRUCTURED OUTPUT IS ONE CONTRACT FOR EVERY ENGINE (#1344): Pydantic AI's
         tool-based output -- the answer is a ``final_result`` tool beside the task's
@@ -1954,6 +1957,10 @@ class AI:
                     tell(translated)
 
         exchanged: Any = ()
+        # Each response the engine gave, kept with the names of the output tools its own
+        # request offered (#2487): Pydantic AI's statement of which calls are the answer.
+        # One entry per response; one request's names are never applied to another.
+        offered: list[tuple[ModelResponse, set[str]]] = []
 
         def consumed() -> AIUsage:
             """What the responses kept so far measured (#1754, #1748 S2): their token
@@ -1983,7 +1990,10 @@ class AI:
                           response: ModelResponse) -> ModelResponse:
             """Each response as the engine gave it (#2130): one it cut off at the output
             limit ends the run here, before any validation or correction is asked for --
-            a text answer and a structured one alike."""
+            a text answer and a structured one alike. Each is kept with the output tools
+            its own request offered (#2487)."""
+            offered.append((response, {tool.name for tool in
+                                       request_context.model_request_parameters.output_tools}))
             if response.finish_reason == "length":
                 raise output_limited([response])
             return response
@@ -2065,30 +2075,6 @@ class AI:
                 # What was consumed goes with the refusal (#1754), as the tries do.
                 invalid.usage = used
                 raise
-            # The run's tool exchange, from its own messages in their order --
-            # as _translated states it for an observer: a result is failed where
-            # the owner refused the call (ToolFailed) or it was sent back for
-            # correction (ModelRetry). An output correction answers no tool call.
-            calls: list[AIToolCall] = []
-            results: list[AIToolResult] = []
-            # This run's own messages.
-            for message in run.new_messages():
-                for part in getattr(message, "parts", ()):
-                    if isinstance(part, ToolCallPart):
-                        calls.append(AIToolCall(id=part.tool_call_id, name=part.tool_name,
-                                                arguments=part.args_as_dict()))
-                    elif isinstance(part, RetryPromptPart) and part.tool_name:
-                        results.append(AIToolResult(call_id=part.tool_call_id, failed=True,
-                                                    message=str(part.content)))
-                    elif isinstance(part, ToolReturnPart):
-                        failed = getattr(part, "outcome", "") == "failed"
-                        results.append(AIToolResult(
-                            call_id=part.tool_call_id,
-                            value=None if failed else part.content,
-                            failed=failed,
-                            message=str(part.content) if failed else "",
-                        ))
-            exchange = (tuple(calls), tuple(results))
         except RunCancelled as withdrawn:
             cancelled = AICancelled(f"AI task '{key}' was cancelled.", cause=withdrawn)
             # What was consumed before the withdrawal goes with it (#1748 S2).
@@ -2147,6 +2133,45 @@ class AI:
                 unexpected.usage = consumed()
             raise
         finally:
+            # The run's tool exchange, from its own messages in their order, read once
+            # whatever ended the run -- as _translated states it for an observer: a
+            # result is failed where the owner refused the call (ToolFailed) or it was
+            # sent back for correction (ModelRetry). An output correction answers no
+            # tool call. Unstreamed, the same reading is what ``tell`` is told (#2487):
+            # each call and result in order, except those addressed to an output tool
+            # the request behind that response offered -- the answer, consumed as the
+            # task's contract states. A result takes the names of the response whose
+            # call it answers; a response with no names kept hides nothing.
+            calls: list[AIToolCall] = []
+            results: list[AIToolResult] = []
+            answer_tools: set[str] = set()
+            for message in exchanged:
+                if isinstance(message, ModelResponse):
+                    answer_tools = next((names for kept, names in offered if kept is message),
+                                        set())
+                for part in getattr(message, "parts", ()):
+                    event: AIEvent | None = None
+                    if isinstance(part, ToolCallPart):
+                        calls.append(AIToolCall(id=part.tool_call_id, name=part.tool_name,
+                                                arguments=part.args_as_dict()))
+                        event = AIEvent.tool_requested(execution_id, calls[-1])
+                    elif isinstance(part, RetryPromptPart) and part.tool_name:
+                        results.append(AIToolResult(call_id=part.tool_call_id, failed=True,
+                                                    message=str(part.content)))
+                        event = AIEvent.tool_accepted(execution_id, results[-1])
+                    elif isinstance(part, ToolReturnPart):
+                        failed = getattr(part, "outcome", "") == "failed"
+                        results.append(AIToolResult(
+                            call_id=part.tool_call_id,
+                            value=None if failed else part.content,
+                            failed=failed,
+                            message=str(part.content) if failed else "",
+                        ))
+                        event = AIEvent.tool_accepted(execution_id, results[-1])
+                    if (event is not None and tell is not None and not streamed
+                            and part.tool_name not in answer_tools):
+                        tell(event)
+            exchange = (tuple(calls), tuple(results))
             if tell is not None:
                 # Each model call, answered or not (#2043): measurements only.
                 tell(AIEvent.engine_session(execution_id, {
