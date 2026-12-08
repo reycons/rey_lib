@@ -647,7 +647,8 @@ class WorkflowStepGroup(PathContainer):
                 workflow: Any) -> "WorkflowStepGroup":
         """The Step Group its own definition entry states (#2210), with its immediate
         members made from their entries, each through its own construction. Its
-        governed id is the entry's ``workflow_step_group_id``, None where it states none.
+        governed id is the entry's ``workflow_step_group_id``, None where it states none or
+        where ``workflow`` is hydrated from authored input (#2541).
 
         Raises:
             AppError: When the group or a member refuses its entry.
@@ -656,7 +657,7 @@ class WorkflowStepGroup(PathContainer):
             name=str(entry.get("name") or ""),
             mode=str(entry.get("mode") or ""),
             enabled=entry.get("enabled", True),
-            governed_id=entry.get("workflow_step_group_id"),
+            governed_id=entry.get("workflow_step_group_id") if workflow.identified else None,
             members=[cls.member_from(member, application=application, workflow=workflow)
                      for member in entry.get("steps") or []],
         )
@@ -1251,7 +1252,8 @@ class WorkflowProcess(PathContainer):
         paths (``Workflow.resolved_settings``); null stays null. It makes its immediate
         path members from their entries, each through its own construction
         (:meth:`PathContainer.member_from`), and holds them in order. Its governed id is
-        the entry's ``workflow_process_id``, None where the entry states none.
+        the entry's ``workflow_process_id``, None where the entry states none or where
+        ``workflow`` is hydrated from authored input (#2541).
 
         Raises:
             AppError: When a member or the process is refused.
@@ -1259,7 +1261,7 @@ class WorkflowProcess(PathContainer):
         configured = entry.get("config")
         return cls(
             name=str(entry.get("name") or ""),
-            governed_id=entry.get("workflow_process_id"),
+            governed_id=entry.get("workflow_process_id") if workflow.identified else None,
             application=application,
             config=None if configured is None else workflow.resolved_settings(configured),
             configured_config=configured,

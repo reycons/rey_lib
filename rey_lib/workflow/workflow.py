@@ -152,6 +152,7 @@ class Workflow(WorkflowContainer):
         run_id: Optional[int] = None,
         configured_config: Optional[Mapping[str, Any]] = None,
         applications: Optional[Iterable[Application]] = None,
+        identified: bool = True,
     ) -> None:
         """Hold the workflow's governed state and take ownership of its processes.
 
@@ -185,6 +186,11 @@ class Workflow(WorkflowContainer):
             The applications hydration was given: what a process added while
             editing instantiates (#1325), each answering the operations it publishes
             and the implementations it approves (#2228). None where none was given.
+        identified : bool
+            Whether the definition it is hydrated from is governed (#2541): True, its
+            parts hold the governed ids it states; False for authored input -- an
+            execution configuration -- whose parts hold none. Read by each part it
+            hydrates.
 
         Raises
         ------
@@ -208,6 +214,7 @@ class Workflow(WorkflowContainer):
         self.runtime = runtime
         self.log = log
         self.run_id = run_id
+        self.identified = identified
         # The applications a process added while editing instantiates (#1325), by name.
         self._applications: dict[str, Application] = {
             one.name: one for one in (applications or ())}
@@ -359,8 +366,13 @@ class Workflow(WorkflowContainer):
         runtime: Any = None,
         log: Any = None,
         run_id: Optional[int] = None,
+        identified: bool = True,
     ) -> "Workflow":
         """The Workflow its definition states, fully constructed (#2210).
+
+        ``identified`` states whether the definition is governed (#2541): True, its parts
+        hold the governed ids it states; False where it is authored input, whose parts
+        hold none, whatever it states.
 
         ``definition`` is the one Workflow configuration contract -- what
         :meth:`configured_definition` states and control.workflow_update reads: its
@@ -396,6 +408,7 @@ class Workflow(WorkflowContainer):
             log=log,
             run_id=run_id,
             applications=by_name.values(),
+            identified=identified,
         )
         workflow.config = None if configured is None else workflow.resolved_settings(configured)
         entries = definition.get("processes")
@@ -502,7 +515,7 @@ class Workflow(WorkflowContainer):
         governed Workflow is constructed from, so it is constructed by the same
         :meth:`hydrate` (#2210), and a CLI or scheduled run directs exactly as an
         interactive one does. Its parts carry no governed ids: the configuration states
-        none.
+        none, and any it does state are ignored (#2541) -- it is authored input.
 
         Raises:
             ConfigError: When the runtime has no control database, or the installation
@@ -510,7 +523,8 @@ class Workflow(WorkflowContainer):
         """
         governed = cls._governed_definition(ctx, f"'{workflow_name}'",
                                             workflow_name=workflow_name)
-        return cls._hydrated(ctx, governed, configuration, log=log, run_id=run_id)
+        return cls._hydrated(ctx, governed, configuration, log=log, run_id=run_id,
+                             identified=False)
 
     @staticmethod
     def _governed_definition(ctx: Any, named: str, **identity: Any) -> dict[str, Any]:
@@ -538,10 +552,10 @@ class Workflow(WorkflowContainer):
     @classmethod
     def _hydrated(cls, ctx: Any, governed: Mapping[str, Any],
                   definition: Mapping[str, Any], *, log: Any,
-                  run_id: Optional[int]) -> "Workflow":
+                  run_id: Optional[int], identified: bool = True) -> "Workflow":
         """The governed Workflow constructed from ``definition``, with the installation's
         Applications and the implementations each approves: the one construction every
-        opening takes."""
+        opening takes. ``identified`` states whether ``definition`` is governed (#2541)."""
         return cls.hydrate(
             definition,
             workflow_id=governed["workflow_id"],
@@ -551,6 +565,7 @@ class Workflow(WorkflowContainer):
             runtime=ctx,
             log=log,
             run_id=run_id,
+            identified=identified,
         )
 
     def focus(self, *, workflow_process_id: Any = None, workflow_step_id: Any = None) -> None:

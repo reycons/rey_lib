@@ -680,7 +680,8 @@ class WorkflowStep(WorkflowPart):
         are its own and must be booleans: a missing or invalid value is refused, never
         filled from this constructor's defaults; ``enabled`` is On where the entry
         states none. Its governed id is the entry's ``workflow_step_id``, None where the
-        entry states none (an execution configuration).
+        entry states none (an execution configuration) -- or where ``workflow`` is hydrated from
+        authored input (``identified`` False, #2541), whatever the entry states.
 
         Raises:
             AppError: Naming the step, when either control is missing or not a
@@ -703,7 +704,7 @@ class WorkflowStep(WorkflowPart):
             apply_only=entry["apply_only"],
             always_run=entry["always_run"],
             enabled=entry.get("enabled", True),
-            governed_id=entry.get("workflow_step_id"),
+            governed_id=entry.get("workflow_step_id") if workflow.identified else None,
         )
 
     def contract_refusal(self, workflow_name: str) -> str:
