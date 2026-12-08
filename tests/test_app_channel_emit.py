@@ -6,6 +6,10 @@ it emits a burst -- a projection and then an event, many times over, straight af
 another from its own thread -- and the launcher must hear every event in order and the projections in order (a later projection may
 replace one still waiting). A second command afterwards is still relayed and answered, and its
 projection is the last published.
+
+Closing is the channel's own ordered end (#2553): once ``close`` has begun, ``emit`` refuses with
+the module's ``StateError`` instead of admitting a write the close has not seen, and every emit
+that was admitted is delivered once, in order, before the channel ends.
 """
 
 from __future__ import annotations
@@ -20,6 +24,12 @@ from rey_lib.run.app_channel import LaunchedApp
 WAIT = 20.0
 #: How many projection-and-event pairs one burst emits.
 BURST = 300
+#: How many events are emitted before a close.
+BEFORE = 10
+#: How many large events a close has to wait for, and how large (characters) each is: written
+#: one after another, they keep the close waiting while the child tries one more emit.
+LARGE = 4
+LARGE_SIZE = 15_000_000
 
 CHILD = textwrap.dedent("""
     from rey_lib.run.app_channel import AttachedApp
@@ -94,5 +104,95 @@ def test_the_latest_projection_and_the_next_command_follow_a_burst() -> None:
         assert projected[-1] == {"answered": "again"}
         numbers = [one["number"] for one in projected if "number" in one]
         assert numbers == sorted(numbers)
+    finally:
+        app.close()
+
+
+#: A child that emits events, closes its channel, and then tries to emit once more.
+CLOSING = textwrap.dedent("""
+    import sys
+    from rey_lib.errors.error_utils import StateError
+    from rey_lib.run.app_channel import AttachedApp
+
+    channel = AttachedApp.attach(80)
+    channel.emit({"event": "attached"})
+    for command in channel.commands():
+        if command.get("command") == "go":
+            break
+    for number in range(%d):
+        channel.emit({"event": number})
+    channel.close()
+    try:
+        channel.emit({"event": "after close"})
+        sys.stdout.write("AFTER CLOSE admitted\\n")
+    except (StateError, RuntimeError) as refused:
+        sys.stdout.write("AFTER CLOSE %%s\\n" %% type(refused).__name__)
+""" % BEFORE)
+
+#: A child whose close has large writes to wait for, and which emits once more meanwhile.
+CLOSING_AMONG_LARGE_WRITES = textwrap.dedent("""
+    import sys
+    import threading
+    import time
+    from rey_lib.errors.error_utils import StateError
+    from rey_lib.run.app_channel import AttachedApp
+
+    channel = AttachedApp.attach(80)
+    channel.emit({"event": "attached"})
+    for command in channel.commands():
+        if command.get("command") == "go":
+            break
+    for number in range(%d):
+        channel.emit({"event": number, "padding": "x" * %d})
+    closing = threading.Thread(target=channel.close)
+    closing.start()
+    # The close is under way: it is waiting for the large writes still going out.
+    time.sleep(0.02)
+    try:
+        channel.emit({"event": "late", "padding": "x" * %d})
+        sys.stdout.write("LATE admitted\\n")
+    except (StateError, RuntimeError) as refused:
+        sys.stdout.write("LATE %%s\\n" %% type(refused).__name__)
+    closing.join()
+""" % (LARGE, LARGE_SIZE, LARGE_SIZE))
+
+
+def test_an_emit_after_close_is_refused_and_every_earlier_emit_is_delivered() -> None:
+    app = LaunchedApp.launch([sys.executable, "-c", CLOSING])
+    try:
+        assert app.connected(timeout=WAIT)
+        events = app.events(timeout=WAIT)
+        assert next(events) == {"event": "attached"}
+
+        app.send({"command": "go"})
+        heard = [one["event"] for one in events]
+        told = "".join(app.output(timeout=WAIT))
+
+        # Each emit made before the close is delivered once, in order; none after it.
+        assert heard == list(range(BEFORE))
+        assert "AFTER CLOSE StateError" in told, told
+    finally:
+        app.close()
+
+
+def test_an_emit_while_the_channel_is_closing_is_refused_or_delivered_never_lost() -> None:
+    app = LaunchedApp.launch([sys.executable, "-c", CLOSING_AMONG_LARGE_WRITES])
+    try:
+        assert app.connected(timeout=WAIT)
+        events = app.events(timeout=WAIT)
+        assert next(events) == {"event": "attached"}
+
+        app.send({"command": "go"})
+        heard = [one["event"] for one in events]
+        told = "".join(app.output(timeout=WAIT))
+
+        # What was emitted before the close is delivered once, in order.
+        assert [one for one in heard if one != "late"] == list(range(LARGE))
+        # What was emitted as it began is refused with StateError, or delivered once: an emit
+        # that returned is never discarded by the close that followed it.
+        if "late" in heard:
+            assert heard.count("late") == 1
+        else:
+            assert "LATE StateError" in told, told
     finally:
         app.close()
