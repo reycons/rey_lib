@@ -268,6 +268,69 @@ def test_overlapping_closes_do_not_discard_an_admitted_event() -> None:
         app.close()
 
 
+#: How many requests are waiting when close begins.
+WAITING = 200
+
+#: A child whose requests are waiting when close begins. Each is told the channel has closed
+#: (AppError) and then emits: what is emitted after that is refused with StateError, never
+#: admitted.
+RELEASING = textwrap.dedent("""
+    import sys
+    import threading
+    import time
+    from rey_lib.errors.error_utils import AppError, StateError
+    from rey_lib.run.app_channel import AttachedApp
+
+    channel = AttachedApp.attach(80)
+    channel.emit({"event": "attached"})
+    for command in channel.commands():
+        if command.get("command") == "go":
+            break
+    admitted = []
+    refused = []
+
+    def ask(number):
+        try:
+            channel.request("nowhere", {"n": number}, timeout=60)
+        except AppError:
+            try:
+                channel.emit({"event": "after-release", "n": number})
+                admitted.append(number)
+            except StateError:
+                refused.append(number)
+
+    threads = [threading.Thread(target=ask, args=(number,)) for number in range(%d)]
+    for thread in threads:
+        thread.start()
+    time.sleep(1.0)
+    sys.setswitchinterval(1e-6)
+    channel.close()
+    for thread in threads:
+        thread.join()
+    sys.stdout.write("RELEASED admitted %%d refused %%d\\n" %% (len(admitted), len(refused)))
+""" % WAITING)
+
+
+def test_an_emit_after_a_waiting_request_is_told_the_channel_closed_is_refused() -> None:
+    app = LaunchedApp.launch([sys.executable, "-c", RELEASING])
+    try:
+        assert app.connected(timeout=WAIT)
+        events = app.events(timeout=WAIT)
+        assert next(events) == {"event": "attached"}
+
+        app.send({"command": "go"})
+        heard = [one for one in events if one.get("event") == "after-release"]
+        told = "".join(app.output(timeout=WAIT))
+
+        # A request told that the channel closed is told after admission is sealed: what its
+        # thread then emits is refused with StateError, so none of it is admitted or heard.
+        assert "RELEASED admitted 0 refused" in told, told
+        assert int(told.split("refused ")[1].split()[0]) > 0, told
+        assert heard == [], told
+    finally:
+        app.close()
+
+
 #: A child whose threads emit events at once, while it emits one projection among them.
 FLOODING = textwrap.dedent("""
     import threading

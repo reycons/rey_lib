@@ -773,12 +773,14 @@ class AttachedApp:
         finish -- or fail, where the launcher has gone -- before the channel closes.
         From the moment close begins, :meth:`emit` refuses (#2553), so every write admitted
         before it is among those let finish. The writes stay held, so a second close that
-        overlaps this one waits for the same writes before either closes the channel.
+        overlaps this one waits for the same writes before either closes the channel. A
+        request still waiting is told only once admission is sealed, so what its thread
+        emits on being told is refused.
         """
-        self._release_waiting()
         with self._sending:
             self._closing = True
             sends = list(self._sends)
+        self._release_waiting()
         for send in sends:
             send.exception()
         self._loop.call(self._channel.close)
