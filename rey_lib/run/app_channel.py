@@ -526,9 +526,8 @@ class AttachedApp:
         # One sender at a time: an application may emit from more than one thread.
         self._sending = threading.Lock()
         # The writes this application has handed to the loop and not seen finish
-        # (#2132): emit never waits for them; close lets them finish first. None once
-        # close has begun: nothing more is admitted (#2553).
-        self._sends: Optional[list[Any]] = []
+        # (#2132): emit never waits for them; close lets them finish first.
+        self._sends: list[Any] = []
         # The newest projection not yet written, and whether a projection write is
         # under way: while one is, a later projection replaces the one waiting, so an
         # unread launcher holds the latest state, never every state (#2132). Only the
@@ -733,15 +732,9 @@ class AttachedApp:
         the launcher reads, lags or has gone. A message holding only a projection is
         state, not an event: while a projection write is under way, a later one
         replaces the one waiting, so the latest projection is what is published.
-
-        Raises:
-            StateError: Once :meth:`close` has begun (#2553): what is emitted after
-                that is refused, never admitted and then lost.
         """
         value = json_value(message)
         with self._sending:
-            if self._sends is None:
-                raise StateError("the channel is closing or closed; nothing more can be emitted.")
             self._sends = [one for one in self._sends if not one.done()]
             if set(value) == {"projection"}:
                 self._sends.append(self._loop.start(self._send_projections, value))
@@ -770,16 +763,10 @@ class AttachedApp:
 
         What was emitted is written first (#2132): each write the loop holds is let
         finish -- or fail, where the launcher has gone -- before the channel closes.
-        From the moment close begins, :meth:`emit` refuses (#2553): every write admitted
-        before it is among those let finish, so none is discarded by the close. One close
-        only takes them and ends the channel: a close that finds admission already sealed
-        returns at once, so it never ends the channel under writes the first is waiting for.
         """
         self._release_waiting()
         with self._sending:
-            if self._sends is None:
-                return
-            sends, self._sends = self._sends, None
+            sends = list(self._sends)
         for send in sends:
             send.exception()
         self._loop.call(self._channel.close)
