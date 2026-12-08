@@ -28,7 +28,7 @@ import io
 import json
 import re
 from abc import ABC, abstractmethod
-from copy import copy, deepcopy
+from copy import deepcopy
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional
 
@@ -1170,34 +1170,41 @@ class WorkflowStep(WorkflowPart):
         workflow = self.workflow
         if workflow is not None:
             workflow.refuse_edit_while_directing()
-        # The edit is made on a trial of this step; the step takes what the trial holds only
-        # once the edit is accepted, so an edit that is refused, or fails, is never held.
-        trial = copy(self)
-        trial.configured_settings = deepcopy(self.configured_settings)
-        if (self.operation.declared_type(path, self.settings) == "array"
-                and isinstance(value, str)):
-            # A list of single values arrives as one comma-separated line.
-            values = [one.strip() for one in next(csv.reader([value]), []) if one.strip()]
-            trial.set_setting(path, [trial.read_text(name, [*path, 0], one) for one in values])
-        elif value is None or value == "":
-            trial.clear_setting(path)
-        else:
-            trial.set_setting(path, trial.read_text(name, path, value))
-        trial.settings = (workflow.resolved_settings(trial.configured_settings)
-                          if workflow is not None else deepcopy(trial.configured_settings))
-        before_unknown, before = self.operation.review(to_plain_data(self.settings))
-        after_unknown, after = self.operation.review(to_plain_data(trial.settings))
-        # A changed field must itself satisfy its declaration, even if the old
-        # value already violated the same enclosing variant.
-        edited = trial.setting_at(path)
-        if edited is not _ABSENT:
-            _unknown, invalid = self.operation.review(to_plain_data(edited), spec)
-            if invalid or _unknown:
-                raise AppError(f"step '{self.id}': {name}: {'; '.join([*_unknown, *invalid])}")
-        added = [one for one in [*after_unknown, *after] if one not in [*before_unknown, *before]]
-        if added:
-            raise AppError(f"step '{self.id}': {'; '.join(added)}")
-        self.configured_settings, self.settings = trial.configured_settings, trial.settings
+        # The edit is made on a copy of what the step holds; an edit that is refused, or
+        # fails, leaves the step holding exactly what it held.
+        held_configured, held_settings = self.configured_settings, self.settings
+        self.configured_settings = deepcopy(held_configured)
+        refused = True
+        try:
+            if (self.operation.declared_type(path, held_settings) == "array"
+                    and isinstance(value, str)):
+                # A list of single values arrives as one comma-separated line.
+                values = [one.strip() for one in next(csv.reader([value]), []) if one.strip()]
+                self.set_setting(path, [self.read_text(name, [*path, 0], one) for one in values])
+            elif value is None or value == "":
+                self.clear_setting(path)
+            else:
+                self.set_setting(path, self.read_text(name, path, value))
+            self.settings = (workflow.resolved_settings(self.configured_settings)
+                             if workflow is not None else deepcopy(self.configured_settings))
+            before_unknown, before = self.operation.review(to_plain_data(held_settings))
+            after_unknown, after = self.operation.review(to_plain_data(self.settings))
+            # A changed field must itself satisfy its declaration, even if the old
+            # value already violated the same enclosing variant.
+            edited = self.setting_at(path)
+            if edited is not _ABSENT:
+                _unknown, invalid = self.operation.review(to_plain_data(edited), spec)
+                if invalid or _unknown:
+                    raise AppError(
+                        f"step '{self.id}': {name}: {'; '.join([*_unknown, *invalid])}")
+            added = [one for one in [*after_unknown, *after]
+                     if one not in [*before_unknown, *before]]
+            if added:
+                raise AppError(f"step '{self.id}': {'; '.join(added)}")
+            refused = False
+        finally:
+            if refused:
+                self.configured_settings, self.settings = held_configured, held_settings
 
     def run(self, direction: Any) -> Run:
         """Run this released step through its own Run, and return that Run.
