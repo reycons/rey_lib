@@ -178,6 +178,8 @@ def _readable() -> dict[str, Any]:
             "tags": {"type": "array", "items": {"type": "string"}},
             "free": {"description": "no declared type"},
             "nested": {"type": "object", "properties": {"deep": {"type": "integer"}}},
+            "sources": {"type": "array", "items": {"type": "object", "properties": {
+                "source": {"type": "object", "properties": {"path": {"type": "string"}}}}}},
             "variant": {"type": "object", "oneOf": [
                 {"properties": {"kind": {"const": "a"}, "size": {"type": "integer"}}},
                 {"properties": {"kind": {"const": "b"}, "size": {"type": "string"}}}]},
@@ -324,71 +326,60 @@ class TestTheStepReadsTheEditorTextOfItsSettings:
         assert step.settings == {"limit": 3}
 
 
-class TestTheStepOwnsThePathsOfItsSettings:
-    @pytest.mark.parametrize(("name", "parts"), [
-        ("limit", ["limit"]),
-        ("tags[1]", ["tags", 1]),
-        ("nested.deep", ["nested", "deep"]),
-        ("a[0].b.c", ["a", 0, "b", "c"]),
-    ])
-    def test_a_name_is_the_path_it_states(self, _step: Any, name: str, parts: list[Any]) -> None:
-        assert _step({}).setting_path(name) == parts
+class TestTheStepEditsTheSettingAtThePathItIsNamed:
+    """Path handling, clearing and refusal wording, through the one public edit (#2543)."""
+
+    @pytest.mark.parametrize(("settings", "name", "text", "stated"), [
+        ({}, "limit", "5", {"limit": 5}),
+        ({"tags": ["a", "b"]}, "tags[1]", "z", {"tags": ["a", "z"]}),
+        ({}, "nested.deep", "7", {"nested": {"deep": 7}}),
+        ({"sources": [{"source": {"path": "a"}}]}, "sources[0].source.path", "b",
+         {"sources": [{"source": {"path": "b"}}]}),
+    ], ids=["key", "list_item", "nested_key_made_on_the_way", "key_index_key_key"])
+    def test_a_name_is_the_path_it_states(self, _step: Any, settings: dict[str, Any], name: str,
+                                          text: str, stated: dict[str, Any]) -> None:
+        step = _step(settings)
+
+        step.update(name, text)
+
+        assert step.configured_settings == stated
+        assert step.settings == stated
 
     @pytest.mark.parametrize("name", ["", "a..b", "a[", "a b[x]", "a.[0]"])
     def test_what_is_no_path_is_refused_in_the_steps_words(self, _step: Any, name: str) -> None:
+        step = _step({"limit": 3})
+
         with pytest.raises(AppError) as refused:
-            _step({}).setting_path(name)
+            step.update(name, "1")
 
         assert str(refused.value) == f"step 's': '{name}' is not a setting path."
+        assert step.settings == {"limit": 3}
 
-    def test_the_resolved_value_at_a_path_or_nothing(self, _step: Any) -> None:
-        from rey_lib.workflow.workflow_step import _ABSENT
-
-        step = _step({"nested": {"deep": 1}, "tags": ["a", "b"]})
-
-        assert step.setting_at(["nested", "deep"]) == 1
-        assert step.setting_at(["tags", 1]) == "b"
-        assert step.setting_at(["tags", 2]) is _ABSENT
-        assert step.setting_at(["nested", 0]) is _ABSENT
-        assert step.setting_at(["tags", "x"]) is _ABSENT
-        assert step.setting_at(["limit"]) is _ABSENT
-
-    def test_a_value_is_set_in_its_configured_settings_making_the_objects_on_the_way(
-            self, _step: Any) -> None:
-        step = _step({"tags": ["a"]})
-
-        step.set_setting(["nested", "deep"], 5)
-        step.set_setting(["tags", 0], "z")
-
-        assert step.configured_settings == {"tags": ["z"], "nested": {"deep": 5}}
-        assert step.settings == {"tags": ["a"]}
-
-    @pytest.mark.parametrize(("path", "message"), [
-        (["tags", 3], "step 's': 'tags[3]' names no list item."),
-        (["limit", "deeper"], "step 's': 'limit.deeper' runs through a single value."),
-    ])
+    @pytest.mark.parametrize(("settings", "name", "message"), [
+        ({"tags": ["a"]}, "tags[3]", "step 's': 'tags[3]' names no list item."),
+        ({"nested": 5}, "nested.deep", "step 's': 'nested.deep' runs through a single value."),
+    ], ids=["no_such_list_item", "through_a_single_value"])
     def test_a_path_that_cannot_be_set_is_refused_in_the_steps_words(
-            self, _step: Any, path: list[Any], message: str) -> None:
-        step = _step({"tags": ["a"], "limit": 2})
+            self, _step: Any, settings: dict[str, Any], name: str, message: str) -> None:
+        step = _step(settings)
+        before = (step.configured_settings, step.settings)
 
         with pytest.raises(AppError) as refused:
-            step.set_setting(path, 1)
+            step.update(name, "7")
 
         assert str(refused.value) == message
+        assert (step.configured_settings, step.settings) == before
+        assert step.settings is before[1]
 
-    def test_a_value_is_cleared_a_key_goes_and_a_list_item_is_taken_out(self, _step: Any) -> None:
+    def test_blank_clears_a_key_takes_out_a_list_item_and_leaves_an_absent_path_alone(
+            self, _step: Any) -> None:
         step = _step({"limit": 2, "tags": ["a", "b", "c"], "nested": {"deep": 1}})
 
-        step.clear_setting(["limit"])
-        step.clear_setting(["tags", 1])
-        step.clear_setting(["nested", "deep"])
-        step.clear_setting(["nope", "deeper"])
-        step.clear_setting(["tags", 9])
+        step.update("limit", "")
+        step.update("tags[1]", "")
+        step.update("nested.deep", "")
+        step.update("nested.deep", "")
+        step.update("tags[9]", "")
 
         assert step.configured_settings == {"tags": ["a", "c"], "nested": {}}
-
-    def test_the_path_behaviour_is_the_steps_alone(self) -> None:
-        import rey_lib.workflow.workflow_step as workflow_step
-
-        for retired in ("_path_of", "_value_at", "_set_at", "_clear_at"):
-            assert not hasattr(workflow_step, retired)
+        assert step.settings == {"tags": ["a", "c"], "nested": {}}
