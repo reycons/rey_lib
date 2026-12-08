@@ -416,9 +416,8 @@ class WorkflowPart(ABC):
                  and str(self.governed_id) == str(governed_id))
         return self if found else None
 
-    def accepted_by(self, container: Any) -> None:
-        """Refuse a ``container`` when another already holds it (#2540), changing nothing:
-        a container asks every member this before it holds any.
+    def held_by(self, container: Any) -> None:
+        """Be held by ``container`` (#2216): the container it now belongs to.
 
         Raises:
             AppError: When another container already holds it.
@@ -426,14 +425,6 @@ class WorkflowPart(ABC):
         if self.container is not None and self.container is not container:
             raise AppError(f"'{self.member_name}' already belongs to "
                            f"{self.container.switch_label}.")
-
-    def held_by(self, container: Any) -> None:
-        """Be held by ``container`` (#2216): the container it now belongs to.
-
-        Raises:
-            AppError: When ``container`` does not accept it.
-        """
-        self.accepted_by(container)
         self.container = container
 
     def released(self) -> None:
@@ -881,16 +872,15 @@ class WorkflowStep(WorkflowPart):
                 f"'{process.application.name}', which does not publish step '{self.id}''s "
                 f"operation '{self.operation.name}'.")
 
-    def accepted_by(self, container: Any) -> None:
-        """Refuse a ``container`` of another Application (#2217) first, then one another
-        container holds (#2540), changing nothing.
+    def held_by(self, container: Any) -> None:
+        """Be held by ``container`` (#2216), which must be of its Application (#2217).
 
         Raises:
-            AppError: When it does not belong with ``container``, or another container
-                already holds it.
+            AppError: When another container holds it, or ``container`` is of another
+                Application.
         """
         self.belongs_with(container)
-        super().accepted_by(container)
+        super().held_by(container)
 
     def check_connections(self, owner: Any, runtime: Any) -> None:
         """Refuse a connection its settings newly name that ``owner`` cannot resolve in
