@@ -1087,24 +1087,19 @@ class WorkflowProcess(PathContainer):
 
 
     def projection(self) -> dict[str, Any]:
-        """What it shows (#2204): who it is, its Application and its mark, its On/Off, its
-        participation, its configuration configured beside resolved, its editor, and its
-        steps as each projects itself."""
+        """What it shows (#2204): what every part shows, with its number, its name, its
+        container, its Application and its mark, its configuration configured beside
+        resolved, its facts and fields, and its steps as each projects itself."""
         return {
-            "subject_reference": self.subject_reference(),
+            **super().projection(),
             "ordinal": self.ordinal,
             "name": self.name,
             "container": self.container_key,
             "application": self.application.name,
             "application_icon": self.application.icon,
-            "enabled": self.enabled,
-            "switch_state": self.switch_state,
-            "included": self.included,
-            "on_path": self.workflow.on_path(self),
             "config": self.configured_and_resolved(),
             "facts": self.facts(),
             "fields": self.fields(),
-            "form": self.form(),
             "steps": self.projected_steps(),
         }
 

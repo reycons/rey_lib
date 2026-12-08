@@ -1386,6 +1386,56 @@ def test_the_relationships_are_composed_by_the_workflow_without_nested_functions
     assert nested == []
 
 
+def test_every_part_projects_the_keys_it_has_always_published(build: _Build) -> None:
+    a = build.step("a")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group)
+    process = workflow.processes[0]
+    common = {"subject_reference", "enabled", "switch_state", "included", "on_path", "form"}
+
+    shown = {
+        "step": set(a.projection()),
+        "group": set(group.projection()),
+        "process": set(process.projection()),
+        "workflow": set(workflow.projection(SimpleNamespace())),
+    }
+
+    assert shown["step"] == common | {
+        "ordinal", "id", "container", "operation", "settings", "facts", "fields",
+        "apply_only", "always_run", "state", "run_id"}
+    assert shown["group"] == common | {
+        "name", "ordinal", "mode", "state", "process", "members", "container",
+        "mode_hint", "expanded"}
+    assert shown["process"] == common | {
+        "ordinal", "name", "container", "application", "application_icon", "config",
+        "facts", "fields", "steps"}
+    assert shown["workflow"] == common | {
+        "name", "title", "config", "facts", "fields", "actions", "relationships",
+        "groups", "state", "focus", "processes"}
+
+
+def test_every_part_shows_what_all_parts_show_as_the_one_inherited_projection_states_it(
+        build: _Build) -> None:
+    from rey_lib.workflow.workflow_step import WorkflowPart
+
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group, b)
+    process = workflow.processes[0]
+    a.set_enabled(False)
+
+    for part in (a, group, process, workflow):
+        common = WorkflowPart.projection(part)
+        shown = (workflow.projection(SimpleNamespace()) if part is workflow
+                 else part.projection())
+
+        assert set(common) == {"subject_reference", "enabled", "switch_state", "included",
+                               "on_path", "form"}
+        assert {key: shown[key] for key in common} == common
+    assert [WorkflowPart.projection(part)["included"]
+            for part in (a, group, process, workflow)] == [False, False, True, True]
+
+
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
 
 

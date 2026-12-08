@@ -310,6 +310,21 @@ class WorkflowPart(ABC):
         it is and the name it is found by. Each part states what else it is beside this."""
         return {"member_kind": self.member_kind, "label": self.member_name}
 
+    def projection(self) -> dict[str, Any]:
+        """What every part shows of itself (#2204, #2523): who it is as a subject, its
+        On/Off and what it derives from it, whether it takes part in execution, whether it
+        is on the path its Workflow releases, and its editor. Each part adds what only it
+        shows; the Workflow, whose projection is asked with its runtime context, adds its
+        own beside this."""
+        return {
+            "subject_reference": self.subject_reference(),
+            "enabled": self.enabled,
+            "switch_state": self.switch_state,
+            "included": self.included,
+            "on_path": self.workflow.on_path(self),
+            "form": self.form(),
+        }
+
     def presented_settings(self) -> list[dict[str, Any]]:
         """The Settings sections it contributes where a container presents its members'
         Settings (#2213): a step contributes none -- its own are shown where it is
@@ -929,11 +944,11 @@ class WorkflowStep(WorkflowPart):
                 "resolved": deepcopy(dict(self.settings or {}))}
 
     def projection(self) -> dict[str, Any]:
-        """What it shows (#2204): who it is, its settings configured beside resolved, its
-        editor, its On/Off, its participation in execution and in the path its Workflow
-        releases, its state and its current Run."""
+        """What it shows (#2204): what every part shows, with its number, its id, its
+        container, its operation, its settings configured beside resolved, its facts and
+        fields, its flags, its state and its current Run."""
         return {
-            "subject_reference": self.subject_reference(),
+            **super().projection(),
             "ordinal": self.ordinal,
             "id": self.id,
             "container": self.container_key,
@@ -941,14 +956,9 @@ class WorkflowStep(WorkflowPart):
             "settings": self.configured_and_resolved(),
             "facts": self.facts(),
             "fields": self.fields(),
-            "form": self.form(),
-            "enabled": self.enabled,
-            "switch_state": self.switch_state,
-            "included": self.included,
             "apply_only": self.apply_only,
             "always_run": self.always_run,
             "state": self.state,
-            "on_path": self.workflow.on_path(self),
             "run_id": self.current_run.run_id if self.current_run is not None else None,
         }
 

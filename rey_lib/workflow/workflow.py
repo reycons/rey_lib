@@ -1144,17 +1144,14 @@ class Workflow(WorkflowContainer):
             # No presentation (#1215): the governed subject's, resolved by
             # Projection.for_subject in the host.
             return {
-                # Each part's subject reference, as the part states it (#2152).
-                "subject_reference": self.subject_reference(),
+                # What every part shows: its subject reference (#2152), its On / Off /
+                # Partial (#2200), whether it takes part in execution (#2165), its place on
+                # the path Run releases (#1735, #2165) and its editor (#1325).
+                **super().projection(),
                 "name": self.name,
                 # Its map's title (#1720): its own name and the type of map it is, presented
                 # by the shared MapPanel as every map's title is.
                 "title": {"name": self.name, "map_type": "Workflow Map"},
-                "enabled": self.enabled,
-                # Its derived On / Off / Partial (#2200), and whether it takes part in
-                # execution (#2165): it holds an included step.
-                "switch_state": self.switch_state,
-                "included": self.included,
                 **({"layout": self.map_layout_projection()} if self._layout is not None else {}),
                 # Its live settings, as configured ({} intact) and as resolved (#1325),
                 # read from the object as every other field here is.
@@ -1162,7 +1159,6 @@ class Workflow(WorkflowContainer):
                 # What its editor draws, stated whole by the object (#1325).
                 "facts": self.facts(),
                 "fields": self.fields(),
-                "form": self.form(),
                 # Every part's own controls, by key, as each declares them (#2204).
                 "actions": self.declared_actions(),
                 "relationships": self.relationships(),
@@ -1170,8 +1166,6 @@ class Workflow(WorkflowContainer):
                 # groups as its Applications compose them (#2218).
                 "groups": self.projected_groups(),
                 "state": self.run_state,
-                # On the path Run releases (#1735, #2165).
-                "on_path": self.on_path(self),
                 # The part this Workflow is opened at (backlog 1126), None when whole.
                 "focus": None if self.focused_process is None else {
                     "process": self.focused_process.ordinal,
