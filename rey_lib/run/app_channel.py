@@ -14,10 +14,10 @@ An attachment is one listening port and one one-time token, for the one
 application its launcher started. An application never launches, attaches or
 holds another: a subject it opens follows that subject's own binding (#1189).
 
-It carries plain messages and owns no application's behaviour or state. The
-application's Run is not part of it: an application attaches with its Application
-Run's id, which the hello carries as its identity, and nothing here reads or
-changes that Run.
+It carries plain messages and owns no application's behaviour or state. A Rey
+child announces the id of the Run it owns in its hello. For a process without a
+Rey channel, the launcher reports output and exit to the AppExecute that owns
+that execution's Run.
 
 **The signed-in user's database credential (#1578)** travels only here: when the
 launching context names a signed-in user (``DATABASE_IDENTITY_ATTR``), the
@@ -30,17 +30,21 @@ a routed request or a log; the environment says only that one is coming.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import queue
 import secrets
 import threading
 import time
 import uuid
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.files.json import json_value
 from rey_lib.run import async_runtime
+
+if TYPE_CHECKING:
+    from rey_lib.run.run import AppExecute
 
 __all__ = [
     "AttachedApp", "CONNECTED", "EXITED", "IO_REQUEST_SECONDS", "LaunchedApp", "REQUEST_CANCEL",
@@ -99,8 +103,8 @@ class LaunchedApp:
     """The launcher's handle on one application execution.
 
     It holds the child process, the channel to it, its stdout and the events it
-    sends, and -- once the application has said hello -- that application's
-    Application Run id. It is not a Run.
+    sends. It carries the Run id supplied by the attached application or by the
+    existing AppExecute that owns an execution without a Rey channel.
     """
 
     @classmethod
@@ -110,22 +114,26 @@ class LaunchedApp:
         *,
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
+        run: Optional[AppExecute] = None,
     ) -> "LaunchedApp":
         """Start an application and hold the execution and channel to it.
 
-        The application owns its own Application Run; it attaches
+        A Rey child owns its own Application Run; it attaches
         (:meth:`AttachedApp.attach`) and says hello with that run's id, which the
         returned handle then carries. The handle is the launcher's execution and
         communication handle, not a second Run: it creates no manifest row and
-        owns no Run status. Its lifecycle -- STARTING, CONNECTED, then EXITED or
-        STOPPED -- is the launch and connection's, not the Run's.
+        owns no Run status. For a native child, its AppExecute already exists and
+        this handle reports process facts to it directly. The handle's lifecycle
+        describes only the process and its connection.
 
         Args:
             command: The application's command line.
             cwd: Its working directory.
             env: Added to this process's environment for it.
+            run: The already-started Run for a process that cannot attach to Rey.
+                It receives the process output and settles the Run at exit.
         """
-        return cls(command, cwd=cwd, env=env)
+        return cls(command, cwd=cwd, env=env, run=run)
 
     @classmethod
     def launch_operation(
@@ -168,6 +176,7 @@ class LaunchedApp:
         *,
         cwd: Optional[str],
         env: Optional[Mapping[str, str]],
+        run: Optional[AppExecute] = None,
     ) -> None:
         self._io = async_runtime
         self.state = STARTING
@@ -177,10 +186,9 @@ class LaunchedApp:
         #: to be explained.
         self.trace: list[tuple[float, str]] = []
         self._mark("launch")
-        #: The launched application's own Application Run id, from its hello.
-        self.run_id: Optional[int] = None
+        self._run = run
+        self.run_id: Optional[int] = run.run_id if run is not None else None
         self.exit_code: Optional[int] = None
-        self._token = secrets.token_hex(16)
         self._events: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
         self._output: queue.Queue[Optional[str]] = queue.Queue()
         self._connected: queue.Queue[bool] = queue.Queue(maxsize=1)
@@ -195,16 +203,35 @@ class LaunchedApp:
         self._uncarry: Any = None
         self._carrying = threading.Lock()
         self._loop = async_runtime.Loop()
-        listener, port = self._loop.call(async_runtime.listen_local)
-        #: The attachment's listener, until the first attempt spends it -- held so a
-        #: process that ends first can close it: it can no longer attach (#1175).
-        self._listener = listener
-        self._loop.start(self._accept, listener)
-        child_env = {**os.environ, **dict(env or {}),
-                     _ADDRESS_ENV: str(port), _TOKEN_ENV: self._token}
-        self._process = self._loop.call(self._open, list(command), cwd, child_env)
+        self._listener = None
+        child_env = dict(env or {})
+        try:
+            if run is None:
+                self._token = secrets.token_hex(16)
+                listener, port = self._loop.call(async_runtime.listen_local)
+                self._listener = listener
+                self._loop.start(self._accept, listener)
+                child_env = {**os.environ, **child_env,
+                             _ADDRESS_ENV: str(port), _TOKEN_ENV: self._token}
+            else:
+                # A launcher can itself be attached. Its own channel stays private.
+                for key in (_ADDRESS_ENV, _TOKEN_ENV, _DATABASE_LOGIN_ENV):
+                    child_env.pop(key, None)
+                self._connected.put(False)
+                self._events.put(None)
+            self._process = self._loop.call(self._open, list(command), cwd, child_env)
+        except Exception as launch_error:
+            try:
+                if run is not None:
+                    run.process_finished(None)
+            except Exception as recording_error:
+                raise launch_error from recording_error
+            finally:
+                self._loop.close()
+            raise
         self._mark("process started")
-        self._loop.start(async_runtime.read_chunks, self._process, self._output.put)
+        self._output_reader = self._loop.start(async_runtime.read_chunks, self._process,
+                                               self._received_output)
         self._exited = self._loop.start(self._wait)
 
     async def _open(self, command: list[str], cwd: Optional[str],
@@ -270,16 +297,31 @@ class LaunchedApp:
         if self.state != STOPPED:
             self.state = EXITED
 
+    def _received_output(self, text: str) -> None:
+        if self._run is not None:
+            self._run.write(text)
+        self._output.put(text)
+
     async def _wait(self) -> None:
         self.exit_code = await self._process.wait()
         self._mark(f"exit observed ({self.exit_code})")
         if self.state != STOPPED:
             self.state = EXITED
-        if self._channel is None:
+        if self._listener is not None and self._channel is None:
             # Ended before attaching: it can no longer attach, so the attachment is
             # closed and its accept refused -- the launch is over (#1175).
             await self._listener.aclose()
-        self._output.put(None)
+        try:
+            if self._run is not None:
+                try:
+                    await asyncio.wrap_future(self._output_reader)
+                except Exception:
+                    self._run.process_finished(self.exit_code, output_failed=True)
+                    raise
+                else:
+                    self._run.process_finished(self.exit_code)
+        finally:
+            self._output.put(None)
 
     def connected(self, timeout: Optional[float] = None) -> bool:
         """Wait until the application has attached; False when it was refused or timed out."""
@@ -388,7 +430,7 @@ class LaunchedApp:
         if self._uncarry is not None:
             self._uncarry()
             self._uncarry = None
-        if self.run_id is not None and self.exit_code is None:
+        if self._channel is not None and self.run_id is not None and self.exit_code is None:
             try:
                 self.send({"command": "close"})
             except async_runtime.CLOSED_ERRORS:
@@ -411,6 +453,8 @@ class LaunchedApp:
                 self._mark("killed after the termination grace")
                 self._process.kill()
                 self.wait()
+        elif self._run is not None and not self._exited.done():
+            self.wait()
         if not self._released:
             # The process has ended; its transport is released on its own loop now,
             # not by a collector after the loop is gone, and whatever still writes to
@@ -703,11 +747,19 @@ class AttachedApp:
     async def _send_projections(self) -> None:
         """Write the newest waiting projection until none waits (#2132)."""
         while True:
-            with self._sending:
+            # This runs on the loop's thread, and an emitting thread holds the lock while it
+            # waits for that thread to take its task: waiting on the lock here would stop both
+            # (#2537). The lock is taken without blocking the loop, which is given back
+            # between attempts so the emitter's task is taken and the lock released.
+            while not self._sending.acquire(blocking=False):
+                await asyncio.sleep(0)
+            try:
                 value, self._unsent_projection = self._unsent_projection, None
                 if value is None:
                     self._projecting = False
                     return
+            finally:
+                self._sending.release()
             await self._channel.send(value)
 
     def close(self) -> None:
