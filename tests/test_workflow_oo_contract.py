@@ -806,6 +806,64 @@ def test_a_refused_edit_leaves_the_parts_and_the_workflows_view_of_them_unchange
     assert workflow.steps["a"] is a and workflow.step_named("b") is b
 
 
+# --- A refused joint path leaves every member as it was (#2540) ----------------------------
+
+
+def test_a_process_refused_for_a_step_another_container_holds_leaves_every_step_as_it_was(
+        build: _Build) -> None:
+    free, held = build.step("free"), build.step("held")
+    first = _process(build, "first", held)
+
+    with pytest.raises(AppError, match="'held' already belongs to process 'first'"):
+        _process(build, "second", free, held)
+
+    assert free.container is None
+    assert held.container is first and first.contained == (held,)
+
+
+def test_a_process_refused_for_a_step_of_another_application_leaves_every_step_as_it_was(
+        build: _Build, tmp_path: Path) -> None:
+    free = build.step("free")
+    foreign = _Build(tmp_path).step("foreign")
+
+    with pytest.raises(AppError, match="does not publish step 'foreign'"):
+        _process(build, "second", free, foreign)
+
+    assert free.container is None and foreign.container is None
+
+
+def test_a_process_refused_for_two_members_of_one_name_leaves_every_step_as_it_was(
+        build: _Build) -> None:
+    free, twin = build.step("same"), build.step("same")
+
+    with pytest.raises(AppError, match="cannot hold two members named 'same'"):
+        _process(build, "second", free, twin)
+
+    assert free.container is None and twin.container is None
+
+
+def test_a_process_refused_for_an_entry_that_is_no_member_leaves_every_step_as_it_was(
+        build: _Build) -> None:
+    free = build.step("free")
+
+    with pytest.raises((AppError, AttributeError)):
+        _process(build, "second", free, "not a member")
+
+    assert free.container is None
+
+
+def test_a_group_refused_for_a_step_another_container_holds_leaves_every_step_as_it_was(
+        build: _Build) -> None:
+    free, held = build.step("free"), build.step("held")
+    first = _process(build, "first", held)
+
+    with pytest.raises(AppError, match="'held' already belongs to process 'first'"):
+        WorkflowStepGroup(name="g", members=[free, held])
+
+    assert free.container is None
+    assert held.container is first and first.contained == (held,)
+
+
 def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
         build: _Build, tmp_path: Path) -> None:
     a, b, c = build.step("a"), build.step("b"), build.step("c")
