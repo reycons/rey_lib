@@ -24,6 +24,7 @@ WorkflowProcess    A configured Application instance and its steps.
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, InvalidStateError
 from copy import deepcopy
@@ -84,6 +85,13 @@ class WorkflowContainer(WorkflowPart, ABC):
     #: execution: a container holding no member holds no step to release.
     _setting: bool = True
 
+    #: ITS ADOPTION OF MEMBERS, one at a time (#2540). Whether a part may be held and its
+    #: being held are one decision across every container: two constructions that overlap
+    #: for a member would otherwise each be told it is free, and one of them be refused
+    #: after it had held the others. A container asks its members and holds them within
+    #: it, so a refusal changes nothing however many constructions overlap.
+    _adoption = threading.Lock()
+
     @property
     @abstractmethod
     def contained(self) -> tuple[Any, ...]:
@@ -130,10 +138,12 @@ class WorkflowContainer(WorkflowPart, ABC):
         already holds, nor one another new member states. Steps and Step Groups share
         one namespace, which the Workflow owns. This is where a name taken is refused,
         however a member new to it comes to be held: constructed, hydrated or added. Every
-        member is accepted before any is held, so a refusal changes nothing.
+        member is asked whether it is accepted by it before any is held (#2540), within the
+        one adoption every container shares, so a refusal changes nothing.
 
         Raises:
-            AppError: For two members of one name, or a name already held.
+            AppError: For two members of one name, a name already held, or a member it
+                does not accept.
         """
         names = [member.member_name for member in members]
         twice = next((name for name in names if names.count(name) > 1), None)
@@ -148,8 +158,11 @@ class WorkflowContainer(WorkflowPart, ABC):
                       if name in held or arriving.count(name) > 1), None)
         if taken is not None:
             raise AppError(f"{scope.switch_label} already has a step or group '{taken}'.")
-        for member in members:
-            member.held_by(self)
+        with self._adoption:
+            for member in members:
+                member.accepted_by(self)
+            for member in members:
+                member.held_by(self)
         return tuple(members)
 
     # -- what it holds, as its members state it -----------------------------------

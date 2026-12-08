@@ -864,6 +864,48 @@ def test_a_group_refused_for_a_step_another_container_holds_leaves_every_step_as
     assert held.container is first and first.contained == (held,)
 
 
+def test_two_overlapping_constructions_for_one_step_leave_no_step_held_by_a_refused_one(
+        build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
+    free, shared = build.step("free"), build.step("shared")
+    holding, resume = threading.Event(), threading.Event()
+    held_by = WorkflowStep.held_by
+
+    def pausing(step: WorkflowStep, container: Any) -> None:
+        """Hold the first construction just before it holds ``shared`` until released."""
+        if step is shared and threading.current_thread().name == "first":
+            holding.set()
+            resume.wait(timeout=10)
+        held_by(step, container)
+
+    monkeypatch.setattr(WorkflowStep, "held_by", pausing)
+    outcomes: dict[str, Any] = {}
+
+    def construct(label: str, *path: Any) -> None:
+        """One public construction as its own caller, keeping how it ended."""
+        try:
+            outcomes[label] = _process(build, label, *path)
+        except AppError as exc:
+            outcomes[label] = exc
+
+    first = threading.Thread(target=construct, args=("first", free, shared), name="first")
+    second = threading.Thread(target=construct, args=("second", shared), name="second")
+    first.start()
+    assert holding.wait(timeout=10), "the first construction never reached its holds"
+    second.start()
+    # A construction that waits behind the first has not finished when this gives up on it.
+    second.join(timeout=1)
+    resume.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+
+    assert not first.is_alive() and not second.is_alive()
+    built = [one for one in outcomes.values() if isinstance(one, WorkflowProcess)]
+    assert len(built) == 1
+    assert shared.container is built[0]
+    assert free.container is None or free.container is built[0]
+    assert all(member.container is built[0] for member in built[0].contained)
+
+
 def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
         build: _Build, tmp_path: Path) -> None:
     a, b, c = build.step("a"), build.step("b"), build.step("c")
