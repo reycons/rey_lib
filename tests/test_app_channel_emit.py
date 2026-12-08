@@ -331,6 +331,70 @@ def test_an_emit_after_a_waiting_request_is_told_the_channel_closed_is_refused()
         app.close()
 
 
+#: A child whose transport cancels the write of one event (a stand-in for a send cancelled at
+#: the transport boundary: MessageStream.send is the transport's public write), between two
+#: ordinary events, and which then closes.
+CANCELLING = textwrap.dedent("""
+    import asyncio
+    import os
+    import sys
+    import threading
+    from concurrent.futures import CancelledError
+    from rey_lib.run.app_channel import AttachedApp
+    from rey_lib.run.async_runtime import MessageStream
+
+    ordinary = MessageStream.send
+
+    async def cancelling(self, message):
+        if message.get("event") == "cancelled":
+            # Still in flight when the next event is emitted and when close begins.
+            await asyncio.sleep(0.5)
+            raise asyncio.CancelledError()
+        await ordinary(self, message)
+
+    MessageStream.send = cancelling
+    before = set(threading.enumerate())
+    channel = AttachedApp.attach(80)
+    channel.emit({"event": "attached"})
+    for command in channel.commands():
+        if command.get("command") == "go":
+            break
+    channel.emit({"event": 0})
+    channel.emit({"event": "cancelled"})
+    channel.emit({"event": 2})
+    outcome = "returned"
+    try:
+        channel.close()
+    except CancelledError:
+        outcome = "CancelledError"
+    surviving = [one for one in threading.enumerate()
+                 if one not in before and one is not threading.current_thread()]
+    sys.stdout.write("CLOSE %s SURVIVING %d\\n" % (outcome, len(surviving)))
+    sys.stdout.flush()
+    os._exit(0)
+""")
+
+
+def test_a_cancelled_write_does_not_keep_close_from_releasing_the_channel_and_the_loop() -> None:
+    app = LaunchedApp.launch([sys.executable, "-c", CANCELLING])
+    try:
+        assert app.connected(timeout=WAIT)
+        events = app.events(timeout=WAIT)
+        assert next(events) == {"event": "attached"}
+
+        app.send({"command": "go"})
+        heard = [one["event"] for one in events]
+        told = "".join(app.output(timeout=WAIT))
+
+        # The writes either side of the cancelled one are each delivered once and in order.
+        assert heard == [0, 2], told
+        # A write that ended cancelled has finished like one that failed: close returns, and the
+        # loop it owns has stopped (no thread of it survives).
+        assert "CLOSE returned SURVIVING 0" in told, told
+    finally:
+        app.close()
+
+
 #: A child whose threads emit events at once, while it emits one projection among them.
 FLOODING = textwrap.dedent("""
     import threading

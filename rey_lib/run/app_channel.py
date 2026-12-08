@@ -31,6 +31,7 @@ a routed request or a log; the environment says only that one is coming.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import queue
 import secrets
@@ -775,14 +776,19 @@ class AttachedApp:
         before it is among those let finish. The writes stay held, so a second close that
         overlaps this one waits for the same writes before either closes the channel. A
         request still waiting is told only once admission is sealed, so what its thread
-        emits on being told is refused.
+        emits on being told is refused. A write the transport cancelled has finished like
+        one that failed: it does not keep the channel and the loop from being closed.
         """
         with self._sending:
             self._closing = True
             sends = list(self._sends)
         self._release_waiting()
         for send in sends:
-            send.exception()
+            try:
+                send.exception()
+            except concurrent.futures.CancelledError:
+                # Over, as a failed write is: the rest are still let finish, then the close.
+                continue
         self._loop.call(self._channel.close)
         self._loop.close()
 
