@@ -38,7 +38,7 @@ from dataclasses import InitVar, dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
-from rey_lib.errors.error_utils import AppError, DatabaseError
+from rey_lib.errors.error_utils import AppError, DatabaseError, UnsupportedDatabaseCapabilityError
 from rey_lib.content import Content
 
 if TYPE_CHECKING:
@@ -844,15 +844,20 @@ class DatabaseQuery:
         from what is held, and nothing runs again.
 
         Otherwise ``pageable`` reads page ``current_page`` of ``rows_per_page``
-        rows; a provider that cannot page this text says so by raising, and that
-        answer reaches the caller. Otherwise the query is run, each result
+        rows. A provider that cannot page this text -- one that is not a query,
+        such as a DO block, a call, a definition or a write -- declines before
+        anything has run, and the text is then run once, unpaged, as when the
+        query is not pageable: the answer says ``pageable`` False. Only that
+        declination is answered so; a refusal, a failure or a cancellation
+        reaches the caller. ``DatabaseQuery.page`` itself still raises the
+        declination to its caller. Otherwise the query is run, each result
         holding at most ``RESULT_ROW_LIMIT`` rows.
 
         Raises:
             DatabaseError: If the query is bound to no connection, has no
                 statement, or execution fails.
-            UnsupportedDatabaseCapabilityError: If paging was asked for and the
-                provider cannot page this text.
+            UnsupportedDatabaseCapabilityError: If the provider cannot execute
+                the text unpaged either; nothing has run.
         """
         self._projection_snapshot = self.projection()
         self._execution_observer = changed
@@ -911,14 +916,25 @@ class DatabaseQuery:
                                     "again to see them. Nothing was executed.")
             return self._run_script(handle, statements)
         as_written = DatabaseQuery(written)
+        page = None
         if self.pageable:
-            page = as_written.page(
-                handle,
-                offset=int(self.current_page) * int(self.rows_per_page),
-                limit=int(self.rows_per_page),
-                order_by=list(self.order_by) or None,
-                filters=list(self.filters) or None,
-            )
+            try:
+                page = as_written.page(
+                    handle,
+                    offset=int(self.current_page) * int(self.rows_per_page),
+                    limit=int(self.rows_per_page),
+                    order_by=list(self.order_by) or None,
+                    filters=list(self.filters) or None,
+                )
+            except UnsupportedDatabaseCapabilityError:
+                # A provider declines a text it cannot read as a subquery -- a
+                # DO block, a call, a definition, a write -- before anything has
+                # run (#1685), so the text has not executed. It is then run
+                # once, unpaged, below: the same connection, role and
+                # transaction handling as any run. Only this declination: a
+                # permission refusal, a failure and a cancellation propagate.
+                page = None
+        if page is not None:
             return {
                 "pageable": True,
                 "columns": _columns(page.columns, page.column_kinds),

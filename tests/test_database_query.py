@@ -104,9 +104,11 @@ class _Executor:
 
     def __init__(
         self, results: Any = None, page: Any = None, raises: Exception | None = None,
-        statements: list[str] | None = None,
+        statements: list[str] | None = None, declines_page: Exception | None = None,
     ) -> None:
         self.results, self.answer, self.raises = results or [], page, raises
+        # A provider that declines to page, before anything runs, and runs unpaged.
+        self.declines_page = declines_page
         # What the provider's parser answers: None is a provider that divides nothing.
         self.statements = statements
         self.asked: list[tuple[str, Any, str, dict]] = []
@@ -126,6 +128,8 @@ class _Executor:
             bounds = {"offset": offset, "limit": limit, "order_by": order_by,
                       "filters": filters, **({"read_only": True} if read_only else {})}
             self.asked.append(("execute_page", conn, text, bounds))
+            if self.declines_page:
+                raise self.declines_page
             if self.raises:
                 raise self.raises
             return [self.answer]
@@ -416,15 +420,46 @@ class TestTheLiveQuery:
         assert len(executor.asked) == 1
         assert query.connection is connection
 
-    def test_a_provider_that_cannot_page_says_so_to_the_caller(
-        self, monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize("text", [
+        "a statement that is not a query", "CALL p()", "text the provider cannot read as a subquery",
+    ])
+    def test_a_text_the_provider_declines_to_page_is_run_once_unpaged(
+        self, monkeypatch: pytest.MonkeyPatch, text: str,
     ) -> None:
-        declined = UnsupportedDatabaseCapabilityError("cannot page")
-        executor = _Executor(raises=declined)
+        results = [StatementResult(columns=[], rows=[], row_count=1)]
+        executor = _Executor(results=results,
+                             declines_page=UnsupportedDatabaseCapabilityError("cannot page"))
+        monkeypatch.setattr(module, "_adapter", lambda _adapter: executor)
+        connection = _Connection()
+
+        answer = DatabaseQuery(text, connection=connection).execute()
+
+        # Paging was asked first and declined; the text then ran exactly once,
+        # as written, on the same connection handle and with the run's own limit.
+        assert [asked[0] for asked in executor.asked] == ["execute_page", "execute_statements"]
+        assert [asked[2] for asked in executor.asked] == [text, text]
+        assert executor.asked[1][1] is executor.asked[0][1] is connection.handed[0]
+        assert executor.asked[1][3] == {"params": {}, "limit": module.RESULT_ROW_LIMIT,
+                                        "result_mode": "dataset_result", "commit": False}
+        assert {k: v for k, v in answer.items() if k not in ("output", "statistics")} == {
+            "pageable": False,
+            "results": [{"columns": [], "rows": [], "row_count": 1, "at_row_limit": False}],
+            "row_limit": 1_000,
+        }
+
+    @pytest.mark.parametrize("raised", [
+        DatabaseError("Permission denied while reading the query (SQLSTATE 42501)."),
+        DatabaseError("The page could not be read."),
+    ])
+    def test_a_refusal_or_failure_of_the_page_is_not_run_again(
+        self, monkeypatch: pytest.MonkeyPatch, raised: Exception,
+    ) -> None:
+        executor = _Executor(raises=raised)
         monkeypatch.setattr(module, "_adapter", lambda _adapter: executor)
 
-        with pytest.raises(UnsupportedDatabaseCapabilityError):
-            DatabaseQuery("CALL p()", connection=_Connection()).execute()
+        with pytest.raises(DatabaseError) as caught:
+            DatabaseQuery("a query", connection=_Connection()).execute()
+        assert caught.value is raised
         assert [asked[0] for asked in executor.asked] == ["execute_page"]
 
     def test_execute_runs_when_not_pageable(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -707,12 +742,14 @@ class TestTheScript:
         self, monkeypatch: pytest.MonkeyPatch, statements: list[str] | None,
     ) -> None:
         declined = UnsupportedDatabaseCapabilityError("cannot page")
-        executor = _Executor(raises=declined, statements=statements)
+        executor = _Executor(declines_page=declined, statements=statements)
         monkeypatch.setattr(module, "_adapter", lambda _adapter: executor)
 
-        with pytest.raises(UnsupportedDatabaseCapabilityError):
-            DatabaseQuery("CALL p()", connection=_Connection()).execute()
-        assert [asked[0] for asked in executor.asked] == ["execute_page"]
+        DatabaseQuery("CALL p()", connection=_Connection()).execute()
+        # Not a script: paging is asked first, and only its declination runs the
+        # one text, once, unpaged.
+        assert [asked[0] for asked in executor.asked] == ["execute_page", "execute_statements"]
+        assert [asked[2] for asked in executor.asked] == ["CALL p()", "CALL p()"]
 
     @pytest.mark.parametrize("query, refusal", [
         (DatabaseQuery("SELECT 1"), "bound to no connection"),
