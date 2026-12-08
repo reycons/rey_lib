@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional
 
 from rey_lib.config.applications import Application
 from rey_lib.config.inventory import to_plain_data
-from rey_lib.config.operation_contract import contract_review, settings_shape
+from rey_lib.config.operation_contract import settings_shape
 from rey_lib.content import Content
 from rey_lib.errors.error_utils import AppError, ConfigError, build_safe_error_payload
 from rey_lib.formatting import markdown_to_html
@@ -705,10 +705,7 @@ class WorkflowStep(WorkflowPart):
         tolerated with a warning naming them; a violation refuses. The Workflow
         calls this before releasing the step.
         """
-        unsupported, violations = contract_review(
-            self.operation.contract_definition or {},
-            to_plain_data(self.settings),
-        )
+        unsupported, violations = self.operation.review(to_plain_data(self.settings))
         if unsupported:
             _logger.warning(
                 "workflow '%s': process '%s' carries settings the contract of "
@@ -1098,13 +1095,13 @@ class WorkflowStep(WorkflowPart):
             _set_at(self.id, configured, path, _from_text(self.id, name, value, spec or {}))
         resolved = (workflow.resolved_settings(configured) if workflow is not None
                     else deepcopy(configured))
-        before_unknown, before = contract_review(schema, to_plain_data(self.settings))
-        after_unknown, after = contract_review(schema, to_plain_data(resolved))
+        before_unknown, before = self.operation.review(to_plain_data(self.settings))
+        after_unknown, after = self.operation.review(to_plain_data(resolved))
         # A changed field must itself satisfy its declaration, even if the old
         # value already violated the same enclosing variant.
         edited = _value_at(resolved, path)
         if edited is not _ABSENT:
-            _unknown, invalid = contract_review(spec, to_plain_data(edited))
+            _unknown, invalid = self.operation.review(to_plain_data(edited), spec)
             if invalid or _unknown:
                 raise AppError(f"step '{self.id}': {name}: {'; '.join([*_unknown, *invalid])}")
         added = [one for one in [*after_unknown, *after] if one not in [*before_unknown, *before]]

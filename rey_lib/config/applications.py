@@ -21,20 +21,24 @@ from __future__ import annotations
 
 import json
 import re
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Mapping
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
 from rey_lib.config.config_namespace import Namespace
 from rey_lib.config.config_paths import _apply_path_resolver
-from rey_lib.config.operation_contract import check_contract, check_definition
 from rey_lib.config.registration import REGISTRATION_GROUP, discover_registrations
 from rey_lib.errors.error_utils import ConfigError
 
 __all__ = [
     "Application",
     "ApplicationCapability",
+    "ApplicationContract",
     "ApplicationCommand",
     "ApplicationCommandParameter",
     "ApplicationMode",
@@ -368,15 +372,107 @@ class ApplicationCommand:
         return arguments
 
 
+#: The dialect every published contract is written in.
+_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+
+class ApplicationContract(ABC):
+    """What an application publishes under a JSON Schema contract (#2522): the declaration
+    of an operation and of a capability.
+
+    It owns, once, what a published contract is and what it says of a value: whether its
+    definition is usable (:meth:`check`), every way a value violates it
+    (:meth:`violations`) and which of those are keys it does not support
+    (:meth:`review`). The dialect is JSON Schema 2020-12. Each declaration states its schema
+    as :attr:`contract`, from the public field it has always carried, and states beside it
+    what only it publishes.
+    """
+
+    @property
+    @abstractmethod
+    def contract(self) -> Any:
+        """The JSON Schema the declaration publishes, as its own field holds it."""
+
+    def check(self, label: str) -> None:
+        """Refuse a definition that is not a JSON Schema 2020-12 object.
+
+        Args:
+            label: Names what publishes it in a refusal, e.g. ``file_operator.file.text``.
+
+        Raises:
+            ConfigError: The definition is not a JSON object, names another dialect, or is
+                not valid JSON Schema 2020-12.
+        """
+        definition = self.contract
+        if not isinstance(definition, Mapping):
+            raise ConfigError(f"Operation '{label}' publishes no contract_definition object.")
+        dialect = definition.get("$schema", _DIALECT)
+        if dialect != _DIALECT:
+            raise ConfigError(
+                f"Operation '{label}' contract_definition declares $schema {dialect!r}; "
+                f"contracts are JSON Schema 2020-12 ({_DIALECT})."
+            )
+        try:
+            Draft202012Validator.check_schema(definition)
+        except SchemaError as exc:
+            raise ConfigError(
+                f"Operation '{label}' contract_definition is not valid JSON Schema: {exc.message}"
+            ) from exc
+
+    def findings(self, settings: Any,
+                 specification: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
+        """Every way ``settings`` break the contract, in path order: the kind of each, the
+        JSON Schema keyword that broke, and its message prefixed with the path of the value it
+        concerns, written the way configuration is read (``(settings)`` for the root).
+
+        ``specification`` is a part of the contract that its declaration has interpreted at a
+        setting path; the value is then judged against that part, by this same pass.
+        """
+        found: list[tuple[str, str]] = []
+        for error in sorted(
+            Draft202012Validator((self.contract if specification is None else specification)
+                                 or {}).iter_errors(settings),
+            key=lambda one: [str(part) for part in one.absolute_path],
+        ):
+            located = ""
+            for part in error.absolute_path:
+                located += f"[{part}]" if isinstance(part, int) else (
+                    f".{part}" if located else str(part))
+            found.append((str(error.validator), f"{located or '(settings)'}: {error.message}"))
+        return found
+
+    def violations(self, settings: Any,
+                   specification: Mapping[str, Any] | None = None) -> list[str]:
+        """Every way the settings violate the contract, in path order, one message each;
+        empty when they satisfy it."""
+        return [message for _kind, message in self.findings(settings, specification)]
+
+    def review(self, settings: Any, specification: Mapping[str, Any] | None = None
+               ) -> tuple[list[str], list[str]]:
+        """What settings break, split into unsupported keys and real violations.
+
+        An unsupported key is one the definition does not allow at that position (a JSON
+        Schema additionalProperties error): the setting is not part of the contract, and
+        nothing reads it. Everything else -- a missing required setting, a wrong type, a value
+        outside the allowed set, settings matching no variant -- is a violation.
+
+        Returns:
+            ``(unsupported, violations)``, each a list of messages in path order.
+        """
+        found = self.findings(settings, specification)
+        return ([message for kind, message in found if kind == "additionalProperties"],
+                [message for kind, message in found if kind != "additionalProperties"])
+
+
 @dataclass(frozen=True)
-class ApplicationOperation:
+class ApplicationOperation(ApplicationContract):
     """One operation an application publishes for workflows, with its contract.
 
     ``contract_definition`` is a JSON Schema (2020-12) of the settings the
     operation reads; ``contract_sample`` is the starter settings a new settings
     instance copies. Both are the application's own published answer, checked
-    when the registration is read (rey_lib.config.operation_contract), and the
-    coordinator validates every step's settings against the definition before
+    when the registration is read (:meth:`check`), and the coordinator validates
+    every step's settings against the definition (:meth:`review`) before
     dispatch. Neither holds workflow values.
     """
 
@@ -384,6 +480,28 @@ class ApplicationOperation:
     description: str = ""
     contract_definition: Mapping[str, Any] = field(default_factory=dict, hash=False)
     contract_sample: Mapping[str, Any] = field(default_factory=dict, hash=False)
+
+    @property
+    def contract(self) -> Any:
+        """Its schema: the definition of the settings it reads."""
+        return self.contract_definition
+
+    def check(self, label: str) -> None:
+        """Refuse a contract whose definition or sample is unusable: the definition as every
+        contract is checked, and the sample, which must be an object that satisfies it.
+
+        Raises:
+            ConfigError: The definition or the sample is refused.
+        """
+        super().check(label)
+        if not isinstance(self.contract_sample, Mapping):
+            raise ConfigError(f"Operation '{label}' publishes no contract_sample object.")
+        violations = self.violations(self.contract_sample)
+        if violations:
+            raise ConfigError(
+                f"Operation '{label}' contract_sample does not satisfy its definition: "
+                + "; ".join(violations)
+            )
 
 
 #: How a canonical-object capability is accessed (#1196 D1, #45 step 17).
@@ -395,7 +513,7 @@ _CAPABILITY_KEY = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 
 
 @dataclass(frozen=True)
-class ApplicationCapability:
+class ApplicationCapability(ApplicationContract):
     """One canonical-object capability an application publishes (#1196 D1).
 
     Behavior of the canonical object the application hosts, by its canonical
@@ -410,6 +528,11 @@ class ApplicationCapability:
     target_kinds: tuple[str, ...]
     input_contract: Mapping[str, Any] = field(default_factory=dict, hash=False)
     access: str = "read"
+
+    @property
+    def contract(self) -> Any:
+        """Its schema: the contract of the inputs it takes."""
+        return self.input_contract
 
 
 @dataclass(frozen=True)
@@ -1181,15 +1304,15 @@ def _operations(
                 f"Operation '{label}' publishes a parameters list. A workflow "
                 "operation publishes contract_definition and contract_sample."
             )
-        definition = one.get("contract_definition")
-        sample = one.get("contract_sample")
-        check_contract(definition, sample, label)
-        operations.append(ApplicationOperation(
+        operation = ApplicationOperation(
             name=name,
             description=str(one.get("description") or ""),
-            contract_definition=definition,
-            contract_sample=sample,
-        ))
+            contract_definition=one.get("contract_definition"),
+            contract_sample=one.get("contract_sample"),
+        )
+        # Checked on the declaration itself, before it joins the registration (#2522).
+        operation.check(label)
+        operations.append(operation)
     return tuple(operations)
 
 
@@ -1228,20 +1351,21 @@ def _capabilities(
         description = str(one.get("description") or "")
         if not description.strip():
             raise ConfigError(f"Capability '{label}' publishes no description.")
-        input_contract = one.get("input_contract")
-        check_definition(input_contract, label)
         access = str(one.get("access") or "")
+        capability = ApplicationCapability(
+            key=key,
+            description=description,
+            target_kinds=target_kinds,
+            input_contract=one.get("input_contract"),
+            access=access,
+        )
+        # Checked on the declaration itself, before it joins the registration (#2522).
+        capability.check(label)
         if access not in CAPABILITY_ACCESS:
             raise ConfigError(
                 f"Capability '{label}' declares access {access!r}; access is read or write."
             )
-        capabilities.append(ApplicationCapability(
-            key=key,
-            description=description,
-            target_kinds=target_kinds,
-            input_contract=input_contract,
-            access=access,
-        ))
+        capabilities.append(capability)
     return tuple(capabilities)
 
 

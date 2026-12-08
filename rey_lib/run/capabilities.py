@@ -31,7 +31,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
-from rey_lib.config.operation_contract import contract_violations
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
 
@@ -148,7 +147,7 @@ class HostedCapabilities:
         if declared is None:
             reason = self._refused.get(key, "it is not a capability of this application")
             raise AppError(f"capability '{key}' is not invocable: {reason}.")
-        violations = contract_violations(declared.input_contract, inputs)
+        violations = declared.violations(inputs)
         if violations:
             raise AppError(
                 f"capability '{key}' refuses its inputs: " + "; ".join(violations)
