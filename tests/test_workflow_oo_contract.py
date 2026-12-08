@@ -1607,6 +1607,134 @@ def test_an_edit_refused_while_a_direction_runs_leaves_the_selection_as_it_was(
     assert [x.ordinal for x in (a, b, c)] == [1, 2, 3]
 
 
+# --- Each Group reports its terminal outcome once, after the Group it holds (#2509) ------
+
+
+@pytest.mark.parametrize("mode", ["sequential", "parallel"])
+def test_a_nested_group_reports_its_outcome_once_and_after_the_group_it_holds(
+        build: _Build, mode: str) -> None:
+    leaf = build.step("leaf")
+    inner = WorkflowStepGroup(name="inner", mode=mode, members=[leaf])
+    outer = WorkflowStepGroup(name="outer", mode=mode, members=[inner])
+    workflow, events = build.workflow(outer)
+
+    workflow.direct()
+
+    assert [one for one in events.events if one.startswith(("Step ", "Group "))] == [
+        "Step leaf: SUCCEEDED", "Group inner: SUCCEEDED", "Group outer: SUCCEEDED"]
+
+
+def test_a_nested_group_around_a_failing_leaf_reports_each_failure_once(build: _Build) -> None:
+    leaf = build.step("leaf", fails=True)
+    inner = WorkflowStepGroup(name="inner", members=[leaf])
+    outer = WorkflowStepGroup(name="outer", members=[inner])
+    workflow, events = build.workflow(outer)
+
+    workflow.direct()
+
+    assert [one for one in events.events if one.startswith(("Step ", "Group "))] == [
+        "Step leaf: FAILED", "Group inner: FAILED", "Group outer: FAILED"]
+
+
+def test_a_group_holding_several_leaves_reports_once_when_the_last_settles(
+        build: _Build) -> None:
+    one, two = build.step("one"), build.step("two")
+    inner = WorkflowStepGroup(name="inner", members=[one, two])
+    outer = WorkflowStepGroup(name="outer", members=[inner])
+    workflow, events = build.workflow(outer)
+
+    workflow.direct()
+
+    assert [e for e in events.events if e.startswith(("Step ", "Group "))] == [
+        "Step one: SUCCEEDED", "Step two: SUCCEEDED",
+        "Group inner: SUCCEEDED", "Group outer: SUCCEEDED"]
+
+
+def test_every_level_of_nested_groups_reports_once_in_the_order_of_containment(
+        build: _Build) -> None:
+    leaf = build.step("leaf")
+    innermost = WorkflowStepGroup(name="innermost", members=[leaf])
+    middle = WorkflowStepGroup(name="middle", members=[innermost])
+    outer = WorkflowStepGroup(name="outer", members=[middle])
+    workflow, events = build.workflow(outer)
+
+    workflow.direct()
+
+    assert [one for one in events.events if one.startswith(("Step ", "Group "))] == [
+        "Step leaf: SUCCEEDED", "Group innermost: SUCCEEDED", "Group middle: SUCCEEDED",
+        "Group outer: SUCCEEDED"]
+
+
+def test_termination_settlement_reports_each_group_once_in_the_order_of_containment(
+        build: _Build) -> None:
+    a, b, c = build.step("a", fails=True), build.step("b"), build.step("c")
+    inner = WorkflowStepGroup(name="inner", members=[a, b])
+    held = WorkflowStepGroup(name="held", members=[WorkflowStepGroup(name="deep", members=[c])])
+    outer = WorkflowStepGroup(name="outer", members=[inner, held])
+    workflow, events = build.workflow(outer)
+
+    workflow.direct()
+
+    assert [one for one in events.events if one.startswith(("Step ", "Group "))] == [
+        "Step a: FAILED", "Step b: NOT RUN", "Group inner: FAILED", "Step c: NOT RUN",
+        "Group deep: NOT RUN", "Group held: NOT RUN", "Group outer: FAILED"]
+
+
+def test_a_nested_group_whose_settlement_settles_its_owner_reports_each_once(
+        build: _Build) -> None:
+    a, b = build.step("a", fails=True), build.step("b")
+    inner = WorkflowStepGroup(name="inner", members=[a, b])
+    outer = WorkflowStepGroup(name="outer", members=[inner])
+    workflow, events = build.workflow(outer)
+
+    workflow.direct()
+
+    assert [one for one in events.events if one.startswith(("Step ", "Group "))] == [
+        "Step a: FAILED", "Step b: NOT RUN", "Group inner: FAILED", "Group outer: FAILED"]
+
+
+def test_a_single_level_group_reports_as_it_always_did(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a, b])
+    workflow, events = build.workflow(group)
+
+    workflow.direct()
+
+    assert events.events == ["Workflow state: RUNNING", "Step a: SUCCEEDED",
+                             "Step b: SUCCEEDED", "Group g: SUCCEEDED",
+                             "Workflow state: SUCCEEDED"]
+
+
+def test_each_group_logs_its_outcome_once(build: _Build,
+                                          caplog: pytest.LogCaptureFixture) -> None:
+    leaf = build.step("leaf")
+    inner = WorkflowStepGroup(name="inner", members=[leaf])
+    outer = WorkflowStepGroup(name="outer", members=[inner])
+    workflow, _events = build.workflow(outer)
+
+    with caplog.at_level(logging.INFO):
+        workflow.direct()
+
+    logged = [record.getMessage() for record in caplog.records]
+    assert logged.count("Group inner: SUCCEEDED") == 1
+    assert logged.count("Group outer: SUCCEEDED") == 1
+
+
+def test_the_edit_notifications_of_a_switch_are_unchanged_by_the_group_reports(
+        build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    inner = WorkflowStepGroup(name="inner", members=[a, b])
+    outer = WorkflowStepGroup(name="outer", members=[inner, c])
+    workflow, _events = build.workflow(outer)
+    seen: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: seen.append(notification)))
+
+    outer.set_enabled(False)
+
+    assert seen == [None, None, None, None, None]
+
+
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
 
 

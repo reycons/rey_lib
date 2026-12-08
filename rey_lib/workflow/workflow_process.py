@@ -773,12 +773,14 @@ class WorkflowStepGroup(PathContainer):
 
     def member_changed(self, member: Any, origin: WorkflowPart,
                        event: Optional[str]) -> None:
-        """A member reported a change (#2325): passed on unchanged; and where it was an
-        execution event that leaves this group settled -- termination settlement
-        included -- the group logs and reports its own, ``Group <name>: <state>``. An
-        edit is no execution event."""
+        """A member reported a change (#2325): passed on unchanged; and where it was the
+        member's own execution event that leaves this group settled -- termination
+        settlement included -- the group logs and reports its own, ``Group <name>:
+        <state>`` (#2509). What a member relays of a part it holds is passed on and not
+        answered: that part's own container answered it, and this group answers that
+        container's report in its turn. An edit is no execution event."""
         super().member_changed(member, origin, event)
-        if event is not None and self.settled:
+        if member is origin and event is not None and self.settled:
             outcome = f"Group {self.name}: {self.state}"
             _logger.info("%s", outcome)
             self._changed(self, outcome)
