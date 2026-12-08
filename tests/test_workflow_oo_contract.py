@@ -1436,6 +1436,177 @@ def test_every_part_shows_what_all_parts_show_as_the_one_inherited_projection_st
             for part in (a, group, process, workflow)] == [False, False, True, True]
 
 
+# --- The held selection stays coherent with the structure it names (#2508) ---------------
+
+
+def test_the_removal_of_the_selected_step_leaves_no_run_to_it_and_no_failing_boundary(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+    process = workflow.processes[0]
+    workflow.select(step="a")
+
+    process.remove_step("a")
+
+    assert workflow.run_action()["command"] == {"command": "direct"}
+    assert b.run_boundary is None
+    assert workflow.on_path(b) is True
+    assert workflow.path_selections("b")[2]["pressed"] is False
+
+
+@pytest.mark.parametrize("edit", ["add", "remove", "move_in"])
+def test_a_selected_group_reflects_the_members_its_owner_edits(build: _Build,
+                                                                edit: str) -> None:
+    build.step("d")
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    group = WorkflowStepGroup(name="g", members=[a, b])
+    workflow, _events = build.workflow(group, c)
+    process = workflow.processes[0]
+    workflow.select(step="g")
+    assert [workflow.on_path(one) for one in (a, b, c)] == [True, True, False]
+
+    if edit == "add":
+        added = group.add_step("d", "n")
+        expected = {a: True, b: True, c: False, added: True}
+    elif edit == "remove":
+        group.remove_step("a")
+        expected = {b: True, c: False}
+    else:
+        group.move_in(process, "c", 0)
+        expected = {a: True, b: True, c: True}
+
+    assert {one: workflow.on_path(one) for one in expected} == expected
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "g"}
+    assert all(one.run_boundary is None for one in expected)
+
+
+def test_a_selected_group_removed_by_its_owner_is_cleared(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[a])
+    workflow, _events = build.workflow(group, b)
+    workflow.select(from_step="g")
+
+    workflow.processes[0].remove_group("g")
+
+    assert workflow.run_action()["command"] == {"command": "direct"}
+    assert b.run_boundary is None
+    assert workflow.on_path(b) is True
+
+
+@pytest.mark.parametrize("edit", ["add", "remove", "move"])
+def test_a_selected_process_reflects_the_members_its_owner_edits(build: _Build,
+                                                                  edit: str) -> None:
+    build.step("d")
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    one, two = _process(build, "p1", a, b), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(build._tmp_path),
+                        run_id=1, applications=[build.application])
+    workflow.select(step="p1")
+    assert [workflow.on_path(x) for x in (a, b, c)] == [True, True, False]
+
+    if edit == "add":
+        added = one.add_step("d", "n")
+        expected = {a: True, b: True, c: False, added: True}
+    elif edit == "remove":
+        one.remove_step("a")
+        expected = {b: True, c: False}
+    else:
+        one.move_step("b", 0)
+        expected = {a: True, b: True, c: False}
+
+    assert {x: workflow.on_path(x) for x in expected} == expected
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "p1"}
+    assert all(x.run_boundary is None for x in expected)
+
+
+def test_a_selected_process_removed_by_its_workflow_is_cleared(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    one, two = _process(build, "p1", a), _process(build, "p2", b)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(build._tmp_path),
+                        run_id=1, applications=[build.application])
+    workflow.select(to_step="p2")
+
+    workflow.remove_process("p2")
+
+    assert workflow.run_action()["command"] == {"command": "direct"}
+    assert a.run_boundary is None
+    assert workflow.on_path(a) is True
+
+
+def test_a_selection_that_still_resolves_keeps_its_part_through_a_move(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+    process = workflow.processes[0]
+    workflow.select(step="b")
+
+    process.move_step("b", 0)
+    process.move_step("c", 0)
+
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "b"}
+    assert [workflow.on_path(one) for one in (a, b, c)] == [False, True, False]
+    assert [one.run_boundary for one in (a, b, c)] == [None, ONLY, None]
+
+
+def test_a_step_moved_to_another_process_keeps_its_selection_and_the_numbering(
+        build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    one, two = _process(build, "p1", a, b), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(build._tmp_path),
+                        run_id=1, applications=[build.application])
+    workflow.select(step="a")
+
+    workflow.move_step_to_process("a", one, two, 0)
+
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "a"}
+    assert [workflow.on_path(x) for x in (a, b, c)] == [True, False, False]
+    assert [x.run_boundary for x in (a, b, c)] == [ONLY, None, None]
+    assert [x.ordinal for x in (b, a, c)] == [1, 2, 3]
+
+
+def test_a_process_selection_follows_a_step_moved_out_of_it(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b"), build.step("c")
+    one, two = _process(build, "p1", a, b), _process(build, "p2", c)
+    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
+                        processes=[one, two], control=RecordingControl(),
+                        runtime=SimpleNamespace(), log=make_db_run_log(build._tmp_path),
+                        run_id=1, applications=[build.application])
+    workflow.select(step="p1")
+
+    workflow.move_step_to_process("a", one, two, 0)
+
+    assert [workflow.on_path(x) for x in (a, b, c)] == [False, True, False]
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "p1"}
+
+
+def test_an_edit_refused_while_a_direction_runs_leaves_the_selection_as_it_was(
+        build: _Build) -> None:
+    refusals: list[str] = []
+
+    def attempt(_run: Any) -> None:
+        for edit in (lambda: process.remove_step("c"), lambda: process.move_step("c", 0)):
+            with pytest.raises(AppError) as refused:
+                edit()
+            refusals.append(str(refused.value))
+
+    a, b = build.step("a"), build.step("b", during=attempt)
+    c = build.step("c")
+    workflow, _events = build.workflow(a, b, c)
+    process = workflow.processes[0]
+    workflow.select(step="a")
+
+    workflow.direct(from_step="b")
+
+    assert refusals == ["workflow 'wf' cannot be edited while it runs."] * 2
+    assert workflow.run_action()["command"] == {"command": "direct", "step": "a"}
+    assert [x.ordinal for x in (a, b, c)] == [1, 2, 3]
+
+
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
 
 
