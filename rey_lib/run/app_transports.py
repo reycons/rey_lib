@@ -292,7 +292,15 @@ class AppTransport:
         if follower is not None:
             follower(message)
         for listener in listeners:
-            listener(message)
+            # A subscriber is application-owned behaviour this transport does not control: its
+            # failure is reported once through AppError and never stops the other subscribers
+            # or the pump (#2364, owner-admitted boundary: this invocation only).
+            try:
+                listener(message)
+            except Exception as exc:  # noqa: BLE001 -- AppTransport._push subscriber boundary (#2364)
+                error = AppError("A subscriber of the application's messages failed.")
+                error.__cause__ = exc
+                error.report("application transport subscriber", source=__name__)
 
 
 def _stdout(chunk: str) -> dict[str, Any]:

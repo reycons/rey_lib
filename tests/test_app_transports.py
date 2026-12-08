@@ -49,6 +49,20 @@ CHILD = textwrap.dedent("""
 """)
 
 
+#: A child application that emits two messages of its own, then serves until told to close.
+EMITTING_CHILD = textwrap.dedent("""
+    from rey_lib.run.app_channel import AttachedApp
+
+    channel = AttachedApp.attach(102)
+    channel.emit({"first": 1})
+    channel.emit({"second": 2})
+    for command in channel.commands():
+        if command.get("command") == "close":
+            break
+    channel.close()
+""")
+
+
 def _pushed(transport: AppTransport) -> "queue.Queue[dict[str, Any]]":
     received: queue.Queue[dict[str, Any]] = queue.Queue()
     transport.subscribe(received.put)
@@ -108,6 +122,36 @@ def test_an_unsubscribed_listener_is_told_nothing_more() -> None:
         assert dropped == []
     finally:
         transport.close()
+
+
+def test_a_failing_subscriber_is_reported_and_the_others_are_still_told(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2364: one subscriber's failure is its own: reported once per message through AppError,
+    never stopping the other subscribers or the pump."""
+    reported: list[tuple[str, BaseException | None]] = []
+    monkeypatch.setattr(
+        AppError, "report",
+        lambda self, context, *, source: reported.append((context, self.__cause__)))
+
+    def failing(message: dict[str, Any]) -> None:
+        raise RuntimeError("this subscriber failed")
+
+    transport = AppTransport(LaunchedApp.launch([sys.executable, "-c", EMITTING_CHILD]))
+    transport.subscribe(failing)
+    kept = _pushed(transport)
+    transport.start()
+    try:
+        assert transport.connected(timeout=WAIT)
+        assert _next(kept, "first") == {"first": 1}
+
+        # The pump went on past the failure: later messages still reach the other subscriber.
+        assert _next(kept, "second") == {"second": 2}
+    finally:
+        transport.close()
+    assert reported
+    assert all(isinstance(cause, RuntimeError) and str(cause) == "this subscriber failed"
+               for _, cause in reported)
 
 
 def test_close_ends_the_application() -> None:
