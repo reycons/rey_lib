@@ -190,10 +190,12 @@ def test_native_process_start_failure_finishes_the_existing_run(tmp_path: Path) 
 
 
 def test_external_application_does_not_construct_a_python_invocation() -> None:
-    external = Application(name="external", app_type="external", commands=(SERVE,))
+    external = Application(name="external", app_type="external", entry_point="program",
+                           commands=(SERVE,))
 
-    with pytest.raises(ConfigError, match="tool registry does not declare"):
-        external.command_line(_ctx(external), "serve", {"workflow_id": 15})
+    invocation = external.command_line(_ctx(external), "serve", {"workflow_id": 15})
+
+    assert invocation[0] == "program"
 
 
 # -- standalone external Application execution (#2027) ------------------------------------
@@ -209,40 +211,39 @@ EXTERNAL_ECHO = Application(name="external_echo", app_type="external", entry_poi
                             commands=(ECHO,))
 EXTERNAL_LS = Application(name="external_ls", app_type="external", entry_point="ls",
                           commands=(LIST,))
-TOOLS = {"tools": [{"name": "echo", "command": "echo"}, {"name": "ls", "command": "ls"}]}
 
 
 @pytest.fixture()
 def external_ctx() -> SimpleNamespace:
-    """A context holding the external Applications, the executable registry and a Control."""
-    return SimpleNamespace(applications=(EXTERNAL_ECHO, EXTERNAL_LS), tools=TOOLS,
+    """A context holding the registered external Applications and a Control."""
+    return SimpleNamespace(applications=(EXTERNAL_ECHO, EXTERNAL_LS),
                            shared_control=RecordingControl())
 
 
-def test_an_external_application_builds_the_registered_executable_invocation(
+def test_an_external_application_builds_its_registered_entry_point_invocation(
     external_ctx: SimpleNamespace,
 ) -> None:
     assert EXTERNAL_ECHO.command_line(external_ctx, "echo", {"text": "hello world"}) == [
         "echo", "hello world"]
 
 
-@pytest.mark.parametrize("tools", [None, {"tools": []},
-                                   {"tools": [{"name": "echo", "command": "echo",
-                                               "enabled": False}]},
-                                   {"tools": [{"name": "echo", "command": "no-such-program-2027"}]}])
-def test_an_executable_the_registry_does_not_offer_is_refused_and_starts_no_run(
-    external_ctx: SimpleNamespace, tools: Any,
+def test_an_executable_the_host_cannot_start_fails_its_run(
+    external_ctx: SimpleNamespace,
 ) -> None:
-    external_ctx.tools = tools
+    absent = Application(name="external_absent", app_type="external",
+                         entry_point="no-such-program-2027", commands=(ECHO,))
+    external_ctx.applications = (absent,)
 
-    with pytest.raises(ConfigError, match="tool registry does not declare"):
-        LaunchedApp.launch_operation(external_ctx, "external_echo", "echo", {"text": "x"})
+    with pytest.raises(FileNotFoundError):
+        LaunchedApp.launch_operation(external_ctx, "external_absent", "echo", {"text": "x"})
 
-    assert external_ctx.shared_control.rows == []
+    control = external_ctx.shared_control
+    assert len(control.rows) == 1
+    assert control.finished == {control.rows[0]["run_id"]: "FAILED"}
 
 
 def test_an_external_application_without_a_control_is_refused() -> None:
-    ctx = SimpleNamespace(applications=(EXTERNAL_ECHO,), tools=TOOLS, shared_control=None)
+    ctx = SimpleNamespace(applications=(EXTERNAL_ECHO,), shared_control=None)
 
     with pytest.raises(ConfigError, match="installation's control"):
         LaunchedApp.launch_operation(ctx, "external_echo", "echo", {"text": "x"})
