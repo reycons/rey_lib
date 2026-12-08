@@ -93,6 +93,15 @@ _LAYOUT_SCOPE = MapLayoutScope.of("workflow", {})
 _RUN_OPERATION = "run"
 
 
+class SelectorRefusal(AppError):
+    """A selector the Workflow refuses (#2547): the step combined with a range, an
+    identifier naming no part or more than one equally strongly, or an empty range.
+
+    The Workflow alone interprets a selector, so only it raises this; an edit that leaves a
+    held selector refused clears that selection, and an AppError of any other cause
+    propagates without clearing it.
+    """
+
 
 class Workflow(WorkflowContainer):
     """A fully hydrated workflow: its governed state, groups, applications and steps.
@@ -772,7 +781,7 @@ class Workflow(WorkflowContainer):
         for held in (self._selected, self._direction_selected):
             try:
                 self._select(steps, **held)
-            except AppError:
+            except SelectorRefusal:
                 held.clear()
 
     # -- saving its definition (#1325) ---------------------------------------
@@ -1424,7 +1433,7 @@ class Workflow(WorkflowContainer):
         """
         name = self.name
         if step is not None and (from_step is not None or to_step is not None):
-            raise AppError(
+            raise SelectorRefusal(
                 f"workflow '{name}': 'step' cannot be combined with 'from_step'/'to_step'."
             )
         if step is None and from_step is None and to_step is None:
@@ -1454,7 +1463,7 @@ class Workflow(WorkflowContainer):
                         frontier.append(one)
             chosen &= found
         if not chosen:
-            raise AppError(
+            raise SelectorRefusal(
                 f"workflow '{name}': from_step '{from_step}' does not lead to to_step "
                 f"'{to_step}' (empty range)."
             )
@@ -1473,13 +1482,13 @@ class Workflow(WorkflowContainer):
         """
         found = self.parts_named(identifier)
         if not found:
-            raise AppError(
+            raise SelectorRefusal(
                 f"workflow '{self.name}': no step matches identifier '{identifier}'."
             )
         strongest = min(one.selector_precedence for one in found)
         named = [one for one in found if one.selector_precedence == strongest]
         if len(named) > 1:
-            raise AppError(
+            raise SelectorRefusal(
                 f"workflow '{self.name}': step identifier '{identifier}' is ambiguous "
                 f"(matches {len(named)} steps)."
             )
