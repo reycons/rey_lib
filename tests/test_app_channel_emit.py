@@ -262,17 +262,6 @@ PROJECTING = textwrap.dedent("""
 """ % (EACH, THREADS))
 
 
-def _each_thread_in_order(heard: list[dict[str, Any]]) -> None:
-    """Every thread's events were heard once each and in the order that thread emitted them."""
-    numbers: dict[int, list[int]] = {}
-    for one in heard:
-        if isinstance(one.get("event"), list):
-            name, number = one["event"]
-            numbers.setdefault(name, []).append(number)
-    assert sorted(numbers) == list(range(THREADS))
-    assert all(each == list(range(EACH)) for each in numbers.values())
-
-
 def test_a_projection_emitted_among_concurrent_events_is_published_among_them() -> None:
     app = LaunchedApp.launch([sys.executable, "-c", FLOODING])
     try:
@@ -314,7 +303,14 @@ def test_concurrent_projections_are_coalesced_in_order_and_the_last_is_published
         app.send({"command": "project"})
         heard = list(events)
 
-        _each_thread_in_order(heard)
+        # Every thread's events were heard once each and in the order that thread emitted them.
+        sent: dict[int, list[int]] = {}
+        for one in heard:
+            if isinstance(one.get("event"), list):
+                name, number = one["event"]
+                sent.setdefault(name, []).append(number)
+        assert sorted(sent) == list(range(THREADS))
+        assert all(each == list(range(EACH)) for each in sent.values())
         projected = [one["projection"] for one in heard if "projection" in one]
         # The newest projection is the one published last; none is repeated or out of order.
         assert projected[-1] == {"last": "of all"}
