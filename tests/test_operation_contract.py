@@ -8,6 +8,7 @@ keys (tolerated) and violations (refused).
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,7 +16,7 @@ import pytest
 from rey_lib.config.applications import (
     ApplicationCapability, ApplicationContract, ApplicationOperation, _capabilities, _operations,
 )
-from rey_lib.errors.error_utils import ConfigError
+from rey_lib.errors.error_utils import AppError, ConfigError
 
 _SCHEMA = "https://json-schema.org/draft/2020-12/schema"
 
@@ -163,3 +164,150 @@ class TestTheRegistrationIsReadWithItsContract:
     def test_an_operation_without_a_contract_is_refused(self) -> None:
         with pytest.raises(ConfigError, match="no contract_definition object"):
             _operations({"workflow_operations": [{"name": "op"}]}, "app")
+
+
+def _readable() -> dict[str, Any]:
+    """A contract with every kind of setting the editor text is read for."""
+    return {
+        "$schema": _SCHEMA, "type": "object", "additionalProperties": False,
+        "properties": {
+            "limit": {"type": "integer", "minimum": 1},
+            "dry": {"type": "boolean"},
+            "ratio": {"type": "number"},
+            "mode": {"oneOf": [{"const": "full"}, {"const": 3}]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "free": {"description": "no declared type"},
+            "nested": {"type": "object", "properties": {"deep": {"type": "integer"}}},
+            "variant": {"type": "object", "oneOf": [
+                {"properties": {"kind": {"const": "a"}, "size": {"type": "integer"}}},
+                {"properties": {"kind": {"const": "b"}, "size": {"type": "string"}}}]},
+        },
+    }
+
+
+class TestTheOperationInterpretsItsContractAtASettingPath:
+    def test_the_contract_is_read_at_a_key_an_index_and_a_variant(self) -> None:
+        operation = _operation(_readable())
+
+        assert operation.specification_at(["limit"]) == {"type": "integer", "minimum": 1}
+        assert operation.specification_at(["tags", 0]) == {"type": "string"}
+        assert operation.specification_at(["nested", "deep"]) == {"type": "integer"}
+        assert operation.specification_at(["nope"]) is None
+        assert operation.specification_at(["limit", "deeper"]) is None
+        assert operation.specification_at(["variant", "size"], {"variant": {"kind": "a"}}) \
+            == {"type": "integer"}
+        assert operation.specification_at(["variant", "size"], {"variant": {"kind": "b"}}) \
+            == {"type": "string"}
+
+    def test_the_declared_type_and_the_constants_are_the_contracts(self) -> None:
+        operation = _operation(_readable())
+
+        assert operation.declared_type(["dry"]) == "boolean"
+        assert operation.declared_type(["free"]) is None
+        assert operation.declared_type(["nope"]) is None
+        assert operation.constants(["mode"]) == ["full", 3]
+        assert operation.constants(["limit"]) == []
+
+    def test_a_declared_type_reads_its_literals_and_leaves_the_rest_as_text(self) -> None:
+        operation = _operation(_readable())
+
+        assert operation.read(["dry"], {}, "true") is True
+        assert operation.read(["dry"], {}, "false") is False
+        assert operation.read(["limit"], {}, "5") == 5
+        assert operation.read(["ratio"], {}, "2.5") == 2.5
+        assert operation.read(["nested"], {}, '{"deep": 1}') == {"deep": 1}
+        assert operation.read(["free"], {}, '{"deep": 1}') == '{"deep": 1}'
+        assert operation.read(["mode"], {}, "3") == "3"
+        for path, text in ((["dry"], "yes"), (["limit"], "x"), (["tags"], "[1")):
+            with pytest.raises(ValueError):
+                operation.read(path, {}, text)
+
+    def test_the_operation_does_not_reach_the_form_rendering(self) -> None:
+        import rey_lib.config.applications as applications
+
+        assert not hasattr(applications, "_as_text")
+        assert not hasattr(applications, "setting_form")
+
+
+@pytest.fixture()
+def _step(tmp_path: Path) -> Any:
+    """Builds a step of the readable operation inside its Workflow, through the public
+    constructors; the Workflow is what resolves and refuses the step's edits."""
+    from types import SimpleNamespace
+
+    from rey_lib.config.applications import Application
+    from rey_lib.workflow.workflow import Workflow
+    from rey_lib.workflow.workflow_process import WorkflowProcess
+    from rey_lib.workflow.workflow_step import WorkflowStep
+    from tests.conftest import make_db_run_log
+    from tests.support.workflow_runs import RecordingControl
+
+    def build(settings: dict[str, Any]) -> Any:
+        application = Application(
+            name="app", workflow_operations=(_operation(_readable()),),
+            approved_implementations={"op": lambda *_arguments: None})
+        step = WorkflowStep(id="s", process_name="p", label="s", ordinal=1,
+                            application=application, operation_name="op",
+                            settings=settings)
+        process = WorkflowProcess(name="p", application=application, config={}, path=[step])
+        Workflow(workflow_id=1, name="wf", enabled=True, config={}, processes=[process],
+                 control=RecordingControl(), runtime=SimpleNamespace(),
+                 log=make_db_run_log(tmp_path), run_id=1)
+        return step
+
+    return build
+
+
+class TestTheStepReadsTheEditorTextOfItsSettings:
+    @pytest.mark.parametrize(("name", "text", "stated"), [
+        ("limit", "5", {"limit": 5}),
+        ("dry", "true", {"dry": True}),
+        ("ratio", "2.5", {"ratio": 2.5}),
+        ("mode", "3", {"mode": 3}),
+        ("mode", "full", {"mode": "full"}),
+        ("tags", "a, b,c", {"tags": ["a", "b", "c"]}),
+        ("free", '{"k": 1}', {"free": {"k": 1}}),
+        ("free", "plain", {"free": "plain"}),
+        ("nested.deep", "7", {"nested": {"deep": 7}}),
+    ])
+    def test_the_text_becomes_the_value_it_states(self, _step: Any, name: str, text: str,
+                                                  stated: dict[str, Any]) -> None:
+        step = _step({})
+
+        step.update(name, text)
+
+        assert step.configured_settings == stated
+        assert step.settings == stated
+
+    def test_blank_clears_the_setting(self, _step: Any) -> None:
+        step = _step({"limit": 3, "dry": True})
+
+        step.update("limit", "")
+
+        assert step.settings == {"dry": True}
+
+    @pytest.mark.parametrize(("name", "text", "message"), [
+        ("dry", "yes", "step 's': 'yes' is not a boolean value for 'dry'."),
+        ("limit", "x", "step 's': 'x' is not a integer value for 'limit'."),
+        ("free", "[1, 2", "step 's': '[1, 2' is not a JSON value for 'free'."),
+        ("nope", "1", "step 's': operation 'op' has no setting 'nope'."),
+    ])
+    def test_a_refused_edit_says_why_and_changes_nothing(self, _step: Any, name: str,
+                                                         text: str, message: str) -> None:
+        step = _step({"limit": 3})
+        before = (step.configured_settings, step.settings)
+
+        with pytest.raises(AppError) as refused:
+            step.update(name, text)
+
+        assert str(refused.value) == message
+        assert (step.configured_settings, step.settings) == before
+        assert step.settings is before[1]
+
+    def test_a_value_the_contract_refuses_is_refused(self, _step: Any) -> None:
+        step = _step({"limit": 3})
+
+        with pytest.raises(AppError, match=r"limit: \(settings\): 0 is less than the minimum of 1"):
+            step.update("limit", "0")
+
+        assert step.settings == {"limit": 3}

@@ -32,6 +32,7 @@ from jsonschema.exceptions import SchemaError
 
 from rey_lib.config.config_namespace import Namespace
 from rey_lib.config.config_paths import _apply_path_resolver
+from rey_lib.config.operation_contract import settings_shape
 from rey_lib.config.registration import REGISTRATION_GROUP, discover_registrations
 from rey_lib.errors.error_utils import ConfigError
 
@@ -502,6 +503,61 @@ class ApplicationOperation(ApplicationContract):
                 f"Operation '{label}' contract_sample does not satisfy its definition: "
                 + "; ".join(violations)
             )
+
+    def specification_at(self, path: list[Any], settings: Any = None) -> dict[str, Any] | None:
+        """What its contract declares for the setting at ``path`` (#2522), or None where it
+        declares none: a key names a property (or the keyed map the object allows), an index
+        names the items of a list. ``settings`` -- the values the contract is read for --
+        select the oneOf variant that applies at each step of the way."""
+        specification: Mapping[str, Any] = self.contract or {}
+        values = settings
+        for part in path:
+            specification = settings_shape(specification, values)
+            extra = specification.get("additionalProperties")
+            specification = (
+                specification.get("items") if isinstance(part, int)
+                else dict(specification.get("properties") or {}).get(
+                    part, extra if isinstance(extra, Mapping) else None)) or {}
+            values = (values[part] if (
+                isinstance(values, list) and isinstance(part, int) and part < len(values))
+                or (isinstance(values, Mapping) and not isinstance(part, int)
+                    and part in values) else None)
+            if not specification:
+                return None
+        return dict(specification)
+
+    def declared_type(self, path: list[Any], settings: Any = None) -> str | None:
+        """The JSON Schema type its contract declares for the setting at ``path``, or None
+        where it declares none or describes no such setting."""
+        specification = self.specification_at(path, settings)
+        return None if specification is None else specification.get("type")
+
+    def constants(self, path: list[Any], settings: Any = None) -> list[Any]:
+        """The values its contract names as constants of the setting at ``path``: each const
+        of its oneOf entries, in order; none where it declares none."""
+        specification = self.specification_at(path, settings) or {}
+        return [one["const"] for one in specification.get("oneOf", []) if "const" in one]
+
+    def read(self, path: list[Any], settings: Any, text: str) -> Any:
+        """``text`` read as the value its contract declares for the setting at ``path``: the
+        boolean literals ``true`` and ``false``, an integer, a number, and JSON for an array or
+        an object. A setting of another or no declared type is the text as it stands.
+
+        Raises:
+            ValueError: The text is not a value of the declared type.
+        """
+        kind = self.declared_type(path, settings)
+        if kind == "boolean":
+            if text not in ("true", "false"):
+                raise ValueError(text)
+            return text == "true"
+        if kind == "integer":
+            return int(text)
+        if kind == "number":
+            return float(text)
+        if kind in ("array", "object"):
+            return json.loads(text)
+        return text
 
 
 #: How a canonical-object capability is accessed (#1196 D1, #45 step 17).

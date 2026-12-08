@@ -1058,6 +1058,31 @@ class WorkflowStep(WorkflowPart):
         ``admitted``, nothing otherwise."""
         return ([self], [self], []) if self in admitted else ([], [], [])
 
+    def read_text(self, name: str, path: list[Any], text: Any) -> Any:
+        """The editor's text of one setting read as the value it states (#2522): its edit
+        contract. A constant its contract names is the one whose text the form renders it
+        as; text of a setting its contract declares no type for is JSON where it opens as an
+        array or an object; a value of a declared type is read by its operation, which owns
+        what the type means; what is no text is the value as it is.
+
+        Raises:
+            AppError: When the text is not a value of the declared type.
+        """
+        if not isinstance(text, str):
+            return text
+        for constant in self.operation.constants(path, self.settings):
+            if _as_text(constant) == text:
+                return deepcopy(constant)
+        kind = self.operation.declared_type(path, self.settings)
+        try:
+            if kind is None and text[:1] in ("[", "{"):
+                return json.loads(text)
+            return self.operation.read(path, self.settings, text)
+        except ValueError as exc:
+            raise AppError(
+                f"step '{self.id}': '{text}' is not a {kind or 'JSON'} value for '{name}'."
+            ) from exc
+
     def update(self, name: str, value: Any) -> None:
         """Edit one configured setting of this live step (#1325); nothing is written.
 
@@ -1073,9 +1098,8 @@ class WorkflowStep(WorkflowPart):
         Raises:
             AppError: When the edit is refused.
         """
-        schema = dict(self.operation.contract_definition or {})
         path = _path_of(self.id, name)
-        spec = _spec_at(schema, path, self.settings)
+        spec = self.operation.specification_at(path, self.settings)
         if spec is None:
             raise AppError(
                 f"step '{self.id}': operation '{self.operation.name}' has no setting '{name}'.")
@@ -1083,16 +1107,15 @@ class WorkflowStep(WorkflowPart):
         if workflow is not None:
             workflow.refuse_edit_while_directing()
         configured = deepcopy(self.configured_settings)
-        if (spec or {}).get("type") == "array" and isinstance(value, str):
+        if self.operation.declared_type(path, self.settings) == "array" and isinstance(value, str):
             # A list of single values arrives as one comma-separated line.
-            item = dict((spec or {}).get("items") or {})
             values = [one.strip() for one in next(csv.reader([value]), []) if one.strip()]
             _set_at(self.id, configured, path,
-                    [_from_text(self.id, name, one, item) for one in values])
+                    [self.read_text(name, [*path, 0], one) for one in values])
         elif value is None or value == "":
             _clear_at(configured, path)
         else:
-            _set_at(self.id, configured, path, _from_text(self.id, name, value, spec or {}))
+            _set_at(self.id, configured, path, self.read_text(name, path, value))
         resolved = (workflow.resolved_settings(configured) if workflow is not None
                     else deepcopy(configured))
         before_unknown, before = self.operation.review(to_plain_data(self.settings))
@@ -1201,35 +1224,6 @@ def _as_text(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(value)
-
-
-def _from_text(step: str, name: str, value: Any, spec: Mapping[str, Any]) -> Any:
-    """The editor's text read as the contract's type for this setting.
-
-    Raises:
-        AppError: When the text is not a value of that type.
-    """
-    if not isinstance(value, str):
-        return value
-    for choice in spec.get("oneOf", []):
-        if "const" in choice and _as_text(choice["const"]) == value:
-            return deepcopy(choice["const"])
-    kind = spec.get("type")
-    try:
-        if kind == "boolean":
-            if value not in ("true", "false"):
-                raise ValueError(value)
-            return value == "true"
-        if kind == "integer":
-            return int(value)
-        if kind == "number":
-            return float(value)
-        if kind in ("array", "object") or (kind is None and value[:1] in ("[", "{")):
-            return json.loads(value)
-    except ValueError as exc:
-        raise AppError(
-            f"step '{step}': '{value}' is not a {kind or 'JSON'} value for '{name}'.") from exc
-    return value
 
 
 def setting_fields(
@@ -1519,21 +1513,6 @@ def _path_of(step: str, name: str) -> list[Any]:
     if not parts or _path_text(parts) != name:
         raise AppError(f"step '{step}': '{name}' is not a setting path.")
     return parts
-
-
-def _spec_at(schema: Mapping[str, Any], path: list[Any], values: Any = None) -> Optional[dict[str, Any]]:
-    """The schema describing the value at ``path``, or None where it describes none."""
-    spec: Mapping[str, Any] = schema
-    for part in path:
-        spec = settings_shape(spec, values)
-        extra = spec.get("additionalProperties")
-        spec = (spec.get("items") if isinstance(part, int)
-                else dict(spec.get("properties") or {}).get(
-                    part, extra if isinstance(extra, Mapping) else None)) or {}
-        values = _value_at(values, [part])
-        if not spec:
-            return None
-    return dict(spec)
 
 
 def _value_at(data: Any, path: list[Any]) -> Any:
