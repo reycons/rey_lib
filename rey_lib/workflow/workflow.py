@@ -1107,11 +1107,6 @@ class Workflow(WorkflowContainer):
     operations = ("set_enabled", "add_process", "remove_process", "move_process", "save",
                   "select", "toggle_group", "save_cli_command")
 
-    @property
-    def member_name(self) -> str:
-        """Its own name, which selects the whole of it (#2165)."""
-        return self.name
-
     def answers_to(self, identifier: str) -> bool:
         """Whether a selector naming ``identifier`` names it (#2165, #2225): its own name
         selects the whole of it, whatever it holds."""

@@ -93,6 +93,12 @@ class WorkflowContainer(WorkflowPart, ABC):
     _adoption = threading.Lock()
 
     @property
+    def member_name(self) -> str:
+        """The name a container finds it by: its own name, which the Workflow selects it
+        by (#2165)."""
+        return self.name
+
+    @property
     @abstractmethod
     def contained(self) -> tuple[Any, ...]:
         """Its immediate members, in order."""
@@ -458,6 +464,11 @@ class PathContainer(WorkflowContainer):
     def application_process(self) -> "WorkflowProcess":
         """The Application instance whose steps it holds."""
 
+    def explained(self) -> dict[str, Any]:
+        """Itself as an explain gesture names it (#1925, #2204): its number beside what
+        every part states; each path container adds what it is of."""
+        return {**super().explained(), "ordinal": self.ordinal}
+
     def _editing(self) -> "Workflow":
         """The Workflow it is edited within, while it may be edited: the one its container
         answers.
@@ -662,11 +673,6 @@ class WorkflowStepGroup(PathContainer):
     operations = ("update", "set_enabled", "add_step", "remove_step", "move_step",
                   "add_group", "remove_group", "move_group")
 
-    @property
-    def member_name(self) -> str:
-        """The name a container finds it by."""
-        return self.name
-
     def actions(self) -> list[dict[str, Any]]:
         """Its own controls (#2204): every part's, then its +/- (#2131), which its
         Workflow's map state answers."""
@@ -772,9 +778,9 @@ class WorkflowStepGroup(PathContainer):
                 "expanded": self.workflow.shows_members(self)}
 
     def explained(self) -> dict[str, Any]:
-        """Itself as an explain gesture names it (#1925, #2204): its mode and number beside
-        what every part states."""
-        return {**super().explained(), "mode": self.mode, "ordinal": self.ordinal}
+        """Itself as an explain gesture names it (#1925, #2204): its mode beside what every
+        path container states."""
+        return {**super().explained(), "mode": self.mode}
 
     def persisted(self, identified: bool) -> dict[str, Any]:
         """Its definition entry, its members' entries within it (#2132, #2204): with its
@@ -1058,11 +1064,6 @@ class WorkflowProcess(PathContainer):
     operations = ("set_enabled", "add_step", "remove_step", "move_step", "add_group",
                   "remove_group", "move_group")
 
-    @property
-    def member_name(self) -> str:
-        """The name its Workflow finds it by."""
-        return self.name
-
     def subject_reference(self) -> dict[str, Any]:
         """This Application path as a subject (#1955, #2152): its Workflow supplies its
         identity; the process names itself within it by its governed name."""
@@ -1126,10 +1127,9 @@ class WorkflowProcess(PathContainer):
                 "steps": self.step_reads()}
 
     def explained(self) -> dict[str, Any]:
-        """Itself as an explain gesture names it (#1925, #2204): its Application and number
-        beside what every part states."""
-        return {**super().explained(), "application": self.application.name,
-                "ordinal": self.ordinal}
+        """Itself as an explain gesture names it (#1925, #2204): its Application beside what
+        every path container states."""
+        return {**super().explained(), "application": self.application.name}
 
     def persisted(self, identified: bool) -> dict[str, Any]:
         """Its definition entry, its path members' entries within it (#2165, #2204): with
