@@ -635,6 +635,11 @@ class WorkflowStepGroup(PathContainer):
         self.ordinal = ordinal
         self.governed_id = governed_id
         self.members: tuple[Any, ...] = ()
+        # The terminal state it last reported, None while it is not settled (#2542): its
+        # members change concurrently, so it claims a report under its own lock; what it
+        # reports and tells goes out after the lock is let go.
+        self._reported: Optional[str] = None
+        self._reporting = threading.Lock()
         self._contain(members)
 
     @classmethod
@@ -797,12 +802,23 @@ class WorkflowStepGroup(PathContainer):
         settlement included -- the group logs and reports its own, ``Group <name>:
         <state>`` (#2509). What a member relays of a part it holds is passed on and not
         answered: that part's own container answered it, and this group answers that
-        container's report in its turn. An edit is no execution event."""
+        container's report in its turn. An edit is no execution event.
+
+        A terminal state is reported once (#2542): members that finish at once each find
+        the group settled, so the group claims the report -- the state it last reported
+        is held, and cleared while it is not settled -- and only the claim reports."""
         super().member_changed(member, origin, event)
-        if member is origin and event is not None and self.settled:
-            outcome = f"Group {self.name}: {self.state}"
-            _logger.info("%s", outcome)
-            self._changed(self, outcome)
+        with self._reporting:
+            if not self.settled:
+                self._reported = None
+                return
+            state = self.state
+            if member is not origin or event is None or self._reported == state:
+                return
+            self._reported = state
+        outcome = f"Group {self.name}: {state}"
+        _logger.info("%s", outcome)
+        self._changed(self, outcome)
 
 
 #: One part's execution contribution (#2201): the participating steps a line enters it

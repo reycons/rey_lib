@@ -281,6 +281,38 @@ def test_parallel_members_all_execute_and_none_blocks_another(build: _Build) -> 
     assert not any(one.blocked for one in (a, b, c))
 
 
+def test_a_parallel_group_reports_its_terminal_state_once_under_concurrent_delivery(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", mode="parallel", members=[a, b])
+    workflow, events = build.workflow(group)
+    barrier = threading.Barrier(2)
+
+    class _Together:
+        """An observer that holds each Step's terminal report until both have arrived."""
+
+        def changed(self, _workflow: Any, notification: Optional[str] = None) -> None:
+            """Wait for the sibling Step before letting a Step's terminal report go on."""
+            if notification is not None and notification.startswith("Step "):
+                barrier.wait(timeout=10)
+
+    workflow.observe(_Together())
+
+    assert workflow.direct() == SUCCEEDED
+    assert events.events.count("Group g: SUCCEEDED") == 1
+
+
+def test_a_group_reports_each_terminal_state_it_reaches_in_each_run(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", mode="sequential", members=[a, b])
+    workflow, events = build.workflow(group)
+
+    assert workflow.direct() == SUCCEEDED
+    assert workflow.direct() == SUCCEEDED
+
+    assert events.events.count("Group g: SUCCEEDED") == 2
+
+
 # --- Nested containers ------------------------------------------------------------------
 
 
