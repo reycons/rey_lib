@@ -9,6 +9,9 @@ parameter.
 
 from __future__ import annotations
 
+import sys
+import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +25,9 @@ from rey_lib.config.applications import (
 )
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.run.app_channel import LaunchedApp
+from rey_lib.run.app_transports import AppTransports
+from rey_lib.run.run import AppExecute
+from tests.support.workflow_runs import RecordingControl
 
 PYTHON = "/venv/bin/python"
 CONFIG = "/installations/local/install"
@@ -138,3 +144,193 @@ def test_launch_operation_launches_the_applications_own_invocation(
 def test_launch_operation_refuses_an_unconfigured_application() -> None:
     with pytest.raises(ConfigError, match="'workflow_app' is not configured"):
         LaunchedApp.launch_operation(_ctx(), "workflow_app", "serve", {"workflow_id": 15})
+
+
+@pytest.mark.parametrize(("exit_code", "status"), [(0, "SUCCEEDED"), (7, "FAILED")])
+def test_native_process_reports_output_and_exit_to_its_run(
+    monkeypatch: pytest.MonkeyPatch, exit_code: int, status: str,
+) -> None:
+    control = RecordingControl()
+    run = AppExecute.start(control, subject_type="app", subject_id="native_fixture",
+                           app_name="native_fixture")
+    monkeypatch.setenv("REY_APP_EXECUTE_TOKEN", "parent-channel")
+    monkeypatch.setenv("REY_TEST_PARENT_MARKER", "parent-environment")
+    script = (
+        "import os,sys; "
+        "assert 'REY_APP_EXECUTE_TOKEN' not in os.environ; "
+        "assert 'REY_TEST_PARENT_MARKER' not in os.environ; "
+        "print('output', flush=True); "
+        "print('diagnostic', file=sys.stderr, flush=True); "
+        f"raise SystemExit({exit_code})"
+    )
+    launched = LaunchedApp.launch([sys.executable, "-c", script], run=run)
+    try:
+        assert launched.run_id == run.run_id
+        assert not launched.connected(timeout=1)
+        assert list(launched.events(timeout=1)) == []
+        assert launched.wait(timeout=10) == exit_code
+        assert "".join(launched.output(timeout=1)) == "output\ndiagnostic\n"
+        assert "".join(run.projection()["stdout"]) == "output\ndiagnostic\n"
+        assert run.status == status
+        assert control.finished == {run.run_id: status}
+        assert len(control.rows) == 1
+    finally:
+        launched.close()
+
+
+def test_native_process_start_failure_finishes_the_existing_run(tmp_path: Path) -> None:
+    control = RecordingControl()
+    run = AppExecute.start(control, subject_type="app", subject_id="native_fixture")
+
+    with pytest.raises(FileNotFoundError):
+        LaunchedApp.launch([str(tmp_path / "absent-program")], run=run)
+
+    assert len(control.rows) == 1
+    assert control.finished == {run.run_id: "FAILED"}
+
+
+def test_external_application_does_not_construct_a_python_invocation() -> None:
+    external = Application(name="external", app_type="external", commands=(SERVE,))
+
+    with pytest.raises(ConfigError, match="tool registry does not declare"):
+        external.command_line(_ctx(external), "serve", {"workflow_id": 15})
+
+
+# -- standalone external Application execution (#2027) ------------------------------------
+#
+# Real processes and the real Run owner: only the Control that records a manifest row
+# is the existing recording test boundary.
+
+ECHO = ApplicationCommand(name="echo", parameters=(
+    ApplicationCommandParameter(name="text", positional=True, required=True),))
+LIST = ApplicationCommand(name="ls", parameters=(
+    ApplicationCommandParameter(name="path", positional=True, required=True),))
+EXTERNAL_ECHO = Application(name="external_echo", app_type="external", entry_point="echo",
+                            commands=(ECHO,))
+EXTERNAL_LS = Application(name="external_ls", app_type="external", entry_point="ls",
+                          commands=(LIST,))
+TOOLS = {"tools": [{"name": "echo", "command": "echo"}, {"name": "ls", "command": "ls"}]}
+
+
+@pytest.fixture()
+def external_ctx() -> SimpleNamespace:
+    """A context holding the external Applications, the executable registry and a Control."""
+    return SimpleNamespace(applications=(EXTERNAL_ECHO, EXTERNAL_LS), tools=TOOLS,
+                           shared_control=RecordingControl())
+
+
+def test_an_external_application_builds_the_registered_executable_invocation(
+    external_ctx: SimpleNamespace,
+) -> None:
+    assert EXTERNAL_ECHO.command_line(external_ctx, "echo", {"text": "hello world"}) == [
+        "echo", "hello world"]
+
+
+@pytest.mark.parametrize("tools", [None, {"tools": []},
+                                   {"tools": [{"name": "echo", "command": "echo",
+                                               "enabled": False}]},
+                                   {"tools": [{"name": "echo", "command": "no-such-program-2027"}]}])
+def test_an_executable_the_registry_does_not_offer_is_refused_and_starts_no_run(
+    external_ctx: SimpleNamespace, tools: Any,
+) -> None:
+    external_ctx.tools = tools
+
+    with pytest.raises(ConfigError, match="tool registry does not declare"):
+        LaunchedApp.launch_operation(external_ctx, "external_echo", "echo", {"text": "x"})
+
+    assert external_ctx.shared_control.rows == []
+
+
+def test_an_external_application_without_a_control_is_refused() -> None:
+    ctx = SimpleNamespace(applications=(EXTERNAL_ECHO,), tools=TOOLS, shared_control=None)
+
+    with pytest.raises(ConfigError, match="installation's control"):
+        LaunchedApp.launch_operation(ctx, "external_echo", "echo", {"text": "x"})
+
+
+def test_a_successful_external_execution_is_one_succeeded_run_with_its_output(
+    external_ctx: SimpleNamespace,
+) -> None:
+    control = external_ctx.shared_control
+
+    launched = LaunchedApp.launch_operation(external_ctx, "external_echo", "echo",
+                                            {"text": "hello world"})
+    try:
+        assert launched.wait(timeout=10) == 0
+        assert "".join(launched.output(timeout=5)) == "hello world\n"
+    finally:
+        launched.close()
+
+    assert len(control.rows) == 1
+    row = control.rows[0]
+    assert (row["subject_type"], row["subject_id"], row["subject_name"], row["app_name"]) == (
+        "app", "external_echo", "echo", "external_echo")
+    assert row["settings"] == {"text": "hello world"}
+    assert launched.run_id == row["run_id"]
+    assert control.finished == {row["run_id"]: "SUCCEEDED"}
+
+
+def test_an_unsuccessful_external_execution_is_one_failed_run_with_its_output(
+    external_ctx: SimpleNamespace, tmp_path: Path,
+) -> None:
+    control = external_ctx.shared_control
+    absent = tmp_path / "absent"
+
+    launched = LaunchedApp.launch_operation(external_ctx, "external_ls", "ls",
+                                            {"path": str(absent)})
+    try:
+        assert launched.wait(timeout=10) != 0
+        output = "".join(launched.output(timeout=5))
+    finally:
+        launched.close()
+
+    assert "No such file or directory" in output and str(absent) in output
+    assert len(control.rows) == 1
+    assert control.finished == {control.rows[0]["run_id"]: "FAILED"}
+    assert launched.run_id == control.rows[0]["run_id"]
+
+
+def test_the_page_runtime_route_reaches_the_same_run_owner(
+    external_ctx: SimpleNamespace,
+) -> None:
+    control = external_ctx.shared_control
+    transports = AppTransports()
+    pushed: list[dict[str, Any]] = []
+
+    ref, transport, release = transports.launch(
+        external_ctx, "external_echo", "echo", {"text": "via the page runtime"}, pushed.append)
+    try:
+        deadline = time.monotonic() + 10
+        while not transport.ended() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert transport.ended() and transport.exit_code == 0
+        assert "".join(str(one.get("stdout", "")) for one in pushed) == "via the page runtime\n"
+        assert len(control.rows) == 1
+        assert transport.run_id == control.rows[0]["run_id"]
+        assert control.rows[0]["subject_id"] == "external_echo"
+        assert control.finished == {control.rows[0]["run_id"]: "SUCCEEDED"}
+    finally:
+        release()
+        transports.close(ref)
+
+
+def test_the_application_run_route_reaches_the_same_run_owner(
+    external_ctx: SimpleNamespace,
+) -> None:
+    control = external_ctx.shared_control
+    opened = EXTERNAL_ECHO.for_console(external_ctx)
+    opened.update_settings({"values": {"text": "via the application"}})
+
+    started = opened.run(external_ctx, lambda: None)
+
+    deadline = time.monotonic() + 10
+    projection = started
+    while projection["running"] and time.monotonic() < deadline:
+        time.sleep(0.02)
+        projection = opened.run_projection()
+    assert projection["exit_code"] == 0
+    assert projection["stdout"] == "via the application\n"
+    assert len(control.rows) == 1
+    assert projection["run_id"] == control.rows[0]["run_id"]
+    assert control.rows[0]["subject_id"] == "external_echo"
+    assert control.finished == {control.rows[0]["run_id"]: "SUCCEEDED"}

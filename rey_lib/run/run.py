@@ -515,6 +515,16 @@ class AppExecute:
 
     # -- completion ---------------------------------------------------------
 
+    def process_finished(self, exit_code: Optional[int], *, output_failed: bool = False) -> None:
+        """Settle this Run from the process owner's observed outcome."""
+        if output_failed:
+            self.error = "The application process output could not be read."
+        elif exit_code is None:
+            self.error = "The application process could not start."
+        elif exit_code != 0:
+            self.error = f"The application process exited with status {exit_code}."
+        self.finish(SUCCEEDED if exit_code == 0 and not output_failed else FAILED)
+
     def finish(self, status: str, finished_at: Optional[str] = None) -> None:
         """Record the terminal status, after which the live run may disappear.
 

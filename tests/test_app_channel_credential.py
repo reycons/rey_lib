@@ -68,7 +68,8 @@ def launched() -> Any:
     ctx = SimpleNamespace(
         database_identity=IDENTITY,
         applications=[SimpleNamespace(
-            name="child", command_line=lambda _ctx, _op, _inputs: [sys.executable, "-c", CHILD])])
+            name="child", app_type="python",
+            command_line=lambda _ctx, _op, _inputs: [sys.executable, "-c", CHILD])])
     app = LaunchedApp.launch_operation(ctx, "child", "serve", {})
     yield app
     app.close()

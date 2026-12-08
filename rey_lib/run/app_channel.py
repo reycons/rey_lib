@@ -148,11 +148,15 @@ class LaunchedApp:
 
         The application builds its own invocation from its configuration and
         the operation's semantic ``inputs``
-        (``Application.command_line``); this launches it.
+        (``Application.command_line``); this launches it. An external
+        application cannot attach to Rey, so its Run is started here, as the
+        bootstrap starts an application's own, and the launched process reports
+        its output and exit to that Run.
 
         Raises:
             ConfigError: When ``ctx`` configures no such application, or the
-                application refuses the operation or its inputs.
+                application refuses the operation or its inputs, or an external
+                application is launched where ``ctx`` holds no control.
         """
         configured = next(
             (one for one in getattr(ctx, "applications", None) or () if one.name == application),
@@ -160,13 +164,26 @@ class LaunchedApp:
         )
         if configured is None:
             raise ConfigError(f"application '{application}' is not configured.")
+        command = configured.command_line(ctx, operation, inputs)
+        if configured.app_type != "python":
+            from rey_lib.run.run import AppExecute  # noqa: PLC0415 -- the Run owner
+
+            control = getattr(ctx, "shared_control", None)
+            if control is None:
+                raise ConfigError(
+                    f"external application '{application}' cannot be launched: "
+                    "its Run is recorded through the installation's control, which "
+                    "this context does not hold."
+                )
+            return cls.launch(command, run=AppExecute.start(
+                control, subject_type="app", subject_id=application, subject_name=operation,
+                app_name=application, settings=dict(inputs)))
         # The signed-in user this context works for (#1578): the application is told a
         # credential is coming, and is sent it after the hello, never in its environment.
         from rey_lib.db.connection import DATABASE_IDENTITY_ATTR  # noqa: PLC0415
 
         identity = str(getattr(ctx, DATABASE_IDENTITY_ATTR, "") or "")
-        launched = cls.launch(configured.command_line(ctx, operation, inputs),
-                              env={_DATABASE_LOGIN_ENV: "1"} if identity else None)
+        launched = cls.launch(command, env={_DATABASE_LOGIN_ENV: "1"} if identity else None)
         if identity:
             launched._carry_credentials(identity)
         return launched

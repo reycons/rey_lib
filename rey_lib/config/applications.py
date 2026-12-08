@@ -1056,18 +1056,34 @@ class Application:
         The configured Python and this application's entry point; the
         installation's configuration when it takes the shared parameters; then
         the operation and its arguments, converted from ``inputs`` by the
-        operation itself (:meth:`ApplicationCommand.arguments`).
+        operation itself (:meth:`ApplicationCommand.arguments`). An external
+        application's entry point names its executable in the tool registry
+        (``ctx.tools``); the registry's invocation of it is followed by the same
+        arguments, with no interpreter and no subcommand.
 
         Raises:
             ConfigError: When this application publishes no such operation, the
-                runtime names no Python executable, or a shared-parameter
-                application has no configuration path.
+                runtime names no Python executable, a shared-parameter
+                application has no configuration path, or an external
+                application's executable is not an enabled, available tool.
         """
         command = self.command(operation)
         if command is None:
             raise ConfigError(
                 f"application '{self.name}' publishes no operation '{operation}'."
             )
+        if self.app_type != "python":
+            from rey_lib.tools.tool_registry import ToolRegistry  # noqa: PLC0415 -- the executable registry
+
+            tool = ToolRegistry.from_configuration(getattr(ctx, "tools", None)).find_tool(
+                self.entry_point)
+            if tool is None or not tool.enabled or not tool.is_available():
+                raise ConfigError(
+                    f"External application '{self.name}' names executable "
+                    f"'{self.entry_point}', which the tool registry does not declare "
+                    "as an enabled, available tool."
+                )
+            return tool.build_command() + command.arguments(inputs)
         runtime = getattr(ctx, "runtime", None)
         python = getattr(getattr(runtime, "python", None), "executable", None)
         if not python:
