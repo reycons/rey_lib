@@ -531,7 +531,8 @@ class AttachedApp:
         self._sends: Optional[list[Any]] = []
         # The newest projection not yet written, and whether a projection write is
         # under way: while one is, a later projection replaces the one waiting, so an
-        # unread launcher holds the latest state, never every state (#2132).
+        # unread launcher holds the latest state, never every state (#2132). Only the
+        # loop's thread touches them (#2554).
         self._unsent_projection: Optional[dict[str, Any]] = None
         self._projecting = False
         # The requests this application has sent and not yet had answered, by
@@ -743,31 +744,26 @@ class AttachedApp:
                 raise StateError("the channel is closing or closed; nothing more can be emitted.")
             self._sends = [one for one in self._sends if not one.done()]
             if set(value) == {"projection"}:
-                self._unsent_projection = value
-                if self._projecting:
-                    return
-                self._projecting = True
-                self._sends.append(self._loop.start(self._send_projections))
+                self._sends.append(self._loop.start(self._send_projections, value))
                 return
             self._sends.append(self._loop.start(self._channel.send, value))
 
-    async def _send_projections(self) -> None:
-        """Write the newest waiting projection until none waits (#2132)."""
-        while True:
-            # This runs on the loop's thread, and an emitting thread holds the lock while it
-            # waits for that thread to take its task: waiting on the lock here would stop both
-            # (#2537). The lock is taken without blocking the loop, which is given back
-            # between attempts so the emitter's task is taken and the lock released.
-            while not self._sending.acquire(blocking=False):
-                await asyncio.sleep(0)
-            try:
-                value, self._unsent_projection = self._unsent_projection, None
-                if value is None:
-                    self._projecting = False
-                    return
-            finally:
-                self._sending.release()
+    async def _send_projections(self, value: dict[str, Any]) -> None:
+        """Write the newest projection until none waits (#2132).
+
+        Run on the loop's own thread, which is the only one to touch the projection state
+        (#2554): it needs no lock, so the loop never depends on one an emitting thread holds
+        while it waits for the loop to take its task. A projection that arrives while another
+        is being written replaces the one waiting, and the write already under way carries it.
+        """
+        self._unsent_projection = value
+        if self._projecting:
+            return
+        self._projecting = True
+        while self._unsent_projection is not None:
+            value, self._unsent_projection = self._unsent_projection, None
             await self._channel.send(value)
+        self._projecting = False
 
     def close(self) -> None:
         """Close the channel and release the loop; a request still waiting is told so.

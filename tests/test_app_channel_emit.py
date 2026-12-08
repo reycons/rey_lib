@@ -30,6 +30,11 @@ BEFORE = 10
 #: one after another, they keep the close waiting while the child tries one more emit.
 LARGE = 4
 LARGE_SIZE = 15_000_000
+#: How many threads emit at once, and how many events each, in the concurrent tests (#2554).
+THREADS = 16
+EACH = 500
+#: How many times the first of them repeats, for a projection amid the events.
+ROUNDS = 5
 
 CHILD = textwrap.dedent("""
     from rey_lib.run.app_channel import AttachedApp
@@ -194,5 +199,127 @@ def test_an_emit_while_the_channel_is_closing_is_refused_or_delivered_never_lost
             assert heard.count("late") == 1
         else:
             assert "LATE StateError" in told, told
+    finally:
+        app.close()
+
+
+#: A child whose threads emit events at once, while it emits one projection among them.
+FLOODING = textwrap.dedent("""
+    import threading
+    from rey_lib.run.app_channel import AttachedApp
+
+    channel = AttachedApp.attach(80)
+    channel.emit({"event": "attached"})
+
+    def flood(this, name, emitting):
+        for number in range(%d):
+            channel.emit({"event": [this, name, number]})
+            if number == 50:
+                emitting.set()
+
+    for command in channel.commands():
+        if command.get("command") == "flood":
+            for this in range(%d):
+                emitting = [threading.Event() for _ in range(%d)]
+                threads = [threading.Thread(target=flood, args=(this, name, emitting[name]))
+                           for name in range(%d)]
+                for thread in threads:
+                    thread.start()
+                # The projection is emitted once every thread is in the midst of its events.
+                for started in emitting:
+                    started.wait()
+                channel.emit({"projection": {"round": this}})
+                for thread in threads:
+                    thread.join()
+            break
+    channel.close()
+""" % (EACH, ROUNDS, THREADS, THREADS))
+
+#: A child whose threads each emit events and projections at once, then one last projection.
+PROJECTING = textwrap.dedent("""
+    import threading
+    from rey_lib.run.app_channel import AttachedApp
+
+    channel = AttachedApp.attach(80)
+    channel.emit({"event": "attached"})
+
+    def emit(name):
+        for number in range(%d):
+            channel.emit({"projection": {"thread": name, "number": number}})
+            channel.emit({"event": [name, number]})
+
+    for command in channel.commands():
+        if command.get("command") == "project":
+            threads = [threading.Thread(target=emit, args=(name,)) for name in range(%d)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            channel.emit({"projection": {"last": "of all"}})
+            channel.emit({"event": "projecting ended"})
+            break
+    channel.close()
+""" % (EACH, THREADS))
+
+
+def _each_thread_in_order(heard: list[dict[str, Any]]) -> None:
+    """Every thread's events were heard once each and in the order that thread emitted them."""
+    numbers: dict[int, list[int]] = {}
+    for one in heard:
+        if isinstance(one.get("event"), list):
+            name, number = one["event"]
+            numbers.setdefault(name, []).append(number)
+    assert sorted(numbers) == list(range(THREADS))
+    assert all(each == list(range(EACH)) for each in numbers.values())
+
+
+def test_a_projection_emitted_among_concurrent_events_is_published_among_them() -> None:
+    app = LaunchedApp.launch([sys.executable, "-c", FLOODING])
+    try:
+        assert app.connected(timeout=WAIT)
+        events = app.events(timeout=WAIT)
+        assert next(events) == {"event": "attached"}
+
+        app.send({"command": "flood"})
+        heard = list(events)
+
+        # Each thread's events of each round, once and in order.
+        numbers: dict[tuple[int, int], list[int]] = {}
+        for one in heard:
+            if isinstance(one.get("event"), list):
+                this, name, number = one["event"]
+                numbers.setdefault((this, name), []).append(number)
+        assert sorted(numbers) == [(r, n) for r in range(ROUNDS) for n in range(THREADS)]
+        assert all(each == list(range(EACH)) for each in numbers.values())
+        for this in range(ROUNDS):
+            at = [number for number, one in enumerate(heard)
+                  if one == {"projection": {"round": this}}]
+            last = max(number for number, one in enumerate(heard)
+                       if isinstance(one.get("event"), list) and one["event"][0] == this)
+            # Published once, while that round's events were still being emitted: never held
+            # back until the last of them, and never lost.
+            assert len(at) == 1, f"round {this}: its projection was heard {len(at)} times"
+            assert at[0] < last, f"round {this}: its projection was heard after every event"
+    finally:
+        app.close()
+
+
+def test_concurrent_projections_are_coalesced_in_order_and_the_last_is_published_last() -> None:
+    app = LaunchedApp.launch([sys.executable, "-c", PROJECTING])
+    try:
+        assert app.connected(timeout=WAIT)
+        events = app.events(timeout=WAIT)
+        assert next(events) == {"event": "attached"}
+
+        app.send({"command": "project"})
+        heard = list(events)
+
+        _each_thread_in_order(heard)
+        projected = [one["projection"] for one in heard if "projection" in one]
+        # The newest projection is the one published last; none is repeated or out of order.
+        assert projected[-1] == {"last": "of all"}
+        for name in range(THREADS):
+            numbers = [one["number"] for one in projected if one.get("thread") == name]
+            assert numbers == sorted(set(numbers))
     finally:
         app.close()
