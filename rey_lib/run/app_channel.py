@@ -771,11 +771,15 @@ class AttachedApp:
         What was emitted is written first (#2132): each write the loop holds is let
         finish -- or fail, where the launcher has gone -- before the channel closes.
         From the moment close begins, :meth:`emit` refuses (#2553): every write admitted
-        before it is among those let finish, so none is discarded by the close.
+        before it is among those let finish, so none is discarded by the close. One close
+        only takes them and ends the channel: a close that finds admission already sealed
+        returns at once, so it never ends the channel under writes the first is waiting for.
         """
         self._release_waiting()
         with self._sending:
-            sends, self._sends = self._sends or [], None
+            if self._sends is None:
+                return
+            sends, self._sends = self._sends, None
         for send in sends:
             send.exception()
         self._loop.call(self._channel.close)

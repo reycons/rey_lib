@@ -203,6 +203,73 @@ def test_an_emit_while_the_channel_is_closing_is_refused_or_delivered_never_lost
         app.close()
 
 
+#: A child whose close has large writes to wait for, and which closes a second time as soon as
+#: the first close has sealed admission (an emit refused with StateError is its public sign).
+CLOSING_TWICE = textwrap.dedent("""
+    import sys
+    import threading
+    import time
+    from concurrent.futures import CancelledError
+    from rey_lib.errors.error_utils import StateError
+    from rey_lib.run.app_channel import AttachedApp
+
+    channel = AttachedApp.attach(80)
+    channel.emit({"event": "attached"})
+    for command in channel.commands():
+        if command.get("command") == "go":
+            break
+    for number in range(%d):
+        channel.emit({"event": number, "padding": "x" * %d})
+    raised = []
+
+    def close():
+        try:
+            channel.close()
+        except (RuntimeError, ValueError, CancelledError) as failed:
+            raised.append(type(failed).__name__)
+
+    first = threading.Thread(target=close)
+    first.start()
+    admitted = 0
+    sealed = False
+    deadline = time.monotonic() + 10
+    while not sealed and time.monotonic() < deadline:
+        try:
+            channel.emit({"event": "probe"})
+            admitted += 1
+        except StateError:
+            sealed = True
+    # A second close, while the first is still waiting for the large writes.
+    close()
+    first.join()
+    sys.stdout.write("SEALED %%s ADMITTED %%d RAISED %%s\\n" %% (sealed, admitted, raised))
+""" % (LARGE, LARGE_SIZE))
+
+
+def test_overlapping_closes_do_not_discard_an_admitted_event() -> None:
+    app = LaunchedApp.launch([sys.executable, "-c", CLOSING_TWICE])
+    try:
+        assert app.connected(timeout=WAIT)
+        events = app.events(timeout=WAIT)
+        assert next(events) == {"event": "attached"}
+
+        app.send({"command": "go"})
+        heard = [one["event"] for one in events]
+        told = "".join(app.output(timeout=WAIT))
+
+        # Each large event admitted before the closes is delivered once and in order.
+        assert [one for one in heard if one != "probe"] == list(range(LARGE)), told
+        # What was emitted as the first close began is refused with StateError once admission
+        # is sealed, and every emit that returned before then is delivered exactly once.
+        admitted = int(told.split("ADMITTED ")[1].split()[0]) if "ADMITTED" in told else -1
+        assert "SEALED True" in told, told
+        assert heard.count("probe") == admitted, told
+        # Neither close fails: the second does not tear down what the first is still writing.
+        assert "RAISED []" in told, told
+    finally:
+        app.close()
+
+
 #: A child whose threads emit events at once, while it emits one projection among them.
 FLOODING = textwrap.dedent("""
     import threading
