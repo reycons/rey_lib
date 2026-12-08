@@ -1832,7 +1832,7 @@ def test_a_definition_entry_that_is_an_object_is_still_made_into_its_member(
         build: _Build) -> None:
     workflow, _events = build.workflow(build.step("a"))
     process = workflow.processes[0]
-    entry = process.persisted()["path"][0]
+    entry = process.persisted(identified=False)["steps"][0]
 
     member = process.member_from(entry, application=build.application, workflow=workflow)
 
