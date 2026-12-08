@@ -1058,6 +1058,70 @@ class WorkflowStep(WorkflowPart):
         ``admitted``, nothing otherwise."""
         return ([self], [self], []) if self in admitted else ([], [], [])
 
+    def setting_path(self, name: str) -> list[Any]:
+        """``sources[0].source.path`` as the parts of the path to one of its settings (#2518).
+
+        Raises:
+            AppError: When the name is not a setting path.
+        """
+        parts: list[Any] = []
+        for key, index in re.findall(r"([^.\[\]]+)|\[(\d+)\]", name or ""):
+            parts.append(int(index) if index else key)
+        if not parts or _path_text(parts) != name:
+            raise AppError(f"step '{self.id}': '{name}' is not a setting path.")
+        return parts
+
+    def setting_at(self, path: list[Any]) -> Any:
+        """The value its resolved settings hold at ``path``, or ``_ABSENT``."""
+        data: Any = self.settings
+        for part in path:
+            if isinstance(part, int):
+                if not isinstance(data, list) or part >= len(data):
+                    return _ABSENT
+            elif not isinstance(data, Mapping) or part not in data:
+                return _ABSENT
+            data = data[part]
+        return data
+
+    def set_setting(self, path: list[Any], value: Any) -> None:
+        """Set the value its configured settings hold at ``path``, making the objects on the
+        way; a list index must exist (#2518).
+
+        Raises:
+            AppError: When the path runs through a value that is not a container, or
+                names a list item that does not exist.
+        """
+        place: Any = self.configured_settings
+        for at, part in enumerate(path):
+            if isinstance(part, int):
+                if not isinstance(place, list) or part >= len(place):
+                    raise AppError(
+                        f"step '{self.id}': '{_path_text(path)}' names no list item.")
+            elif not isinstance(place, dict):
+                raise AppError(
+                    f"step '{self.id}': '{_path_text(path)}' runs through a single value.")
+            if at == len(path) - 1:
+                place[part] = value
+                return
+            if not isinstance(part, int) and part not in place:
+                place[part] = {}
+            place = place[part]
+
+    def clear_setting(self, path: list[Any]) -> None:
+        """Remove the value its configured settings hold at ``path``: a key goes, a list item
+        is taken out (#2518)."""
+        parent: Any = self.configured_settings
+        for part in path[:-1]:
+            parent = (parent[part] if (isinstance(part, int) and isinstance(parent, list)
+                                       and part < len(parent))
+                      or (not isinstance(part, int) and isinstance(parent, Mapping)
+                          and part in parent) else None)
+        last = path[-1]
+        if isinstance(last, int) and isinstance(parent, list) and last < len(parent):
+            parent.pop(last)
+        elif isinstance(parent, dict):
+            parent.pop(last, None)
+
     def read_text(self, name: str, path: list[Any], text: Any) -> Any:
         """The editor's text of one setting read as the value it states (#2522): its edit
         contract. A constant its contract names is the one whose text the form renders it
@@ -1098,7 +1162,7 @@ class WorkflowStep(WorkflowPart):
         Raises:
             AppError: When the edit is refused.
         """
-        path = _path_of(self.id, name)
+        path = self.setting_path(name)
         spec = self.operation.specification_at(path, self.settings)
         if spec is None:
             raise AppError(
@@ -1106,32 +1170,41 @@ class WorkflowStep(WorkflowPart):
         workflow = self.workflow
         if workflow is not None:
             workflow.refuse_edit_while_directing()
-        configured = deepcopy(self.configured_settings)
-        if self.operation.declared_type(path, self.settings) == "array" and isinstance(value, str):
-            # A list of single values arrives as one comma-separated line.
-            values = [one.strip() for one in next(csv.reader([value]), []) if one.strip()]
-            _set_at(self.id, configured, path,
-                    [self.read_text(name, [*path, 0], one) for one in values])
-        elif value is None or value == "":
-            _clear_at(configured, path)
-        else:
-            _set_at(self.id, configured, path, self.read_text(name, path, value))
-        resolved = (workflow.resolved_settings(configured) if workflow is not None
-                    else deepcopy(configured))
-        before_unknown, before = self.operation.review(to_plain_data(self.settings))
-        after_unknown, after = self.operation.review(to_plain_data(resolved))
-        # A changed field must itself satisfy its declaration, even if the old
-        # value already violated the same enclosing variant.
-        edited = _value_at(resolved, path)
-        if edited is not _ABSENT:
-            _unknown, invalid = self.operation.review(to_plain_data(edited), spec)
-            if invalid or _unknown:
-                raise AppError(f"step '{self.id}': {name}: {'; '.join([*_unknown, *invalid])}")
-        added = [one for one in [*after_unknown, *after] if one not in [*before_unknown, *before]]
-        if added:
-            raise AppError(f"step '{self.id}': {'; '.join(added)}")
-        self.configured_settings = configured
-        self.settings = resolved
+        # The edit is made on a copy of what the step holds; an edit that is refused, or
+        # fails, leaves the step holding exactly what it held.
+        held_configured, held_settings = self.configured_settings, self.settings
+        self.configured_settings = deepcopy(held_configured)
+        refused = True
+        try:
+            if (self.operation.declared_type(path, held_settings) == "array"
+                    and isinstance(value, str)):
+                # A list of single values arrives as one comma-separated line.
+                values = [one.strip() for one in next(csv.reader([value]), []) if one.strip()]
+                self.set_setting(path, [self.read_text(name, [*path, 0], one) for one in values])
+            elif value is None or value == "":
+                self.clear_setting(path)
+            else:
+                self.set_setting(path, self.read_text(name, path, value))
+            self.settings = (workflow.resolved_settings(self.configured_settings)
+                             if workflow is not None else deepcopy(self.configured_settings))
+            before_unknown, before = self.operation.review(to_plain_data(held_settings))
+            after_unknown, after = self.operation.review(to_plain_data(self.settings))
+            # A changed field must itself satisfy its declaration, even if the old
+            # value already violated the same enclosing variant.
+            edited = self.setting_at(path)
+            if edited is not _ABSENT:
+                _unknown, invalid = self.operation.review(to_plain_data(edited), spec)
+                if invalid or _unknown:
+                    raise AppError(
+                        f"step '{self.id}': {name}: {'; '.join([*_unknown, *invalid])}")
+            added = [one for one in [*after_unknown, *after]
+                     if one not in [*before_unknown, *before]]
+            if added:
+                raise AppError(f"step '{self.id}': {'; '.join(added)}")
+            refused = False
+        finally:
+            if refused:
+                self.configured_settings, self.settings = held_configured, held_settings
 
     def run(self, direction: Any) -> Run:
         """Run this released step through its own Run, and return that Run.
@@ -1499,65 +1572,6 @@ def _path_text(path: list[Any]) -> str:
     for part in path:
         text += f"[{part}]" if isinstance(part, int) else (f".{part}" if text else str(part))
     return text
-
-
-def _path_of(step: str, name: str) -> list[Any]:
-    """``sources[0].source.path`` as its parts.
-
-    Raises:
-        AppError: When the name is not a setting path.
-    """
-    parts: list[Any] = []
-    for key, index in re.findall(r"([^.\[\]]+)|\[(\d+)\]", name or ""):
-        parts.append(int(index) if index else key)
-    if not parts or _path_text(parts) != name:
-        raise AppError(f"step '{step}': '{name}' is not a setting path.")
-    return parts
-
-
-def _value_at(data: Any, path: list[Any]) -> Any:
-    """The value at ``path``, or ``_ABSENT``."""
-    for part in path:
-        if isinstance(part, int):
-            if not isinstance(data, list) or part >= len(data):
-                return _ABSENT
-        elif not isinstance(data, Mapping) or part not in data:
-            return _ABSENT
-        data = data[part]
-    return data
-
-
-def _set_at(step: str, data: dict[str, Any], path: list[Any], value: Any) -> None:
-    """Set the value at ``path``, making the objects on the way; a list index must exist.
-
-    Raises:
-        AppError: When the path runs through a value that is not a container, or
-            names a list item that does not exist.
-    """
-    place: Any = data
-    for at, part in enumerate(path):
-        last = at == len(path) - 1
-        if isinstance(part, int):
-            if not isinstance(place, list) or part >= len(place):
-                raise AppError(f"step '{step}': '{_path_text(path)}' names no list item.")
-        elif not isinstance(place, dict):
-            raise AppError(f"step '{step}': '{_path_text(path)}' runs through a single value.")
-        if last:
-            place[part] = value
-            return
-        if not isinstance(part, int) and part not in place:
-            place[part] = {}
-        place = place[part]
-
-
-def _clear_at(data: dict[str, Any], path: list[Any]) -> None:
-    """Remove the value at ``path``: a key goes, a list item is taken out."""
-    parent = _value_at(data, path[:-1]) if len(path) > 1 else data
-    last = path[-1]
-    if isinstance(last, int) and isinstance(parent, list) and last < len(parent):
-        parent.pop(last)
-    elif isinstance(parent, dict):
-        parent.pop(last, None)
 
 
 def definition_section(label: str, items: list[dict[str, Any]],
