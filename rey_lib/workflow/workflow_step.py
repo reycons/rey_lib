@@ -416,13 +416,24 @@ class WorkflowPart(ABC):
                  and str(self.governed_id) == str(governed_id))
         return self if found else None
 
-    def accepted_by(self, container: Any) -> None:
-        """Refuse a ``container`` when another already holds it (#2540), changing nothing:
-        a container asks every member this before it holds any.
+    def belongs_with(self, container: Any) -> None:
+        """Refuse a ``container`` it cannot be held within, whoever holds it now (#2217):
+        each part states its own. A part whose container does not bear on it accepts any;
+        a Step and a Step Group refuse a container of another Application.
 
         Raises:
-            AppError: When another container already holds it.
+            AppError: Where it does not belong with ``container``.
         """
+
+    def accepted_by(self, container: Any) -> None:
+        """Refuse a ``container`` it does not belong with, or when another already holds it
+        (#2540), changing nothing: a container asks every member this before it holds any.
+
+        Raises:
+            AppError: When it does not belong with ``container``, or another container
+                already holds it.
+        """
+        self.belongs_with(container)
         if self.container is not None and self.container is not container:
             raise AppError(f"'{self.member_name}' already belongs to "
                            f"{self.container.switch_label}.")
@@ -622,6 +633,9 @@ class WorkflowStep(WorkflowPart):
                 f"'{application.name}' but is not in its approved implementation catalog.")
         self.operation = operation
         self.implementation = implementation
+        # The Application it was bound to: whose approval it holds, which no operation or
+        # callable it shares with another Application can stand for (#2539).
+        self.application = application
         # Deep-copied: a handler mutating a nested setting must not reach the
         # mapping hydration passed in, or any other holder of it.
         self.settings: dict[str, Any] = deepcopy(dict(settings))
@@ -872,9 +886,10 @@ class WorkflowStep(WorkflowPart):
         not yet within an Application instance accepts it.
 
         Raises:
-            AppError: When the container's Application does not publish its operation, or
-                does not approve the implementation the step holds for it (#2539): an
-                operation two Applications publish is approved by each for itself.
+            AppError: When the container's Application does not publish its operation, does
+                not approve the implementation the step holds for it, or is not the
+                Application the step was bound to (#2539): an operation or a callable two
+                Applications share is approved by each for itself.
         """
         process = container.application_process
         if process is not None and not any(self.operation is one
@@ -893,17 +908,11 @@ class WorkflowStep(WorkflowPart):
                 f"{container.switch_label} instantiates application "
                 f"'{process.application.name}', which does not approve step '{self.id}''s "
                 f"implementation of operation '{self.operation.name}'.")
-
-    def accepted_by(self, container: Any) -> None:
-        """Refuse a ``container`` of another Application (#2217) first, then one another
-        container holds (#2540), changing nothing.
-
-        Raises:
-            AppError: When it does not belong with ``container``, or another container
-                already holds it.
-        """
-        self.belongs_with(container)
-        super().accepted_by(container)
+        if process is not None and process.application.name != self.application.name:
+            raise AppError(
+                f"{container.switch_label} instantiates application "
+                f"'{process.application.name}', which is not the application "
+                f"'{self.application.name}' step '{self.id}' belongs to.")
 
     def check_connections(self, owner: Any, runtime: Any) -> None:
         """Refuse a connection its settings newly name that ``owner`` cannot resolve in

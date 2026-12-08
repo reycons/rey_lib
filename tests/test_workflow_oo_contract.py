@@ -1028,6 +1028,85 @@ def test_a_step_whose_application_approves_a_class_is_refused_by_a_process_of_an
     assert step.container is None
 
 
+def _shared_callable(*_args: Any) -> None:
+    """One callable two Applications approve for the one operation they publish."""
+
+
+def test_a_step_is_refused_by_a_process_of_an_application_that_shares_operation_and_callable(
+) -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    first, other = (
+        Application(name=name, workflow_operations=(operation,),
+                    approved_implementations={"shared": _shared_callable})
+        for name in ("first", "other"))
+    step = WorkflowStep(id="x", process_name="p", label="x", ordinal=1, application=first,
+                        operation_name="shared", settings={})
+
+    with pytest.raises(AppError, match="'other'.*not the application 'first'.*step 'x'"):
+        WorkflowProcess(name="of_other", application=other, config={}, path=[step])
+    assert step.container is None
+
+    accepted = WorkflowProcess(name="of_first", application=first, config={}, path=[step])
+    assert step.container is accepted
+
+
+def test_a_step_nested_in_groups_is_refused_by_a_process_of_another_application(
+) -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    first = Application(name="first", workflow_operations=(operation,),
+                        approved_implementations={"shared": _shared_callable})
+    other = Application(name="other", workflow_operations=(operation,),
+                        approved_implementations={"shared": lambda *_: None})
+    step = WorkflowStep(id="x", process_name="p", label="x", ordinal=1, application=first,
+                        operation_name="shared", settings={})
+    inner = WorkflowStepGroup(name="inner", members=[step])
+    outer = WorkflowStepGroup(name="outer", members=[inner])
+
+    with pytest.raises(AppError, match="'other'.*step 'x'"):
+        WorkflowProcess(name="of_other", application=other, config={}, path=[outer])
+
+    assert outer.container is None and inner.container is outer and step.container is inner
+    assert outer.contained == (inner,) and inner.contained == (step,)
+
+
+def test_a_step_nested_in_groups_is_refused_with_a_shared_callable_too() -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    first, other = (
+        Application(name=name, workflow_operations=(operation,),
+                    approved_implementations={"shared": _shared_callable})
+        for name in ("first", "other"))
+    free = WorkflowStep(id="free", process_name="p", label="free", ordinal=1,
+                        application=other, operation_name="shared", settings={})
+    foreign = WorkflowStep(id="foreign", process_name="p", label="foreign", ordinal=2,
+                           application=first, operation_name="shared", settings={})
+    group = WorkflowStepGroup(name="group", members=[foreign])
+
+    with pytest.raises(AppError, match="step 'foreign'"):
+        WorkflowProcess(name="of_other", application=other, config={}, path=[free, group])
+
+    assert free.container is None and group.container is None and foreign.container is group
+
+
+def test_groups_of_steps_of_the_application_are_accepted_for_function_and_class_alike(
+) -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    for approved in (_shared_callable, _Configured):
+        first = Application(name="first", workflow_operations=(operation,),
+                            approved_implementations={"shared": approved})
+        step = WorkflowStep(id="x", process_name="p", label="x", ordinal=1, application=first,
+                            operation_name="shared", settings={})
+        outer = WorkflowStepGroup(name="outer", members=[WorkflowStepGroup(
+            name="inner", members=[step])])
+
+        process = WorkflowProcess(name="of_first", application=first, config={}, path=[outer])
+
+        assert outer.container is process and step.container.container is outer
+
+
 def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
         build: _Build, tmp_path: Path) -> None:
     a, b, c = build.step("a"), build.step("b"), build.step("c")

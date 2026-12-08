@@ -722,6 +722,17 @@ class WorkflowStepGroup(PathContainer):
         """The Application instance whose path holds it."""
         return self.process
 
+    def belongs_with(self, container: Any) -> None:
+        """Refuse a ``container`` of another Application (#2539): a Step Group belongs with
+        what every member of it belongs with, each member stating its own -- however deep
+        its groups nest, and whether or not the group is yet held by an Application.
+
+        Raises:
+            AppError: When a member does not belong with ``container``.
+        """
+        for member in self.members:
+            member.belongs_with(container)
+
     @property
     def held_groups(self) -> tuple["WorkflowStepGroup", ...]:
         """Itself, then every group nested in it, in path order."""
