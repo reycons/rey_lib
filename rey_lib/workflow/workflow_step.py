@@ -883,8 +883,12 @@ class WorkflowStep(WorkflowPart):
                 f"{container.switch_label} instantiates application "
                 f"'{process.application.name}', which does not publish step '{self.id}''s "
                 f"operation '{self.operation.name}'.")
+        # What it holds from its Application: the class it made its configured object from
+        # (#2035), where one was approved, else the implementation itself.
+        held = (self.implementation if self.configured_object is None
+                else type(self.configured_object))
         if (process is not None and process.application.approved_implementation(
-                self.operation.name) is not self.implementation):
+                self.operation.name) is not held):
             raise AppError(
                 f"{container.switch_label} instantiates application "
                 f"'{process.application.name}', which does not approve step '{self.id}''s "

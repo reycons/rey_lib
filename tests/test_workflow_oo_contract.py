@@ -982,6 +982,52 @@ def test_a_step_refused_for_the_approval_of_another_application_leaves_every_ste
     assert free.container is None and foreign.container is None
 
 
+class _Configured:
+    """An operation the Application approves as a class: the step makes it once and runs it
+    (#2035)."""
+
+    def __init__(self, step: Any) -> None:
+        self.step = step
+
+    def run(self, *_args: Any) -> None:
+        """What the step executes."""
+
+
+class _Another(_Configured):
+    """Another Application's class for the operation they both publish."""
+
+
+def test_a_step_whose_application_approves_a_class_is_accepted_by_a_process_of_it() -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    first = Application(name="first", workflow_operations=(operation,),
+                        approved_implementations={"shared": _Configured})
+    step = WorkflowStep(id="x", process_name="p", label="x", ordinal=1, application=first,
+                        operation_name="shared", settings={})
+
+    process = WorkflowProcess(name="of_first", application=first, config={}, path=[step])
+
+    assert isinstance(step.configured_object, _Configured)
+    assert step.container is process
+
+
+def test_a_step_whose_application_approves_a_class_is_refused_by_a_process_of_another(
+) -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    first = Application(name="first", workflow_operations=(operation,),
+                        approved_implementations={"shared": _Configured})
+    other = Application(name="other", workflow_operations=(operation,),
+                        approved_implementations={"shared": _Another})
+    step = WorkflowStep(id="x", process_name="p", label="x", ordinal=1, application=first,
+                        operation_name="shared", settings={})
+
+    with pytest.raises(AppError, match="does not approve step 'x''s implementation"):
+        WorkflowProcess(name="of_other", application=other, config={}, path=[step])
+
+    assert step.container is None
+
+
 def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
         build: _Build, tmp_path: Path) -> None:
     a, b, c = build.step("a"), build.step("b"), build.step("c")
