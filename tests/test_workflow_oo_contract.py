@@ -734,8 +734,11 @@ def test_a_step_and_a_group_of_one_name_are_refused_in_one_workflow(build: _Buil
 
 def test_one_identifier_names_one_part_across_the_processes_of_a_workflow(
         build: _Build, tmp_path: Path) -> None:
-    first, second = build.step("a"), build.step("a")
-    one, other = _process(build, "p1", first), _process(build, "p2", second)
+    # Each process is of the Application that approved the step it holds (#2539).
+    first = build.step("a")
+    one = _process(build, "p1", first)
+    second = build.step("a")
+    other = _process(build, "p2", second)
 
     with pytest.raises(AppError, match="'a'"):
         _workflow_of(tmp_path, one, other)
@@ -904,6 +907,47 @@ def test_two_overlapping_constructions_for_one_step_leave_no_step_held_by_a_refu
     assert shared.container is built[0]
     assert free.container is None or free.container is built[0]
     assert all(member.container is built[0] for member in built[0].contained)
+
+
+# --- A step is accepted only by a process of the Application that approved it (#2539) ------
+
+
+def test_a_step_is_refused_by_a_process_of_another_application_that_shares_its_operation(
+) -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    first, other = (
+        Application(name=name, workflow_operations=(operation,),
+                    approved_implementations={"shared": lambda *_: None})
+        for name in ("first", "other"))
+    step = WorkflowStep(id="x", process_name="p", label="x", ordinal=1, application=first,
+                        operation_name="shared", settings={})
+
+    with pytest.raises(AppError, match="'other'.*does not approve step 'x''s implementation"):
+        WorkflowProcess(name="of_other", application=other, config={}, path=[step])
+    assert step.container is None
+
+    accepted = WorkflowProcess(name="of_first", application=first, config={}, path=[step])
+    assert step.container is accepted
+
+
+def test_a_step_refused_for_the_approval_of_another_application_leaves_every_step_as_it_was(
+) -> None:
+    operation = ApplicationOperation(
+        name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
+    first, other = (
+        Application(name=name, workflow_operations=(operation,),
+                    approved_implementations={"shared": lambda *_: None})
+        for name in ("first", "other"))
+    free = WorkflowStep(id="free", process_name="p", label="free", ordinal=1,
+                        application=other, operation_name="shared", settings={})
+    foreign = WorkflowStep(id="foreign", process_name="p", label="foreign", ordinal=2,
+                           application=first, operation_name="shared", settings={})
+
+    with pytest.raises(AppError, match="does not approve step 'foreign''s implementation"):
+        WorkflowProcess(name="of_other", application=other, config={}, path=[free, foreign])
+
+    assert free.container is None and foreign.container is None
 
 
 def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(

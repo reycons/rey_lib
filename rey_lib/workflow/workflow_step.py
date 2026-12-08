@@ -871,7 +871,9 @@ class WorkflowStep(WorkflowPart):
         not yet within an Application instance accepts it.
 
         Raises:
-            AppError: When the container's Application does not publish its operation.
+            AppError: When the container's Application does not publish its operation, or
+                does not approve the implementation the step holds for it (#2539): an
+                operation two Applications publish is approved by each for itself.
         """
         process = container.application_process
         if process is not None and not any(self.operation is one
@@ -880,6 +882,12 @@ class WorkflowStep(WorkflowPart):
                 f"{container.switch_label} instantiates application "
                 f"'{process.application.name}', which does not publish step '{self.id}''s "
                 f"operation '{self.operation.name}'.")
+        if (process is not None and process.application.approved_implementation(
+                self.operation.name) is not self.implementation):
+            raise AppError(
+                f"{container.switch_label} instantiates application "
+                f"'{process.application.name}', which does not approve step '{self.id}''s "
+                f"implementation of operation '{self.operation.name}'.")
 
     def accepted_by(self, container: Any) -> None:
         """Refuse a ``container`` of another Application (#2217) first, then one another
