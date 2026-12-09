@@ -1978,6 +1978,8 @@ class Control:
                                        task_key: Optional[str] = None,
                                        engine_key: Optional[str] = None,
                                        model_identifier: Optional[str] = None,
+                                       author_user_id: Optional[int] = None,
+                                       require_tree_visibility: bool = False,
                                        required: bool = True) -> Optional[int]:
         """Append one message to an active AI conversation; return its id.
 
@@ -1986,8 +1988,10 @@ class Control:
         records their identities with the engine and model; an engine or model not
         given is taken from the profile, and a key that does not resolve stays
         unknown (#2439).
+        A human contribution names its signed-in author when established. A
+        non-owner appends on the signed-in connection with Tree access enforced.
         """
-        return self._call("insert_ai_conversation_message", {
+        values = {
             "conversation_id": int(conversation_id),
             "run_id": run_id,
             "role": str(role),
@@ -1996,7 +2000,16 @@ class Control:
             "task_key": task_key,
             "engine_key": engine_key,
             "model_identifier": model_identifier,
-        }, required=required)
+            "author_user_id": author_user_id,
+            "require_tree_visibility": require_tree_visibility,
+        }
+        if not require_tree_visibility:
+            return self._call("insert_ai_conversation_message", values, required=required)
+        connection = connection_owner().configuration_connection(self._ctx)
+        if connection is None:
+            raise ConfigError("Contributing to a shared conversation requires a signed-in connection.")
+        result = self._signed_in_call(connection, "insert_ai_conversation_message", values)
+        return next(iter((result.get("outputs") or {}).values()), None)
 
     def update_ai_conversation_status(self, conversation_id: int, status: str,
                                       required: bool = True) -> None:
@@ -2028,12 +2041,19 @@ class Control:
         ]
 
     def ai_conversation_messages(self, conversation_id: int,
-                                 required: bool = True) -> list[dict[str, Any]]:
-        """One AI conversation's messages in order, each with its run's status."""
+                                 required: bool = True, *,
+                                 require_tree_visibility: bool = False) -> list[dict[str, Any]]:
+        """One AI conversation's messages in order, with run status and known authors."""
+        values = {"conversation_id": int(conversation_id),
+                  "require_tree_visibility": require_tree_visibility}
+        if require_tree_visibility:
+            connection = connection_owner().configuration_connection(self._ctx)
+            if connection is None:
+                raise ConfigError("Reading a shared conversation requires a signed-in connection.")
+            return self._signed_in_rows(connection, "get_ai_conversation_messages", values)
         return [
-            dict(row) for row in (self._call_rows("get_ai_conversation_messages", {
-                "conversation_id": int(conversation_id),
-            }, required=required) or [])
+            dict(row) for row in (self._call_rows("get_ai_conversation_messages", values,
+                                                 required=required) or [])
         ]
 
     def ai_conversation_list(self, installation_id: int, owner_user_id: int, *,

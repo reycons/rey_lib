@@ -42,6 +42,7 @@ class _Control:
         self.limits = dict(limits or {})
         self.statuses: list[tuple[int, str]] = []
         self.segments: list[dict[str, Any]] = []
+        self.visible_conversations: set[int] = set()
 
     def ai_configuration(self, installation: str) -> list[dict[str, Any]]:
         return [{"task_key": key, "conversation_message_limit": limit}
@@ -51,7 +52,10 @@ class _Control:
         return [dict(one) for one in reversed(self.conversations)
                 if all(value is None or one[name] == value for name, value in wanted.items())]
 
-    def ai_conversation_messages(self, conversation_id: int) -> list[dict[str, Any]]:
+    def ai_conversation_messages(self, conversation_id: int, *,
+                                 require_tree_visibility: bool = False) -> list[dict[str, Any]]:
+        if require_tree_visibility and conversation_id not in self.visible_conversations:
+            raise AIRequestError("The conversation is not visible in Saved Conversations.")
         return [{**one, "run_status": self.run_statuses.get(one["run_id"])}
                 for one in self.messages if one["conversation_id"] == conversation_id]
 
@@ -107,14 +111,18 @@ class _Control:
     def append_ai_conversation_message(self, conversation_id: int, *, run_id: Any,
                                        role: str, content: str, profile_key: Any = None,
                                        task_key: Any = None, engine_key: Any = None,
-                                       model_identifier: Any = None) -> int:
+                                       model_identifier: Any = None, author_user_id: Any = None,
+                                       require_tree_visibility: bool = False) -> int:
+        if require_tree_visibility and conversation_id not in self.visible_conversations:
+            raise AIRequestError("The conversation is not visible in Saved Conversations.")
         sequence = 1 + sum(one["conversation_id"] == conversation_id for one in self.messages)
         self.messages.append({"message_id": len(self.messages) + 1,
                               "conversation_id": conversation_id, "run_id": run_id,
                               "sequence": sequence, "role": role, "content": content,
                               "profile_key": profile_key, "task_key": task_key,
                               "engine_key": engine_key,
-                              "model_identifier": model_identifier})
+                              "model_identifier": model_identifier,
+                              "author_user_id": author_user_id})
         return len(self.messages)
 
     def update_ai_conversation_status(self, conversation_id: int, status: str) -> None:
@@ -175,6 +183,32 @@ class TestANewSessionAndSelection:
 
 
 class TestRecording:
+    def test_visible_contributors_keep_the_original_owner_and_record_their_own_ids(self) -> None:
+        control = _Control()
+        conversation_id = control.create_ai_conversation(1, 7, _SUBJECT, owner_user_id=_OWNER)
+        owner = AIConversation.selected(control, conversation_id, 1, _OWNER)
+        owner.record_exchange(prompt="Original question", run_id=1, answer="Original answer")
+        with pytest.raises(AIRequestError, match="not visible"):
+            AIConversation.selected(control, conversation_id, 1, 7, allow_visible=True)
+
+        control.visible_conversations.add(conversation_id)
+        shared = AIConversation.selected(control, conversation_id, 1, 7, allow_visible=True)
+        shared.record_exchange(prompt="Follow-up", run_id=2, answer="Follow-up answer")
+
+        assert shared.owner_user_id == control.conversations[0]["owner_user_id"] == _OWNER
+        assert [one["author_user_id"] for one in shared.messages()] == [_OWNER, None, 7, None]
+        assert [one["is_own"] for one in shared.projection()["messages"] if one["role"] == "user"] == [
+            False, True]
+        with pytest.raises(AIRequestError, match="Only the owner"):
+            shared.archive()
+        assert not control.statuses
+        control.visible_conversations.clear()
+        with pytest.raises(AIRequestError, match="not visible"):
+            shared.refresh()
+        with pytest.raises(AIRequestError, match="not visible"):
+            shared.record_exchange(prompt="Refused", run_id=3, answer=None)
+        assert len(control.messages) == 4
+
     def test_the_first_exchange_begins_the_conversation_with_its_prompt_and_answer(self) -> None:
         control = _Control()
         conversation = _restored(control)

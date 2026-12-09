@@ -180,13 +180,17 @@ class AIConversation:
             returns it.
         owner_user_id: The config.user who owns it (#2045); None where no owner
             was established -- never guessed.
+        requester_user_id: The signed-in config.user contributing in this session.
+        require_tree_visibility: Whether this session is contributing as a non-owner.
     """
 
     def __init__(self, control: Any, installation_id: int, application_id: int,
                  subject_identity: Mapping[str, Any], *,
                  conversation_id: Optional[int] = None,
                  messages: Optional[list[Mapping[str, Any]]] = None,
-                 owner_user_id: Optional[int] = None) -> None:
+                 owner_user_id: Optional[int] = None,
+                 requester_user_id: Optional[int] = None,
+                 require_tree_visibility: bool = False) -> None:
         self._control = control
         self.installation_id = int(installation_id)
         self.application_id = int(application_id)
@@ -195,6 +199,8 @@ class AIConversation:
         # established -- the conversation is then saved with none.
         self.owner_user_id: Optional[int] = (
             None if owner_user_id is None else int(owner_user_id))
+        self._requester_user_id = requester_user_id
+        self._require_tree_visibility = require_tree_visibility
         self.conversation_id: Optional[int] = (
             None if conversation_id is None else int(conversation_id))
         self._messages: list[dict[str, Any]] = [dict(one) for one in (messages or [])]
@@ -209,35 +215,39 @@ class AIConversation:
 
     @classmethod
     def selected(cls, control: Any, conversation_id: int, installation_id: int,
-                 owner_user_id: Optional[int]) -> "AIConversation":
-        """One of the owner's conversations, read whole by its id, to resume it (#2061).
+                 owner_user_id: Optional[int], *, allow_visible: bool = False) -> "AIConversation":
+        """Resume the requested active conversation in this installation.
 
-        Only a conversation of ``installation_id`` that ``owner_user_id`` owns and that
-        is active is answered, with every original message as the database holds them;
-        nothing else is restored, and an owner is never assumed.
+        Selection normally uses the requesting user's own conversations (#2061).
+        A Saved Conversations opening may also select a visible conversation using
+        the signed-in database connection, preserving its original owner.
 
         Raises:
             AIRequestError: When there is no owner, no such conversation, or it is
-                another installation's, another user's or unowned, or not active.
+                a different installation, inaccessible, or not active.
             AppError: As Control raises, when it cannot be read.
         """
         if owner_user_id is None:
-            raise AIRequestError("A conversation is selected by its owner; this session has "
+            raise AIRequestError("A conversation selection requires a signed-in Rey user; this session has "
                                  "no established user.")
         rows = control.ai_conversations(conversation_id=int(conversation_id))
         row = rows[0] if len(rows) == 1 else None
         if row is None or int(row.get("installation_id") or 0) != int(installation_id):
             raise AIRequestError(f"No conversation {int(conversation_id)} in this installation.")
-        if row.get("owner_user_id") is None or int(row["owner_user_id"]) != int(owner_user_id):
+        recorded_owner = row.get("owner_user_id")
+        shared = recorded_owner is None or int(recorded_owner) != int(owner_user_id)
+        if shared and not allow_visible:
             raise AIRequestError(f"Conversation {int(conversation_id)} is not yours.")
         if str(row.get("status") or "") != _ACTIVE:
             raise AIRequestError(f"Conversation {int(conversation_id)} is "
                                  f"{row.get('status')}, not active.")
+        visibility = {"require_tree_visibility": True} if shared else {}
         return cls(control, installation_id, int(row["application_id"]),
                    dict(row.get("subject_identity") or {}),
                    conversation_id=int(conversation_id),
-                   messages=control.ai_conversation_messages(int(conversation_id)),
-                   owner_user_id=int(owner_user_id))
+                   messages=control.ai_conversation_messages(int(conversation_id), **visibility),
+                   owner_user_id=recorded_owner, requester_user_id=int(owner_user_id),
+                   require_tree_visibility=shared)
 
     @staticmethod
     def owned(control: Any, installation_id: int,
@@ -275,8 +285,10 @@ class AIConversation:
         with self._guard:
             if self.conversation_id is None:
                 return
+            visibility = {"require_tree_visibility": True} if self._require_tree_visibility else {}
             self._messages = [
-                dict(one) for one in self._control.ai_conversation_messages(self.conversation_id)
+                dict(one) for one in self._control.ai_conversation_messages(
+                    self.conversation_id, **visibility)
             ]
             self._recorded |= {int(one["run_id"]) for one in self._messages
                                if one.get("run_id") is not None}
@@ -321,6 +333,9 @@ class AIConversation:
             shown = {**message, "media_type": "text/plain"}
             if message.get("role") == _USER:
                 shown["outcome"] = self._outcome(message, history)
+                author = message.get("author_user_id")
+                if author is not None or self._require_tree_visibility:
+                    shown["is_own"] = author is not None and author == self._requester_user_id
             elif message.get("run_id") in presentations:
                 shown["artifact"] = presentations[message["run_id"]]
                 shown["media_type"] = shown["artifact"].get("media_type") or "text/plain"
@@ -374,24 +389,29 @@ class AIConversation:
                 self.conversation_id = int(self._control.create_ai_conversation(
                     self.installation_id, self.application_id, self.subject_identity,
                     owner_user_id=self.owner_user_id))
+            visibility = {"require_tree_visibility": True} if self._require_tree_visibility else {}
             self._control.append_ai_conversation_message(
-                self.conversation_id, run_id=run, role=_USER, content=str(prompt or ""))
+                self.conversation_id, run_id=run, role=_USER, content=str(prompt or ""),
+                author_user_id=self._requester_user_id, **visibility)
             if answer is not None:
                 self._control.append_ai_conversation_message(
                     self.conversation_id, run_id=run, role=_ASSISTANT, content=str(answer),
                     profile_key=profile_key or None, task_key=task_key or None,
                     engine_key=engine_key or None,
-                    model_identifier=model_identifier or None)
+                    model_identifier=model_identifier or None, **visibility)
             self._recorded.add(run)
             # Read back, so each message carries its run's status as recorded.
             self._messages = [
-                dict(one) for one in self._control.ai_conversation_messages(self.conversation_id)
+                dict(one) for one in self._control.ai_conversation_messages(
+                    self.conversation_id, **visibility)
             ]
             return True
 
     def archive(self) -> None:
         """Archive this conversation: kept, no longer restored or appended to."""
         with self._guard:
+            if self._require_tree_visibility:
+                raise AIRequestError("Only the owner can archive this conversation.")
             if self.conversation_id is None:
                 return
             self._control.update_ai_conversation_status(self.conversation_id, _ARCHIVED)
