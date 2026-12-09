@@ -398,7 +398,9 @@ __all__ = ["AI"]
 
 def _explain_prompt(identity: Mapping[str, Any]) -> str:
     """What an explanation of ``identity`` is asked (#1465, #2146): the error it names,
-    else the object by the names its identity states; else the plain request."""
+    else the object by the names its identity states, and that identity itself as the
+    object declared it -- so the model is told which object it explains and the
+    conversation records it; else the plain request with that identity."""
     error = identity.get(_ERROR)
     if isinstance(error, str) and error.strip():
         return f"Explain this error: {error.strip()}"
@@ -411,7 +413,9 @@ def _explain_prompt(identity: Mapping[str, Any]) -> str:
     if not name:
         name = next((value.strip() for field in ("qualified_name", "label", "relative_path")
                      if isinstance(value := identity.get(field), str) and value.strip()), "")
-    return f"Explain {name}." if name else _EXPLAIN_PROMPT
+    stated = json.dumps(dict(identity), sort_keys=True, default=str)
+    request = f"Explain {name}." if name else _EXPLAIN_PROMPT
+    return f"{request} Its canonical identity: {stated}"
 
 
 class AI:
