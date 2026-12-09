@@ -104,10 +104,12 @@ class TestExtraction:
         body = "Run:\n```sql\nSELECT 1\n```"
         assert extract_declared_artifact(enveloped(body, "markdown"))[1] == body
 
-    def test_a_markdown_envelope_recovers_unescaped_quotes_in_its_content(self) -> None:
+    @pytest.mark.parametrize("fenced", [False, True], ids=["bare", "json-fenced"])
+    def test_a_markdown_envelope_recovers_unescaped_quotes_in_its_content(self, fenced: bool) -> None:
         body = '## Report\n\nSay "yes" beside the escaped "no".'
-        raw = "Here it is.\n\n" + enveloped(body, "markdown", ["checked"]).replace(
+        envelope = enveloped(body, "markdown", ["checked"]).replace(
             r'\"yes\"', '"yes"')
+        raw = "Here it is.\n\n" + (f"```json\n{envelope}\n```" if fenced else envelope)
         expected = ("markdown", body, ["checked"])
         assert extract_declared_artifact(raw) == expected
         assert extract_declared_artifact(raw, ("markdown",), require_declaration=True) == expected

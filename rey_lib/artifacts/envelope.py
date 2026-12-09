@@ -475,13 +475,17 @@ def _embedded_envelope(text: str) -> Optional[dict[str, Any]]:
     # and a terminal, independently readable notes array. Leave ambiguous
     # boundaries alone and preserve any already escaped characters.
     headers = list(re.finditer(
-        r'(?m)^[ \t]*\{\s*"artifact_type"\s*:\s*"markdown"\s*,\s*"content"\s*:\s*"', text,
+        r'(?m)^(?P<fence>[ \t]*```(?i:json)?[ \t]*\r?\n)?'
+        r'[ \t]*\{\s*"artifact_type"\s*:\s*"markdown"\s*,\s*"content"\s*:\s*"', text,
     ))
     endings = list(re.finditer(r'(?<!\\)"\s*,\s*"notes"\s*:\s*', text))
     if len(headers) != 1 or len(endings) != 1:
         return None
     header, ending = headers[0], endings[0]
     tail = text[ending.end():].rstrip()
+    before_fence, _, last_line = tail.rpartition("\n")
+    if header.group("fence") and last_line.strip() == "```":
+        tail = before_fence.rstrip()
     if header.end() > ending.start() or not tail.endswith("}"):
         return None
     body = text[header.end():ending.start()]
