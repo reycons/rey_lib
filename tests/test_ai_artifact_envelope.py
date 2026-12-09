@@ -104,6 +104,18 @@ class TestExtraction:
         body = "Run:\n```sql\nSELECT 1\n```"
         assert extract_declared_artifact(enveloped(body, "markdown"))[1] == body
 
+    def test_a_markdown_envelope_recovers_unescaped_quotes_in_its_content(self) -> None:
+        body = '## Report\n\nSay "yes" beside the escaped "no".'
+        raw = "Here it is.\n\n" + enveloped(body, "markdown", ["checked"]).replace(
+            r'\"yes\"', '"yes"')
+        expected = ("markdown", body, ["checked"])
+        assert extract_declared_artifact(raw) == expected
+        assert extract_declared_artifact(raw, ("markdown",), require_declaration=True) == expected
+        with pytest.raises(ArtifactEnvelopeError):
+            extract_declared_artifact(raw, ("sql",))
+        with pytest.raises(ArtifactEnvelopeError):
+            extract_declared_artifact(raw + "\n" + raw, ("markdown",), require_declaration=True)
+
     @pytest.mark.parametrize("raw", ["just prose", '["a list"]', enveloped("x", "csv"),
                                      '{"content": "no type"}'],
                              ids=["not-json", "not-an-object", "unknown-type", "no-type"])

@@ -18,6 +18,7 @@ wrapped in fencing — both are normalised here.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterable, Optional, Sequence
 
 from rey_lib.artifacts.errors import ArtifactEnvelopeError
@@ -381,7 +382,8 @@ def extract_artifact_envelope(
     return content, (notes if isinstance(notes, list) else [])
 
 
-def extract_declared_artifact(raw_response: str, permitted: Sequence[str] = (),
+def extract_declared_artifact(raw_response: str, permitted: Sequence[str] = (), *,
+                              require_declaration: bool = False,
                               ) -> tuple[str, str, list[Any]]:
     """Extract ``(artifact_type, content, notes)`` from an envelope whose model
     declared what it produced (``build_envelope_instruction()``).
@@ -392,7 +394,8 @@ def extract_declared_artifact(raw_response: str, permitted: Sequence[str] = (),
 
     An answer that is not a JSON envelope, for a destination that accepts markdown,
     is that markdown artifact (#1714, user 2026-11-28): a plain-markdown answer is
-    not refused over its container.
+    not refused over its container. A consumer of stored text can require an
+    explicit declaration so the original media type is never inferred.
 
     Raises
     ------
@@ -410,7 +413,8 @@ def extract_declared_artifact(raw_response: str, permitted: Sequence[str] = (),
         # answer is markdown where markdown is accepted.
         envelope = _embedded_envelope(raw_response or "")
         answer = (raw_response or "").strip()
-        if envelope is None and answer and "markdown" in _permitted(permitted):
+        if (envelope is None and answer and not require_declaration
+                and "markdown" in _permitted(permitted)):
             return "markdown", answer, []
         if envelope is not None:
             return _declared(envelope, permitted)
@@ -464,7 +468,33 @@ def _embedded_envelope(text: str) -> Optional[dict[str, Any]]:
         if isinstance(value, dict) and ARTIFACT_TYPE_FIELD in value and CONTENT_FIELD in value:
             found.append(value)
         index = text.find("{", end)
-    return found[0] if len(found) == 1 else None
+    if found:
+        return found[0] if len(found) == 1 else None
+
+    # Recover quoted Markdown when its envelope has a single explicit header
+    # and a terminal, independently readable notes array. Leave ambiguous
+    # boundaries alone and preserve any already escaped characters.
+    headers = list(re.finditer(
+        r'(?m)^[ \t]*\{\s*"artifact_type"\s*:\s*"markdown"\s*,\s*"content"\s*:\s*"', text,
+    ))
+    endings = list(re.finditer(r'(?<!\\)"\s*,\s*"notes"\s*:\s*', text))
+    if len(headers) != 1 or len(endings) != 1:
+        return None
+    header, ending = headers[0], endings[0]
+    tail = text[ending.end():].rstrip()
+    if header.end() > ending.start() or not tail.endswith("}"):
+        return None
+    body = text[header.end():ending.start()]
+    quoted = re.sub(r'\\.|"', lambda token: r'\"' if token[0] == '"' else token[0],
+                    body, flags=re.DOTALL)
+    try:
+        notes = json.loads(tail[:-1])
+        content = loads_llm_json(f'"{quoted}"')
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(notes, list) or not isinstance(content, str):
+        return None
+    return {ARTIFACT_TYPE_FIELD: "markdown", CONTENT_FIELD: content, NOTES_FIELD: notes}
 
 
 def undelivered_reason_from_notes(notes: Sequence[Any]) -> Optional[str]:

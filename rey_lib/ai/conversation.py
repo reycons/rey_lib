@@ -31,7 +31,9 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from rey_lib.ai.errors import AIRequestError
 from rey_lib.errors.error_utils import AppError
-from rey_lib.artifacts import ARTIFACT_MEDIA_TYPES
+from rey_lib.artifacts import (
+    ARTIFACT_MEDIA_TYPES, ARTIFACT_TYPE_FIELD, ArtifactEnvelopeError, extract_declared_artifact,
+)
 from rey_lib.formatting import markdown_to_html
 
 __all__ = ["AIConversation", "RETRIEVAL_CAPABILITY", "supported_conversation_roles",
@@ -202,7 +204,7 @@ class AIConversation:
         }
         self._guard = threading.Lock()
         # Typed answer projections supplied by the live task. Stored messages
-        # remain unchanged; restored text without a supplied type stays text.
+        # remain unchanged and can carry their own explicit Markdown declaration.
         self._presentations: dict[int, dict[str, Any]] = {}
 
     @classmethod
@@ -308,7 +310,8 @@ class AIConversation:
         """The whole conversation, with owner-supplied pending execution if any.
 
         This is presentation of the canonical history, never the task-context
-        window. Historical text without artifact metadata is explicitly plain.
+        window. A saved Markdown envelope uses the live answer renderer.
+        Historical text without a usable declaration stays plain.
         """
         with self._guard:
             history = [dict(one) for one in self._messages]
@@ -321,6 +324,19 @@ class AIConversation:
             elif message.get("run_id") in presentations:
                 shown["artifact"] = presentations[message["run_id"]]
                 shown["media_type"] = shown["artifact"].get("media_type") or "text/plain"
+            elif f'"{ARTIFACT_TYPE_FIELD}"' in (answer := str(message.get("content") or "")):
+                try:
+                    _, text, notes = extract_declared_artifact(
+                        answer, ("markdown",), require_declaration=True)
+                except ArtifactEnvelopeError:
+                    pass
+                else:
+                    shown["media_type"] = ARTIFACT_MEDIA_TYPES["markdown"]
+                    shown["artifact"] = {
+                        "media_type": shown["media_type"], "notes": notes,
+                        "content": {"text": text, "language": "markdown",
+                                    "html": markdown_to_html(text), "html_trusted": True},
+                    }
             messages.append(shown)
         if pending and not any(one.get("run_id") == pending.get("run_id")
                                for one in history if pending.get("run_id") is not None):

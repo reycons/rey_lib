@@ -366,6 +366,35 @@ def test_conversation_renders_markdown_with_the_existing_safe_formatter_and_form
     assert conversation.projection()["messages"][-1]["artifact"]["content"]["text"] == '{\n  "a": 1\n}'
 
 
+def test_reopening_renders_explicit_markdown_and_keeps_original_messages() -> None:
+    control = _Control()
+    conversation = _restored(control)
+    markdown = ('## Title\n\n- "first"\n\n| Name |\n| --- |\n| Value |\n\n'
+                '```sql\nSELECT 1\n```\n\n<script>unsafe()</script>')
+    saved = (r'{"artifact_type":"markdown","content":"## Title\n\n- "first"\n\n'
+             r'| Name |\n| --- |\n| Value |\n\n```sql\nSELECT 1\n```\n\n'
+             r'<script>unsafe()</script>","notes":[]}')
+    conversation.record_exchange(prompt=saved, run_id=1, answer=saved)
+    conversation.present_answer(1, {"text": markdown, "media_type": "text/markdown"})
+    live = conversation.projection()["messages"][-1]["artifact"]["content"]
+    plain = "## Plain text stays plain"
+    conversation.record_exchange(prompt="again", run_id=2, answer=plain)
+    before = conversation.messages()
+
+    reopened = AIConversation.selected(control, conversation.conversation_id, 1, _OWNER)
+    prompt, reply, _, plain_reply = reopened.projection()["messages"]
+
+    assert reply["artifact"]["content"] == live
+    html = reply["artifact"]["content"]["html"]
+    assert all(tag in html for tag in ("<h2>", "<li>", "<table>", "<pre>"))
+    assert "<script>" not in html
+    assert prompt["content"] == reply["content"] == saved
+    assert plain_reply["content"] == plain
+    assert prompt["media_type"] == plain_reply["media_type"] == "text/plain"
+    assert "artifact" not in prompt and "artifact" not in plain_reply
+    assert reopened.messages() == before
+
+
 @pytest.mark.parametrize("status, expected", [
     ("FAILED", "failed"), ("AbOrTeD", "failed"), ("running", "unanswered"),
     ("SUCCEEDED", "unanswered"), ("unavailable", "unanswered"),
