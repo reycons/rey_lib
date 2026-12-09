@@ -216,11 +216,12 @@ class AIConversation:
     @classmethod
     def selected(cls, control: Any, conversation_id: int, installation_id: int,
                  owner_user_id: Optional[int], *, allow_visible: bool = False) -> "AIConversation":
-        """Resume the requested active conversation in this installation.
+        """Resume the requested conversation in this installation.
 
         Selection normally uses the requesting user's own conversations (#2061).
         A Saved Conversations opening may also select a visible conversation using
-        the signed-in database connection, preserving its original owner.
+        the signed-in database connection, reopening it if archived and preserving
+        its original owner.
 
         Raises:
             AIRequestError: When there is no owner, no such conversation, or it is
@@ -238,9 +239,12 @@ class AIConversation:
         shared = recorded_owner is None or int(recorded_owner) != int(owner_user_id)
         if shared and not allow_visible:
             raise AIRequestError(f"Conversation {int(conversation_id)} is not yours.")
-        if str(row.get("status") or "") != _ACTIVE:
+        status = row.get("status")
+        if status == _ARCHIVED and allow_visible:
+            control.update_ai_conversation_status(int(conversation_id), _ACTIVE)
+        elif status != _ACTIVE:
             raise AIRequestError(f"Conversation {int(conversation_id)} is "
-                                 f"{row.get('status')}, not active.")
+                                 f"{status}, not active.")
         visibility = {"require_tree_visibility": True} if shared else {}
         return cls(control, installation_id, int(row["application_id"]),
                    dict(row.get("subject_identity") or {}),
@@ -408,7 +412,7 @@ class AIConversation:
             return True
 
     def archive(self) -> None:
-        """Archive this conversation: kept, no longer restored or appended to."""
+        """Archive this conversation until it is reopened from Saved Conversations."""
         with self._guard:
             if self._require_tree_visibility:
                 raise AIRequestError("Only the owner can archive this conversation.")

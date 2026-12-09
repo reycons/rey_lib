@@ -126,6 +126,11 @@ class _Control:
         return len(self.messages)
 
     def update_ai_conversation_status(self, conversation_id: int, status: str) -> None:
+        if status == "active" and conversation_id not in self.visible_conversations:
+            raise AIRequestError("The conversation is not visible in Saved Conversations.")
+        conversation = next(row for row in self.conversations
+                            if row["conversation_id"] == conversation_id)
+        conversation["status"] = status
         self.statuses.append((conversation_id, status))
 
 
@@ -180,6 +185,40 @@ class TestANewSessionAndSelection:
 
         with pytest.raises(AIRequestError):
             AIConversation.selected(control, chosen, 1, user)
+
+    @pytest.mark.parametrize("owner", [_OWNER, None], ids=["owned_by_another", "unowned"])
+    def test_a_visible_archived_conversation_reopens_with_its_history_and_owner(
+        self, owner: int | None,
+    ) -> None:
+        control = _Control()
+        conversation_id = control.create_ai_conversation(1, 7, _SUBJECT, owner_user_id=owner)
+        control.append_ai_conversation_message(conversation_id, run_id=1, role="user",
+                                               content="Original question")
+        control.update_ai_conversation_status(conversation_id, "archived")
+        original = control.ai_conversation_messages(conversation_id)
+        control.visible_conversations.add(conversation_id)
+
+        reopened = AIConversation.selected(control, conversation_id, 1, 7, allow_visible=True)
+
+        assert reopened.conversation_id == conversation_id
+        assert reopened.owner_user_id == control.conversations[0]["owner_user_id"] == owner
+        assert control.conversations[0]["status"] == "active"
+        assert reopened.messages() == original
+
+        reopened.record_exchange(prompt="Follow-up", run_id=2, answer=None)
+        assert reopened.messages()[:-1] == original
+        assert reopened.messages()[-1]["author_user_id"] == 7
+
+    def test_an_invisible_archived_conversation_stays_archived(self) -> None:
+        control = _Control()
+        conversation_id = control.create_ai_conversation(1, 7, _SUBJECT, owner_user_id=_OWNER)
+        control.update_ai_conversation_status(conversation_id, "archived")
+
+        with pytest.raises(AIRequestError, match="not visible"):
+            AIConversation.selected(control, conversation_id, 1, 7, allow_visible=True)
+
+        assert control.conversations[0]["status"] == "archived"
+        assert control.statuses == [(conversation_id, "archived")]
 
 
 class TestRecording:

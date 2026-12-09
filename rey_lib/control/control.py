@@ -2013,11 +2013,16 @@ class Control:
 
     def update_ai_conversation_status(self, conversation_id: int, status: str,
                                       required: bool = True) -> None:
-        """Set one AI conversation's status, active or archived."""
-        self._call("update_ai_conversation_status", {
+        """Archive a conversation or reopen it using the signed-in connection."""
+        values = {
             "conversation_id": int(conversation_id),
             "status": str(status),
-        }, required=required)
+        }
+        if status == "active":
+            connection = self._signed_in_configuration_connection()
+            self._signed_in_call(connection, "update_ai_conversation_status", values)
+        else:
+            self._call("update_ai_conversation_status", values, required=required)
 
     def ai_conversations(self, *, conversation_id: Optional[int] = None,
                          installation_id: Optional[int] = None,
