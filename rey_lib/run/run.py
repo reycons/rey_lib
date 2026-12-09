@@ -309,7 +309,9 @@ class Execution:
         if not row:
             return None
         started_at, finished_at = (
-            "" if value is None else getattr(value, "isoformat", value.__str__)()
+            "" if value is None
+            else value.isoformat() if callable(getattr(value, "isoformat", None))
+            else str(value)
             for value in (row.get("started_at"), row.get("finished_at"))
         )
         return cls(

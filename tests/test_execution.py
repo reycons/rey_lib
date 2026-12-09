@@ -67,15 +67,29 @@ class _Unsettleable(_Control):
 
 
 class _CountingControl(_Control):
-    """A control that remembers every file-history read it was asked for."""
+    """A control that remembers every manifest read and file-history read it was asked for."""
 
     def __init__(self) -> None:
         super().__init__()
         self.reads: list[int] = []
+        self.manifest_reads: list[int] = []
+
+    def get_run_manifest(self, run_id: int) -> Optional[dict[str, Any]]:
+        self.manifest_reads.append(int(run_id))
+        return super().get_run_manifest(run_id)
 
     def request_file_rollback(self, *, run_id: int) -> bool:
         self.reads.append(run_id)
         return super().request_file_rollback(run_id=run_id)
+
+
+class _Stamp:
+    """A timestamp value whose ``isoformat`` is present but not callable."""
+
+    isoformat = None
+
+    def __str__(self) -> str:
+        return "stamp as text"
 
 
 class _Writer(threading.Thread):
@@ -237,13 +251,26 @@ def test_the_module_names_are_the_execution_constants_not_second_definitions() -
 
 
 def test_the_literal_of_each_owned_status_is_defined_once_in_the_module() -> None:
+    owned = ("SUCCEEDED", "FAILED", "ABORTED", "RUNNING")
     tree = ast.parse(Path(run_module.__file__).read_text(encoding="utf-8"))
-    defined = [node.value.value for one in ast.walk(tree)
-               if isinstance(one, (ast.Assign, ast.AnnAssign))
-               for node in [one] if isinstance(node.value, ast.Constant)
-               and node.value.value in ("SUCCEEDED", "FAILED", "ABORTED", "RUNNING")]
+    assigned = [one.value.value for one in ast.walk(tree)
+                if isinstance(one, (ast.Assign, ast.AnnAssign))
+                and isinstance(one.value, ast.Constant) and one.value.value in owned]
+    defaulted = [(scope.name, function.name, default.value)
+                 for scope in tree.body if isinstance(scope, ast.ClassDef)
+                 for function in ast.walk(scope) if isinstance(function, ast.FunctionDef)
+                 for default in (*function.args.defaults, *function.args.kw_defaults)
+                 if isinstance(default, ast.Constant) and default.value in owned]
+    defaulted += [("", function.name, default.value)
+                  for function in tree.body if isinstance(function, ast.FunctionDef)
+                  for default in (*function.args.defaults, *function.args.kw_defaults)
+                  if isinstance(default, ast.Constant) and default.value in owned]
 
-    assert sorted(defined) == ["ABORTED", "FAILED", "RUNNING", "SUCCEEDED"]
+    assert sorted(assigned) == ["ABORTED", "FAILED", "RUNNING", "SUCCEEDED"]
+    # The one other literal is AppExecute's own RUNNING default. It is a recorded
+    # property-ownership correction deferred to Slice 2 (#2616), where it becomes
+    # Execution.RUNNING and this expectation becomes an empty list.
+    assert defaulted == [("AppExecute", "__init__", "RUNNING")]
 
 
 # -- construction and identity ------------------------------------------------
@@ -380,6 +407,18 @@ def test_open_renders_a_timestamp_as_text_and_an_absent_one_as_empty() -> None:
     assert opened.started_at == "2026-12-01T10:00:00"
     assert opened.finished_at == ""
     assert (bare.started_at, bare.finished_at) == ("", "")
+
+
+def test_open_renders_any_other_timestamp_value_as_its_text() -> None:
+    control = _Control()
+    control.manifest[7] = {"run_manifest_id": 7, "status": "FAILED",
+                           "started_at": _Stamp(), "finished_at": 12345}
+
+    opened = Execution.open(control, 7)
+
+    assert opened is not None
+    assert opened.started_at == "stamp as text"
+    assert opened.finished_at == "12345"
 
 
 # -- lifecycle and outcome ----------------------------------------------------
@@ -635,14 +674,18 @@ def test_the_projection_takes_a_cursor_and_nothing_else() -> None:
         _started().projection(None, include_rollback=True)  # type: ignore[call-arg]
 
 
-def test_the_projection_never_reads_rollback_availability() -> None:
+def test_the_projection_never_reads_the_manifest_or_the_file_history() -> None:
     control = _CountingControl()
-    execution = _started(control)
-    control.manifest[execution.run_id] = {"status": "SUCCEEDED"}
-    control.history[execution.run_id] = True
+    parent = _started(control)
+    _started(control, parent=parent)
+    control.manifest[parent.run_id] = {"status": "SUCCEEDED"}
+    control.history[parent.run_id] = True
 
-    execution.projection()
+    parent.projection()
+    parent.projection(0)
+    parent.state()
 
+    assert control.manifest_reads == []
     assert control.reads == []
 
 
