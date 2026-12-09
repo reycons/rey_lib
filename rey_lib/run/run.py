@@ -85,6 +85,8 @@ __all__ = ["AppExecute", "Run"]
 SUCCEEDED = "SUCCEEDED"
 FAILED = "FAILED"
 SKIPPED = "SKIPPED"
+#: A run its application abandoned, by the termination policy its entry point declared.
+ABORTED = "ABORTED"
 #: A step that receives a Run record but is never released for execution,
 #: because a run-time release rule prevents it (backlog 964). Distinct from
 #: SKIPPED: the step was not released, not released and then skipped.
@@ -95,6 +97,13 @@ NOT_RELEASED = "not released"
 
 class AppExecute:
     """One execution, identified by the manifest row that records it."""
+
+    #: What SIGTERM ends an application's run as -- its entry point's termination
+    #: policy (#1182) -- and the exit code that termination leaves with. The one
+    #: interpretation of a process's exit: the application leaves with the code its
+    #: policy names, and :meth:`process_finished` reads that code back as the status
+    #: it stands for.
+    TERMINATION_EXIT_CODES: dict[str, int] = {SUCCEEDED: 0, ABORTED: 143}
 
     def __init__(
         self,
@@ -516,14 +525,20 @@ class AppExecute:
     # -- completion ---------------------------------------------------------
 
     def process_finished(self, exit_code: Optional[int], *, output_failed: bool = False) -> None:
-        """Settle this Run from the process owner's observed outcome."""
+        """Settle this Run from the process owner's observed outcome.
+
+        An exit code a termination policy names (``TERMINATION_EXIT_CODES``) is the
+        status that policy declared; any other ends the Run FAILED.
+        """
+        declared = {code: status for status, code in self.TERMINATION_EXIT_CODES.items()}
+        status = FAILED if output_failed else declared.get(exit_code, FAILED)
         if output_failed:
             self.error = "The application process output could not be read."
         elif exit_code is None:
             self.error = "The application process could not start."
-        elif exit_code != 0:
+        elif status == FAILED:
             self.error = f"The application process exited with status {exit_code}."
-        self.finish(SUCCEEDED if exit_code == 0 and not output_failed else FAILED)
+        self.finish(status)
 
     def finish(self, status: str, finished_at: Optional[str] = None) -> None:
         """Record the terminal status, after which the live run may disappear.
@@ -544,6 +559,9 @@ class AppExecute:
         self.status = status
         if finished_at:
             self.finished_at = finished_at
+        # The settlement is a change observers hold a display of, as a write is
+        # (D5): told after the status is recorded, so what they read is the outcome.
+        self._tell(self)
 
     # -- reporting ----------------------------------------------------------
 
@@ -578,7 +596,7 @@ class AppExecute:
         # A rollback may outlive the manifest snapshot used to open this Run.
         # Re-read the durable lifecycle before offering or accepting an action.
         row = self._control.get_run_manifest(self.run_id)
-        if not row or row.get("status") not in (SUCCEEDED, FAILED, "ABORTED"):
+        if not row or row.get("status") not in (SUCCEEDED, FAILED, ABORTED):
             return False
         return bool(self._control.request_file_rollback(run_id=self.run_id))
 
@@ -604,11 +622,11 @@ class AppExecute:
         self._tell(self)
 
     def observe(self, observer: Callable[["AppExecute"], None]) -> Callable[[], None]:
-        """Be told after every write to this run or to any child run it owns.
+        """Be told after every write to, and the settlement of, this run or any child run it owns.
 
-        ``observer`` receives the run that was written to. It is told on the
-        writer's thread and must not write output itself. One that raises is
-        detached, then reported once.
+        ``observer`` receives the run that changed. It is told on the thread that
+        wrote or settled it and must not write output or settle the run itself.
+        One that raises is detached, then reported once.
         """
         with self._stdout_guard:
             self._observers.append(observer)

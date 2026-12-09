@@ -701,8 +701,9 @@ def _surrender_adopted_fields(ctx: Namespace) -> None:
 
 
 #: What SIGTERM ends an application's run as -- its entry point's termination
-#: policy (#1182) -- and the exit code that termination leaves with.
-TERMINATION_EXIT_CODES: dict[str, int] = {"SUCCEEDED": 0, "ABORTED": 143}
+#: policy (#1182) -- and the exit code that termination leaves with. AppExecute owns
+#: this interpretation; the name stays importable from here.
+TERMINATION_EXIT_CODES: dict[str, int] = Run.TERMINATION_EXIT_CODES
 
 
 class Terminated(SystemExit):

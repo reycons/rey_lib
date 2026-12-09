@@ -167,6 +167,44 @@ def test_an_observer_that_raises_is_detached_and_writing_goes_on() -> None:
     assert told == ["told", "told"]
 
 
+def test_observers_are_told_of_the_settlement_and_read_its_outcome() -> None:
+    run = _started()
+    seen: list[str] = []
+    run.observe(lambda settled: seen.append(settled.projection()["status"]))
+
+    run.finish("SUCCEEDED")
+
+    assert seen == ["SUCCEEDED"]
+
+
+def test_a_childs_settlement_tells_the_observers_of_the_run_that_owns_it() -> None:
+    control = RecordingControl()
+    workflow = _started(control)
+    step = _started(control, parent=workflow)
+    told: list[tuple[int, str]] = []
+    workflow.observe(lambda settled: told.append((settled.run_id, settled.status)))
+
+    step.finish("FAILED")
+
+    assert told == [(step.run_id, "FAILED")]
+
+
+def test_an_observer_that_raises_at_settlement_is_detached_and_the_status_stands() -> None:
+    run = _started()
+    told: list[str] = []
+
+    def broken(_settled: AppExecute) -> None:
+        raise RuntimeError("observer broke")
+
+    run.observe(broken)
+    run.observe(lambda settled: told.append(settled.status))
+    run.finish("SKIPPED")
+    run.write("after\n")
+
+    assert run.status == "SKIPPED"
+    assert told == ["SKIPPED", "SKIPPED"]
+
+
 def test_the_process_stdout_and_stderr_are_the_owning_runs_and_still_reach_their_streams(
     capfd: pytest.CaptureFixture[str],
 ) -> None:

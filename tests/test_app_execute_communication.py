@@ -14,9 +14,12 @@ import time
 
 import pytest
 
+from rey_lib.config import bootstrap
 from rey_lib.errors.error_utils import StateError
-from rey_lib.run import app_channel
+from rey_lib.run import AppExecute, app_channel
 from rey_lib.run.app_channel import CONNECTED, EXITED, STOPPED, AttachedApp, LaunchedApp
+
+from tests.support.workflow_runs import RecordingControl
 
 #: How long any one wait in these tests may take.
 WAIT = 20.0
@@ -474,3 +477,34 @@ def test_a_request_still_waiting_when_the_channel_closes_is_refused() -> None:
     finally:
         print("trace:", app.trace)
         app.close()
+
+
+def _settled_by(exit_code: object, **observed: bool) -> AppExecute:
+    """A started Run settled from the process outcome its owner observed."""
+    run = AppExecute.start(RecordingControl(), subject_type="app", subject_id="sample")
+    run.process_finished(exit_code, **observed)
+    return run
+
+
+@pytest.mark.parametrize(("exit_code", "status"), [
+    (0, "SUCCEEDED"), (143, "ABORTED"), (3, "FAILED"), (-15, "FAILED"), (None, "FAILED")])
+def test_the_run_reads_a_process_exit_as_the_status_its_termination_policy_declared(
+        exit_code: object, status: str) -> None:
+    assert _settled_by(exit_code).status == status
+
+
+def test_an_unreadable_output_fails_the_run_whatever_the_exit_code() -> None:
+    run = _settled_by(0, output_failed=True)
+
+    assert run.status == "FAILED"
+    assert run.error == "The application process output could not be read."
+
+
+def test_the_exit_that_names_no_policy_is_reported_in_the_runs_error() -> None:
+    assert _settled_by(3).error == "The application process exited with status 3."
+    assert _settled_by(143).error is None
+
+
+def test_the_bootstrap_termination_table_is_the_run_owners_table() -> None:
+    assert bootstrap.TERMINATION_EXIT_CODES is AppExecute.TERMINATION_EXIT_CODES
+    assert AppExecute.TERMINATION_EXIT_CODES == {"SUCCEEDED": 0, "ABORTED": 143}
