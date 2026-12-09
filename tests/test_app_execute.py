@@ -24,12 +24,15 @@ def test_run_is_literally_app_execute() -> None:
     assert AppExecute.__name__ == "AppExecute"
 
 
-def test_there_is_one_implementation_not_two() -> None:
-    # AppExecute is the only class in the run module; Run is a name bound to it,
-    # never a class of its own.
+def test_the_run_module_holds_the_execution_and_the_app_execute_and_run_is_not_a_class() -> None:
+    # The run module defines exactly two classes: Execution, the complete class of
+    # one execution, and AppExecute, the step and application operation. Run is a
+    # name bound to AppExecute, never a class of its own. AppExecute does not
+    # derive from Execution yet.
     tree = ast.parse(Path(run_module.__file__).read_text(encoding="utf-8"))
     classes = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
-    assert classes == ["AppExecute"]
+    assert classes == ["Execution", "AppExecute"]
+    assert run_module.Run is run_module.AppExecute
 
 
 def test_the_app_channel_is_not_the_runs() -> None:

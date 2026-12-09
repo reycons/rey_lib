@@ -8,6 +8,13 @@ console.workflow_map). ``Run`` is a temporary compatibility alias for it --
 every existing caller of ``Run.start``, ``Run.open``, ``execute`` and the rest is
 unchanged. "Run" below names the same object in its compatibility vocabulary.
 
+:class:`Execution` is the complete class of one execution -- its identity,
+lifecycle, outcome, own output, place in a tree, observation and settlement --
+and the owner of the ``SUCCEEDED``, ``FAILED`` and ``ABORTED`` statuses. Nothing
+derives from it yet: AppExecute does not inherit it and still carries its own
+implementation, so everything this docstring says about AppExecute describes
+that implementation.
+
 A Run exists because a row exists. ``Run.start`` inserts into
 ``control.run_manifest``, the database generates ``run_manifest_id``, and that
 value *is* the Run identity -- the application calls it ``run_id``. There is no
@@ -79,20 +86,437 @@ from rey_lib.logs import (
     monotonic_ms,
 )
 
-__all__ = ["AppExecute", "Run"]
+__all__ = ["AppExecute", "Execution", "Run"]
 
-#: The terminal statuses of a step's child Run.
-SUCCEEDED = "SUCCEEDED"
-FAILED = "FAILED"
+#: A step that is never released for execution, or is released and then skipped.
+#: These are step statuses of AppExecute; the terminal statuses of every execution
+#: are owned by Execution.
 SKIPPED = "SKIPPED"
-#: A run its application abandoned, by the termination policy its entry point declared.
-ABORTED = "ABORTED"
 #: A step that receives a Run record but is never released for execution,
 #: because a run-time release rule prevents it (backlog 964). Distinct from
 #: SKIPPED: the step was not released, not released and then skipped.
 NOT_RUN = "NOT RUN"
 #: The reason recorded for a NOT RUN step.
 NOT_RELEASED = "not released"
+
+
+class Execution:
+    """One execution: an identity, a lifecycle, an outcome, an output and its place in a tree.
+
+    An execution has exactly one identity -- the manifest row that records it --
+    and one lifetime, and it is the single owner of what happened in it: its
+    status and timestamps, its detail, error and artifacts, its own output, the
+    executions it owns and the one that owns it, who observes it, and its
+    settlement.
+
+    The class is complete on its own and is the single owner of the statuses an
+    execution passes through. Nothing derives from it yet: :class:`AppExecute`
+    still carries its own implementation of these members, and the module-level
+    status names ``SUCCEEDED``, ``FAILED`` and ``ABORTED`` are bindings to the
+    constants defined here.
+    """
+
+    #: The status an execution has from the moment it is recorded.
+    RUNNING = "RUNNING"
+    #: The terminal statuses an execution is settled with (:meth:`finish`).
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    #: An execution its application abandoned, by the termination policy its entry
+    #: point declared.
+    ABORTED = "ABORTED"
+
+    def __init__(
+        self,
+        *,
+        run_id: int,
+        control: Any,
+        subject_type: str = "",
+        subject_id: str = "",
+        subject_name: str = "",
+        app_name: str = "",
+        parent_run_id: Optional[int] = None,
+        settings: Optional[dict[str, Any]] = None,
+        status: str = RUNNING,
+        started_at: str = "",
+        finished_at: str = "",
+    ) -> None:
+        """Bind an identity to the Control that recorded it.
+
+        Constructed by :meth:`start` or :meth:`open` rather than directly: an
+        execution without a manifest row behind it has an identity nothing else
+        can resolve.
+
+        Parameters
+        ----------
+        run_id : int
+            The manifest's ``run_manifest_id``.
+        control : Any
+            The ``Control`` this execution reaches its manifest through.
+        subject_type, subject_id, subject_name : str
+            What ran -- kind, identifier and display name. Creation facts,
+            supplied by the launch site, never recovered later from evidence.
+        app_name : str
+            The executing owner, which is not the subject.
+        parent_run_id : int | None
+            The execution this one belongs to, for a child execution.
+        settings : dict | None
+            The launch request, recorded once at creation.
+        status, started_at, finished_at : str
+            Lifecycle facts as the manifest holds them.
+        """
+        self.run_id = int(run_id)
+        self._control = control
+        self.subject_type = subject_type
+        self.subject_id = subject_id
+        self.subject_name = subject_name
+        self.app_name = app_name
+        self.parent_run_id = parent_run_id
+        self.settings = dict(settings or {})
+        self.status = status
+        self.started_at = started_at
+        self.finished_at = finished_at
+        #: The outcome, besides the terminal ``status``: what happened, why it
+        #: failed, and what it produced. Set by the code that executes.
+        self.detail: str = ""
+        self.error: Optional[str] = None
+        self.artifacts: list[Any] = []
+        #: This execution's own output, in the order it was written. A child's is
+        #: its own and is never its parent's.
+        self._stdout: list[str] = []
+        #: Orders the threads that write output, observe, and project: the
+        #: objects writing and the reader projecting are on different threads. It
+        #: guards the output, the observers and the children together.
+        self._stdout_guard = threading.Lock()
+        #: The executions this one owns, in the order they started, and the one
+        #: that owns this one (``start(parent=...)``): a parent projects its
+        #: children, each with its own identity and output.
+        self._children: list["Execution"] = []
+        self._parent: Optional["Execution"] = None
+        #: Told after every write to, and settlement of, this execution or any it
+        #: owns (:meth:`observe`).
+        self._observers: list[Callable[["Execution"], None]] = []
+
+    def __repr__(self) -> str:
+        """Identify the execution by its class, id, subject and status."""
+        return (f"{type(self).__name__}(run_id={self.run_id}, subject={self.subject_type}:"
+                f"{self.subject_id}, status={self.status})")
+
+    # -- creation -----------------------------------------------------------
+
+    @classmethod
+    def start(
+        cls,
+        control: Any,
+        *,
+        subject_type: str,
+        subject_id: str,
+        subject_name: str = "",
+        app_name: str = "",
+        parent_run_id: Optional[int] = None,
+        settings: Optional[dict[str, Any]] = None,
+        parent: Optional["Execution"] = None,
+    ) -> "Execution":
+        """Record a starting execution and return it, carrying the id it was given.
+
+        Recording is what creates the identity, so this is the first thing a
+        launch does and everything downstream receives the result. A failure
+        here is a failure to start: there is no id to run under, so it raises
+        rather than degrading to an unrecorded execution. The instance is built
+        by ``cls`` with the constructor keywords above.
+
+        Parameters
+        ----------
+        control : Any
+            The ``Control`` for this installation's control database.
+        subject_type : str
+            What kind of thing ran: ``workflow``, ``pipeline``, ``app``.
+        subject_id : str
+            Its identifier, stable across runs of the same subject.
+        subject_name : str
+            Display name; falls back to ``subject_id``.
+        app_name : str
+            The executing owner application.
+        parent_run_id : int | None
+            The parent execution, by identity, for a child execution.
+        settings : dict | None
+            The launch request as configured.
+        parent : Execution | None
+            The execution that owns the one started. The child records
+            ``parent.run_id`` as its ``parent_run_id``, the parent holds and
+            projects it, and the parent's observers are told of what happens in it.
+
+        Returns
+        -------
+        Execution
+            The started execution, with ``run_id`` set from the manifest.
+
+        Raises
+        ------
+        DatabaseError
+            If the execution could not be recorded, and therefore has no identity.
+        """
+        if parent is not None:
+            parent_run_id = parent.run_id
+        run_id = control.create_run_manifest(
+            subject_type=subject_type,
+            subject_id=subject_id,
+            subject_name=subject_name or subject_id,
+            app_name=app_name,
+            parent_run_id=parent_run_id,
+            settings=settings,
+            required=True,
+        )
+        execution = cls(
+            run_id=int(run_id),
+            control=control,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            subject_name=subject_name or subject_id,
+            app_name=app_name,
+            parent_run_id=parent_run_id,
+            settings=settings,
+        )
+        if parent is not None:
+            # The parent owns its child executions: it holds and projects them.
+            execution._parent = parent
+            with parent._stdout_guard:
+                parent._children.append(execution)
+        return execution
+
+    @classmethod
+    def open(cls, control: Any, run_id: int) -> Optional["Execution"]:
+        """Return the durable execution for ``run_id``, or None if it was never recorded.
+
+        No process, no log path and no evidence: the row is the whole answer.
+        This is what a poll falls through to once the live execution is gone, and
+        keeping it to the row is why a finished execution stays knowable for as
+        long as the manifest keeps it. The manifest's timestamps are rendered as
+        ISO text, and an absent one as an empty string.
+
+        Parameters
+        ----------
+        control : Any
+            The ``Control`` for this installation's control database.
+        run_id : int
+            The manifest's ``run_manifest_id``.
+
+        Returns
+        -------
+        Execution | None
+            The reconstructed execution, or None when none was recorded.
+        """
+        row = control.get_run_manifest(int(run_id))
+        if not row:
+            return None
+        started_at, finished_at = (
+            "" if value is None else getattr(value, "isoformat", value.__str__)()
+            for value in (row.get("started_at"), row.get("finished_at"))
+        )
+        return cls(
+            run_id=int(row.get("run_manifest_id") or run_id),
+            control=control,
+            subject_type=str(row.get("subject_type") or ""),
+            subject_id=str(row.get("subject_id") or ""),
+            subject_name=str(row.get("subject_name") or ""),
+            app_name=str(row.get("app_name") or ""),
+            parent_run_id=row.get("parent_run_manifest_id"),
+            settings=row.get("settings") or {},
+            status=str(row.get("status") or ""),
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
+    # -- settlement ---------------------------------------------------------
+
+    def finish(self, status: str, finished_at: Optional[str] = None) -> None:
+        """Record the terminal status, after which the live execution may disappear.
+
+        Written before the live execution is released, so there is never a moment
+        when neither it nor the manifest can answer for this id. The settlement is
+        a change observers hold a display of, as a write is: they are told after
+        the status is recorded, so what they read is the outcome.
+
+        Parameters
+        ----------
+        status : str
+            The terminal status, e.g. ``SUCCEEDED``, ``FAILED``, ``SKIPPED``,
+            ``ABORTED``.
+        finished_at : str | None
+            When it ended; the database stamps the current time when omitted.
+        """
+        self._control.finish_run_manifest(
+            self.run_id, status, finished_at=finished_at, required=True)
+        self.status = status
+        if finished_at:
+            self.finished_at = finished_at
+        self.notify(self)
+
+    # -- output and observation ---------------------------------------------
+
+    def write(self, text: str) -> None:
+        """Append ``text`` to this execution's own output, and tell its observers.
+
+        Called by the objects executing in it, and by whatever carries the output
+        of a process it owns. Nothing is copied to a parent; the parent is told,
+        because it owns this one.
+
+        Parameters
+        ----------
+        text : str
+            Output, exactly as it was written; an empty string changes nothing.
+        """
+        if not text:
+            return
+        with self._stdout_guard:
+            self._stdout.append(str(text))
+        self.notify(self)
+
+    def observe(self, observer: Callable[["Execution"], None]) -> None:
+        """Be told after every write to, and settlement of, this execution or any it owns.
+
+        ``observer`` receives the execution that changed. It is told on the thread
+        that wrote or settled it and must not write output or settle the execution
+        itself. One that raises is detached (:meth:`unobserve`), then reported once.
+        The same ``observer`` observing twice is told twice.
+
+        Parameters
+        ----------
+        observer : Callable[[Execution], None]
+            What to tell.
+        """
+        with self._stdout_guard:
+            self._observers.append(observer)
+
+    def unobserve(self, observer: Callable[["Execution"], None]) -> None:
+        """Stop telling ``observer``: removes one observation of it.
+
+        An ``observer`` that is not observing changes nothing, so saying it again
+        is harmless.
+
+        Parameters
+        ----------
+        observer : Callable[[Execution], None]
+            What was passed to :meth:`observe`.
+        """
+        with self._stdout_guard:
+            if observer in self._observers:
+                self._observers.remove(observer)
+
+    def notify(self, changed: "Execution") -> None:
+        """Tell this execution's observers, then its owner's, that ``changed`` changed.
+
+        An observer that raises is detached and reported once; the observers after
+        it and the owner are still told.
+
+        Parameters
+        ----------
+        changed : Execution
+            The execution that was written to or settled: this one or one it owns.
+        """
+        with self._stdout_guard:
+            observers = list(self._observers)
+        for observer in observers:
+            try:
+                observer(changed)
+            except Exception as exc:  # noqa: BLE001 -- an observer is external behaviour
+                self.unobserve(observer)
+                error = AppError(f"Run {self.run_id}: an output observer failed.")
+                error.__cause__ = exc
+                error.report(f"run {self.run_id} output observer", source=__name__)
+        if self._parent is not None:
+            self._parent.notify(changed)
+
+    # -- reporting ----------------------------------------------------------
+
+    def state(self) -> dict[str, Any]:
+        """Return this execution's durable state, in the shape a reader polls for.
+
+        The durable facts only. A finished execution reports what its manifest
+        holds.
+        """
+        return {
+            "run_id":        self.run_id,
+            "found":         True,
+            "live":          False,
+            "status":        self.status,
+            "subject_type":  self.subject_type,
+            "subject_id":    self.subject_id,
+            "subject_name":  self.subject_name,
+            "app_name":      self.app_name,
+            "parent_run_id": self.parent_run_id,
+            "settings":      dict(self.settings),
+            "started_at":    self.started_at,
+            "finished_at":   self.finished_at,
+        }
+
+    def rollback_available(self) -> bool:
+        """Whether this execution currently offers rollback of its governed file changes.
+
+        The execution owns lifecycle eligibility; Control's existing file-history
+        read answers whether mutations remain. Preview and reversal still belong
+        to FileManifest/Rollback, never to a Tree row or this execution object.
+        """
+        # A rollback may outlive the manifest snapshot used to open this execution.
+        # Re-read the durable lifecycle before offering or accepting an action.
+        row = self._control.get_run_manifest(self.run_id)
+        if not row or row.get("status") not in (self.SUCCEEDED, self.FAILED, self.ABORTED):
+            return False
+        return bool(self._control.request_file_rollback(run_id=self.run_id))
+
+    def projection(self, cursor: Optional[int] = None) -> dict[str, Any]:
+        """Return the execution as this object holds it, with its output after ``cursor``.
+
+        The durable facts of :meth:`state`, the detail, error and artifacts, and
+        its own output: ``stdout`` is what was written after ``cursor`` (all of it
+        when ``cursor`` is None) and ``stdout_cursor`` is the end of the output
+        available now, which is the cursor the next read passes. The cursor is an
+        offset into this execution's output, not a record id. A finished execution
+        still held keeps its final output; one answered by :meth:`open` has none.
+        Rollback availability is not part of it: ask :meth:`rollback_available`.
+
+        Parameters
+        ----------
+        cursor : int | None
+            How much of this execution's output the reader already has.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``{**state(), "detail", "error", "artifacts", "stdout", "stdout_cursor",
+            "children"}`` -- ``children`` is each execution this one owns, as that
+            execution projects itself (all of its output), in the order they started.
+
+        Raises
+        ------
+        AppError
+            When ``cursor`` is negative or past the end of this execution's output:
+            a position it never handed out.
+        """
+        with self._stdout_guard:
+            output = "".join(self._stdout)
+            children = list(self._children)
+        start = 0 if cursor is None else int(cursor)
+        if start < 0 or start > len(output):
+            raise AppError(
+                f"Run {self.run_id}: stdout cursor {start} is outside its output "
+                f"(0..{len(output)})."
+            )
+        return {
+            **self.state(),
+            "detail":        self.detail,
+            "error":         self.error,
+            "artifacts":     list(self.artifacts),
+            "stdout":        output[start:],
+            "stdout_cursor": len(output),
+            "children":      [child.projection() for child in children],
+        }
+
+
+#: The module-level names of the statuses Execution owns, for the modules that
+#: import them: bindings to the class constants, not second definitions.
+SUCCEEDED = Execution.SUCCEEDED
+FAILED = Execution.FAILED
+ABORTED = Execution.ABORTED
 
 
 class AppExecute:
