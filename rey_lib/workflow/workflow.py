@@ -69,7 +69,7 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    FROM, ONLY, RUNNING, SWITCH_OFF, TO, WorkflowPart, WorkflowStep,
+    FROM, ONLY, RUNNING, TO, WorkflowPart, WorkflowStep,
     definition_section, fixed_field, setting_form,
 )
 
@@ -202,6 +202,9 @@ class Workflow(WorkflowContainer):
         if not name:
             raise AppError("a workflow is missing required 'name'.")
         self.name = name
+        # Held before its On/Off is assigned: assigning it switches what it holds, and as
+        # it is made it holds none (its processes are held below, each as its entry states).
+        self.processes: tuple[WorkflowProcess, ...] = ()
         self.enabled = enabled
         self.config: Optional[dict[str, Any]] = (
             None if config is None else deepcopy(dict(config))
@@ -220,7 +223,6 @@ class Workflow(WorkflowContainer):
             one.name: one for one in (applications or ())}
         # Its Application instances, in order, held as its own (#2199); each owns its
         # path of steps and groups; one another Workflow holds refuses (held_by, #2216).
-        self.processes: tuple[WorkflowProcess, ...] = ()
         self._contain(processes)
         self.run_state = IDLE
         #: The step this Workflow last released, None before it has released one.
@@ -1146,7 +1148,7 @@ class Workflow(WorkflowContainer):
         """The path's steps that take part in execution, each by its own inclusion
         (#2165, #2220): what a direction releases and the map lights; a step that is Off
         is held back and records NOT RUN."""
-        return {one for one in self._path_steps() if one.included}
+        return {one for one in self._path_steps() if one.enabled}
 
     def projection(self, ctx: Any) -> dict[str, Any]:
         """What this Workflow shows: one snapshot of the hydrated graph.
@@ -1312,10 +1314,9 @@ class Workflow(WorkflowContainer):
         the requested path. A refused direction announces no RUNNING: it runs nothing and
         the Workflow stays IDLE."""
         name = self.name
-        # Off (#2168, #2200): a Workflow that is Off by its own setting, or whose every
-        # member is Off, is a governed outcome, reported as a refused run. A Workflow that
-        # is Off holds back every step in it, so none is directed.
-        if self.switch_state == SWITCH_OFF:
+        # Off, with no step switched On since (#2168): a governed outcome, reported as a
+        # refused run. An Off Workflow holding a step that is On directs it.
+        if self.enabled is False and not self.included:
             return self._refused(ctx, apply=apply)
 
         # Fails closed, changing nothing, before the selection it resolves is held (#2519): a

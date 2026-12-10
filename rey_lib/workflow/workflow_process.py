@@ -64,14 +64,14 @@ class WorkflowContainer(WorkflowPart, ABC):
     (``_hold``), says how a refusal names it (``switch_label``) and the Workflow it is
     edited within (``_editing``).
 
-    IT KEEPS ITS OWN ON/OFF SETTING (#2200), as every part does: ``enabled`` is what it
-    was governed as or last switched to, whatever its members are, and it is what is saved.
-    Switching it (``set_enabled``) changes that setting alone -- no member is switched, so
-    every member keeps its own -- and it reports the one change. Whether a part takes part
-    in execution is asked of its containers (``permitted``): an Off container holds back
-    everything in it, and switching it On leaves each member as it was. Its ``switch_state``
-    is what it shows: Off while its own setting is Off; otherwise derived from its members
-    -- On when every member is On, Off when every member is Off, Partial otherwise.
+    ITS ON/OFF STATE IS DERIVED (#2200), never held: asked, it asks its members -- On
+    when every member is On, Off when every member is Off, Partial otherwise -- so it is
+    always what its members are, and a member's change is its containers' change with
+    nothing to notify and nothing to keep in step. Only an explicit switch
+    (``set_enabled``) propagates down: it sets every member it holds, nested ones
+    included, to the state it states -- what each held before is not preserved -- and
+    reports the one change. Its own setting is kept for one case alone: while it holds no
+    member, it is what it was last switched to, or governed as.
 
     Attributes
     ----------
@@ -79,11 +79,12 @@ class WorkflowContainer(WorkflowPart, ABC):
         The container holding it; None for the Workflow.
     """
 
-    #: ITS OWN ON/OFF SETTING (#2200, #2214): what it was governed as, or last switched to.
-    #: It is the container's own ``enabled``, as a step's ``enabled`` is the step's own,
-    #: and the definition saved for it states it. It decides whether the container permits
-    #: what it holds to take part in execution (``permitted``); no member's setting is
-    #: derived from it or changed by it.
+    #: ITS EMPTY-CONTAINER SETTING (#2214). Its one purpose: the On/Off of a container
+    #: holding no member -- what it was governed as, or last switched to -- so that its
+    #: switch, its Settings and the definition saved for it state what was pressed. It is
+    #: read only while it holds no member; once it holds members its state is derived
+    #: from them exclusively, and this setting decides nothing. It never affects
+    #: execution: a container holding no member holds no step to release.
     _setting: bool = True
 
     #: ITS ADOPTION OF MEMBERS, one at a time (#2540). Whether a part may be held and its
@@ -181,8 +182,8 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     @property
     def included(self) -> bool:
-        """Whether it takes part in execution: a step it holds takes part (#2212, #2338,
-        #2200). An empty container takes no part, whatever its own setting."""
+        """Whether it takes part in execution: a step it holds is On (#2212, #2338). An
+        empty container takes no part, whatever its own empty-container setting."""
         return any(step.included for step in self.held_steps)
 
     def configured_and_resolved(self) -> dict[str, Any]:
@@ -253,14 +254,10 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     @property
     def switch_state(self) -> str:
-        """Its On/Off state (#2200): Off while its own setting is Off, whatever it holds;
-        otherwise derived from its members' -- On, Off or Partial -- and On while it holds
-        none."""
-        if not self.enabled:
-            return SWITCH_OFF
+        """Its On/Off state, derived from its members' (#2200): On, Off or Partial."""
         states = {member.switch_state for member in self.contained}
         if not states:
-            return SWITCH_ON
+            return SWITCH_ON if self._setting else SWITCH_OFF
         if states == {SWITCH_ON}:
             return SWITCH_ON
         if states == {SWITCH_OFF}:
@@ -269,20 +266,25 @@ class WorkflowContainer(WorkflowPart, ABC):
 
     @property
     def enabled(self) -> bool:
-        """Its own On/Off setting (#2200), as its definition stores it: whatever its
-        members' settings are."""
-        return self._setting
+        """Whether it is On or Partial: its state, as its definition stores it."""
+        return self.switch_state != SWITCH_OFF
 
     @enabled.setter
     def enabled(self, enabled: Any) -> None:
-        """Its own setting (``_setting``), as governed or switched. Read as every part
-        reads an On/Off (``switched_to``, #2221): the one place a container refuses what
-        is no boolean.
+        """Switch it, and every member it holds, to ``enabled`` (#2200): its empty-container
+        setting (``_setting``), then each immediate member through its own ``enabled``, which
+        is how the switch reaches every member at every depth -- the members' answer, and
+        nothing reported. Read as every part reads an On/Off (``switched_to``, #2221): the
+        one place a container refuses what is no boolean. A container not yet holding its
+        members, as it is made, switches none.
 
         Raises:
             AppError: When ``enabled`` is not a boolean, or the text of one.
         """
-        self._setting = self.switched_to(enabled)
+        switched = self.switched_to(enabled)
+        self._setting = switched
+        for member in self.contained:
+            member.enabled = switched
 
     def member_changed(self, member: Any, origin: WorkflowPart,
                        event: Optional[str]) -> None:
@@ -291,15 +293,16 @@ class WorkflowContainer(WorkflowPart, ABC):
         self._changed(origin, event)
 
     def set_enabled(self, enabled: Any) -> None:
-        """Switch it On or Off as its own setting (#2200): nothing it holds is switched, so
-        every member keeps its own setting, and it reports the one change.
+        """Switch it On or Off explicitly, and every member with it, recursively (#2200), and
+        report the one change: the members' settings are switched with it (``enabled``), not
+        each reported.
 
         Raises:
             AppError: While its Workflow runs, outside a Workflow, or when ``enabled``
                 is not a boolean.
         """
         self._editing()
-        self.enabled = self.switched_to(enabled)
+        self.enabled = enabled
         self._changed(self, None)
 
     def reset(self) -> None:
@@ -603,8 +606,8 @@ class WorkflowStepGroup(PathContainer):
     owns its immediate members in order: Steps of that Application and nested
     Step Groups. It owns how they execute -- ``sequential``, in order, or
     ``parallel``, concurrently within the Workflow's Processors limit -- and its
-    own On/Off. Switching it changes its own setting alone: every member it holds, nested
-    ones included, keeps its own, and an Off group holds back all of them (#2165, #2200).
+    own On/Off. Switching it sets every member it holds, nested ones included, to the
+    same setting; a member switched afterwards keeps its own (#2165).
 
     Attributes
     ----------
@@ -633,10 +636,12 @@ class WorkflowStepGroup(PathContainer):
             raise AppError(f"step group '{name}': mode must be sequential or parallel.")
         self.name = name
         self.mode = mode
+        # Held before its On/Off is assigned: assigning it switches what it holds, and as
+        # it is made it holds none (its members are held below, each as its entry states).
+        self.members: tuple[Any, ...] = ()
         self.enabled = enabled
         self.ordinal = ordinal
         self.governed_id = governed_id
-        self.members: tuple[Any, ...] = ()
         # The terminal state it last reported, None while it is not settled (#2542): its
         # members change concurrently, so it claims a report under its own lock; what it
         # reports and tells goes out after the lock is let go.
@@ -1020,8 +1025,8 @@ class WorkflowProcess(PathContainer):
         The governed row this process was hydrated from (control.workflow_process
         id), None for a process built otherwise (backlog 1126).
     enabled : bool
-        Its own On/Off (#2165). Switching it changes its own setting alone: every member
-        of its path, nested ones included, keeps its own (#2200).
+        Its own On/Off (#2165). Switching it sets every member of its path, nested
+        ones included; a member switched afterwards keeps its own.
     """
 
     def __init__(
@@ -1066,6 +1071,9 @@ class WorkflowProcess(PathContainer):
         if not name:
             raise AppError("a workflow process is missing required 'name'.")
         self.name = name
+        # Held before its On/Off is assigned: assigning it switches what it holds, and as
+        # it is made it holds none (its path is held below, each member as its entry states).
+        self.path: tuple[Any, ...] = ()
         self.enabled = enabled
         self.governed_id = governed_id
         self.application = application
@@ -1081,7 +1089,6 @@ class WorkflowProcess(PathContainer):
         # container holds refuses (WorkflowPart.held_by, #2216), and a step refuses an
         # Application that does not publish its operation (WorkflowStep.belongs_with,
         # #2217).
-        self.path: tuple[Any, ...] = ()
         self._contain(tuple(path))
 
     #: What it is among a Workflow's members (#2199).
