@@ -654,8 +654,6 @@ class AppExecute(Execution):
             setattr(run, name, value)
         return run
 
-    # -- reconstruction -----------------------------------------------------
-
     # -- step execution (backlog 950) ---------------------------------------
 
     def execute(
