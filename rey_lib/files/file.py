@@ -80,6 +80,8 @@ _SUFFIX_FILE_TYPES: dict[str, str] = {
 #: empty -- and its format is still a fact about it. Added only where the format
 #: is established, never as a guess.
 _SUFFIX_FORMATS: dict[str, str] = {
+    ".htm": "html",
+    ".html": "html",
     ".sql": "sql",
     ".md":  "md",
     ".log": "log",
@@ -466,8 +468,8 @@ class File:
     def content(self, max_bytes: int) -> Content:
         """This file's Content, for LOOKING AT, bounded and display-safe (#1220).
 
-        Not format-dependent, so every File produces it. Reading, bounding,
-        the language and whether it may be shown at all are this File's own;
+        Every File produces Content. Reading, bounding, the language and whether
+        it may be shown at all are this File's own;
         a refused file's Content carries no text and says why. The bounded
         read is the primitive IO's.
 
@@ -476,31 +478,35 @@ class File:
 
         Returns:
             The Content: the file's name, its bounded text, the language that
-            text is in, whether it was truncated, and its refusal when it may
-            not be shown.
+            text is in, its file-owned HTML when applicable, whether it was
+            truncated, and its refusal when it may not be shown.
         """
         with self._acting:
             if self._working_text is not None:
                 encoded = self._working_text.encode(self.encoding)
-                return Content(name=self.path.name,
-                               text=encoded[:max_bytes].decode(self.encoding, errors="ignore"),
-                               language=self.language(self._working_text),
-                               truncated=len(encoded) > max_bytes)
-            refused = self.display_refusal()
-            if not refused:
-                preview = bounded_text_preview(self.path, max_bytes, encoding=self.encoding)
-                refused = self.display_refusal(
-                    preview["content"].encode(self.encoding, "ignore"),
-                )
+                text = encoded[:max_bytes].decode(self.encoding, errors="ignore")
+                language = self.language(self._working_text)
+                truncated = len(encoded) > max_bytes
+            else:
+                refused = self.display_refusal()
                 if not refused:
-                    return Content(
-                        name=preview["name"],
-                        text=preview["content"],
-                        language=self.language(preview["content"]),
-                        truncated=preview["truncated"],
+                    preview = bounded_text_preview(self.path, max_bytes, encoding=self.encoding)
+                    text = preview["content"]
+                    refused = self.display_refusal(
+                        text.encode(self.encoding, "ignore"),
                     )
-            return Content(name=self.path.name, text="", language=self.language(),
-                           refusal=refused)
+                if refused:
+                    return Content(name=self.path.name, text="", language=self.language(),
+                                   refusal=refused)
+                language = self.language(text)
+                truncated = preview["truncated"]
+            return Content(
+                name=self.path.name,
+                text=text,
+                language=language,
+                html=text if self.format == "html" else "",
+                truncated=truncated,
+            )
 
     def resource(self, reference: str, *, paths: Any, root: str,
                  relative_path: str) -> str:

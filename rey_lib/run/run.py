@@ -220,6 +220,7 @@ class Execution:
         parent_run_id: Optional[int] = None,
         settings: Optional[dict[str, Any]] = None,
         parent: Optional["Execution"] = None,
+        **construction: Any,
     ) -> "Execution":
         """Record a starting execution and return it, carrying the id it was given.
 
@@ -228,8 +229,9 @@ class Execution:
         here is a failure to start: there is no id to run under, so it raises
         rather than degrading to an unrecorded execution. The instance is built
         by ``cls`` with the constructor keywords above, ``parent`` included, and
-        is registered with its parent only once it is built: a parent never holds
-        an execution its class has not finished constructing.
+        the ``construction`` inputs its class declares, and is registered with its
+        parent only once it is built: a parent never holds an execution its class
+        has not finished constructing.
 
         Parameters
         ----------
@@ -251,6 +253,11 @@ class Execution:
             The execution that owns the one started. The child records
             ``parent.run_id`` as its ``parent_run_id``, the parent holds and
             projects it, and the parent's observers are told of what happens in it.
+        **construction : Any
+            The construction inputs of the class started, by keyword. They are the
+            inputs only that class has -- the typed keyword-only parameters of its own
+            constructor -- and reach it unchanged, after the run id this call records
+            and with the keywords above. A class that declares none is given none.
 
         Returns
         -------
@@ -283,6 +290,7 @@ class Execution:
             parent_run_id=parent_run_id,
             settings=settings,
             parent=parent,
+            **construction,
         )
         if parent is not None:
             # The parent owns its child executions: it holds and projects them, and
@@ -536,18 +544,10 @@ class AppExecute(Execution):
     tree, observation, settlement and reporting -- is :class:`Execution`'s and is inherited.
     What this class adds is what only an application operation has: the execution context a
     step's handler receives (``apply``, ``data``, ``metadata``, ``log``), the step's place in
-    its log, the operation itself (:meth:`execute`, :meth:`skip`, :meth:`not_released`), the
+    its log, the operation itself (:meth:`execute`, :meth:`skip`, :meth:`not_released`), and the
     process output it captures for the application that runs in the process
-    (:meth:`capture_process_output`), and the interpretation of a process's exit that
-    LaunchedApp calls (:meth:`process_finished`).
+    (:meth:`capture_process_output`).
     """
-
-    #: What SIGTERM ends an application's run as -- its entry point's termination
-    #: policy (#1182) -- and the exit code that termination leaves with. The one
-    #: interpretation of a process's exit: the application leaves with the code its
-    #: policy names, and :meth:`process_finished` reads that code back as the status
-    #: it stands for.
-    TERMINATION_EXIT_CODES: dict[str, int] = {SUCCEEDED: 0, ABORTED: 143}
 
     def __init__(
         self,
@@ -871,22 +871,6 @@ class AppExecute(Execution):
         self.finish(NOT_RUN)
 
     # -- the process this run's application runs in -------------------------
-
-    def process_finished(self, exit_code: Optional[int], *, output_failed: bool = False) -> None:
-        """Settle this Run from the process owner's observed outcome.
-
-        An exit code a termination policy names (``TERMINATION_EXIT_CODES``) is the
-        status that policy declared; any other ends the Run FAILED.
-        """
-        declared = {code: status for status, code in self.TERMINATION_EXIT_CODES.items()}
-        status = FAILED if output_failed else declared.get(exit_code, FAILED)
-        if output_failed:
-            self.error = "The application process output could not be read."
-        elif exit_code is None:
-            self.error = "The application process could not start."
-        elif status == FAILED:
-            self.error = f"The application process exited with status {exit_code}."
-        self.finish(status)
 
     @contextlib.contextmanager
     def capture_process_output(self) -> Iterator["AppExecute"]:

@@ -118,8 +118,7 @@ rey-http-tester = "rey_lib.web_utils.tester:main"
 where = ["."]
 include = ["rey_lib*"]
 
-# Statement files a package reads at run time ship with it (#1120: ObjectMap's
-# reads live beside it, as rule sql_lives_in_files_and_is_parameterized asks).
+# Package data for ObjectMap's existing runtime reads (#1120).
 [tool.setuptools.package-data]
 
 [tool.ruff]

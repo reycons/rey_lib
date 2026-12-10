@@ -124,10 +124,10 @@ def test_app_execute_derives_from_execution_and_run_is_still_its_alias() -> None
 def test_app_execute_declares_only_what_only_an_application_operation_has() -> None:
     assert sorted(node.name for node in _OWN_METHODS) == sorted([
         "__init__", "start", "execute", "_open_step", "skip", "not_released",
-        "process_finished", "capture_process_output", "_relay_descriptor"])
+        "capture_process_output", "_relay_descriptor"])
     constants = [target.id for node in _APP_EXECUTE.body if isinstance(node, ast.AnnAssign)
                  for target in [node.target] if isinstance(target, ast.Name)]
-    assert constants == ["TERMINATION_EXIT_CODES"]
+    assert constants == []
 
 
 def test_the_constructor_builds_the_execution_then_assigns_only_its_own_state() -> None:

@@ -9,10 +9,11 @@ whatever else is, or is not yet, derived from it.
 from __future__ import annotations
 
 import ast
+import inspect
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import pytest
 
@@ -171,6 +172,17 @@ class _Completing(Execution):
     def __init__(self, **facts: Any) -> None:
         super().__init__(**facts)
         self.completed = True
+
+
+class _Launching(Execution):
+    """A class with construction inputs of its own, declared as typed keywords."""
+
+    def __init__(self, *, command: Sequence[str], cwd: Optional[str] = None,
+                 **facts: Any) -> None:
+        self.recorded_at_construction = len(facts["control"].rows)
+        super().__init__(**facts)
+        self.command = list(command)
+        self.cwd = cwd
 
 
 class _Registrations(list):
@@ -812,6 +824,60 @@ def test_a_child_that_cannot_be_recorded_is_not_registered_with_its_parent() -> 
         Execution.start(_Unrecordable(), subject_type="app", subject_id="x", parent=parent)
 
     assert parent.projection()["children"] == []
+
+
+def test_the_construction_inputs_of_a_class_are_the_keywords_start_forwards_to_it() -> None:
+    parameter = inspect.signature(Execution.start).parameters["construction"]
+
+    assert parameter.kind is inspect.Parameter.VAR_KEYWORD
+    assert list(inspect.signature(Execution.start).parameters)[-1] == "construction"
+
+
+def test_a_class_is_given_its_own_construction_inputs_with_the_identity_it_was_recorded_as(
+) -> None:
+    control = _Control(first_id=7)
+
+    launched = _Launching.start(control, subject_type="app", subject_id="child",
+                                command=["python", "main.py"], cwd="/work")
+
+    assert type(launched) is _Launching
+    assert (launched.command, launched.cwd) == (["python", "main.py"], "/work")
+    assert launched.run_id == 7
+    assert [row["run_id"] for row in control.rows] == [7]
+
+
+def test_the_execution_is_recorded_before_its_class_constructs_it() -> None:
+    control = _Control()
+
+    launched = _Launching.start(control, subject_type="app", subject_id="child", command=["x"])
+
+    assert launched.recorded_at_construction == 1
+
+
+def test_a_class_with_construction_inputs_is_a_child_like_any_other() -> None:
+    control = _Control()
+    parent = _started(control)
+
+    child = _Launching.start(control, subject_type="app", subject_id="child",
+                             parent=parent, command=["x"])
+
+    assert child.parent_run_id == parent.run_id
+    assert child._parent is parent
+    assert parent._children == [child]
+
+
+def test_a_class_that_declares_no_construction_input_refuses_one() -> None:
+    with pytest.raises(TypeError):
+        _Derived.start(_Control(), subject_type="app", subject_id="x", command=["x"])
+
+
+def test_a_class_started_without_construction_inputs_is_given_none() -> None:
+    control = _Control()
+
+    started = _Completing.start(control, subject_type="app", subject_id="x")
+
+    assert started.completed is True
+    assert control.rows[0]["subject_id"] == "x"
 
 
 # -- observation --------------------------------------------------------------

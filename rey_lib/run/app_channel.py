@@ -5,7 +5,7 @@ application it launched.
 The shared app communication every application uses alike -- workflow_app, ai_app
 -- separated from the Run it used to live on (backlog 1042, user 2026-10-17):
 
-    LaunchedApp   the launcher's end: launch / launch_operation, the child process,
+    LaunchedApp   the launcher's end, an Execution: launch_operation, the child process,
                   the channel, the application's events and stdout, send, close
     AttachedApp   the application's end: attach(run_id), commands in, emit out
                   (its values made JSON-safe)
@@ -15,9 +15,9 @@ application its launcher started. An application never launches, attaches or
 holds another: a subject it opens follows that subject's own binding (#1189).
 
 It carries plain messages and owns no application's behaviour or state. A Rey
-child announces the id of the Run it owns in its hello. For a process without a
-Rey channel, the launcher reports output and exit to the AppExecute that owns
-that execution's Run.
+child announces the id of the Run it owns in its hello. The launcher's own
+execution, which the LaunchedApp is, records the process's output and exit,
+including for a process without a Rey channel.
 
 **The signed-in user's database credential (#1578)** travels only here: when the
 launching context names a signed-in user (``DATABASE_IDENTITY_ATTR``), the
@@ -38,14 +38,15 @@ import secrets
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.files.json import json_value
 from rey_lib.run import async_runtime
+from rey_lib.run.run import Execution
 
 if TYPE_CHECKING:
-    from rey_lib.run.run import AppExecute
+    from rey_lib.config.applications import Application
 
 __all__ = [
     "AttachedApp", "CONNECTED", "EXITED", "IO_REQUEST_SECONDS", "LaunchedApp", "REQUEST_CANCEL",
@@ -100,41 +101,23 @@ EXITED = "EXITED"
 STOPPED = "STOPPED"
 
 
-class LaunchedApp:
-    """The launcher's handle on one application execution.
+class LaunchedApp(Execution):
+    """The launcher's execution of one launched application.
 
-    It holds the child process, the channel to it, its stdout and the events it
-    sends. It carries the Run id supplied by the attached application or by the
-    existing AppExecute that owns an execution without a Rey channel.
+    An :class:`Execution`: it has the identity, lifecycle, outcome, output of its own,
+    observation and settlement every execution has, and they are the base's. What it
+    adds is what only a launched application has: the child process, the channel to it,
+    its stdout, the events it sends, its trace and exit, and the interpretation of that
+    exit (:meth:`process_finished`). Its ``phase`` is the process and its connection,
+    not the execution's ``status``.
     """
 
-    @classmethod
-    def launch(
-        cls,
-        command: Sequence[str],
-        *,
-        cwd: Optional[str] = None,
-        env: Optional[Mapping[str, str]] = None,
-        run: Optional[AppExecute] = None,
-    ) -> "LaunchedApp":
-        """Start an application and hold the execution and channel to it.
-
-        A Rey child owns its own Application Run; it attaches
-        (:meth:`AttachedApp.attach`) and says hello with that run's id, which the
-        returned handle then carries. The handle is the launcher's execution and
-        communication handle, not a second Run: it creates no manifest row and
-        owns no Run status. For a native child, its AppExecute already exists and
-        this handle reports process facts to it directly. The handle's lifecycle
-        describes only the process and its connection.
-
-        Args:
-            command: The application's command line.
-            cwd: Its working directory.
-            env: Added to this process's environment for it.
-            run: The already-started Run for a process that cannot attach to Rey.
-                It receives the process output and settles the Run at exit.
-        """
-        return cls(command, cwd=cwd, env=env, run=run)
+    #: What SIGTERM ends an application's run as -- its entry point's termination
+    #: policy (#1182) -- and the exit code that termination leaves with. The one
+    #: interpretation of a process's exit: the application leaves with the code its
+    #: policy names, and :meth:`process_finished` reads that code back as the status
+    #: it stands for.
+    TERMINATION_EXIT_CODES: dict[str, int] = {Execution.SUCCEEDED: 0, Execution.ABORTED: 143}
 
     @classmethod
     def launch_operation(
@@ -144,19 +127,18 @@ class LaunchedApp:
         operation: str,
         inputs: Mapping[str, Any],
     ) -> "LaunchedApp":
-        """Launch one published operation of a configured application (see :meth:`launch`).
+        """Launch one published operation of a configured application.
 
-        The application builds its own invocation from its configuration and
-        the operation's semantic ``inputs``
-        (``Application.command_line``); this launches it. An external
-        application cannot attach to Rey, so its Run is started here, as the
-        bootstrap starts an application's own, and the launched process reports
-        its output and exit to that Run.
+        The execution is recorded through the context's control, which is how an
+        execution comes to have an identity (:meth:`Execution.start`), and is then
+        built with the application it launches: the application builds its own
+        invocation from its configuration and the operation's semantic ``inputs``
+        (``Application.command_line``) and says whether it can attach to Rey.
 
         Raises:
-            ConfigError: When ``ctx`` configures no such application, or the
-                application refuses the operation or its inputs, or an external
-                application is launched where ``ctx`` holds no control.
+            ConfigError: When ``ctx`` configures no such application, or holds no
+                control to record the execution through. A refusal of the operation
+                or its inputs by the application ends the recorded execution FAILED.
         """
         configured = next(
             (one for one in getattr(ctx, "applications", None) or () if one.name == application),
@@ -164,48 +146,93 @@ class LaunchedApp:
         )
         if configured is None:
             raise ConfigError(f"application '{application}' is not configured.")
-        command = configured.command_line(ctx, operation, inputs)
-        if configured.app_type != "python":
-            from rey_lib.run.run import AppExecute  # noqa: PLC0415 -- the Run owner
-
-            control = getattr(ctx, "shared_control", None)
-            if control is None:
-                raise ConfigError(
-                    f"external application '{application}' cannot be launched: "
-                    "its Run is recorded through the installation's control, which "
-                    "this context does not hold."
-                )
-            return cls.launch(command, run=AppExecute.start(
-                control, subject_type="app", subject_id=application, subject_name=operation,
-                app_name=application, settings=dict(inputs)))
-        # The signed-in user this context works for (#1578): the application is told a
-        # credential is coming, and is sent it after the hello, never in its environment.
+        control = getattr(ctx, "shared_control", None)
+        if control is None:
+            raise ConfigError(
+                f"application '{application}' cannot be launched: its execution is "
+                "recorded through the installation's control, which this context does "
+                "not hold."
+            )
+        # The signed-in user this context works for (#1578): a native application is told
+        # a credential is coming, and is sent it after the hello, never in its environment.
         from rey_lib.db.connection import DATABASE_IDENTITY_ATTR  # noqa: PLC0415
 
-        identity = str(getattr(ctx, DATABASE_IDENTITY_ATTR, "") or "")
-        launched = cls.launch(command, env={_DATABASE_LOGIN_ENV: "1"} if identity else None)
+        identity = (str(getattr(ctx, DATABASE_IDENTITY_ATTR, "") or "")
+                    if configured.app_type == "python" else "")
+        launched = cls.start(
+            control, subject_type="app", subject_id=application, subject_name=operation,
+            app_name=application, settings=dict(inputs), application=configured, ctx=ctx,
+            operation=operation, env={_DATABASE_LOGIN_ENV: "1"} if identity else None)
         if identity:
             launched._carry_credentials(identity)
         return launched
 
     def __init__(
         self,
-        command: Sequence[str],
         *,
-        cwd: Optional[str],
-        env: Optional[Mapping[str, str]],
-        run: Optional[AppExecute] = None,
+        run_id: int,
+        control: Any,
+        subject_type: str = "",
+        subject_id: str = "",
+        subject_name: str = "",
+        app_name: str = "",
+        parent_run_id: Optional[int] = None,
+        settings: Optional[dict[str, Any]] = None,
+        status: str = Execution.RUNNING,
+        started_at: str = "",
+        finished_at: str = "",
+        parent: Optional[Execution] = None,
+        application: "Application",
+        ctx: Any,
+        operation: str,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> None:
+        """Construct the execution, then launch the application it is the execution of.
+
+        Constructed by :meth:`Execution.start`, which records the execution first, so
+        the process never runs under an identity nothing else can resolve.
+
+        Parameters
+        ----------
+        run_id, control, subject_type, subject_id, subject_name, app_name, parent_run_id,
+        settings, status, started_at, finished_at, parent
+            As for :class:`Execution`.
+        application : Application
+            The application launched. It builds its own invocation
+            (``Application.command_line``) and says whether it can attach to Rey
+            (``app_type``).
+        ctx : Any
+            The context the application's invocation is built from.
+        operation : str
+            The published operation launched.
+        cwd : str | None
+            The application's working directory.
+        env : Mapping | None
+            Added to this process's environment for it.
+        """
+        super().__init__(
+            run_id=run_id,
+            control=control,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            subject_name=subject_name,
+            app_name=app_name,
+            parent_run_id=parent_run_id,
+            settings=settings,
+            status=status,
+            started_at=started_at,
+            finished_at=finished_at,
+            parent=parent,
+        )
         self._io = async_runtime
-        self.state = STARTING
+        self.phase = STARTING
         #: Each lifecycle point reached, with its monotonic time: launch, process
         #: started, accepting, attached, token accepted/refused, hello, connected,
         #: command sent, event, stdout closed, exit observed. Read when a launch has
         #: to be explained.
         self.trace: list[tuple[float, str]] = []
         self._mark("launch")
-        self._run = run
-        self.run_id: Optional[int] = run.run_id if run is not None else None
         self.exit_code: Optional[int] = None
         self._events: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
         self._output: queue.Queue[Optional[str]] = queue.Queue()
@@ -224,7 +251,8 @@ class LaunchedApp:
         self._listener = None
         child_env = dict(env or {})
         try:
-            if run is None:
+            command = application.command_line(ctx, operation, self.settings)
+            if application.app_type == "python":
                 self._token = secrets.token_hex(16)
                 listener, port = self._loop.call(async_runtime.listen_local)
                 self._listener = listener
@@ -240,8 +268,7 @@ class LaunchedApp:
             self._process = self._loop.call(self._open, list(command), cwd, child_env)
         except Exception as launch_error:
             try:
-                if run is not None:
-                    run.process_finished(None)
+                self.process_finished(None)
             except Exception as recording_error:
                 raise launch_error from recording_error
             finally:
@@ -289,8 +316,7 @@ class LaunchedApp:
             # Before the application is connected, so it has its credential before
             # any command reaches it (#1578).
             await channel.send(waiting)
-        self.run_id = hello.get("hello")
-        self.state = CONNECTED
+        self.phase = CONNECTED
         self._mark("connected")
         self._connected.put(True)
         while (message := await channel.receive()) is not None:
@@ -312,32 +338,28 @@ class LaunchedApp:
         """This handle's end, where no exit was observed: its channel is over."""
         self.exit_code = exit_code
         self._mark(f"ended ({exit_code})")
-        if self.state != STOPPED:
-            self.state = EXITED
+        if self.phase != STOPPED:
+            self.phase = EXITED
 
     def _received_output(self, text: str) -> None:
-        if self._run is not None:
-            self._run.write(text)
+        self.write(text)
         self._output.put(text)
 
     async def _wait(self) -> None:
         self.exit_code = await self._process.wait()
         self._mark(f"exit observed ({self.exit_code})")
-        if self.state != STOPPED:
-            self.state = EXITED
+        if self.phase != STOPPED:
+            self.phase = EXITED
         if self._listener is not None and self._channel is None:
             # Ended before attaching: it can no longer attach, so the attachment is
             # closed and its accept refused -- the launch is over (#1175).
             await self._listener.aclose()
         try:
-            if self._run is not None:
-                try:
-                    await asyncio.wrap_future(self._output_reader)
-                except Exception:
-                    self._run.process_finished(self.exit_code, output_failed=True)
-                    raise
-                else:
-                    self._run.process_finished(self.exit_code)
+            await asyncio.wait([asyncio.wrap_future(self._output_reader)])
+            failure = self._output_reader.exception()
+            self.process_finished(self.exit_code, output_failed=failure is not None)
+            if failure is not None:
+                raise failure
         finally:
             self._output.put(None)
 
@@ -399,7 +421,7 @@ class LaunchedApp:
     def stop(self) -> None:
         """Terminate the application."""
         if self.exit_code is None:
-            self.state = STOPPED
+            self.phase = STOPPED
             self._process.terminate()
 
     def wait(self, timeout: Optional[float] = None) -> Optional[int]:
@@ -448,7 +470,7 @@ class LaunchedApp:
         if self._uncarry is not None:
             self._uncarry()
             self._uncarry = None
-        if self._channel is not None and self.run_id is not None and self.exit_code is None:
+        if self._channel is not None and self.exit_code is None:
             try:
                 self.send({"command": "close"})
             except async_runtime.CLOSED_ERRORS:
@@ -471,7 +493,7 @@ class LaunchedApp:
                 self._mark("killed after the termination grace")
                 self._process.kill()
                 self.wait()
-        elif self._run is not None and not self._exited.done():
+        elif not self._exited.done():
             self.wait()
         if not self._released:
             # The process has ended; its transport is released on its own loop now,
@@ -494,6 +516,22 @@ class LaunchedApp:
             pass
         if self.exit_code is None:
             self._ended(0)
+
+    def process_finished(self, exit_code: Optional[int], *, output_failed: bool = False) -> None:
+        """Settle this execution from its process's observed outcome.
+
+        An exit code a termination policy names (``TERMINATION_EXIT_CODES``) is the
+        status that policy declared; any other ends the execution FAILED.
+        """
+        declared = {code: status for status, code in self.TERMINATION_EXIT_CODES.items()}
+        status = self.FAILED if output_failed else declared.get(exit_code, self.FAILED)
+        if output_failed:
+            self.error = "The application process output could not be read."
+        elif exit_code is None:
+            self.error = "The application process could not start."
+        elif status == self.FAILED:
+            self.error = f"The application process exited with status {exit_code}."
+        self.finish(status)
 
 
 class AttachedApp:

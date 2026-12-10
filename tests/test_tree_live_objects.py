@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from rey_lib.config.applications import Application
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.tree import TreeProjection, TreeTraversal, rey_lib_sources
 from rey_lib.tree.sources import LIVE_OBJECTS_SOURCE
@@ -70,6 +71,40 @@ def test_same_panel_collects_objects_across_owning_applications_without_changing
     children = source.children(None, panels[0])
     assert [row['subject_id'] for row in children] == ['customers', 'orders', 'source']
     assert source.children(None, {'tree_configuration': {'panel': 'ended-panel'}}) == []
+
+
+def test_live_objects_carry_the_displayed_applications_registered_icons():
+    state = refs()
+    state['references'].extend([
+        {'id': 'data', 'application': 'data_engine', 'panel': 'data_workbench',
+         'label': 'Data', 'modified': False, 'can_close': True},
+        {'id': 'unmarked', 'application': 'unmarked', 'panel': 'data_workbench',
+         'label': 'Unmarked', 'modified': False, 'can_close': True},
+        {'id': 'settings', 'application': 'panel_app', 'panel': 'application_panel',
+         'label': 'AI settings', 'modified': False, 'can_close': True,
+         'subject_reference': {'kind': 'panel', 'subject': 'application.settings',
+                               'application_id': 'ai_app'}},
+    ])
+    ctx = SimpleNamespace(applications=(
+        Application(name='rey_db_admin', icon='app.rey_db_admin'),
+        Application(name='data_engine', icon='app.data_engine'),
+        Application(name='panel_app', icon='app.panel_app'),
+        Application(name='ai_app', icon='app.ai_app'),
+        Application(name='unmarked'),
+    ))
+    source = rey_lib_sources(lambda _: state)[LIVE_OBJECTS_SOURCE]
+    panels = source.children(ctx, {})
+    assert all('icon' not in panel for panel in panels)
+
+    icons = {
+        child['subject_id']: child.get('icon')
+        for panel in panels
+        for child in source.children(ctx, panel)
+    }
+    assert icons['customers'] == 'app.rey_db_admin'
+    assert icons['data'] == 'app.data_engine'
+    assert icons['settings'] == 'app.ai_app'
+    assert icons['unmarked'] is None
 
 
 def test_hierarchy_order_is_declared_alphabetically_not_registration_order():

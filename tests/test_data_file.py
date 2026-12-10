@@ -255,6 +255,8 @@ class TestTheFormat:
         assert File.for_path(tmp_path / name, file_type=declared).format == expected
 
     @pytest.mark.parametrize("name, expected", [
+        ("page.html", "html"),
+        ("PAGE.HTM", "html"),
         ("query.sql", "sql"),
         ("README.md", "md"),
         ("run.log", "log"),
@@ -270,6 +272,24 @@ class TestTheFormat:
         assert type(resolved) is File
         assert resolved.file_type == ""
         assert resolved.format == expected
+
+    def test_html_content_preserves_its_source_and_supplies_an_untrusted_preview(
+        self, tmp_path: Path,
+    ) -> None:
+        path = tmp_path / "page.html"
+        source = '<!doctype html><h1 id="top">Example</h1>'
+        path.write_text(source, encoding="utf-8")
+        file = File.for_path(path)
+
+        content = file.content(1024)
+        assert content.text == content.html == source
+        assert content.html_trusted is False
+
+        file.set_editing(True, 1024)
+        draft = source.replace("Example", "Draft")
+        file.edit_text(draft)
+        assert file.content(1024).html == draft
+        assert path.read_text(encoding="utf-8") == source
 
     @pytest.mark.parametrize("name, declared", [
         ("mystery.dat", ""),

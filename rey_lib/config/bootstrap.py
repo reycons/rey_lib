@@ -45,6 +45,7 @@ from rey_lib.logs import (
 )
 from rey_lib.db.connection import build_connections, connection_owner
 from rey_lib.run import Run, establish_run_identity
+from rey_lib.run.app_channel import LaunchedApp
 from rey_lib.runtime import collect_runtime, register_runtime_object
 
 #: The id of the ad-hoc text instruction every runtime offers.
@@ -701,9 +702,9 @@ def _surrender_adopted_fields(ctx: Namespace) -> None:
 
 
 #: What SIGTERM ends an application's run as -- its entry point's termination
-#: policy (#1182) -- and the exit code that termination leaves with. AppExecute owns
+#: policy (#1182) -- and the exit code that termination leaves with. LaunchedApp owns
 #: this interpretation; the name stays importable from here.
-TERMINATION_EXIT_CODES: dict[str, int] = Run.TERMINATION_EXIT_CODES
+TERMINATION_EXIT_CODES: dict[str, int] = LaunchedApp.TERMINATION_EXIT_CODES
 
 
 class Terminated(SystemExit):
