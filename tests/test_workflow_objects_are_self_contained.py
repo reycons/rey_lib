@@ -1,7 +1,7 @@
 """The workflow objects own their code: no dependency on the legacy engine.
 
 Backlog 950, rule replacement_objects_do_not_depend_on_the_legacy_code. Two
-proofs. SOURCE: the modules' own import statements (the three workflow objects
+proofs. SOURCE: the modules' imports (the three workflow objects
 and the canonical Run that executes their steps) name nothing in
 ``rey_lib.workflow.coordinator`` or ``rey_lib.workflow.engine`` and nothing
 through the package ``rey_lib.workflow``. RUNTIME: in a fresh interpreter with
@@ -15,7 +15,9 @@ import ast
 import subprocess
 import sys
 import textwrap
+from importlib.util import resolve_name
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -65,21 +67,59 @@ _RUN_WITHOUT_LEGACY = textwrap.dedent("""
 """)
 
 
-def _imported(module: object) -> list[str]:
-    """Every module name the given module's import statements name."""
-    tree = ast.parse(Path(str(getattr(module, "__file__"))).read_text(encoding="utf-8"))
+def _imported(module: ModuleType) -> list[str]:
+    """Resolve static imports and literal dynamic imports in the module's source."""
+    assert module.__file__ is not None
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    imports = list(ast.walk(tree))
+    importlib_aliases = {
+        alias.asname or alias.name
+        for node in imports if isinstance(node, ast.Import)
+        for alias in node.names if alias.name == "importlib"
+    }
+    dynamic_names = {"__import__"}
     names: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            names.append(node.module)
+    for node in imports:
+        if isinstance(node, ast.ImportFrom):
+            base = resolve_name("." * node.level + (node.module or ""), module.__package__)
+            if not node.level or base != "rey_lib.workflow":
+                names.append(base)
+            names.extend(f"{base}.{alias.name}" for alias in node.names)
+            if base == "importlib":
+                dynamic_names.update(alias.asname or alias.name for alias in node.names
+                                     if alias.name == "import_module")
         elif isinstance(node, ast.Import):
             names.extend(alias.name for alias in node.names)
+
+    for node in imports:
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        function = node.func
+        if not (
+            isinstance(function, ast.Name) and function.id in dynamic_names
+            or isinstance(function, ast.Attribute) and function.attr == "import_module"
+            and isinstance(function.value, ast.Name) and function.value.id in importlib_aliases
+        ):
+            continue
+        target = node.args[0]
+        if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
+            continue
+        if not target.value.startswith("."):
+            names.append(target.value)
+            continue
+        package = node.args[1] if len(node.args) > 1 else next(
+            (keyword.value for keyword in node.keywords if keyword.arg == "package"), None,
+        )
+        if isinstance(package, ast.Constant) and isinstance(package.value, str):
+            names.append(resolve_name(target.value, package.value))
+        elif isinstance(package, ast.Name) and package.id == "__package__":
+            names.append(resolve_name(target.value, module.__package__))
     return names
 
 
 @pytest.mark.parametrize("module", [step_module, process_module, workflow_module, run_module],
                          ids=["workflow_step", "workflow_process", "workflow", "run"])
-def test_the_module_imports_nothing_from_the_legacy_engine(module: object) -> None:
+def test_the_module_imports_nothing_from_the_legacy_engine(module: ModuleType) -> None:
     imported = _imported(module)
 
     assert not [name for name in imported if name.startswith(_LEGACY)]
