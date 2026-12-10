@@ -49,20 +49,26 @@ def test_lint_artifact_routes_findings_through_sqlfluff(monkeypatch, tmp_path) -
     }]
 
 
-def test_valid_sql_returns_no_diagnostics(monkeypatch, tmp_path) -> None:
+def test_valid_sql_returns_no_diagnostics(tmp_path) -> None:
     config_path = tmp_path / "sqlfluff.cfg"
-    config_path.write_text("[sqlfluff]\ndialect = ansi\n", encoding="utf-8")
-    monkeypatch.setitem(sys.modules, "sqlfluff", SimpleNamespace(lint=lambda *_args, **_kwargs: []))
+    config_path.write_text(
+        "[sqlfluff]\ndialect = postgres\ntemplater = raw\nrules = CP01\n"
+        "[sqlfluff:rules:capitalisation.keywords]\ncapitalisation_policy = upper\n",
+        encoding="utf-8",
+    )
+    config = {"sql": {"enabled": True, "engine": "sqlfluff", "config_path": str(config_path)}}
+    statement = "SELECT DISTINCT ON (item_id) item_id FROM items ORDER BY item_id;\n"
 
-    assert lint_artifact(
-        "SELECT 1",
-        "sql",
-        {"sql": {
-            "enabled": True,
-            "engine": "sqlfluff",
-            "config_path": str(config_path),
-        }},
-    ) == []
+    assert lint_artifact(statement, "sql", config) == []
+
+    invalid = lint_artifact("SELECT DISTINCT ON (item_id) FROM ;\n", "sql", config)
+    assert [(item["code"], item["severity"], item["source"]) for item in invalid] == [
+        ("PRS", "error", "sqlfluff"),
+    ]
+    unformatted = lint_artifact(statement.replace("SELECT", "select", 1), "sql", config)
+    assert [(item["code"], item["severity"], item["source"]) for item in unformatted] == [
+        ("CP01", "warning", "sqlfluff"),
+    ]
 
 
 def test_read_json_auto_close_aligns_with_leading_comma(monkeypatch, tmp_path) -> None:
@@ -98,23 +104,36 @@ def test_read_json_auto_close_aligns_with_leading_comma(monkeypatch, tmp_path) -
     assert not any(line.startswith(" ") for line in indented)
 
 
-def test_alignment_rule_applies_to_every_multiline_function(monkeypatch, tmp_path) -> None:
+def test_alignment_rule_applies_to_every_multiline_function(tmp_path) -> None:
     config_path = tmp_path / "sqlfluff.cfg"
-    config_path.write_text("[sqlfluff]\ndialect = duckdb\n", encoding="utf-8")
-    formatted = (
-        "SELECT coalesce(\n"
-        "\tfirst_value\n"
-        "\t, second_value\n"
-        ")\n"
+    config_path.write_text(
+        "[sqlfluff]\ndialect = postgres\ntemplater = raw\nrules = LT04,CP01\n"
+        "[sqlfluff:layout:type:comma]\nline_position = leading\n"
+        "[sqlfluff:rules:capitalisation.keywords]\ncapitalisation_policy = upper\n",
+        encoding="utf-8",
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "sqlfluff",
-        SimpleNamespace(fix=lambda *_args, **_kwargs: formatted),
+    statement = (
+        "select\n"
+        "\tcoalesce(\n"
+        "\t\tfirst_value,\n"
+        "\t\tsecond_value\n"
+        "\t) as fallback,\n"
+        "\tnullif(\n"
+        "\t\tfirst_value,\n"
+        "\t\tthird_value\n"
+        "\t) as distinct_value\n"
+        "from sample_item;\n"
     )
 
-    assert SqlFluffEngine().process(
-        "SELECT coalesce(first_value, second_value)\n",
-        "sql",
-        {"config_path": str(config_path)},
-    ).splitlines()[-1] == "\t)"
+    assert SqlFluffEngine().process(statement, "sql", {"config_path": str(config_path)}) == (
+        "SELECT\n"
+        "\tcoalesce(\n"
+        "\t\tfirst_value\n"
+        "\t\t, second_value\n"
+        "\t\t) AS fallback\n"
+        "\t, nullif(\n"
+        "\t\tfirst_value\n"
+        "\t\t, third_value\n"
+        "\t\t) AS distinct_value\n"
+        "FROM sample_item;\n"
+    )
