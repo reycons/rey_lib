@@ -69,7 +69,7 @@ from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    FROM, ONLY, RUNNING, TO, WorkflowPart, WorkflowStep,
+    FROM, ONLY, RUNNING, SWITCH_OFF, TO, WorkflowPart, WorkflowStep,
     definition_section, fixed_field, setting_form,
 )
 
@@ -1146,7 +1146,7 @@ class Workflow(WorkflowContainer):
         """The path's steps that take part in execution, each by its own inclusion
         (#2165, #2220): what a direction releases and the map lights; a step that is Off
         is held back and records NOT RUN."""
-        return {one for one in self._path_steps() if one.enabled}
+        return {one for one in self._path_steps() if one.included}
 
     def projection(self, ctx: Any) -> dict[str, Any]:
         """What this Workflow shows: one snapshot of the hydrated graph.
@@ -1312,9 +1312,10 @@ class Workflow(WorkflowContainer):
         the requested path. A refused direction announces no RUNNING: it runs nothing and
         the Workflow stays IDLE."""
         name = self.name
-        # Off, with no step switched On since (#2168): a governed outcome, reported as a
-        # refused run. An Off Workflow holding a step that is On directs it.
-        if self.enabled is False and not self.included:
+        # Off (#2168, #2200): a Workflow that is Off by its own setting, or whose every
+        # member is Off, is a governed outcome, reported as a refused run. A Workflow that
+        # is Off holds back every step in it, so none is directed.
+        if self.switch_state == SWITCH_OFF:
             return self._refused(ctx, apply=apply)
 
         # Fails closed, changing nothing, before the selection it resolves is held (#2519): a

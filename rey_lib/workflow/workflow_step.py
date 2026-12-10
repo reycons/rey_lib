@@ -184,6 +184,16 @@ class WorkflowPart(ABC):
         return parent.blocked or parent.execution_mode.blocks(parent, self)
 
     @property
+    def permitted(self) -> bool:
+        """Whether its containers permit it to take part (#2200): each container holding
+        it, to the root, is On as its own setting states, whatever its members' settings
+        are. A part no container holds is permitted. It keeps no setting of its own --
+        ``enabled`` is each part's own -- and nothing is stored: it is asked of the
+        containers each time."""
+        container = self.container
+        return container is None or (container.enabled and container.permitted)
+
+    @property
     @abstractmethod
     def member_name(self) -> str:
         """The name its container finds it by, and a selector names it by (#2214)."""
@@ -268,8 +278,8 @@ class WorkflowPart(ABC):
         state = self.switch_state
         field = fixed_field(f"{self.member_kind}.enabled", "On",
                             {SWITCH_ON: "true", SWITCH_OFF: "false"}.get(state, SWITCH_PARTIAL),
-                            "Switching a container sets everything in it; anything may then "
-                            "be switched on its own. Partial: what it holds differs.",
+                            "Switching a container leaves what it holds as it is: each part "
+                            "keeps its own setting. Partial: what it holds differs.",
                             subject, selected, references)
         field.update(
             control="select",
@@ -936,9 +946,10 @@ class WorkflowStep(WorkflowPart):
 
     @property
     def included(self) -> bool:
-        """Whether it takes part in execution (#2338, #2523): exactly when it is On. The one
-        statement of it: a container takes part when a step it holds does."""
-        return self.enabled
+        """Whether it takes part in execution (#2338, #2523, #2200): exactly when it is On as
+        its own setting states and its containers permit it. The one statement of it: a
+        container takes part when a step it holds does."""
+        return self.enabled and self.permitted
 
     @property
     def held_steps(self) -> tuple["WorkflowStep", ...]:
@@ -1028,10 +1039,11 @@ class WorkflowStep(WorkflowPart):
     # -- its own release in a direction (#2203) -----------------------------------
 
     def releases(self, *, apply: bool) -> bool:
-        """Whether it is released: On (#2165, #2338), not blocked -- its own derived
-        ``blocked`` (#2334) -- unless it always runs, and not apply_only in a dry run.
-        Otherwise it is held back -- a terminal NOT RUN its own Run records."""
-        return (self.enabled and (not self.blocked or self.always_run)
+        """Whether it is released: it takes part (``included``, #2165, #2338, #2200) -- On
+        as its own setting states, within containers that are On -- not blocked -- its own
+        derived ``blocked`` (#2334) -- unless it always runs, and not apply_only in a dry
+        run. Otherwise it is held back -- a terminal NOT RUN its own Run records."""
+        return (self.included and (not self.blocked or self.always_run)
                 and (apply or not self.apply_only))
 
     def perform(self, direction: Any) -> Any:

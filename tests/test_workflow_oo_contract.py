@@ -373,15 +373,113 @@ def test_an_off_step_is_not_executed_and_settles_not_run(build: _Build) -> None:
     assert not b.enabled and b.state == NOT_RUN and b.settled
 
 
-def test_switching_a_group_off_switches_its_members(build: _Build) -> None:
-    a, b = build.step("a"), build.step("b")
+def test_switching_a_group_off_leaves_each_member_its_own_setting(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", enabled=False)
     group = WorkflowStepGroup(name="g", members=[a, b])
     _workflow, _events = build.workflow(group)
 
     group.set_enabled(False)
-    assert not group.enabled and not a.enabled and not b.enabled
+    assert not group.enabled and a.enabled and not b.enabled
+    assert not a.included and not b.included
     group.set_enabled(True)
-    assert group.enabled and a.enabled and b.enabled
+    assert group.enabled and a.enabled and not b.enabled
+    assert a.included and not b.included
+
+
+def test_an_individually_off_step_stays_off_after_its_parent_is_switched_off_and_on(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", enabled=False)
+    inner = WorkflowStepGroup(name="inner", members=[a, b])
+    outer = WorkflowStepGroup(name="outer", members=[inner])
+    workflow, _events = build.workflow(outer)
+
+    outer.set_enabled(False)
+    outer.set_enabled(True)
+    workflow.set_enabled(False)
+    workflow.set_enabled(True)
+
+    assert outer.enabled and inner.enabled and a.enabled and not b.enabled
+    assert [one.included for one in (a, b)] == [True, False]
+
+
+def test_a_part_takes_part_only_within_containers_that_are_on(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    inner = WorkflowStepGroup(name="inner", members=[a])
+    outer = WorkflowStepGroup(name="outer", members=[inner, b])
+    workflow, _events = build.workflow(outer)
+
+    outer.set_enabled(False)
+    assert not inner.permitted and not a.permitted and not b.permitted
+    assert inner.enabled and a.enabled and b.enabled
+    assert not inner.included and not a.included and not b.included
+    outer.set_enabled(True)
+    inner.set_enabled(False)
+    assert outer.permitted and not a.permitted and b.permitted
+    assert not a.included and b.included
+    workflow.set_enabled(False)
+    assert not b.permitted and not b.included and b.enabled
+
+
+def test_a_container_shows_its_own_setting_beside_what_it_holds(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", enabled=False)
+    group = WorkflowStepGroup(name="g", members=[a, b])
+    _workflow, _events = build.workflow(group)
+
+    assert group.switch_state == "partial"
+    group.set_enabled(False)
+    assert group.switch_state == "off" and a.switch_state == "on"
+    group.set_enabled(True)
+    assert group.switch_state == "partial" and a.switch_state == "on"
+
+
+def test_a_direction_executes_only_the_steps_each_container_permits(build: _Build) -> None:
+    a, b, c = build.step("a"), build.step("b", enabled=False), build.step("c")
+    held = WorkflowStepGroup(name="held", members=[a, b])
+    free = WorkflowStepGroup(name="free", members=[c])
+    workflow, _events = build.workflow(held, free)
+
+    held.set_enabled(False)
+    assert workflow.direct() == SUCCEEDED
+    assert build.calls.names == ["c"]
+    assert [a.state, b.state, c.state] == [NOT_RUN, NOT_RUN, SUCCEEDED]
+    held.set_enabled(True)
+    assert workflow.direct() == SUCCEEDED
+    assert build.calls.names == ["c", "a", "c"]
+    assert b.state == NOT_RUN
+
+
+def test_an_off_workflow_directs_no_step_though_each_step_is_on(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    workflow, _events = build.workflow(a, b)
+
+    workflow.set_enabled(False)
+
+    assert workflow.direct() is None
+    assert build.calls.names == [] and a.enabled and b.enabled
+
+
+def test_saving_states_each_objects_own_setting_and_reopening_restores_it(
+        build: _Build) -> None:
+    a, b = build.step("a"), build.step("b", enabled=False)
+    inner = WorkflowStepGroup(name="inner", members=[a, b])
+    outer = WorkflowStepGroup(name="outer", members=[inner])
+    workflow, _events = build.workflow(outer)
+
+    outer.set_enabled(False)
+    workflow.set_enabled(False)
+    saved = workflow.persisted(True)
+    group = saved["processes"][0]["steps"][0]
+    steps = group["steps"][0]["steps"]
+
+    assert saved["enabled"] is False and saved["processes"][0]["enabled"] is True
+    assert group["enabled"] is False and group["steps"][0]["enabled"] is True
+    assert [entry["enabled"] for entry in steps] == [True, False]
+    reopened = WorkflowStepGroup.hydrate(group, application=build.application,
+                                         workflow=workflow)
+    held = reopened.held_steps
+    assert not reopened.enabled and reopened.contained[0].enabled
+    assert [one.enabled for one in held] == [True, False]
+    assert reopened.persisted(True)["steps"][0]["enabled"] is True
 
 
 # --- Failure, refusal and termination ---------------------------------------------------
@@ -2021,8 +2119,7 @@ def test_each_group_logs_its_outcome_once(build: _Build,
     assert logged.count("Group outer: SUCCEEDED") == 1
 
 
-def test_the_edit_notifications_of_a_switch_are_unchanged_by_the_group_reports(
-        build: _Build) -> None:
+def test_one_container_switch_is_one_workflow_notification(build: _Build) -> None:
     a, b, c = build.step("a"), build.step("b"), build.step("c")
     inner = WorkflowStepGroup(name="inner", members=[a, b])
     outer = WorkflowStepGroup(name="outer", members=[inner, c])
@@ -2032,8 +2129,10 @@ def test_the_edit_notifications_of_a_switch_are_unchanged_by_the_group_reports(
         changed=lambda _told, notification=None: seen.append(notification)))
 
     outer.set_enabled(False)
-
-    assert seen == [None, None, None, None, None]
+    assert seen == [None]
+    outer.set_enabled(True)
+    workflow.set_enabled(False)
+    assert seen == [None, None, None]
 
 
 # --- One reading of On/Off for every part (#2517) ----------------------------------------
