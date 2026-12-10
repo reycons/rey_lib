@@ -267,10 +267,9 @@ def test_the_literal_of_each_owned_status_is_defined_once_in_the_module() -> Non
                   if isinstance(default, ast.Constant) and default.value in owned]
 
     assert sorted(assigned) == ["ABORTED", "FAILED", "RUNNING", "SUCCEEDED"]
-    # The one other literal is AppExecute's own RUNNING default. It is a recorded
-    # property-ownership correction deferred to Slice 2 (#2616), where it becomes
-    # Execution.RUNNING and this expectation becomes an empty list.
-    assert defaulted == [("AppExecute", "__init__", "RUNNING")]
+    # No class of the module repeats a status literal as a default: AppExecute
+    # inherits Execution's construction, and with it the RUNNING default (#2616).
+    assert defaulted == []
 
 
 # -- construction and identity ------------------------------------------------

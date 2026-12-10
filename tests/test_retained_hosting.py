@@ -116,10 +116,11 @@ def test_released_run_observer_does_not_retain_a_closed_object():
         def create_run_manifest(self, **kw): return 1
     run = AppExecute.start(Manifest(), subject_type="app", subject_id="host")
     heard = []
-    release = run.observe(lambda child: heard.append(child))
+    observer = lambda child: heard.append(child)
+    run.observe(observer)
     run.write("before")
-    release()
-    release()
+    run.unobserve(observer)
+    run.unobserve(observer)
     run.write("after")
     assert heard == [run]
 

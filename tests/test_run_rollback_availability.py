@@ -43,7 +43,7 @@ def test_terminal_run_requires_remaining_governed_mutations(status: str) -> None
     control.status = status
     run = AppExecute(run_id=77, control=control, status=status)
     assert run.rollback_available()
-    assert run.projection(include_rollback=True)['rollback_available']
+    assert run.rollback_available()
     assert control.calls == [77, 77]
     control.mutations.clear()
     assert not run.rollback_available()
@@ -70,7 +70,7 @@ def test_evidence_read_failure_is_not_reported_as_no_available_rollback() -> Non
     control.failure = AppError('file history unavailable')
     run = AppExecute(run_id=77, control=control, status='SUCCEEDED')
     with pytest.raises(AppError, match='file history unavailable'):
-        run.projection(include_rollback=True)
+        run.rollback_available()
 
 
 def test_run_opening_requires_the_canonical_owner_and_same_identity() -> None:

@@ -190,8 +190,9 @@ class Rollback:
         # projection must not query the same Control concurrently or wait for it.
         checking = self._busy.acquire(blocking=False)
         try:
-            run = (self._run.projection(include_rollback=checking)
-                   if self._run is not None else None)
+            run = self._run.projection() if self._run is not None else None
+            if run is not None and checking:
+                run["rollback_available"] = self._run.rollback_available()
             available = checking and (run is None or run["rollback_available"])
             return {
                 "identity": self.identity,
