@@ -5,6 +5,10 @@ Contract: rey_repository_map_generator.sgc.yaml (INC-005).
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
+from rey_lib.repository_map import boundaries
 from rey_lib.repository_map.boundaries import check_architecture_boundaries
 from rey_lib.repository_map.records import (
     EDGE_KIND_CALL,
@@ -21,6 +25,7 @@ from rey_lib.repository_map.records import (
     ScanRules,
     ViolationRecord,
 )
+from rey_lib.repository_map.writer import build_repository_map
 
 
 def _rules(**overrides) -> ScanRules:
@@ -124,7 +129,7 @@ def test_a_rule_with_no_scope_guards_nothing() -> None:
     assert _check(boundary_rules=(unscoped,), references=[_edge("a.ts", "anything")]) == []
 
 
-def test_edge_kinds_narrow_a_rule() -> None:
+def test_edge_kinds_narrow_a_rule(tmp_path: Path) -> None:
     """A rule may apply to one kind of reference only."""
     rule = BoundaryRule(
         rule_id="imports_only",
@@ -132,24 +137,44 @@ def test_edge_kinds_narrow_a_rule() -> None:
         scope_path_globs=("frontend/src/*",),
         edge_kinds=("import",),
     )
-    references = [_edge("frontend/src/a.ts", "./legacy_helper", EDGE_KIND_CALL)]
+    frontend = tmp_path / "frontend/src"
+    frontend.mkdir(parents=True)
+    (frontend / "a.js").write_text(
+        'import { old } from "./legacy_helper";\nlegacy_helper();\n', encoding="utf-8",
+    )
+    (frontend / "legacy_helper.js").write_text("export const old = 1;\n", encoding="utf-8")
+    rules = _rules(language_by_extension={".js": "JavaScript"},
+                   rule_sets={"architecture_rules": (rule,)})
+    records = build_repository_map(tmp_path, rules, None).records
 
-    assert _check(boundary_rules=(rule,), references=references) == []
+    assert {(record["edge_kind"], record["to"]) for record in records
+            if record["record_type"] == "dependency_edge"} >= {
+        ("import", "./legacy_helper.old"), ("call", "legacy_helper"),
+    }
+    assert [(record["edge_kind"], record["callee"], record["source_line"])
+            for record in records if record["record_type"] == "architecture_violation"] == [
+        ("import", "./legacy_helper.old", 1),
+    ]
 
 
-def test_a_violation_carries_caller_callee_kind_and_location() -> None:
+def test_a_violation_carries_caller_callee_kind_and_location(tmp_path: Path) -> None:
     """REQ-092: every violation is checkable against source."""
-    references = [_edge("static/js/object_window.js", "window.ReyEmbeddedHost.mount", line=62)]
+    source = tmp_path / "static/js/object_window.js"
+    source.parent.mkdir(parents=True)
+    source.write_text("\n" * 61 + "window.ReyEmbeddedHost.mount();\n", encoding="utf-8")
+    rules = _rules(language_by_extension={".js": "JavaScript"},
+                   rule_sets={"architecture_rules": (ROUTING_RULE,)})
+    records = build_repository_map(tmp_path, rules, None).records
+    record, = [record for record in records if record["record_type"] == "architecture_violation"]
+    edge, = [record for record in records if record["record_type"] == "dependency_edge"]
 
-    violation = _check(boundary_rules=(ROUTING_RULE,), references=references)[0]
-    record = violation.to_dict()
-
-    assert record["record_type"] == "architecture_violation"
     assert record["rule_id"] == "presentation_routing_via_coordinator"
-    assert record["caller"] == "static/js/object_window.js"
+    assert record["caller"] == record["source_path"] == "static/js/object_window.js"
     assert record["callee"] == "window.ReyEmbeddedHost.mount"
     assert record["source_line"] == 62
-    assert record["evidence_record_ids"]
+    assert record["record_id"] == "violation:presentation_routing_via_coordinator:static/js/object_window.js:62:0"
+    assert record["edge_kind"] == EDGE_KIND_GLOBAL_REFERENCE
+    assert record["evidence_record_ids"] == [edge["record_id"]]
 
 
 def test_guards_are_deterministically_ordered() -> None:
@@ -166,13 +191,26 @@ def test_guards_are_deterministically_ordered() -> None:
     assert [v.source_path for v in first] == ["frontend/src/a.ts", "static/js/b.js"]
 
 
-def test_a_comment_cannot_be_an_offender() -> None:
+def test_a_comment_cannot_be_an_offender(tmp_path: Path) -> None:
     """Guards run over parsed references, so commented text yields no edge.
 
     The mechanism this replaces matched file text, where a commented-out call
     reads exactly like a real one.
     """
-    assert _check(boundary_rules=(ROUTING_RULE,), references=[]) == []
+    source = tmp_path / "static/js/object_window.js"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "// window.ReyEmbeddedHost.mount();\nwindow.ReyEmbeddedHost.mount();\n",
+        encoding="utf-8",
+    )
+    rules = _rules(language_by_extension={".js": "JavaScript"},
+                   rule_sets={"architecture_rules": (ROUTING_RULE,)})
+    records = build_repository_map(tmp_path, rules, None).records
+
+    assert [(record["source_line"], record["callee"]) for record in records
+            if record["record_type"] == "architecture_violation"] == [
+        (2, "window.ReyEmbeddedHost.mount"),
+    ]
 
 
 PUBLICATION_RULE = PublicationRule(
@@ -337,7 +375,7 @@ def test_a_central_owner_may_hold_the_decision() -> None:
     assert [v.source_path for v in violations] == ["frontend/src/panels/info_panel.ts"]
 
 
-def test_minimum_branch_count_narrows_a_rule() -> None:
+def test_minimum_branch_count_narrows_a_rule(tmp_path: Path) -> None:
     """A rule can target wide dispatch without flagging a two-way choice."""
     rule = DispatcherRule(
         rule_id="wide_dispatch_only",
@@ -345,9 +383,23 @@ def test_minimum_branch_count_narrows_a_rule() -> None:
         scope_path_globs=("frontend/src/*",),
         minimum_branch_count=5,
     )
-    dispatchers = [_dispatcher("frontend/src/a.ts", "kind", branches=3)]
+    frontend = tmp_path / "frontend/src"
+    frontend.mkdir(parents=True)
+    for count in (4, 5):
+        cases = "\n".join(f"case '{value}': return {value};" for value in range(count))
+        (frontend / f"choice{count}.js").write_text(
+            f"function pick(kind) {{ switch (kind) {{\n{cases}\n}} }}\n", encoding="utf-8",
+        )
+    rules = _rules(language_by_extension={".js": "JavaScript"},
+                   rule_sets={"dispatcher_rules": (rule,)})
+    records = build_repository_map(tmp_path, rules, None).records
 
-    assert _check(dispatcher_rules=(rule,), dispatchers=dispatchers) == []
+    assert [(record["source_path"], record["branch_count"]) for record in records
+            if record["record_type"] == "dispatcher"] == [
+        ("frontend/src/choice4.js", 4), ("frontend/src/choice5.js", 5),
+    ]
+    assert [record["source_path"] for record in records
+            if record["record_type"] == "architecture_violation"] == ["frontend/src/choice5.js"]
 
 
 def test_policy_decides_the_vocabulary_not_the_scanner() -> None:
@@ -357,13 +409,12 @@ def test_policy_decides_the_vocabulary_not_the_scanner() -> None:
     assert _check(dispatcher_rules=(), dispatchers=dispatchers) == []
 
 
-def test_a_fifth_family_needs_only_an_implementation_and_a_registration() -> None:
+def test_a_fifth_family_needs_only_an_implementation_and_a_registration(tmp_path, monkeypatch) -> None:
     """The extension cost is the whole point of the registry.
 
     Nothing central names a family: this adds one without touching the
     evaluator, the loader, or ScanRules.
     """
-    from rey_lib.repository_map.records import ScanRules
     from rey_lib.repository_map.rule_families import RULE_FAMILIES, Evidence, RuleFamily
 
     def build(entries):
@@ -371,43 +422,59 @@ def test_a_fifth_family_needs_only_an_implementation_and_a_registration() -> Non
         return tuple(entry["rule_id"] for entry in entries)
 
     def evaluate(rules, evidence: Evidence):
-        """Flag any inventoried file when the family is declared."""
+        """Flag an extracted call when the fixture rule is declared."""
         return [
             ViolationRecord(
-                source_path=record.path,
-                source_line=0,
-                source_column=0,
+                source_path=record.source_path,
+                source_line=record.source_line,
+                source_column=record.source_column,
                 rule_id=rule_id,
-                caller=record.path,
-                callee=record.path,
-                edge_kind="fixture",
+                caller=record.source_path,
+                callee=record.to,
+                edge_kind=record.edge_kind,
+                evidence_record_ids=(record.record_id,),
             )
             for rule_id in rules
-            for record in evidence.files
+            for record in evidence.references
+            if record.edge_kind == EDGE_KIND_CALL
         ]
 
     family = RuleFamily("fixture_rules", build, evaluate)
-    parsed = {"fixture_rules": [{"rule_id": "fixture_rule"}]}
+    families = (*RULE_FAMILIES, family)
+    parsed = {"fixture_rules": [{"rule_id": "fixture_rule"}],
+              "language_by_extension": {".js": "JavaScript"}}
+    (tmp_path / "a.js").write_text("work();\n", encoding="utf-8")
 
     # Loading goes through the registry, so the new family loads unchanged.
-    loaded = ScanRules.from_mapping(parsed, (*RULE_FAMILIES, family))
+    loaded = ScanRules.from_mapping(parsed, families)
     assert loaded.rules_for("fixture_rules") == ("fixture_rule",)
     assert loaded.declares_any_policy is True
 
     # Evaluation goes through the registry too.
-    violations = evaluate(loaded.rules_for("fixture_rules"), Evidence(files=[_file("a.js")]))
-    assert [v.rule_id for v in violations] == ["fixture_rule"]
+    monkeypatch.setattr(boundaries, "RULE_FAMILIES", families)
+    records = build_repository_map(tmp_path, loaded, None).records
+    assert [(record["rule_id"], record["caller"], record["callee"]) for record in records
+            if record["record_type"] == "architecture_violation"] == [("fixture_rule", "a.js", "work")]
 
 
-def test_no_central_module_names_a_concrete_family() -> None:
+def test_no_central_module_names_a_concrete_family(tmp_path: Path) -> None:
     """The evaluator and the loader iterate; they do not enumerate."""
-    from pathlib import Path
+    from rey_lib.repository_map.rule_families import RULE_FAMILIES
 
-    root = Path(__file__).resolve().parents[1] / "rey_lib" / "repository_map"
-    evaluator = (root / "boundaries.py").read_text(encoding="utf-8")
-    loader = (root / "records.py").read_text(encoding="utf-8")
+    root = Path(boundaries.__file__).parent
+    family_keys = {family.config_key for family in RULE_FAMILIES}
+    for name in ("boundaries.py", "records.py"):
+        tree = ast.parse((root / name).read_text(encoding="utf-8"))
+        literals = {node.value for node in ast.walk(tree)
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        assert family_keys.isdisjoint(literals), name
 
-    for name in ("architecture_rules", "publication_rules", "presence_rules", "dispatcher_rules"):
-        assert name not in evaluator, f"{name} is named in the central evaluator"
-        assert name not in loader, f"{name} is named in the central loader"
-    assert "violations.extend(family.evaluate(" in evaluator
+    (tmp_path / "removed.js").write_text("retired();\n", encoding="utf-8")
+    loaded = ScanRules.from_mapping({
+        "presence_rules": [{"rule_id": "stay_removed", "forbidden_path_globs": ["removed.js"],
+                            "forbidden_entry_point_globs": []}],
+        "language_by_extension": {".js": "JavaScript"},
+    }, RULE_FAMILIES)
+    records = build_repository_map(tmp_path, loaded, None).records
+    assert [(record["rule_id"], record["callee"]) for record in records
+            if record["record_type"] == "architecture_violation"] == [("stay_removed", "removed.js")]
