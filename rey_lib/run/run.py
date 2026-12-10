@@ -139,6 +139,7 @@ class Execution:
         status: str = RUNNING,
         started_at: str = "",
         finished_at: str = "",
+        parent: Optional["Execution"] = None,
     ) -> None:
         """Bind an identity to the Control that recorded it.
 
@@ -163,6 +164,10 @@ class Execution:
             The launch request, recorded once at creation.
         status, started_at, finished_at : str
             Lifecycle facts as the manifest holds them.
+        parent : Execution | None
+            The execution that owns this one, for a child execution. It is the owner
+            this one answers to; the parent holds this one only once :meth:`start`
+            registers it, after the execution is complete.
         """
         self.run_id = int(run_id)
         self._control = control
@@ -191,7 +196,7 @@ class Execution:
         #: that owns this one (``start(parent=...)``): a parent projects its
         #: children, each with its own identity and output.
         self._children: list["Execution"] = []
-        self._parent: Optional["Execution"] = None
+        self._parent: Optional["Execution"] = parent
         #: Told after every write to, and settlement of, this execution or any it
         #: owns (:meth:`observe`).
         self._observers: list[Callable[["Execution"], None]] = []
@@ -222,7 +227,9 @@ class Execution:
         launch does and everything downstream receives the result. A failure
         here is a failure to start: there is no id to run under, so it raises
         rather than degrading to an unrecorded execution. The instance is built
-        by ``cls`` with the constructor keywords above.
+        by ``cls`` with the constructor keywords above, ``parent`` included, and
+        is registered with its parent only once it is built: a parent never holds
+        an execution its class has not finished constructing.
 
         Parameters
         ----------
@@ -275,10 +282,11 @@ class Execution:
             app_name=app_name,
             parent_run_id=parent_run_id,
             settings=settings,
+            parent=parent,
         )
         if parent is not None:
-            # The parent owns its child executions: it holds and projects them.
-            execution._parent = parent
+            # The parent owns its child executions: it holds and projects them, and
+            # holds this one only now that its class has finished constructing it.
             with parent._stdout_guard:
                 parent._children.append(execution)
         return execution
@@ -541,27 +549,70 @@ class AppExecute(Execution):
     #: it stands for.
     TERMINATION_EXIT_CODES: dict[str, int] = {SUCCEEDED: 0, ABORTED: 143}
 
-    def __init__(self, **execution: Any) -> None:
+    def __init__(
+        self,
+        *,
+        run_id: int,
+        control: Any,
+        subject_type: str = "",
+        subject_id: str = "",
+        subject_name: str = "",
+        app_name: str = "",
+        parent_run_id: Optional[int] = None,
+        settings: Optional[dict[str, Any]] = None,
+        status: str = Execution.RUNNING,
+        started_at: str = "",
+        finished_at: str = "",
+        parent: Optional["AppExecute"] = None,
+    ) -> None:
         """Construct the execution, then the state only an application operation has.
 
         Parameters
         ----------
-        **execution : Any
-            What :class:`Execution` is constructed with: ``run_id`` and ``control``, and
-            optionally the subject, ``app_name``, ``parent_run_id``, ``settings`` and the
-            lifecycle facts. This class takes nothing of its own at construction.
+        run_id : int
+            The manifest's ``run_manifest_id``.
+        control : Any
+            The ``Control`` this run reaches its manifest through.
+        subject_type, subject_id, subject_name : str
+            What ran -- kind, identifier and display name. Creation facts,
+            supplied by the launch site, never recovered later from evidence.
+        app_name : str
+            The executing owner, which is not the subject.
+        parent_run_id : int | None
+            The run this one belongs to, for a child execution.
+        settings : dict | None
+            The launch request, recorded once at creation.
+        status, started_at, finished_at : str
+            Lifecycle facts as the manifest holds them.
+        parent : AppExecute | None
+            The Run that owns this one, for a child execution. A child works in its
+            parent's ``apply``, ``data``, ``metadata`` and ``log``: they are its own
+            from construction, before its parent holds it.
         """
-        super().__init__(**execution)
+        super().__init__(
+            run_id=run_id,
+            control=control,
+            subject_type=subject_type,
+            subject_id=subject_id,
+            subject_name=subject_name,
+            app_name=app_name,
+            parent_run_id=parent_run_id,
+            settings=settings,
+            status=status,
+            started_at=started_at,
+            finished_at=finished_at,
+            parent=parent,
+        )
         #: The execution context a step's handler receives (backlog 950).
         #: False is a dry run. A child Run started with ``parent`` works in its
         #: parent's ``data`` and ``metadata``: what one step writes, a later
-        #: step under the same parent reads.
-        self.apply: bool = False
-        self.data: dict[str, Any] = {}
-        self.metadata: dict[str, Any] = {}
+        #: step under the same parent reads. They are the same objects, not copies.
+        self.apply: bool = parent.apply if parent is not None else False
+        self.data: dict[str, Any] = parent.data if parent is not None else {}
+        self.metadata: dict[str, Any] = parent.metadata if parent is not None else {}
         #: The RunLog this run's records are written through. A child Run
         #: started with ``parent`` writes through its parent's.
-        self.log: Any = None
+        self.log: Any = parent.log if parent is not None else None
         #: The STEP_FAILURE record id when the step failed in execution.
         self.failure_record_id: Any = None
         #: The batch step this Run's step opened, and closes (#1989). This Run's
@@ -594,11 +645,11 @@ class AppExecute(Execution):
     ) -> "AppExecute":
         """Record a starting run and return it, with the execution inputs it works in.
 
-        :meth:`Execution.start` records the run, carries the id it was given and
-        registers the run with its parent. This adds what an application operation
-        works in: a child Run works in its parent's ``apply``, ``data``, ``metadata``
-        and ``log``, and a Run whose launcher holds them apart from any parent is
-        given them (#2340).
+        :meth:`Execution.start` records the run, builds it with its parent and
+        registers it with the parent once it is built. A child Run works in its
+        parent's ``apply``, ``data``, ``metadata`` and ``log`` from construction; a
+        Run whose launcher holds them apart from any parent is given them here
+        (#2340).
 
         Parameters
         ----------
@@ -643,13 +694,6 @@ class AppExecute(Execution):
             settings=settings,
             parent=parent,
         )
-        if parent is not None:
-            # The same objects, not copies: working data and metadata written
-            # by one child are what a later child of the same parent reads.
-            run.apply = parent.apply
-            run.data = parent.data
-            run.metadata = parent.metadata
-            run.log = parent.log
         for name, value in given.items():
             setattr(run, name, value)
         return run

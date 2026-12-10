@@ -9,6 +9,7 @@ implementation -- so existing callers are unchanged.
 from __future__ import annotations
 
 import ast
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,16 @@ _OWN_STATE = ["apply", "batch_step_id", "data", "failure_record_id", "log", "log
               "log_parent_run_log_id", "metadata", "step_sequence"]
 _INHERITED = ["__repr__", "finish", "write", "observe", "unobserve", "notify", "state",
               "rollback_available", "projection"]
+#: The explicit constructor contract: each keyword-only parameter with its annotation and
+#: default as the source writes them (the eleven of the accepted baseline d51ac2a, and the
+#: one optional ``parent`` by which a child is given the execution that owns it).
+_CONSTRUCTOR = [
+    ("run_id", "int", None), ("control", "Any", None),
+    ("subject_type", "str", "''"), ("subject_id", "str", "''"), ("subject_name", "str", "''"),
+    ("app_name", "str", "''"), ("parent_run_id", "Optional[int]", "None"),
+    ("settings", "Optional[dict[str, Any]]", "None"), ("status", "str", "Execution.RUNNING"),
+    ("started_at", "str", "''"), ("finished_at", "str", "''"),
+    ("parent", "Optional['AppExecute']", "None")]
 
 
 class _Manifest:
@@ -40,6 +51,21 @@ class _Manifest:
 
     def get_run_manifest(self, run_id: int) -> dict[str, Any] | None:
         return self.row
+
+
+class _Publication(list):
+    """A parent's collection of children that records the child at the instant it is published."""
+
+    def __init__(self, parent: AppExecute) -> None:
+        super().__init__()
+        self.parent = parent
+        self.seen: list[tuple[Any, ...]] = []
+
+    def append(self, child: Any) -> None:
+        self.seen.append((child.apply, child.data is self.parent.data,
+                          child.metadata is self.parent.metadata, child.log is self.parent.log,
+                          child._parent is self.parent, child in self))
+        super().append(child)
 
 
 def test_run_is_literally_app_execute() -> None:
@@ -113,10 +139,37 @@ def test_the_constructor_builds_the_execution_then_assigns_only_its_own_state() 
         if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
         and target.value.id == "self")
 
+    called = constructor.body[1].value
+
     assert [argument.arg for argument in constructor.args.args] == ["self"]
-    assert constructor.args.kwarg is not None and constructor.args.kwarg.arg == "execution"
-    assert ast.unparse(constructor.body[1]) == "super().__init__(**execution)"
+    assert constructor.args.vararg is None and constructor.args.kwarg is None
+    assert ast.unparse(called.func) == "super().__init__" and called.args == []
+    assert [(one.arg, ast.unparse(one.value)) for one in called.keywords] == [
+        (name, name) for name, _annotation, _default in _CONSTRUCTOR]
     assert assigned == _OWN_STATE
+
+
+def test_the_constructor_declares_the_explicit_typed_keyword_only_contract() -> None:
+    constructor = next(node for node in _OWN_METHODS if node.name == "__init__")
+    declared = [(argument.arg, ast.unparse(argument.annotation),
+                 None if default is None else ast.unparse(default))
+                for argument, default in zip(constructor.args.kwonlyargs,
+                                             constructor.args.kw_defaults)]
+    parameters = inspect.signature(AppExecute.__init__).parameters
+    inherited = inspect.signature(Execution.__init__).parameters
+
+    assert declared == _CONSTRUCTOR
+    assert ast.unparse(constructor.returns) == "None"
+    assert [name for name in parameters if name != "self"] == [name for name, *_ in _CONSTRUCTOR]
+    assert all(parameter.kind is inspect.Parameter.KEYWORD_ONLY
+               for name, parameter in parameters.items() if name != "self")
+    assert [name for name, parameter in parameters.items()
+            if parameter.default is inspect.Parameter.empty and name != "self"] == [
+        "run_id", "control"]
+    assert [(name, parameter.kind, parameter.default) for name, parameter in parameters.items()
+            if name != "self"] == [
+        (name, parameter.kind, parameter.default) for name, parameter in inherited.items()
+        if name != "self"]
 
 
 def test_the_class_has_no_nested_function_lambda_static_method_or_forwarding_method() -> None:
@@ -177,6 +230,32 @@ def test_a_child_works_in_the_execution_inputs_of_its_parent() -> None:
     assert child.apply is True
     assert child.data is parent.data and child.metadata is parent.metadata
     assert child.log is parent.log
+
+
+def test_a_child_is_complete_when_its_parent_first_holds_it() -> None:
+    control = RecordingControl()
+    parent = AppExecute.start(control, subject_type="workflow", subject_id="w")
+    parent.apply, parent.data, parent.metadata, parent.log = True, {"a": 1}, {"b": 2}, object()
+    parent._children = _Publication(parent)
+
+    child = AppExecute.start(control, subject_type="step", subject_id="s", parent=parent)
+
+    assert parent._children.seen == [(True, True, True, True, True, False)]
+    assert list(parent._children) == [child]
+
+
+def test_a_child_constructed_with_a_parent_works_in_its_context_but_the_parent_does_not_hold_it(
+) -> None:
+    control = RecordingControl()
+    parent = AppExecute(run_id=1, control=control)
+    parent.apply, parent.data, parent.metadata, parent.log = True, {"a": 1}, {"b": 2}, object()
+
+    child = AppExecute(run_id=2, control=control, parent=parent)
+
+    assert child._parent is parent and child.apply is True
+    assert child.data is parent.data and child.metadata is parent.metadata
+    assert child.log is parent.log
+    assert parent.projection()["children"] == []
 
 
 def test_execution_inputs_are_given_to_a_run_that_has_no_parent_and_are_the_same_objects() -> None:

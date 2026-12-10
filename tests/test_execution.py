@@ -165,6 +165,26 @@ class _Derived(Execution):
     """A class that inherits the base without adding anything."""
 
 
+class _Completing(Execution):
+    """A class that finishes its own construction after the base has constructed."""
+
+    def __init__(self, **facts: Any) -> None:
+        super().__init__(**facts)
+        self.completed = True
+
+
+class _Registrations(list):
+    """A parent's collection of children that records whether each child was complete."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.complete: list[bool] = []
+
+    def append(self, child: Any) -> None:
+        self.complete.append(getattr(child, "completed", False))
+        super().append(child)
+
+
 def _started(control: Optional[_Control] = None,
              parent: Optional[Execution] = None, **facts: Any) -> Execution:
     return Execution.start(control or _Control(), subject_type="app",
@@ -286,6 +306,7 @@ def test_an_execution_is_constructed_by_keyword_with_the_defaults_of_a_running_o
     assert execution.status == "RUNNING"
     assert (execution.started_at, execution.finished_at) == ("", "")
     assert (execution.detail, execution.error, execution.artifacts) == ("", None, [])
+    assert execution._parent is None
 
 
 def test_the_identity_is_an_integer_and_is_given_by_keyword_only() -> None:
@@ -758,6 +779,30 @@ def test_an_execution_that_is_not_owned_has_no_parent() -> None:
 
     assert execution.parent_run_id is None
     assert execution.projection()["parent_run_id"] is None
+
+
+def test_an_execution_constructed_with_its_owner_holds_it_and_the_owner_does_not_hold_it_yet(
+) -> None:
+    owner = Execution(run_id=1, control=_Control())
+
+    owned = Execution(run_id=2, control=_Control(), parent=owner)
+
+    assert owned._parent is owner
+    assert owner._children == []
+    assert owner.projection()["children"] == []
+
+
+def test_a_child_is_registered_only_after_its_class_has_finished_constructing_it() -> None:
+    control = _Control()
+    parent = _started(control)
+    parent._children = _Registrations()
+
+    first = _Completing.start(control, subject_type="app", subject_id="a", parent=parent)
+    second = _Completing.start(control, subject_type="app", subject_id="b", parent=parent)
+
+    assert parent._children.complete == [True, True]
+    assert list(parent._children) == [first, second]
+    assert first._parent is parent and second._parent is parent
 
 
 def test_a_child_that_cannot_be_recorded_is_not_registered_with_its_parent() -> None:
