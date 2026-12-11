@@ -1,1 +1,0 @@
-SELECT v FROM t ORDER BY v

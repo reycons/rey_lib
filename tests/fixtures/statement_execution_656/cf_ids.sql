@@ -1,1 +1,0 @@
-SELECT id FROM cf ORDER BY id;

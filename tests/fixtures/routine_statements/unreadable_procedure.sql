@@ -1,1 +1,0 @@
-CREATE PROCEDURE app.p_x() LANGUAGE plpgsql AS $$ BEGIN IF; END $$
