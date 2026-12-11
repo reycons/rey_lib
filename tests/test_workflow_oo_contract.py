@@ -1645,6 +1645,9 @@ def test_a_refused_structural_edit_reports_nothing(build: _Build) -> None:
     notified: list[Optional[str]] = []
     workflow.observe(SimpleNamespace(
         changed=lambda _told, notification=None: notified.append(notification)))
+    # The topology as its owner states it: the Workflow's working definition -- its processes
+    # and each process's steps in order; equal definitions are the same working state.
+    topology = workflow.configured_definition()
 
     for refused in (lambda: process.add_step("d", "a"),
                     lambda: process.remove_step("missing"),
@@ -1653,12 +1656,16 @@ def test_a_refused_structural_edit_reports_nothing(build: _Build) -> None:
                     lambda: workflow.move_step_to_process("a", process, process, 0)):
         with pytest.raises(AppError):
             refused()
+        # Each refusal leaves the topology as it was, not only unannounced.
+        assert workflow.configured_definition() == topology
 
     assert notified == []
 
     process.add_step("d", "new")
 
     assert notified == [None]
+    assert [step["name"] for step in workflow.configured_definition()["processes"][0]["steps"]] \
+        == ["a", "new"]
 
 
 # --- A complete structural operation is stated once, by its owner (#2513) ----------------
