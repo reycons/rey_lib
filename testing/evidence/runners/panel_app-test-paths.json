@@ -1,0 +1,12 @@
+{
+  "python": [
+    "tests/test_serve.py"
+  ],
+  "js": [],
+  "other": [],
+  "metadata": {
+    "pyproject.toml": [
+      "requires-python = \">=3.11\""
+    ]
+  }
+}

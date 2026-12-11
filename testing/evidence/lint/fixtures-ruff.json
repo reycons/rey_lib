@@ -1,0 +1,262 @@
+[
+  {
+    "cell": null,
+    "code": "SLF001",
+    "end_location": {
+      "column": 29,
+      "row": 6
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/rey_lib/rey_lib/config/bootstrap.py",
+    "fix": null,
+    "location": {
+      "column": 9,
+      "row": 6
+    },
+    "message": "Private member accessed: `_configure`",
+    "name": "private-member-access",
+    "noqa_row": 6,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/private-member-access"
+  },
+  {
+    "cell": null,
+    "code": "TID251",
+    "end_location": {
+      "column": 40,
+      "row": 6
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/rey_lib/rey_lib/logs/app_logger.py",
+    "fix": null,
+    "location": {
+      "column": 23,
+      "row": 6
+    },
+    "message": "`logging.getLogger` is banned: logging only through AppLogger (hook rows 27)",
+    "name": "banned-api",
+    "noqa_row": 6,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/banned-api"
+  },
+  {
+    "cell": null,
+    "code": "BLE001",
+    "end_location": {
+      "column": 25,
+      "row": 18
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/sample/operations.py",
+    "fix": null,
+    "location": {
+      "column": 16,
+      "row": 18
+    },
+    "message": "Do not catch blind exception: `Exception`",
+    "name": "catch-exception-or-base-exception",
+    "noqa_row": 18,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/catch-exception-or-base-exception"
+  },
+  {
+    "cell": null,
+    "code": "E722",
+    "end_location": {
+      "column": 15,
+      "row": 25
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/sample/operations.py",
+    "fix": null,
+    "location": {
+      "column": 9,
+      "row": 25
+    },
+    "message": "Do not use bare `except`",
+    "name": "bare-except",
+    "noqa_row": 25,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/bare-except"
+  },
+  {
+    "cell": null,
+    "code": "TID251",
+    "end_location": {
+      "column": 28,
+      "row": 30
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/sample/operations.py",
+    "fix": null,
+    "location": {
+      "column": 9,
+      "row": 30
+    },
+    "message": "`logging.basicConfig` is banned: logging config only in app_logger (hook rows 27)",
+    "name": "banned-api",
+    "noqa_row": 30,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/banned-api"
+  },
+  {
+    "cell": null,
+    "code": "TID251",
+    "end_location": {
+      "column": 26,
+      "row": 31
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/sample/operations.py",
+    "fix": null,
+    "location": {
+      "column": 9,
+      "row": 31
+    },
+    "message": "`logging.getLogger` is banned: logging only through AppLogger (hook rows 27)",
+    "name": "banned-api",
+    "noqa_row": 31,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/banned-api"
+  },
+  {
+    "cell": null,
+    "code": "SLF001",
+    "end_location": {
+      "column": 29,
+      "row": 33
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/sample/operations.py",
+    "fix": null,
+    "location": {
+      "column": 9,
+      "row": 33
+    },
+    "message": "Private member accessed: `_configure`",
+    "name": "private-member-access",
+    "noqa_row": 33,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/private-member-access"
+  },
+  {
+    "cell": null,
+    "code": "SLF001",
+    "end_location": {
+      "column": 39,
+      "row": 34
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/sample/operations.py",
+    "fix": null,
+    "location": {
+      "column": 9,
+      "row": 34
+    },
+    "message": "Private member accessed: `_configure`",
+    "name": "private-member-access",
+    "noqa_row": 34,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/private-member-access"
+  },
+  {
+    "cell": null,
+    "code": "T201",
+    "end_location": {
+      "column": 14,
+      "row": 35
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/sample/operations.py",
+    "fix": {
+      "applicability": "unsafe",
+      "edits": [
+        {
+          "content": "",
+          "end_location": {
+            "column": 1,
+            "row": 36
+          },
+          "location": {
+            "column": 1,
+            "row": 35
+          }
+        }
+      ],
+      "message": "Remove `print`"
+    },
+    "location": {
+      "column": 9,
+      "row": 35
+    },
+    "message": "`print` found",
+    "name": "print",
+    "noqa_row": 35,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/print"
+  },
+  {
+    "cell": null,
+    "code": "T201",
+    "end_location": {
+      "column": 10,
+      "row": 2
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/sample/tests/test_output.py",
+    "fix": {
+      "applicability": "unsafe",
+      "edits": [
+        {
+          "content": "",
+          "end_location": {
+            "column": 1,
+            "row": 3
+          },
+          "location": {
+            "column": 1,
+            "row": 2
+          }
+        }
+      ],
+      "message": "Remove `print`"
+    },
+    "location": {
+      "column": 5,
+      "row": 2
+    },
+    "message": "`print` found",
+    "name": "print",
+    "noqa_row": 2,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/print"
+  },
+  {
+    "cell": null,
+    "code": "BLE001",
+    "end_location": {
+      "column": 21,
+      "row": 7
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/workflow_app/workflow_app/serve.py",
+    "fix": null,
+    "location": {
+      "column": 12,
+      "row": 7
+    },
+    "message": "Do not catch blind exception: `Exception`",
+    "name": "catch-exception-or-base-exception",
+    "noqa_row": 7,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/catch-exception-or-base-exception"
+  },
+  {
+    "cell": null,
+    "code": "BLE001",
+    "end_location": {
+      "column": 21,
+      "row": 14
+    },
+    "filename": "/tmp/rey_eval/work/wave2-codex/2684/fixtures/apps/workflow_app/workflow_app/serve.py",
+    "fix": null,
+    "location": {
+      "column": 12,
+      "row": 14
+    },
+    "message": "Do not catch blind exception: `Exception`",
+    "name": "catch-exception-or-base-exception",
+    "noqa_row": 14,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/catch-exception-or-base-exception"
+  }
+]

@@ -1,0 +1,15 @@
+{
+  "24_true_predicate": "CREATE VIEW live_items AS\nSELECT item_id\nFROM sample_item\nWHERE 1 = 1;\n",
+  "24_filtered_view": "CREATE VIEW live_items AS\nSELECT item_id\nFROM sample_item\nWHERE enabled;\n",
+  "24_join_subquery": "CREATE VIEW live_items AS\nSELECT item.item_id\nFROM sample_item AS item\nJOIN (SELECT tag.item_id FROM sample_tag AS tag WHERE tag.active) AS selected\nON item.item_id = selected.item_id;\n",
+  "24_cte": "CREATE VIEW live_items AS\nWITH selected AS (\n\tSELECT item_id\n\tFROM sample_tag\n\tWHERE active\n)\nSELECT item.item_id\nFROM sample_item AS item\nJOIN selected ON item.item_id = selected.item_id;\n",
+  "24_inline_ids": "CREATE VIEW live_items AS\nSELECT item_id\nFROM sample_item\nWHERE item_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20);\n",
+  "24_projection_union": "CREATE VIEW all_items AS\nSELECT item_id\n\t, name\nFROM sample_item\nUNION ALL\nSELECT item_id\n\t, name\nFROM archive_item;\n",
+  "24_recursive_control": "CREATE VIEW item_paths AS\nWITH RECURSIVE nodes AS (\n\tSELECT item_id\n\tFROM sample_item\n\tWHERE parent_id IS NULL\n\tUNION ALL\n\tSELECT child.item_id\n\tFROM sample_item AS child\n\tJOIN nodes ON child.parent_id = nodes.item_id\n)\nSELECT item_id\nFROM nodes;\n",
+  "145_set_based": "BEGIN;\nUPDATE sample_item AS item\nSET enabled = true\nFROM sample_change AS change\nWHERE item.item_id = change.item_id;\nCOMMIT;\n",
+  "145_row_loop": "DO $$\nDECLARE entry record;\nBEGIN\n  FOR entry IN SELECT item_id FROM sample_change LOOP\n    UPDATE sample_item SET enabled = true WHERE item_id = entry.item_id;\n  END LOOP;\nEND;\n$$;\n",
+  "145_text_cast_join": "CREATE VIEW live_items AS\nSELECT item.item_id\nFROM sample_item AS item\nJOIN sample_change AS change ON item.item_id::text = change.item_id::text;\n",
+  "145_correlated_lookup": "CREATE VIEW live_items AS\nSELECT item.item_id\n\t, (SELECT count(*) FROM sample_change AS change WHERE change.item_id = item.item_id) AS change_count\nFROM sample_item AS item;\n",
+  "145_native_id_join": "CREATE VIEW live_items AS\nSELECT item.item_id\nFROM sample_item AS item\nJOIN sample_change AS change ON item.item_id = change.item_id;\n",
+  "invalid_ddl_control": "CREATE TABLE sample_item (item_id bigint, ;\n"
+}

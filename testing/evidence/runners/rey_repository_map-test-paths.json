@@ -1,0 +1,29 @@
+{
+  "python": [
+    "tests/test_check_bindings_command.py",
+    "tests/test_code_schema_surface.py",
+    "tests/test_codex_rule_gate.py",
+    "tests/test_estate_host.py",
+    "tests/test_index_codebase_publication.py",
+    "tests/test_investigation.py",
+    "tests/test_publish_architecture_generation.py",
+    "tests/test_published_workflow_surface.py",
+    "tests/test_rule_gate.py",
+    "tests/test_serve.py",
+    "tests/test_snapshot_boundary.py",
+    "tests/test_violation_reporting.py"
+  ],
+  "js": [],
+  "other": [],
+  "metadata": {
+    "pyproject.toml": [
+      "requires-python = \">=3.11\"",
+      "# app still runs as {venv}/bin/python {app_path}/main.py."
+    ],
+    "requirements.txt": [
+      "# Testing",
+      "pytest==8.2.0",
+      "pytest-mock==3.14.0"
+    ]
+  }
+}

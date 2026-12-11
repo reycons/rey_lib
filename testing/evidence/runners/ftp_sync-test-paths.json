@@ -1,0 +1,20 @@
+{
+  "python": [
+    "tests/ftp_sync/test_rule79_ownership.py",
+    "tests/ftp_sync/test_state_manager.py",
+    "tests/ftp_sync/test_sync_engine.py"
+  ],
+  "js": [],
+  "other": [],
+  "metadata": {
+    "pyproject.toml": [
+      "requires-python = \">=3.11\"",
+      "# app still runs as {venv}/bin/python {app_path}/main.py."
+    ],
+    "requirements.txt": [
+      "# Testing",
+      "pytest==8.2.0",
+      "pytest-mock==3.14.0"
+    ]
+  }
+}

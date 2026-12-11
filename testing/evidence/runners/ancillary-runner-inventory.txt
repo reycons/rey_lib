@@ -1,0 +1,1 @@
+rey_lib integration/proof inventory (selection for review, names not inferred scope) tests/test_postgres_bulk_insert.py, tests/test_postgres_oauth.py, tests/test_postgres_page_filters.py, tests/test_postgres_staging_contract.py, tests/test_postgres_view_dependencies.py

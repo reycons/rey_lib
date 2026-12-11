@@ -1,0 +1,28 @@
+{
+  "python": [
+    "tests/test_ai_defect_regressions_hosted.py",
+    "tests/test_ai_oo_contract_hosted.py",
+    "tests/test_control_database.py",
+    "tests/test_experience_publication.py",
+    "tests/test_presentation_opening.py",
+    "tests/test_serve.py",
+    "tests/test_serve_context.py",
+    "tests/test_serve_engines.py",
+    "tests/test_serve_origin.py",
+    "tests/test_serve_real_database.py",
+    "tests/test_serve_select.py",
+    "tests/test_workbench_conversation.py"
+  ],
+  "js": [],
+  "other": [],
+  "metadata": {
+    "pyproject.toml": [
+      "requires-python = \">=3.11\"",
+      "# app runs as {venv}/bin/python {app_path}/main.py."
+    ],
+    "requirements.txt": [
+      "python-dotenv==1.2.2",
+      "pytest==9.0.3"
+    ]
+  }
+}

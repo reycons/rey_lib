@@ -1,0 +1,84 @@
+ai_app 82b9a6c2d3c95abf713bd82fe63aae2534a28a9c py 12 js/ts 0 other 0
+  configs pyproject.toml, requirements.txt, tests/conftest.py
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["python-dotenv==1.2.2", "pytest==9.0.3"]}
+data_engine 3bb82a4b5e66b92883bfcdeb5df54b30e26c9867 py 37 js/ts 0 other 0
+  configs pyproject.toml, requirements.txt, tests/file_operator/conftest.py, tests/rey_loader/conftest.py
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["python-dotenv==1.2.2", "pytest==9.0.3", "pytest-mock>=3.14.0"]}
+ftp_sync 60a8b4920ad186813494735fa9e36c9ed0655e06 py 3 js/ts 0 other 0
+  configs pyproject.toml, requirements.txt, tests/conftest.py
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["# Testing", "pytest==8.2.0", "pytest-mock==3.14.0"]}
+panel_app b300c1ee6ab1349039b39a0e30dbd6a1ad9873b6 py 1 js/ts 0 other 0
+  configs pyproject.toml
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\""]}
+rey_analyzer 17f77449b954d85770a4810793b2d231da8d2cad py 0 js/ts 0 other 0
+  configs
+  Python dirs
+  JS dirs
+  other paths
+  runner declarations {}
+rey_bff b1549b8d8a85b3aa02cf3d5fa6781d11a0b9d18f py 23 js/ts 0 other 0
+  configs pyproject.toml
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."]}
+rey_console 7d4dc64bf07aac18df86c456129b2dabac8d3d81 py 16 js/ts 161 other 0
+  configs package.json, pyproject.toml, vitest.config.ts
+  Python dirs tests
+  JS dirs tests
+  other paths
+  runner declarations {"package.json": {"scripts": {"build": "vite build", "typecheck": "tsc --noEmit", "test": "vitest run"}}, "pyproject.toml": ["requires-python = \">=3.11\""], "vitest.config.ts": ["import { defineConfig } from \"vitest/config\";", "  test: {", "    include: [\"tests/frontend/**/*.test.ts?(x)\"],", "    // Container test policy (#448): DOM workers must not scale with host CPUs."]}
+rey_db_admin 8ccabb8985ca469d28303296a043e9ff92530ffb py 12 js/ts 0 other 9
+  configs pyproject.toml, requirements.txt, tests/conftest.py
+  Python dirs tests
+  JS dirs
+  other paths tests/rey_db_admin/fixtures/recreate_656/duckdb/01_table_rows_view.sql, tests/rey_db_admin/fixtures/recreate_656/duckdb/02_count_through_view.sql, tests/rey_db_admin/fixtures/recreate_656/duckdb/checks/count_t.sql, tests/rey_db_admin/fixtures/recreate_656/duckdb/checks/count_u.sql, tests/rey_db_admin/fixtures/recreate_656/failure/01_first.sql, tests/rey_db_admin/fixtures/recreate_656/failure/02_fails.sql, tests/rey_db_admin/fixtures/recreate_656/failure/03_never_reached.sql, tests/rey_db_admin/fixtures/recreate_656/stand_in/01_view_edited_after_export.sql, tests/rey_db_admin/fixtures/recreate_656/stand_in/02_function_dollar_quoted.sql
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["# Testing", "pytest==8.2.0", "pytest-mock==3.14.0"]}
+rey_lib c92b0aa45afb9afdb602d6772dce898f7a5e960c py 404 js/ts 0 other 67
+  configs pyproject.toml, requirements.txt, rey_lib/repository_map/semantic_tools/package.json, tests/conftest.py, tests/files/file_operator/conftest.py
+  Python dirs tests
+  JS dirs
+  other paths tests/fixtures/column_derivations/a1_procedure.sql, tests/fixtures/column_derivations/a1_v1.sql, tests/fixtures/column_derivations/a1_v2.sql, tests/fixtures/column_derivations/ambiguous.sql, tests/fixtures/column_derivations/cte.sql, tests/fixtures/column_derivations/function_in_from.sql, tests/fixtures/column_derivations/function_in_from_unaliased.sql, tests/fixtures/column_derivations/outside_snapshot.sql, tests/fixtures/column_derivations/portfolio_exposure.sql, tests/fixtures/column_derivations/recursive_cte.sql, tests/fixtures/column_derivations/return_query.sql, tests/fixtures/column_derivations/select_into.sql, tests/fixtures/column_derivations/src_a.sql, tests/fixtures/column_derivations/star.sql, tests/fixtures/column_derivations/sum_of_src.sql, tests/fixtures/column_derivations/union.sql, tests/fixtures/column_derivations/upsert_procedure.sql, tests/fixtures/column_derivations/using.sql, tests/fixtures/column_derivations/values_alias.sql, tests/fixtures/column_derivations/variable_insert.sql, tests/fixtures/column_derivations/whole_row.sql, tests/fixtures/duckdb_count_1686/count_alias.sql, tests/fixtures/duckdb_count_1686/fill.sql, tests/fixtures/duckdb_count_1686/select.sql, tests/fixtures/duckdb_count_1686/table.sql, tests/fixtures/duckdb_count_1686/update.sql, tests/fixtures/mysql_session_1686/count.sql, tests/fixtures/mysql_session_1686/create.sql, tests/fixtures/mysql_session_1686/fill.sql, tests/fixtures/mysql_session_1686/keyed.sql, tests/fixtures/mysql_session_1686/keyed_count.sql, tests/fixtures/mysql_session_1686/missing.sql, tests/fixtures/mysql_session_1686/values.sql, tests/fixtures/routine_statements/first_parameter_assigned_procedure.sql, tests/fixtures/routine_statements/first_parameter_procedure.sql, tests/fixtures/routine_statements/operations_procedure.sql, tests/fixtures/routine_statements/paths_procedure.sql, tests/fixtures/routine_statements/row_returning_function.sql, tests/fixtures/routine_statements/second_parameter_procedure.sql, tests/fixtures/routine_statements/select_into_function.sql, tests/fixtures/routine_statements/settle_function.sql, tests/fixtures/routine_statements/settle_procedure.sql, tests/fixtures/routine_statements/settle_staged_procedure.sql, tests/fixtures/routine_statements/stage_procedure.sql, tests/fixtures/routine_statements/trace_procedure.sql, tests/fixtures/routine_statements/unknown_star_function.sql, tests/fixtures/routine_statements/unreadable_procedure.sql, tests/fixtures/statement_execution_656/begin.sql, tests/fixtures/statement_execution_656/caller_table.sql, tests/fixtures/statement_execution_656/caller_work.sql, tests/fixtures/statement_execution_656/cf_ids.sql, tests/fixtures/statement_execution_656/commit_then_fail.sql, tests/fixtures/statement_execution_656/conflict_table.sql, tests/fixtures/statement_execution_656/count_c.sql, tests/fixtures/statement_execution_656/count_f.sql
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "    # and reruns the HTTP tests before this pin changes (backlog 664/665).", "    \"python-dotenv>=1.0.1\",", "    # sanitization boundary (test_control_only_header_is_not_sanitized_by_conversion).", "    \"mysql-connector-python>=9.0.0\",", "    \"pytest>=8.2.0\",", "    \"pytest-mock>=3.14.0\",", "rey-http-tester = \"rey_lib.web_utils.tester:main\""], "requirements.txt": ["pytest==9.0.3", "python-dotenv==1.2.2"], "rey_lib/repository_map/semantic_tools/package.json": {}}
+rey_messaging 470d8129a9d5129d8e7f282db49d105d00cf8143 py 1 js/ts 0 other 0
+  configs pyproject.toml, requirements.txt
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["python-dotenv"]}
+rey_repository_map f9ce44c3915cae32bb2759b07a354221e8d2abb4 py 12 js/ts 0 other 0
+  configs pyproject.toml, requirements.txt
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["# Testing", "pytest==8.2.0", "pytest-mock==3.14.0"]}
+trade_analyzer 4ea645e84792b1ad4d04be85ad0e7c2b246b8fe3 py 5 js/ts 0 other 3
+  configs pyproject.toml, requirements.txt, tests/conftest.py
+  Python dirs tests
+  JS dirs
+  other paths tests/trade_analyzer/fixtures/canonical_execution_1677/fill.sql, tests/trade_analyzer/fixtures/canonical_execution_1677/read.sql, tests/trade_analyzer/fixtures/canonical_execution_1677/table.sql
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["python-dotenv==1.2.2", "# Testing", "pytest==9.0.3"]}
+tree_app f8778a5ec792682ff62f9dfa49b874888d3eb9a0 py 2 js/ts 0 other 0
+  configs pyproject.toml
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."]}
+workflow_app 68354cda00f81826e2b80bac73e034beb8d830a8 py 4 js/ts 0 other 0
+  configs pyproject.toml, requirements.txt
+  Python dirs tests
+  JS dirs
+  other paths
+  runner declarations {"pyproject.toml": ["requires-python = \">=3.11\"", "# app still runs as {venv}/bin/python {app_path}/main.py."], "requirements.txt": ["python-dotenv==1.2.2", "pytest==9.0.3"]}
