@@ -180,15 +180,31 @@ def _states(*parts: Any) -> list[str]:
 
 def test_every_part_exposes_the_common_properties_and_the_one_state_table(
         build: _Build) -> None:
-    a = build.step("a")
-    group = WorkflowStepGroup(name="g", members=[build.step("b")])
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[b])
     workflow, _events = build.workflow(a, group)
     process = workflow.processes[0]
 
-    for part in (workflow, process, group, a):
+    # What each part states of itself before anything has run (#2300, #2302): its owner, its
+    # own members in order and their states; the same ordinary values for the rest. The
+    # approved text does not say what a step with no members takes part in, so only the
+    # containers' ``participating`` is stated.
+    ordinary = {"run_boundary": None, "state": PENDING, "enabled": True, "blocked": False,
+                "active": False, "settled": False, "successful": False}
+    stated = {"parent", "children", "has_children", "children_states", "participating"}
+    assert stated | set(ordinary) == set(_COMMON_PROPERTIES)
+    shape = ((workflow, None, (process,), (PENDING,), (process,)),
+             (process, workflow, (a, group), (PENDING, PENDING), (a, group)),
+             (group, process, (b,), (PENDING,), (b,)),
+             (a, process, (), (), None))
+    for part, owner, members, member_states, taking_part in shape:
         assert isinstance(part, WorkflowPart)
-        for name in _COMMON_PROPERTIES:
-            getattr(part, name)
+        assert {name: getattr(part, name) for name in ordinary} == ordinary
+        assert part.parent is owner
+        assert part.children == members and part.has_children == bool(members)
+        assert part.children_states == member_states
+        if taking_part is not None:
+            assert part.participating == taking_part
         assert part.state_table is WorkflowPart.state_table
 
 
@@ -856,11 +872,21 @@ def test_the_state_table_and_its_classifications_cannot_be_changed(build: _Build
         table[PENDING] = {"active": True, "settled": True, "successful": True}  # type: ignore[index]
     with pytest.raises(TypeError):
         table[SUCCEEDED]["successful"] = False  # type: ignore[index]
+    for classes in table.values():
+        with pytest.raises(TypeError):
+            classes["settled"] = True  # type: ignore[index]
 
-    assert len(table) == 12
-    assert (table[SUCCEEDED]["settled"], table[SUCCEEDED]["successful"]) == (True, True)
-    assert (table[FAILED]["settled"], table[FAILED]["successful"]) == (True, False)
-    assert (table[PENDING]["active"], table[PENDING]["settled"]) == (False, False)
+    # The whole table as the owner approved it (#2300: state -> active / settled / successful),
+    # no state added, dropped or reclassified.
+    approved = {"PENDING": (False, False, False), "QUEUED": (False, False, False),
+                "RUNNING": (True, False, False), "WAITING": (False, False, False),
+                "PAUSED": (False, False, False), "RETRYING": (True, False, False),
+                "SUCCEEDED": (False, True, True), "FAILED": (False, True, False),
+                "SKIPPED": (False, True, False), NOT_RUN: (False, True, False),
+                "CANCELLED": (False, True, False), "TIMED_OUT": (False, True, False)}
+    assert {state: dict(classes) for state, classes in table.items()} == {
+        state: {"active": active, "settled": settled, "successful": successful}
+        for state, (active, settled, successful) in approved.items()}
     assert a.state_table is WorkflowPart.state_table
 
 
@@ -1074,9 +1100,14 @@ def test_two_overlapping_constructions_for_one_step_leave_no_step_held_by_a_refu
 
     assert not first.is_alive() and not second.is_alive()
     built = [one for one in outcomes.values() if isinstance(one, WorkflowProcess)]
-    assert len(built) == 1
-    assert shared.container is built[0]
-    assert free.container is None or free.container is built[0]
+    # The first construction was inside the one adoption every container shares when the
+    # second asked (#2540): it is the one that holds its steps, and the second is refused,
+    # whole, for the step the first holds -- no step is held by a refused construction.
+    assert sorted(outcomes) == ["first", "second"]
+    assert isinstance(outcomes["first"], WorkflowProcess)
+    assert isinstance(outcomes["second"], AppError)
+    assert outcomes["first"].contained == (free, shared)
+    assert free.container is outcomes["first"] and shared.container is outcomes["first"]
     assert all(member.container is built[0] for member in built[0].contained)
 
 
