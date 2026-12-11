@@ -760,11 +760,21 @@ def test_each_direction_gives_a_released_step_its_own_current_run(build: _Build)
 def test_a_step_creating_no_run_exposes_no_previous_run(build: _Build) -> None:
     a, b = build.step("a", refuses=True), build.step("b")
     workflow, _events = build.workflow(a, b)
+    # A previous direction gave the step its own Run: its settings meet the operation's
+    # contract, so it is not refused and runs. A later direction in which the step is
+    # refused (its settings no longer meet the contract) creates no Run for it, and must
+    # not show the Run of the one before.
+    a.settings = {"needed": 1}
+    assert workflow.direct() == SUCCEEDED
+    previous = a.current_run
+    assert previous is not None and b.current_run is not None
+    a.settings = {}
 
     with pytest.raises(AppError):
         workflow.direct()
 
-    assert a.current_run is None and b.current_run is None
+    assert a.current_run is None and a.current_run is not previous
+    assert b.current_run is None
 
 
 # --- Execution inputs (#2340, #2341) -----------------------------------------------------
@@ -821,8 +831,33 @@ def test_a_detached_step_remains_editable(build: _Build) -> None:
     assert a.enabled is False
 
 
-def test_a_step_states_no_directing_check_of_its_own(build: _Build) -> None:
-    assert not hasattr(build.step("a"), "_directing")
+def test_a_step_states_no_directing_check_of_its_own(build: _Build, tmp_path: Path) -> None:
+    """The refusal of an edit while a direction runs is its Workflow's alone (#2512): a step
+    of the Workflow that directs is refused with that Workflow's own statement, and a step of
+    a Workflow that does not direct is edited as it always was, at the same moment. (The
+    absence of a member named for a step's own check is a structural statement for the C
+    rules, not a behaviour: it is no longer asserted here.)"""
+    (tmp_path / "other").mkdir()
+    elsewhere = _Build(tmp_path / "other")
+    x = elsewhere.step("x")
+    other, _events = elsewhere.workflow(x, name="other")
+    seen: dict[str, Any] = {}
+
+    def attempt(_run: Any) -> None:
+        with pytest.raises(AppError) as refused:
+            a.set_enabled(False)
+        seen["refusal"] = str(refused.value)
+        x.set_enabled(False)
+        seen["other_step_enabled"] = x.enabled
+
+    a = build.step("a", during=attempt)
+    workflow, _events = build.workflow(a)
+
+    workflow.direct()
+
+    assert seen == {"refusal": "workflow 'wf' cannot be edited while it runs.",
+                    "other_step_enabled": False}
+    assert other.directing is False and a.enabled is True
 
 
 # --- Relationship state (#2344) ----------------------------------------------------------
