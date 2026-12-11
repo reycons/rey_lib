@@ -1785,8 +1785,6 @@ def test_a_step_states_that_it_is_included_and_every_container_follows_its_steps
 
 def test_each_part_states_its_settings_as_configured_beside_resolved_and_detached(
         build: _Build) -> None:
-    import rey_lib.workflow.workflow_step as step_module
-
     a = build.step("a")
     workflow, _events = build.workflow(a)
     process = workflow.processes[0]
@@ -1803,9 +1801,13 @@ def test_each_part_states_its_settings_as_configured_beside_resolved_and_detache
     assert a.projection()["settings"] == stated["step"]
     assert process.projection()["config"] == stated["process"]
     assert workflow.projection(SimpleNamespace())["config"] == stated["workflow"]
-    stated["step"]["configured"]["s"] = "changed"
-    assert a.configured_settings == {"s": "{x}"}
-    assert not hasattr(step_module, "configured_and_resolved")
+    # What is stated is detached: changing it changes neither the configured nor the
+    # resolved values the part holds.
+    for part, held in ((a, "settings"), (process, "config"), (workflow, "config")):
+        said = part.configured_and_resolved()
+        said["configured"]["s"] = said["resolved"]["s"] = "changed"
+        assert "changed" not in str(getattr(part, held)) + str(
+            getattr(part, f"configured_{held}"))
 
 
 # --- The relationships a Workflow states, composed from what its parts state (#2524) -----
@@ -1825,18 +1827,31 @@ def test_the_relationships_join_every_line_of_the_whole_and_light_those_of_the_p
         (a.key, c.key, True)]
     assert [edge["state"] for edge in precedes if edge["on_path"]] == [a.state, c.state]
     assert all("state" not in edge for edge in precedes if not edge["on_path"])
+    process = workflow.processes[0]
+    # The whole is the containment as the structure states it: the Workflow holds its
+    # Process, the Process each of its steps, in order -- written out, not recomputed.
     assert [(edge["source"], edge["target"]) for edge in held if edge["kind"] == "contains"] \
-        == list(dict.fromkeys(workflow.containment()))
+        == [(workflow.key, process.key), (process.key, a.key), (process.key, b.key),
+            (process.key, c.key)]
     assert all(edge["on_path"] is False for edge in held if edge["kind"] == "contains")
 
 
 def test_the_relationships_are_composed_by_the_workflow_without_nested_functions() -> None:
-    from types import CodeType
+    """A structural statement (rule 104), not a behaviour: the C rules (rey-nested-function,
+    rey-lambda) are its enforcement across the estate (#2667); this keeps the one statement
+    of #2524 about ``relationships`` in force where it was made, on what the method defines,
+    read from its syntax tree and not from its compiled constants."""
+    import ast
+    import inspect
+    import textwrap
 
-    nested = [one.co_name for one in Workflow.relationships.__code__.co_consts
-              if isinstance(one, CodeType) and not one.co_name.startswith("<")]
+    method = ast.parse(textwrap.dedent(inspect.getsource(Workflow.relationships))).body[0]
 
-    assert nested == []
+    defined = [type(one).__name__ for one in ast.walk(method) if one is not method
+               and isinstance(one, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,
+                                    ast.ClassDef))]
+
+    assert defined == []
 
 
 def test_every_part_projects_the_keys_it_has_always_published(build: _Build) -> None:
@@ -1869,24 +1884,36 @@ def test_every_part_projects_the_keys_it_has_always_published(build: _Build) -> 
 
 def test_every_part_shows_what_all_parts_show_as_the_one_inherited_projection_states_it(
         build: _Build) -> None:
-    from rey_lib.workflow.workflow_step import WorkflowPart
-
     a, b = build.step("a"), build.step("b")
     group = WorkflowStepGroup(name="g", members=[a])
     workflow, _events = build.workflow(group, b)
     process = workflow.processes[0]
     a.set_enabled(False)
 
-    for part in (a, group, process, workflow):
-        common = WorkflowPart.projection(part)
+    # What every part shows, as stated and not as any implementation computes it: whom it
+    # is (the subject reference), its On/Off as its members make it (#2200: a step is what
+    # it was switched to; a container is Off when all its members are Off, Partial when
+    # they differ), whether it is included (a step that is Off is not; a container is while
+    # a step it holds is) and whether it is on the applicable path (#2519: no selection, so
+    # every included part is, and a part that is not included is not).
+    expected = (
+        (a, "workflow_step", {"enabled": False, "switch_state": "off",
+                              "included": False, "on_path": False}),
+        (group, "workflow_step_group", {"enabled": False, "switch_state": "off",
+                                        "included": False, "on_path": False}),
+        (process, "workflow_process", {"switch_state": "partial",
+                                       "included": True, "on_path": True}),
+        (workflow, "workflow", {"switch_state": "partial",
+                                "included": True, "on_path": True}))
+    for part, kind, stated in expected:
         shown = (workflow.projection(SimpleNamespace()) if part is workflow
                  else part.projection())
 
-        assert set(common) == {"subject_reference", "enabled", "switch_state", "included",
-                               "on_path", "form"}
-        assert {key: shown[key] for key in common} == common
-    assert [WorkflowPart.projection(part)["included"]
-            for part in (a, group, process, workflow)] == [False, False, True, True]
+        assert {"subject_reference", "enabled", "switch_state", "included", "on_path",
+                "form"} <= set(shown)
+        assert shown["subject_reference"]["kind"] == kind
+        assert {key: shown[key] for key in stated} == stated
+        assert isinstance(shown["form"], list) and shown["form"]
 
 
 # --- The held selection stays coherent with the structure it names (#2508) ---------------
@@ -2292,6 +2319,8 @@ def test_a_definition_entry_that_is_an_object_is_still_made_into_its_member(
     member = process.member_from(entry, application=build.application, workflow=workflow)
 
     assert isinstance(member, WorkflowStep)
+    assert member.member_name == "a" and member.operation.name == "a"
+    assert member.persisted(identified=False) == entry
 
 
 # --- One statement of a part's fields (#2521) ---------------------------------------------
@@ -2303,10 +2332,20 @@ def test_the_fields_of_every_part_are_one_inherited_statement_over_its_own_form(
     process = workflow.processes[0]
     step = next(iter(workflow.steps.values()))
 
-    for part in (workflow, process, step):
+    # Each part states the fields of its own form (#2521): these, in this order, with the
+    # values the part has.
+    stated = (
+        (workflow, [("workflow.name", "wf"), ("workflow.enabled", "true"),
+                    ("workflow.processors", "4")]),
+        (process, [("process.enabled", "true"), ("process.name", "p"),
+                   ("process.ordinal", "1"), ("process.application", "app")]),
+        (step, [("step.enabled", "true"), ("step.name", "a"), ("step.label", "a"),
+                ("step.ordinal", "1"), ("step.apply_only", "false"),
+                ("step.always_run", "false")]))
+    for part, fields in stated:
         assert "fields" not in vars(type(part))
         assert type(part).fields is WorkflowStep.fields
-        assert part.fields()
+        assert [(one["name"], one["value"]) for one in part.fields()] == fields
     assert workflow.projection(SimpleNamespace())["fields"] == workflow.fields()
 
 
