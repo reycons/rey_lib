@@ -271,11 +271,18 @@ def test_a_sequential_failure_blocks_what_follows_unless_it_always_runs(
 
 
 def test_parallel_members_all_execute_and_none_blocks_another(build: _Build) -> None:
-    a, b, c = build.step("a", fails=True), build.step("b"), build.step("c")
+    # Each member waits, while it executes, for the other two to be executing as well: they
+    # pass only if all three run at once (a member that blocked another would leave the
+    # barrier broken, and every waiting member would fail).
+    barrier = threading.Barrier(3)
+    together: Callable[[Any], None] = lambda _run: barrier.wait(timeout=5)  # noqa: E731
+    a = build.step("a", fails=True, during=together)
+    b, c = build.step("b", during=together), build.step("c", during=together)
     group = WorkflowStepGroup(name="g", mode="parallel", members=[a, b, c])
     workflow, _events = build.workflow(group)
 
     assert workflow.direct() == FAILED
+    assert barrier.broken is False
     assert sorted(build.calls.names) == ["a", "b", "c"]
     assert _states(a, b, c) == [FAILED, SUCCEEDED, SUCCEEDED]
     assert not any(one.blocked for one in (a, b, c))
@@ -317,12 +324,24 @@ def test_a_group_reports_each_terminal_state_it_reaches_in_each_run(build: _Buil
 
 
 def test_nested_groups_execute_their_own_members_by_their_own_modes(build: _Build) -> None:
-    a, b, c, d = build.step("a"), build.step("b"), build.step("c"), build.step("d")
+    # The outer group runs ``a`` and the inner group together: ``a`` waits, while executing,
+    # for ``b`` to be executing. The inner group runs its members one after the other: while
+    # ``b`` executes it gives ``c`` a moment to start, and ``c`` must not have. ``d`` follows
+    # the whole outer group.
+    b_executing, c_executing = threading.Event(), threading.Event()
+    seen: dict[str, bool] = {}
+    a = build.step("a", during=lambda _run: seen.update(a_saw_b=b_executing.wait(timeout=5)))
+    b = build.step("b", during=lambda _run: (
+        b_executing.set(), seen.update(c_overlapped_b=c_executing.wait(timeout=0.3))))
+    c = build.step("c", during=lambda _run: c_executing.set())
+    d = build.step("d", during=lambda _run: seen.update(
+        outer_settled_before_d=outer.settled and a.settled and inner.settled))
     inner = WorkflowStepGroup(name="inner", mode="sequential", members=[b, c])
     outer = WorkflowStepGroup(name="outer", mode="parallel", members=[a, inner])
     workflow, _events = build.workflow(outer, d)
 
     assert workflow.direct() == SUCCEEDED
+    assert seen == {"a_saw_b": True, "c_overlapped_b": False, "outer_settled_before_d": True}
     names = build.calls.names
     assert sorted(names) == ["a", "b", "c", "d"]
     assert names.index("b") < names.index("c") < names.index("d")
