@@ -10,6 +10,7 @@ sequences, admits or settles anything -- the objects do that themselves.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 
 from pathlib import Path
@@ -1014,6 +1015,21 @@ def test_a_hydrated_workflow_refuses_a_second_part_of_one_identifier(
 
     workflow = hydrated(process("p1", entry("a")), process("p2", entry("b")))
     assert list(workflow.steps) == ["a", "b"]
+    first, second = workflow.processes
+    a, b = workflow.steps.values()
+    before = workflow.configured_definition()
+    duplicate = WorkflowStep(id="a", process_name="p2", label="duplicate", ordinal=1,
+                             application=second.application, operation_name="a", settings={})
+
+    with pytest.raises(AppError, match="already has a step or group 'a'"):
+        second.place(duplicate)
+
+    assert workflow.configured_definition() == before
+    assert workflow.processes[0] is first and workflow.processes[1] is second
+    assert workflow.steps["a"] is a and workflow.steps["b"] is b
+    assert first.contained[0] is a and second.contained[0] is b
+    assert first.container is workflow and second.container is workflow
+    assert a.container is first and b.container is second and duplicate.container is None
 
 
 def test_a_refused_edit_leaves_the_parts_and_the_workflows_view_of_them_unchanged(
@@ -1296,10 +1312,21 @@ def test_a_step_nested_in_groups_is_refused_with_a_shared_callable_too() -> None
 
 
 def test_groups_of_steps_of_the_application_are_accepted_for_function_and_class_alike(
-) -> None:
+        tmp_path: Path) -> None:
     operation = ApplicationOperation(
         name="shared", contract_definition={"$schema": _SCHEMA, "type": "object"})
-    for approved in (_shared_callable, _Configured):
+    calls: list[tuple[Any, WorkflowStep]] = []
+
+    def record(_ctx: Any, _log: Any, _settings: Any, run: Any, step: WorkflowStep) -> None:
+        calls.append((run, step))
+
+    class Configured(_Configured):
+        def run(self, ctx: Any, log: Any, settings: Any, run: Any, step: WorkflowStep) -> None:
+            assert step is self.step
+            record(ctx, log, settings, run, step)
+
+    for approved in (record, Configured):
+        calls.clear()
         first = Application(name="first", workflow_operations=(operation,),
                             approved_implementations={"shared": approved})
         step = WorkflowStep(id="x", process_name="p", label="x", ordinal=1, application=first,
@@ -1308,8 +1335,19 @@ def test_groups_of_steps_of_the_application_are_accepted_for_function_and_class_
             name="inner", members=[step])])
 
         process = WorkflowProcess(name="of_first", application=first, config={}, path=[outer])
+        control = RecordingControl()
+        workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={}, processes=[process],
+                            control=control, runtime=SimpleNamespace(),
+                            log=make_db_run_log(tmp_path), run_id=42)
 
         assert outer.container is process and step.container.container is outer
+        assert workflow.direct() == SUCCEEDED
+        assert len(calls) == 1 and calls[0][0] is step.current_run and calls[0][1] is step
+        assert step.operation is operation and step.process.application is first
+        row, = control.rows
+        assert (row["app_name"], row["subject_id"], row["parent_run_id"]) == ("first", "x", 42)
+        assert row["run_id"] == step.current_run.run_id
+        assert control.finished == {row["run_id"]: SUCCEEDED}
 
 
 def test_valid_edits_keep_the_workflows_view_of_its_parts_in_step(
@@ -1398,13 +1436,27 @@ def test_a_blank_name_is_refused_before_any_part_is_made(
                         log=make_db_run_log(tmp_path), run_id=1,
                         applications=[build.application])
 
-    with pytest.raises(AppError, match="needs a name"):
-        process.add_step("a", " ")
-    with pytest.raises(AppError, match="needs a name"):
-        process.add_group("")
-    with pytest.raises(AppError, match="a new process needs a name"):
-        workflow.add_process("app", " ")
+    constructors = {part.__init__.__code__: part.__name__
+                    for part in (WorkflowStep, WorkflowStepGroup, WorkflowProcess)}
+    constructed: list[str] = []
 
+    def observe_construction(frame: Any, event: str, _value: Any) -> None:
+        if event == "call" and frame.f_code in constructors:
+            constructed.append(constructors[frame.f_code])
+
+    previous = sys.getprofile()
+    sys.setprofile(observe_construction)
+    try:
+        with pytest.raises(AppError, match="needs a name"):
+            process.add_step("a", " ")
+        with pytest.raises(AppError, match="needs a name"):
+            process.add_group("")
+        with pytest.raises(AppError, match="a new process needs a name"):
+            workflow.add_process("app", " ")
+    finally:
+        sys.setprofile(previous)
+
+    assert constructed == []
     assert process.contained == (a,) and workflow.processes == (process,)
 
 
