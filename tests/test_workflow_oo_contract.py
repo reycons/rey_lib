@@ -62,6 +62,34 @@ class _Events:
             self.events.append(notification)
 
 
+class _RecordingProcess(WorkflowProcess):
+    """A real Process that also keeps what its parts report to it (#2325) through its public
+    ``member_changed``, then takes it as it always does."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.told: list[tuple[Any, Any, Optional[str]]] = []
+
+    def member_changed(self, member: Any, origin: Any, event: Optional[str]) -> None:
+        """Keep the report, then handle it as a Process does."""
+        self.told.append((member, origin, event))
+        super().member_changed(member, origin, event)
+
+
+class _RecordingWorkflow(Workflow):
+    """A real Workflow that also keeps what its Processes report to it (#2325) through its
+    public ``member_changed``, then takes it as it always does."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.told: list[tuple[Any, Any, Optional[str]]] = []
+
+    def member_changed(self, member: Any, origin: Any, event: Optional[str]) -> None:
+        """Keep the report, then handle it as a Workflow does."""
+        self.told.append((member, origin, event))
+        super().member_changed(member, origin, event)
+
+
 class _Build:
     """Declares one Workflow's parts. It sequences nothing: the objects run themselves."""
 
@@ -121,6 +149,19 @@ class _Build:
         events = _Events()
         workflow.observe(events)
         return workflow, events
+
+    def recorded(self, *path: Any) -> tuple[_RecordingWorkflow, _RecordingProcess, _Events]:
+        """A recording Workflow of one recording process holding ``path``, with an event
+        observer: the owners themselves keep what their parts report to them."""
+        process = _RecordingProcess(name="p", application=self.application, config={},
+                                    path=list(path))
+        workflow = _RecordingWorkflow(workflow_id=1, name="wf", enabled=True, config={},
+                                      processes=[process], control=RecordingControl(),
+                                      runtime=SimpleNamespace(),
+                                      log=make_db_run_log(self._tmp_path), run_id=1)
+        events = _Events()
+        workflow.observe(events)
+        return workflow, process, events
 
 
 @pytest.fixture()
@@ -629,55 +670,46 @@ def test_the_first_running_notification_states_the_requested_selection(
 # --- Edit reports (#2501, #2502) -----------------------------------------------------------
 
 
-def test_a_group_mode_edit_is_reported_through_its_owner_by_the_group(
-        build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_group_mode_edit_is_reported_through_its_owner_by_the_group(build: _Build) -> None:
     group = WorkflowStepGroup(name="g", members=[build.step("a")])
-    workflow, events = build.workflow(group)
-    process = workflow.processes[0]
+    workflow, process, events = build.recorded(group)
     notified: list[Optional[str]] = []
     workflow.observe(SimpleNamespace(
         changed=lambda _told, notification=None: notified.append(notification)))
-    told: list[tuple[Any, Any, Optional[str]]] = []
-    passed_on = process.member_changed
-
-    def spy(member: Any, origin: Any, event: Optional[str]) -> None:
-        """Keep what the group's owner is told, then pass it on as it always does."""
-        told.append((member, origin, event))
-        passed_on(member, origin, event)
-
-    monkeypatch.setattr(process, "member_changed", spy)
 
     group.update("mode", "parallel")
 
     assert group.mode == "parallel"
-    assert told == [(group, group, None)]
+    assert process.told == [(group, group, None)]
     assert notified == [None]
     assert events.events == []
 
 
-def test_a_step_switch_is_reported_through_its_owner_by_the_step(
-        build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
-    a = build.step("a")
-    workflow, events = build.workflow(a)
-    process = workflow.processes[0]
+def test_a_step_switch_is_reported_through_its_owner_by_the_step(build: _Build) -> None:
+    a, b = build.step("a"), build.step("b")
+    group = WorkflowStepGroup(name="g", members=[b])
+    workflow, process, events = build.recorded(a, group)
     notified: list[Optional[str]] = []
     workflow.observe(SimpleNamespace(
         changed=lambda _told, notification=None: notified.append(notification)))
-    told: list[tuple[Any, Any, Optional[str]]] = []
-    passed_on = process.member_changed
-
-    def spy(member: Any, origin: Any, event: Optional[str]) -> None:
-        """Keep what the step's owner is told, then pass it on as it always does."""
-        told.append((member, origin, event))
-        passed_on(member, origin, event)
-
-    monkeypatch.setattr(process, "member_changed", spy)
 
     a.set_enabled(False)
 
     assert not a.enabled
-    assert told == [(a, a, None)]
+    assert process.told == [(a, a, None)]
     assert notified == [None]
+    assert events.events == []
+
+    # A step held by a group is reported by the group to the process, passed on as of the
+    # step itself (#2325): the member is the group, the origin the step.
+    process.told.clear()
+    workflow.told.clear()
+    b.set_enabled(False)
+
+    assert not b.enabled
+    assert process.told == [(group, b, None)]
+    assert workflow.told == [(process, b, None)]
+    assert notified == [None, None]
     assert events.events == []
 
 
@@ -1410,44 +1442,26 @@ def test_every_edit_still_tells_the_observers_once_with_the_order_restated(
 
 
 def test_a_structural_edit_is_reported_through_its_owners_by_the_container_that_changed(
-        build: _Build, monkeypatch: pytest.MonkeyPatch) -> None:
+        build: _Build) -> None:
     build.step("d")
     group = WorkflowStepGroup(name="g", members=[build.step("a")])
-    workflow, _events = build.workflow(group)
-    process = workflow.processes[0]
+    workflow, process, _events = build.recorded(group)
     notified: list[Optional[str]] = []
     workflow.observe(SimpleNamespace(
         changed=lambda _told, notification=None: notified.append(notification)))
-    by_process: list[tuple[Any, Any, Optional[str]]] = []
-    by_workflow: list[tuple[Any, Any, Optional[str]]] = []
-    process_passes_on = process.member_changed
-    workflow_passes_on = workflow.member_changed
-
-    def process_spy(member: Any, origin: Any, event: Optional[str]) -> None:
-        """Keep what the process is told, then pass it on as it always does."""
-        by_process.append((member, origin, event))
-        process_passes_on(member, origin, event)
-
-    def workflow_spy(member: Any, origin: Any, event: Optional[str]) -> None:
-        """Keep what the Workflow is told, then pass it on as it always does."""
-        by_workflow.append((member, origin, event))
-        workflow_passes_on(member, origin, event)
-
-    monkeypatch.setattr(process, "member_changed", process_spy)
-    monkeypatch.setattr(workflow, "member_changed", workflow_spy)
 
     group.add_step("d", "d")
 
-    assert by_process == [(group, group, None)]
-    assert by_workflow == [(process, group, None)]
+    assert process.told == [(group, group, None)]
+    assert workflow.told == [(process, group, None)]
     assert notified == [None]
 
-    by_process.clear()
-    by_workflow.clear()
+    process.told.clear()
+    workflow.told.clear()
     process.remove_group("g")
 
-    assert by_process == []
-    assert by_workflow == [(process, process, None)]
+    assert process.told == []
+    assert workflow.told == [(process, process, None)]
     assert notified == [None, None]
 
 
@@ -1533,29 +1547,22 @@ def test_a_refused_structural_edit_reports_nothing(build: _Build) -> None:
 
 
 def test_every_structural_operation_completes_once_through_the_one_inherited_member(
-        build: _Build, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        build: _Build, tmp_path: Path) -> None:
     build.step("d")
     a, b, c = build.step("a"), build.step("b"), build.step("c")
-    one, two = _process(build, "p1", a, b), _process(build, "p2", c)
-    workflow = Workflow(workflow_id=1, name="wf", enabled=True, config={},
-                        processes=[one, two], control=RecordingControl(),
-                        runtime=SimpleNamespace(), log=make_db_run_log(tmp_path), run_id=1,
-                        applications=[build.application])
+    one = _RecordingProcess(name="p1", application=build.application, config={}, path=[a, b])
+    two = _RecordingProcess(name="p2", application=build.application, config={}, path=[c])
+    workflow = _RecordingWorkflow(workflow_id=1, name="wf", enabled=True, config={},
+                                  processes=[one, two], control=RecordingControl(),
+                                  runtime=SimpleNamespace(), log=make_db_run_log(tmp_path),
+                                  run_id=1, applications=[build.application])
     notified: list[Optional[str]] = []
     workflow.observe(SimpleNamespace(
         changed=lambda _told, notification=None: notified.append(notification)))
-    completed: list[Any] = []
-    original = Workflow._completed
 
-    def completing(held: Any) -> None:
-        """Keep which container completed an operation, then complete it as it always does."""
-        completed.append(held)
-        original(held)
-
-    for owner in (Workflow, WorkflowProcess, WorkflowStepGroup):
-        assert "_completed" not in vars(owner)
-        monkeypatch.setattr(owner, "_completed", completing)
-
+    # A Process completing its own operation reports it once to the Workflow, as of itself
+    # (#2325); the Workflow completing its own is told to the display directly: no owner
+    # above it reports, and no part below reports at all. Exactly one display notification.
     operations = (
         (one, lambda: one.add_step("d", "x")),
         (one, lambda: one.move_step("x", 0)),
@@ -1569,12 +1576,15 @@ def test_every_structural_operation_completes_once_through_the_one_inherited_mem
         (workflow, lambda: workflow.remove_process("p3")),
     )
     for owner, operate in operations:
-        completed.clear()
+        workflow.told.clear()
+        one.told.clear()
+        two.told.clear()
         notified.clear()
 
         operate()
 
-        assert completed == [owner]
+        assert workflow.told == ([] if owner is workflow else [(owner, owner, None)])
+        assert one.told == [] and two.told == []
         assert notified == [None]
 
 
