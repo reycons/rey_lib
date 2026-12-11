@@ -525,12 +525,9 @@ def test_each_settled_step_and_group_is_reported_to_the_observers(build: _Build)
 
     workflow.direct()
 
-    assert events.events[0] == "Workflow state: RUNNING"
-    assert "Step a: SUCCEEDED" in events.events
-    assert "Step b: SUCCEEDED" in events.events
-    assert "Group g: SUCCEEDED" in events.events
-    assert events.events[-1] == "Workflow state: SUCCEEDED"
-    assert events.events.index("Step b: SUCCEEDED") < events.events.index("Group g: SUCCEEDED")
+    assert events.events == ["Workflow state: RUNNING", "Step a: SUCCEEDED",
+                             "Step b: SUCCEEDED", "Group g: SUCCEEDED",
+                             "Workflow state: SUCCEEDED"]
 
 
 def test_steps_and_groups_log_their_own_events(build: _Build,
@@ -543,9 +540,7 @@ def test_steps_and_groups_log_their_own_events(build: _Build,
         workflow.direct()
 
     messages = [record.getMessage() for record in caplog.records]
-    assert "Step a: RUNNING" in messages
-    assert "Step a: SUCCEEDED" in messages
-    assert "Group g: SUCCEEDED" in messages
+    assert messages == ["Step a: RUNNING", "Step a: SUCCEEDED", "Group g: SUCCEEDED"]
 
 
 def test_an_edit_after_a_run_is_not_reported_as_an_execution_event(build: _Build) -> None:
@@ -554,9 +549,13 @@ def test_an_edit_after_a_run_is_not_reported_as_an_execution_event(build: _Build
     workflow, events = build.workflow(group)
     workflow.direct()
     reported = list(events.events)
+    notices: list[Optional[str]] = []
+    workflow.observe(SimpleNamespace(
+        changed=lambda _told, notification=None: notices.append(notification)))
 
     group.set_enabled(False)
 
+    assert notices == [None]
     assert events.events == reported
 
 
@@ -1505,6 +1504,10 @@ def test_a_refused_structural_edit_reports_nothing(build: _Build) -> None:
             refused()
 
     assert notified == []
+
+    process.add_step("d", "new")
+
+    assert notified == [None]
 
 
 # --- A complete structural operation is stated once, by its owner (#2513) ----------------
