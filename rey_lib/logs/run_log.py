@@ -687,7 +687,7 @@ class RunLog:
             return None
         fields = dict(summary)
         fields.pop("record_type", None)
-        return self.append("RESULTS_SUMMARY", **fields)
+        return self.append("RESULTS_SUMMARY", payload_fields=fields)
 
     def interpret_records(self, application_ai: Any, runtime: Any) -> Any:
         """Interpret this log's records through the governed interpretation task.
@@ -789,6 +789,7 @@ class RunLog:
     # -- writing -------------------------------------------------------------
 
     def append(self, record_type: str, *, message: str = "", run: Any = None,
+               payload_fields: Mapping[str, Any] | None = None,
                **fields: Any) -> int | None:
         """Build one typed record and hand it to the logging writer.
 
@@ -801,11 +802,18 @@ class RunLog:
         not read from shared state; the Run's position is the Run's to move. None
         writes a process-level record at this log's own position.
 
+        ``payload_fields`` carries a record's document fields apart from this
+        method's own keywords, so a document field named ``run`` stays the
+        document's and is not taken for the step Run. Keyword ``fields`` take
+        precedence on a duplicate; the mapping itself is not modified.
+
         Never raises: logging must not mask application execution. A record
         that could not be committed to every selected output returns ``None``.
         """
         from rey_lib.logs.record_validation import _validate_run_record_fields
 
+        if payload_fields is not None:
+            fields = {**payload_fields, **fields}
         _validate_run_record_fields(record_type, fields)
         try:
             context = self.run_fields(run)
