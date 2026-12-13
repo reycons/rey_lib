@@ -32,13 +32,19 @@ def _has_transaction(session: Any) -> bool:
     session the driver runs in autocommit, where nothing is held on the server
     and ending the session loses nothing. Only a session the driver is NOT
     running in autocommit holds what it has begun.
+
+    A driver in autocommit still holds what the caller text began on its own
+    cursor (an explicit ``BEGIN``), which SQLAlchemy never sees. Such a driver is
+    judged by the status it reports: anything other than IDLE (in a transaction,
+    or in a failed one) is held. A driver that reports no status holds nothing.
     """
-    probe = getattr(session, "in_transaction", None)
-    if not callable(probe) or not probe():
-        return False
     pooled = getattr(session, "connection", None)
     driver = getattr(pooled, "driver_connection", pooled)
-    return not bool(getattr(driver, "autocommit", False))
+    if getattr(driver, "autocommit", False):
+        state = getattr(getattr(driver, "info", None), "transaction_status", None)
+        return state is not None and getattr(state, "name", None) != "IDLE"
+    probe = getattr(session, "in_transaction", None)
+    return callable(probe) and bool(probe())
 
 
 def _sqlalchemy() -> tuple[Any, Any]:
