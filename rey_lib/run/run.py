@@ -235,9 +235,13 @@ class Execution:
         by ``cls`` with the constructor keywords above, ``parent`` included, and
         the ``construction`` inputs its class declares, and is registered with its
         parent only once it is built: a parent never holds an execution its class
-        has not finished constructing. A class that cannot construct the execution
-        it was recorded as leaves nothing RUNNING: the execution is settled
-        ``FAILED``, through a required call, and the construction error is raised.
+        has not finished constructing. When a class cannot construct the execution
+        it was recorded as, one required ``FAILED`` settlement is attempted through
+        Control and the construction error is raised. A ``ConfigError`` or
+        ``DatabaseError`` refusing that attempt is added as a note to the
+        construction error, which stays the raised error, and the manifest may be
+        left ``RUNNING``; any other error, or a second interrupt, while settling is
+        raised with the construction error as its context.
 
         Parameters
         ----------
