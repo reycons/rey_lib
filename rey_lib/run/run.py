@@ -564,6 +564,10 @@ class AppExecute(Execution):
         started_at: str = "",
         finished_at: str = "",
         parent: Optional["AppExecute"] = None,
+        log: Any = None,
+        apply: Optional[bool] = None,
+        data: Optional[dict[str, Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
     ) -> None:
         """Construct the execution, then the state only an application operation has.
 
@@ -588,6 +592,10 @@ class AppExecute(Execution):
             The Run that owns this one, for a child execution. A child works in its
             parent's ``apply``, ``data``, ``metadata`` and ``log``: they are its own
             from construction, before its parent holds it.
+        log, apply, data, metadata
+            Its execution inputs, where its launcher holds them apart from any parent
+            Run (#2340), the same objects and not copies. A Run with a parent works in
+            its parent's; one given none keeps its own initial ones.
         """
         super().__init__(
             run_id=run_id,
@@ -607,12 +615,15 @@ class AppExecute(Execution):
         #: False is a dry run. A child Run started with ``parent`` works in its
         #: parent's ``data`` and ``metadata``: what one step writes, a later
         #: step under the same parent reads. They are the same objects, not copies.
-        self.apply: bool = parent.apply if parent is not None else False
-        self.data: dict[str, Any] = parent.data if parent is not None else {}
-        self.metadata: dict[str, Any] = parent.metadata if parent is not None else {}
+        self.apply: bool = (
+            parent.apply if parent is not None else False if apply is None else apply)
+        self.data: dict[str, Any] = (
+            parent.data if parent is not None else {} if data is None else data)
+        self.metadata: dict[str, Any] = (
+            parent.metadata if parent is not None else {} if metadata is None else metadata)
         #: The RunLog this run's records are written through. A child Run
         #: started with ``parent`` writes through its parent's.
-        self.log: Any = parent.log if parent is not None else None
+        self.log: Any = parent.log if parent is not None else log
         #: The STEP_FAILURE record id when the step failed in execution.
         self.failure_record_id: Any = None
         #: The batch step this Run's step opened, and closes (#1989). This Run's
@@ -693,9 +704,8 @@ class AppExecute(Execution):
             parent_run_id=parent_run_id,
             settings=settings,
             parent=parent,
+            **given,
         )
-        for name, value in given.items():
-            setattr(run, name, value)
         return run
 
     # -- step execution (backlog 950) ---------------------------------------
