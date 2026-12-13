@@ -78,7 +78,12 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Optional
 
-from rey_lib.errors.error_utils import AppError, build_safe_error_payload
+from rey_lib.errors.error_utils import (
+    AppError,
+    ConfigError,
+    DatabaseError,
+    build_safe_error_payload,
+)
 from rey_lib.logs import (
     log_step_end,
     log_step_failure,
@@ -230,7 +235,9 @@ class Execution:
         by ``cls`` with the constructor keywords above, ``parent`` included, and
         the ``construction`` inputs its class declares, and is registered with its
         parent only once it is built: a parent never holds an execution its class
-        has not finished constructing.
+        has not finished constructing. A class that cannot construct the execution
+        it was recorded as leaves nothing RUNNING: the execution is settled
+        ``FAILED``, through a required call, and the construction error is raised.
 
         Parameters
         ----------
@@ -270,7 +277,7 @@ class Execution:
         """
         if parent is not None:
             parent_run_id = parent.run_id
-        run_id = control.create_run_manifest(
+        run_id = int(control.create_run_manifest(
             subject_type=subject_type,
             subject_id=subject_id,
             subject_name=subject_name or subject_id,
@@ -278,19 +285,35 @@ class Execution:
             parent_run_id=parent_run_id,
             settings=settings,
             required=True,
-        )
-        execution = cls(
-            run_id=int(run_id),
-            control=control,
-            subject_type=subject_type,
-            subject_id=subject_id,
-            subject_name=subject_name or subject_id,
-            app_name=app_name,
-            parent_run_id=parent_run_id,
-            settings=settings,
-            parent=parent,
-            **construction,
-        )
+        ))
+        constructed = False
+        try:
+            execution = cls(
+                run_id=run_id,
+                control=control,
+                subject_type=subject_type,
+                subject_id=subject_id,
+                subject_name=subject_name or subject_id,
+                app_name=app_name,
+                parent_run_id=parent_run_id,
+                settings=settings,
+                parent=parent,
+                **construction,
+            )
+            constructed = True
+        finally:
+            if not constructed:
+                # The identity is recorded, so it is settled: one required attempt
+                # through the settlement Control already owns. The construction
+                # error stays the primary one; a Control failure is noted on it, and
+                # any other error raised here is raised with it as its context.
+                original = sys.exception()
+                try:
+                    control.finish_run_manifest(run_id, Execution.FAILED, required=True)
+                except (ConfigError, DatabaseError) as unsettled:
+                    original.add_note(
+                        f"execution {run_id} could not be settled {Execution.FAILED}: "
+                        f"{type(unsettled).__name__}: {unsettled}")
         if parent is not None:
             # The parent owns its child executions: it holds and projects them, and
             # holds this one only now that its class has finished constructing it.
