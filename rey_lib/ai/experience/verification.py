@@ -160,6 +160,23 @@ class ExperienceVerifier:
             AppError: As Control or the index read raises -- a read that fails is
                 never taken for evidence that does not exist.
         """
+        return self._verify(subject, answer, None)
+
+    def verify_submission(
+        self, subject: VerificationSubject, answer: Mapping[str, Any], *,
+        authorized_message_ids: frozenset[int],
+    ) -> tuple[VerifiedLesson, ...]:
+        """Verify messages scoped by the authenticated submission owner.
+
+        Only the exact authorized message IDs may cross the subject boundary.
+        Installation and application boundaries still apply.
+        """
+        return self._verify(subject, answer, authorized_message_ids)
+
+    def _verify(
+        self, subject: VerificationSubject, answer: Mapping[str, Any],
+        authorized_message_ids: frozenset[int] | None,
+    ) -> tuple[VerifiedLesson, ...]:
         executions = {
             int(row["run_log_id"]) for row in self._control.sql_executions(
                 subject.installation_id, subject.connection, subject.schema, subject.name)
@@ -167,7 +184,8 @@ class ExperienceVerifier:
         indexed: dict[tuple[str, str], _Indexed] = {}
         conversations: dict[int, dict[int, int] | None] = {}
         return tuple(
-            self._lesson(subject, dict(one), executions, indexed, conversations)
+            self._lesson(subject, dict(one), executions, indexed, conversations,
+                         authorized_message_ids)
             for one in (answer.get("lessons") or ())
         )
 
@@ -175,8 +193,10 @@ class ExperienceVerifier:
 
     def _lesson(self, subject: VerificationSubject, lesson: dict[str, Any],
                 executions: set[int], indexed: dict[tuple[str, str], _Indexed],
-                conversations: dict[int, dict[int, int] | None]) -> VerifiedLesson:
-        evidence = tuple(self._evidence(subject, dict(item), executions, indexed, conversations)
+                conversations: dict[int, dict[int, int] | None],
+                authorized_message_ids: frozenset[int] | None) -> VerifiedLesson:
+        evidence = tuple(self._evidence(subject, dict(item), executions, indexed, conversations,
+                                        authorized_message_ids)
                          for item in (lesson.get("evidence") or ()))
         claims = tuple(self._claim(subject, dict(item), indexed)
                        for item in (lesson.get("claims") or ()))
@@ -208,7 +228,8 @@ class ExperienceVerifier:
 
     def _evidence(self, subject: VerificationSubject, item: dict[str, Any],
                   executions: set[int], indexed: dict[tuple[str, str], _Indexed],
-                  conversations: dict[int, dict[int, int] | None]) -> EvidenceCheck:
+                  conversations: dict[int, dict[int, int] | None],
+                  authorized_message_ids: frozenset[int] | None) -> EvidenceCheck:
         kind = str(item.get("kind") or "")
         if kind == "execution":
             run_log_id = int(item.get("run_log_id") or 0)
@@ -216,6 +237,8 @@ class ExperienceVerifier:
                 return EvidenceCheck(item, True, "an execution of this object", run_log_id)
             return EvidenceCheck(item, False, "no execution of this object has that run_log_id")
         if kind == "message":
+            if authorized_message_ids is not None:
+                return self._submission_message(subject, item, authorized_message_ids)
             messages = self._conversation(subject, int(item.get("conversation_id") or 0),
                                           conversations)
             if messages is None:
@@ -234,6 +257,33 @@ class ExperienceVerifier:
                 return EvidenceCheck(item, False, "the indexed object has no such column")
             return EvidenceCheck(item, True, "in the database index")
         return EvidenceCheck(item, False, f"evidence of kind {kind!r} is not one this checks")
+
+    def _submission_message(
+        self, subject: VerificationSubject, item: dict[str, Any],
+        authorized_message_ids: frozenset[int],
+    ) -> EvidenceCheck:
+        message_id = item.get("message_id")
+        conversation_id = item.get("conversation_id")
+        sequence = item.get("sequence")
+        source = item.get("subject_identity")
+        if (type(message_id) is not int or message_id not in authorized_message_ids
+                or type(conversation_id) is not int or type(sequence) is not int
+                or not isinstance(source, Mapping)):
+            return EvidenceCheck(item, False, "the submission did not authorize this message identity")
+        conversations = self._control.ai_conversations(conversation_id=conversation_id)
+        matches = [row for row in conversations
+                   if row.get("conversation_id") == conversation_id
+                   and row.get("installation_id") == subject.installation_id
+                   and row.get("application_id") == subject.application_id
+                   and row.get("subject_identity") == source]
+        if len(matches) != 1:
+            return EvidenceCheck(item, False, "the conversation does not match the declared source")
+        messages = self._control.ai_conversation_messages(conversation_id)
+        if not any(row.get("sequence") == sequence and row.get("message_id") == message_id
+                   for row in messages):
+            return EvidenceCheck(item, False, "the message does not match the declared source")
+        return EvidenceCheck(item, True, "the authorized message resolves to its original source",
+                             message_id)
 
     def _conversation(self, subject: VerificationSubject, conversation_id: int,
                       conversations: dict[int, dict[int, int] | None]) -> dict[int, int] | None:

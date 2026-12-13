@@ -51,11 +51,12 @@ _CLAIM_KINDS: Final = {"db_member_present": "db_member", "db_member_absent": "db
 class ExperienceProvenance:
     """Where the lessons came from: the extraction's task run, task and contract."""
 
-    task_run_id: int
-    ai_task_id: int
-    ai_contract_id: int
+    task_run_id: int | None
+    ai_task_id: int | None
+    ai_contract_id: int | None
     generator: str
     generated_ts: Any
+    submitted_by_user_id: int | None = None
 
 
 def generations_for(subject: VerificationSubject, decisions: Iterable[Reconciled],
@@ -73,7 +74,9 @@ def generations_for(subject: VerificationSubject, decisions: Iterable[Reconciled
     by_id = {int(row["ai_experience_id"]): dict(row) for row in existing}
     introduced: dict[str, StagedExperience] = {}
     validated: dict[str, StagedExperience] = {}
+    decision_count = 0
     for decision in decisions:
+        decision_count += 1
         lesson = decision.lesson
         if decision.action == INTRODUCE:
             staged = _experience(subject, lesson, provenance)
@@ -89,6 +92,12 @@ def generations_for(subject: VerificationSubject, decisions: Iterable[Reconciled
                 if row is not None:
                     key = str(row.get("experience_key") or "")
                     validated[key] = _rejection(subject, row, lesson, provenance)
+    if provenance.submitted_by_user_id is not None:
+        return (StagedGeneration(
+            generated_ts=provenance.generated_ts, generator=provenance.generator,
+            recording_act="submission", experiences=tuple(introduced.values()),
+            submitted_by_user_id=provenance.submitted_by_user_id,
+        ),) if len(introduced) == decision_count and introduced else ()
     acts = ((_EXTRACTION, introduced), (_VALIDATION_ACT, validated))
     return tuple(
         StagedGeneration(generated_ts=provenance.generated_ts, generator=provenance.generator,

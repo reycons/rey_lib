@@ -175,6 +175,7 @@ class StagedGeneration:
     recording_act: str
     recording_run_manifest_id: int | None = None
     experiences: tuple[StagedExperience, ...] = field(default_factory=tuple)
+    submitted_by_user_id: int | None = None
 
 
 class ExperiencePublisher:
@@ -250,12 +251,15 @@ class ExperiencePublisher:
     def _stage(self, publication_key: str, generation: StagedGeneration) -> None:
         """Fill the five stage tables, every row carrying the key."""
         key = {"publication_key": publication_key}
-        self._insert(_GENERATION_TABLE, _GENERATION_COLUMNS, [{
+        submission = ({"submitted_by_user_id": generation.submitted_by_user_id}
+                      if generation.submitted_by_user_id is not None else {})
+        self._insert(_GENERATION_TABLE, (*_GENERATION_COLUMNS, *submission), [{
             **key,
             "generated_ts": generation.generated_ts,
             "generator": generation.generator,
             "recording_act": generation.recording_act,
             "recording_run_manifest_id": generation.recording_run_manifest_id,
+            **submission,
         }])
         self._insert(_EXPERIENCE_TABLE, _EXPERIENCE_COLUMNS, [
             {
