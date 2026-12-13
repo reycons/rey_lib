@@ -480,16 +480,19 @@ class DatabaseQuery:
         names no parameter is returned as written.
         """
         written = self.statement if isinstance(self.statement, str) else str(self.statement)
-        if not isinstance(self.params, Mapping):
+        if not isinstance(self.params, Mapping) or not self.params:
             # Positional values have no names to write in; a built statement's
             # values stay bound (#1687).
             return written
+        # One pass: a written literal is never scanned again, and the longest
+        # supplied name is tried first so no name consumes a longer one (#1657).
+        literals: dict[str, str] = {}
         for name, value in self.params.items():
-            literal = _sql_literal(value)
-            written = re.sub(
-                rf"(?<![:\w]):{re.escape(str(name))}\b", lambda _match: literal, written,
-            )
-        return written
+            literals.setdefault(str(name), _sql_literal(value))
+        names = "|".join(re.escape(name) for name in sorted(literals, key=len, reverse=True))
+        return re.sub(
+            r"(?<![:\w]):(" + names + r")\b", lambda match: literals[match.group(1)], written,
+        )
 
     def update(self, **changes: Any) -> None:
         """Change the query's live properties, and only those.
