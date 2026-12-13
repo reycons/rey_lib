@@ -899,14 +899,43 @@ class AppExecute(Execution):
             for descriptor, stream in ((1, sys.stdout), (2, sys.stderr)):
                 stream.flush()
                 original = os.dup(descriptor)
-                read_end, write_end = os.pipe()
-                os.dup2(write_end, descriptor)
-                os.close(write_end)
-                relay = threading.Thread(
-                    target=self._relay_descriptor, args=(read_end, original),
-                    name=f"run-{self.run_id}-fd{descriptor}", daemon=True)
-                relay.start()
-                held.append((descriptor, original, relay))
+                read_end: Optional[int] = None
+                write_end: Optional[int] = None
+                redirected = started = False
+                try:
+                    read_end, write_end = os.pipe()
+                    os.dup2(write_end, descriptor)
+                    redirected = True
+                    # Ownership is cleared before the close, so a reported failure
+                    # to close it is not retried.
+                    closing, write_end = write_end, None
+                    os.close(closing)
+                    relay = threading.Thread(
+                        target=self._relay_descriptor, args=(read_end, original),
+                        name=f"run-{self.run_id}-fd{descriptor}", daemon=True)
+                    relay.start()
+                    # The relay now owns its read end and the saved descriptor is
+                    # held below, restored and closed when the block ends.
+                    started = True
+                    held.append((descriptor, original, relay))
+                finally:
+                    if not started:
+                        # Setup stopped before the relay began: put the descriptor
+                        # back, then close what is still owned here, every close
+                        # attempted even if one before it raises.
+                        try:
+                            if redirected:
+                                os.dup2(original, descriptor)
+                        finally:
+                            try:
+                                if write_end is not None:
+                                    os.close(write_end)
+                            finally:
+                                try:
+                                    if read_end is not None:
+                                        os.close(read_end)
+                                finally:
+                                    os.close(original)
             yield self
         finally:
             for descriptor, original, _relay in held:
