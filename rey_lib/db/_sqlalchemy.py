@@ -35,16 +35,28 @@ def _has_transaction(session: Any) -> bool:
 
     A driver in autocommit still holds what the caller text began on its own
     cursor (an explicit ``BEGIN``), which SQLAlchemy never sees. Such a driver is
-    judged by the status it reports: anything other than IDLE (in a transaction,
-    or in a failed one) is held. A driver that reports no status holds nothing.
+    judged by the status it reports: only INTRANS and INERROR (in a transaction,
+    or in a failed one) are held. IDLE, UNKNOWN (a bad connection, whose server
+    transaction went with it), ACTIVE and no status at all hold nothing.
+
+    Reading the driver connection is never a way to acquire one: a session that
+    is closed or invalidated and has no transaction SQLAlchemy tracks holds
+    nothing, and is answered without touching ``connection`` (reading it would
+    reconnect the one or raise on the other). A tracked transaction is read as
+    before, so an invalidated session holding one still surfaces its pending
+    rollback.
     """
+    probe = getattr(session, "in_transaction", None)
+    tracked = callable(probe) and bool(probe())
+    if not tracked and (getattr(session, "closed", False)
+                        or getattr(session, "invalidated", False)):
+        return False
     pooled = getattr(session, "connection", None)
     driver = getattr(pooled, "driver_connection", pooled)
     if getattr(driver, "autocommit", False):
         state = getattr(getattr(driver, "info", None), "transaction_status", None)
-        return state is not None and getattr(state, "name", None) != "IDLE"
-    probe = getattr(session, "in_transaction", None)
-    return callable(probe) and bool(probe())
+        return getattr(state, "name", None) in ("INTRANS", "INERROR")
+    return tracked
 
 
 def _sqlalchemy() -> tuple[Any, Any]:
