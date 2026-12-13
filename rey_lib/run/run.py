@@ -30,16 +30,15 @@ answered from the row rather than failing.
 
 The active run and its stdout (#1311)
 -------------------------------------
-AppExecute is the traffic cop for an active run and owns that run's stdout
-(user, 2026-11-03). The application's objects decide what is logged and write
-their output to their own run (:meth:`write`); each run owns its own stdout, a
-child run's included, and a child's output is never copied into its parent's.
-The run that owns a process -- a workflow's parent run, whose steps run in that
-process -- owns the process's stdout and stderr (:meth:`capture_process_output`),
-and it owns its child runs: its projection carries each of them, with its own
-identity and output, and its observers are told when any of them is written to.
-:meth:`projection` is the live run as this object holds it -- identity and
-parent, lifecycle status and timestamps, detail, error and artifacts, and the
+Execution owns the identity, lifecycle, settlement, output, observers and child
+executions of each run. AppExecute inherits these responsibilities and adds the
+inputs and behavior of an application step and capture of the owning process's
+stdout and stderr (:meth:`~AppExecute.capture_process_output`). A child owns its
+own output; the parent receives notifications and projects the child without
+copying its output. The application's objects decide what is logged and write
+their output to their own run (:meth:`Execution.write`).
+:meth:`Execution.projection` is the live run as this object holds it -- identity
+and parent, lifecycle status and timestamps, detail, error and artifacts, and the
 stdout after a cursor with the cursor that follows it.
 
 What this is not
@@ -357,8 +356,9 @@ class Execution:
         Parameters
         ----------
         status : str
-            The terminal status, e.g. ``SUCCEEDED``, ``FAILED``, ``SKIPPED``,
-            ``ABORTED``.
+            The terminal status supplied by the executing owner. Common examples
+            are ``SUCCEEDED``, ``FAILED`` and ``ABORTED``; an application step can
+            also supply a step status such as ``SKIPPED``.
         finished_at : str | None
             When it ended; the database stamps the current time when omitted.
         """
