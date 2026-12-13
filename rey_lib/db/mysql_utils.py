@@ -634,7 +634,7 @@ def _connect_with_retry(db_cfg: Any, timeout: int, *, ctx: Any = None) -> Any:
 				host=str(db_cfg.host),
 				port=int(getattr(db_cfg, "port", 3306)),
 				database=str(db_cfg.database),
-				username=str(getattr(db_cfg, "user", "")),
+				username=str(getattr(db_cfg, "username", "")),
 				# Resolved as the connection is opened; a retry resolves it
 				# again rather than reusing what it read. A secret field: empty
 				# means none, anything else is a secret reference (#1532).
