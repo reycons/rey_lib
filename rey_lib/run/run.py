@@ -321,9 +321,45 @@ class Execution:
         if parent is not None:
             # The parent owns its child executions: it holds and projects them, and
             # holds this one only now that its class has finished constructing it.
-            with parent._stdout_guard:
-                parent._children.append(execution)
+            parent.register_child(execution)
         return execution
+
+    def register_child(self, child: "Execution") -> None:
+        """Hold ``child`` as an execution this one owns, after the order of those it holds.
+
+        The one way an execution gains a child: the owner changes its own state, and
+        :meth:`start` calls it only once the class of ``child`` has finished
+        constructing it. A held child is projected (:meth:`projection`) and its
+        writes and settlement tell this execution's observers. Nothing is held, and
+        nothing is changed, when ``child`` is refused.
+
+        Parameters
+        ----------
+        child : Execution
+            The fully constructed execution that records this one as its owner.
+
+        Raises
+        ------
+        TypeError
+            If ``child`` is not an execution.
+        ValueError
+            If ``child`` is this execution, does not record this execution as its
+            owner (it is unbound, or another execution owns it, whatever the
+            identity of that one), or is already held.
+        """
+        if not isinstance(child, Execution):
+            raise TypeError(f"an execution's child is an Execution, not {type(child).__name__}")
+        with self._stdout_guard:
+            if child is self:
+                raise ValueError(f"execution {self.run_id} cannot be its own child")
+            if child._parent is not self:
+                raise ValueError(
+                    f"execution {child.run_id} does not record execution {self.run_id} "
+                    f"as its owner")
+            if any(held is child for held in self._children):
+                raise ValueError(
+                    f"execution {child.run_id} is already a child of execution {self.run_id}")
+            self._children.append(child)
 
     @classmethod
     def open(cls, control: Any, run_id: int) -> Optional["Execution"]:
