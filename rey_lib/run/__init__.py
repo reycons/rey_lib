@@ -8,11 +8,10 @@ a run and exposes them as one shape.
 """
 
 from rey_lib.run.identity import establish_run_identity
-from rey_lib.run.run import AppExecute, Execution, Run
+from rey_lib.run.run import Execution, StepExecution
 
 __all__ = [
-    "AppExecute",
     "Execution",
-    "Run",
+    "StepExecution",
     "establish_run_identity",
 ]

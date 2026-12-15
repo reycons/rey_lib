@@ -1,22 +1,17 @@
 """
-Execution and AppExecute: one execution, identified by the manifest row that records it.
+Execution and StepExecution: one execution, identified by the manifest row that records it.
 
 :class:`Execution` is the complete class of one execution -- its identity,
 lifecycle, outcome, own output, place in a tree, observation and settlement --
 and the owner of the ``SUCCEEDED``, ``FAILED`` and ``ABORTED`` statuses.
-:class:`AppExecute` derives from it and is the execution of an application
-operation: a step of a Workflow, or an application's own run. It adds what only
-that is -- the execution context a step's handler receives (``apply``, ``data``,
-``metadata``, ``log``), the step's place in its log, the operation itself
-(:meth:`~AppExecute.execute`, :meth:`~AppExecute.skip`,
-:meth:`~AppExecute.not_released`) -- and owns the process output it captures
-(user, 2026-10-16; backlog console.workflow_map). ``Run`` is a temporary
-compatibility alias for AppExecute -- ``Run = AppExecute``, literally, not a
-wrapper or a second implementation -- so every existing caller of ``Run.start``,
-``Run.open``, ``execute`` and the rest is unchanged. "Run" below names the same
-object in its compatibility vocabulary.
+:class:`StepExecution` derives from it and is the individual-step execution: one
+attempt of a Workflow step. It adds what only that is -- the execution context a
+step's handler receives (``apply``, ``data``, ``metadata``, ``log``), the step's
+place in its log, the attempt itself (:meth:`~StepExecution.execute`,
+:meth:`~StepExecution.not_released`) (user, 2026-10-16; backlog
+console.workflow_map; the names ``AppExecute`` and ``Run`` are retired, #2849).
 
-A Run exists because a row exists. ``Run.start`` inserts into
+A run exists because a row exists. ``Execution.start`` inserts into
 ``control.run_manifest``, the database generates ``run_manifest_id``, and that
 value *is* the Run identity -- the application calls it ``run_id``. There is no
 separately minted id and no translation table: one value, two vocabularies, and
@@ -31,7 +26,7 @@ answered from the row rather than failing.
 The active run and its stdout (#1311)
 -------------------------------------
 Execution owns the identity, lifecycle, settlement, output, observers and child
-executions of each run. AppExecute inherits these responsibilities and adds the
+executions of each run. StepExecution inherits these responsibilities and adds the
 inputs and behavior of an application step. A child owns its
 own output; the parent receives notifications and projects the child without
 copying its output. The application's objects decide what is logged and write
@@ -87,7 +82,7 @@ from rey_lib.logs import (
     monotonic_ms,
 )
 
-__all__ = ["AppExecute", "Execution", "Run"]
+__all__ = ["Execution", "StepExecution"]
 
 #: The reason recorded for a NOT RUN step.
 NOT_RELEASED = "not released"
@@ -103,7 +98,7 @@ class Execution:
     settlement.
 
     The class is complete on its own and is the single owner of the statuses an
-    execution passes through. :class:`AppExecute` derives from it and inherits all
+    execution passes through. :class:`StepExecution` derives from it and inherits all
     of it. The module-level status names are bindings to the constants defined here.
     """
 
@@ -680,14 +675,15 @@ SKIPPED = Execution.SKIPPED
 NOT_RUN = Execution.NOT_RUN
 
 
-class AppExecute(Execution):
-    """The execution of an application operation: a step of a Workflow, or an application's own run.
+class StepExecution(Execution):
+    """The execution of one attempt of a Workflow step: the individual-step Execution.
 
     Everything an execution is -- its identity, lifecycle, outcome, own output, place in a
     tree, observation, settlement and reporting -- is :class:`Execution`'s and is inherited.
-    What this class adds is what only an application operation has: the execution context a
-    step's handler receives (``apply``, ``data``, ``metadata``, ``log``), the step's place in
-    its log, the operation itself (:meth:`execute`, :meth:`skip`, :meth:`not_released`).
+    What this class adds is what only a step attempt has: the execution context a step's
+    handler receives (``apply``, ``data``, ``metadata``, ``log``), the step's place in its
+    log, and the attempt itself (:meth:`execute`, :meth:`not_released`). The step and its
+    direction keep their own ownership; this holds the attempt.
     """
 
     def __init__(
@@ -704,7 +700,7 @@ class AppExecute(Execution):
         status: str = Execution.RUNNING,
         started_at: str = "",
         finished_at: str = "",
-        parent: Optional["AppExecute"] = None,
+        parent: Optional["StepExecution"] = None,
         log: Any = None,
         apply: Optional[bool] = None,
         data: Optional[dict[str, Any]] = None,
@@ -729,7 +725,7 @@ class AppExecute(Execution):
             The launch request, recorded once at creation.
         status, started_at, finished_at : str
             Lifecycle facts as the manifest holds them.
-        parent : AppExecute | None
+        parent : StepExecution | None
             The Run that owns this one, for a child execution. A child works in its
             parent's ``apply``, ``data``, ``metadata`` and ``log``: they are its own
             from construction, before its parent holds it.
@@ -787,12 +783,12 @@ class AppExecute(Execution):
         app_name: str = "",
         parent_run_id: Optional[int] = None,
         settings: Optional[dict[str, Any]] = None,
-        parent: Optional["AppExecute"] = None,
+        parent: Optional["StepExecution"] = None,
         log: Any = None,
         apply: Optional[bool] = None,
         data: Optional[dict[str, Any]] = None,
         metadata: Optional[dict[str, Any]] = None,
-    ) -> "AppExecute":
+    ) -> "StepExecution":
         """Record a starting run and return it, with the execution inputs it works in.
 
         :meth:`Execution.start` records the run, builds it with its parent and
@@ -805,7 +801,7 @@ class AppExecute(Execution):
         ----------
         control, subject_type, subject_id, subject_name, app_name, parent_run_id, settings
             As for :meth:`Execution.start`.
-        parent : AppExecute | None
+        parent : StepExecution | None
             The parent Run of a child execution. The child records
             ``parent.run_id`` as its ``parent_run_id``, and works in the
             parent's ``apply``, ``data``, ``metadata`` and ``log``.
@@ -817,7 +813,7 @@ class AppExecute(Execution):
 
         Returns
         -------
-        AppExecute
+        StepExecution
             The started run, with ``run_id`` set from the manifest.
 
         Raises
@@ -1036,9 +1032,3 @@ class AppExecute(Execution):
                      batch_step_id=self.batch_step_id, run=self,
                      duration_ms=monotonic_ms(step_started))
         self.finish(NOT_RUN, detail=NOT_RELEASED)
-
-
-#: The compatibility vocabulary (user, 2026-10-16): the same class under its
-#: existing name, so existing callers are unchanged. Removed once callers move to
-#: the final public name.
-Run = AppExecute

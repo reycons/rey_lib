@@ -39,7 +39,9 @@ from rey_lib.content import Content
 from rey_lib.errors.error_utils import AppError, ConfigError, build_safe_error_payload
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs import AppLogger
-from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED, Execution, Run
+from rey_lib.run.run import (
+    FAILED, NOT_RUN, SKIPPED, SUCCEEDED, Execution, StepExecution,
+)
 
 if TYPE_CHECKING:
     from rey_lib.workflow.workflow_process import WorkflowProcess
@@ -560,7 +562,7 @@ class WorkflowStep(WorkflowPart):
         constructed, None before.
     state : str
         ``PENDING``, ``RUNNING`` while its Run executes, then that Run's status.
-    current_run : Run | None
+    current_run : StepExecution | None
         The Run this step last created, None before it first runs.
     governed_id : Any
         The governed row this step was hydrated from (control.workflow_step id),
@@ -655,7 +657,7 @@ class WorkflowStep(WorkflowPart):
         self._state = PENDING
         # Its refusal evidence in the current run (#2283): None unless it refused.
         self._refusal: Optional[dict[str, Any]] = None
-        self.current_run: Optional[Run] = None
+        self.current_run: Optional[StepExecution] = None
         # Its operation's setting references by setting path, read through its Workflow
         # (#1330): None until a field is first selected.
         self._references: Optional[dict[str, dict[str, Any]]] = None
@@ -664,8 +666,8 @@ class WorkflowStep(WorkflowPart):
         # THE CONFIGURED OBJECT (#2035). Where the application approves a class for
         # this operation, that class is the operation's configured object: made once
         # here, with this step, during the Workflow's hydration, and kept for the
-        # hydrated Workflow's lifetime. Run reaches it through the existing execution
-        # path (AppExecute.execute calls step.implementation). A function is bound
+        # hydrated Workflow's lifetime. Its StepExecution reaches it through the existing
+        # execution path (StepExecution.execute calls step.implementation). A function is bound
         # exactly as before, and has no configured object.
         self.configured_object: Any = None
         if isinstance(self.implementation, type):
@@ -1071,7 +1073,7 @@ class WorkflowStep(WorkflowPart):
         """Who it is in run evidence (#2226): its id and its name in run records."""
         return {"failed_step_id": self.id, "failed_step_name": self.label or self.id}
 
-    def failure_evidence(self, child: Run) -> dict[str, Any]:
+    def failure_evidence(self, child: StepExecution) -> dict[str, Any]:
         """Its failed Run as the run's failure evidence (#2226): the Run's error or detail,
         its failure record, and who it is -- what RUN_COMPLETE reports."""
         message = child.error or child.detail or f"workflow step '{self.id}' failed."
@@ -1167,7 +1169,7 @@ class WorkflowStep(WorkflowPart):
         self.configured_settings = configured
         self.settings = resolved
 
-    def run(self, direction: Any) -> Run:
+    def run(self, direction: Any) -> StepExecution:
         """Run this released step through its own Run, and return that Run.
 
         In the released step's order (backlog 964/965): check its contract, create
@@ -1197,7 +1199,7 @@ class WorkflowStep(WorkflowPart):
         self._become(child.status)
         return child
 
-    def not_released(self, direction: Any) -> Run:
+    def not_released(self, direction: Any) -> StepExecution:
         """Record terminal non-release and retain its Run as this Step's outcome.
 
         The step decided it is not released (``releases``). It owns its Run association
@@ -1210,7 +1212,7 @@ class WorkflowStep(WorkflowPart):
         self._become(child.status)
         return child
 
-    def _start_run(self, direction: Any) -> Run:
+    def _start_run(self, direction: Any) -> StepExecution:
         """Create this step's own Run, a child of its Workflow's Application Run, and keep
         it.
 
@@ -1219,7 +1221,7 @@ class WorkflowStep(WorkflowPart):
         the same direction reads.
         """
         workflow = direction.workflow
-        child = Run.start(
+        child = StepExecution.start(
             workflow.control,
             subject_type=_STEP_SUBJECT,
             subject_id=self.id,

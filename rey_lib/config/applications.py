@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -706,10 +707,16 @@ class Application:
                                          repr=False, compare=False, hash=False)
     _maps: dict[str, Any] = field(default_factory=dict, init=False,
                                   repr=False, compare=False, hash=False)
-    #: The run this independently opened Application started (#2027): the launched
-    #: operation, its Application Run id, its output as it arrived and its exit code.
-    _run: dict[str, Any] = field(default_factory=dict, init=False,
-                                 repr=False, compare=False, hash=False)
+    #: The Execution this independently opened Application requested (#2027): the
+    #: launched operation. It owns its identity, state, exit and output; this holds
+    #: only that one reference (the Application is frozen, so the holder is a list),
+    #: empty before any run.
+    _run: list[Any] = field(default_factory=list, init=False,
+                            repr=False, compare=False, hash=False)
+    #: Admission of a run: held from the check that none is running until the Execution
+    #: it launched is retained, so overlapping requests cannot each be admitted.
+    _admission: Any = field(default_factory=threading.Lock, init=False,
+                            repr=False, compare=False, hash=False)
 
     def workflow_operation(self, name: str) -> ApplicationOperation | None:
         """The workflow operation it publishes under ``name``, by identity (#2228); None
@@ -897,13 +904,14 @@ class Application:
         """Start the command this Application is set to, and hold its run (#2027).
 
         The Application owns its execution: the command and values ``prepare_run``
-        validates are launched as this application's published operation through the
+        validates are requested as this application's published operation through the
         existing launch (``LaunchedApp.launch_operation`` in ``ctx``, carrying the
-        signed-in user's credential). The launched application owns its own
-        Application Run (AppExecute) and says hello with its id. Its output is held
-        here as it arrives and projected (``run_projection``); ``changed`` is called
-        on each arrival and once the application has ended, so the owner pushes it.
-        One run at a time.
+        signed-in user's credential), which answers the Execution that owns the run:
+        its identity, state, exit and output. Only that reference is held here;
+        ``run_projection`` reads what the Execution publishes, and ``changed`` is
+        called by the Execution's own observation on each write and its settlement,
+        so the owner pushes it. One run at a time: the next is refused while the held
+        Execution has not settled, and replaces it, releasing its launch, once it has.
 
         Returns:
             The run as projected once the application has attached or been refused.
@@ -912,54 +920,52 @@ class Application:
             ConfigError: When this Application's run is still in progress, and as
                 ``prepare_run`` and the launch refuse.
         """
-        import threading  # noqa: PLC0415
-
         from rey_lib.run.app_channel import LaunchedApp  # noqa: PLC0415 -- the existing launch
 
-        if self._run.get("exit_code", 0) is None:
-            raise ConfigError(f"Application '{self.name}' is still running its command.")
-        prepared = self.prepare_run()
-        launched = LaunchedApp.launch_operation(ctx, self.name, prepared["command"],
-                                                prepared["params"])
-        guard = threading.Lock()
-        self._run.clear()
-        self._run.update(command=prepared["command"], run_id=None, exit_code=None,
-                         output=[], guard=guard)
-
-        def follow() -> None:
-            for chunk in launched.output():
-                with guard:
-                    self._run["output"].append(chunk)
-                changed()
-            code = launched.wait()
-            launched.close()
-            with guard:
-                self._run["exit_code"] = code
-            changed()
-
-        threading.Thread(target=follow, name=f"application-run-{self.name}",
-                         daemon=True).start()
+        with self._admission:
+            held = self._run[0] if self._run else None
+            if held is not None and held.status not in held.TERMINAL:
+                raise ConfigError(f"Application '{self.name}' is still running its command.")
+            prepared = self.prepare_run()
+            launched = LaunchedApp.launch_operation(ctx, self.name, prepared["command"],
+                                                    prepared["params"])
+            self._run[:] = [launched]
+            launched.observe(lambda _changed: changed())
+            if held is not None:
+                held.close()
         launched.connected()
-        with guard:
-            self._run["run_id"] = launched.run_id
         return self.run_projection()
 
+    def release(self) -> None:
+        """This Application is no longer held: ask the Execution it retains to release.
+
+        The release is the Execution's own (``close``), asked of it whether it is running or
+        has settled; nothing is waited for, stopped or collected here, and the Application
+        settles nothing. Nothing is retained before a run, and then nothing is asked.
+        """
+        with self._admission:
+            held = self._run[0] if self._run else None
+        if held is not None:
+            held.close()
+
     def run_projection(self) -> dict[str, Any]:
-        """The run this Application started, as a run projects itself (#2027).
+        """The run this Application requested, as its Execution publishes it (#2027).
 
         Its Application Run id, the command, whether it is still running and its exit
-        code once ended, and its output: ``stdout`` is all of it and
-        ``stdout_cursor`` its length -- the shape a run's projection carries, so a
-        reader appends only what it has not shown. Empty before any run.
+        code once ended (None where none was observed), and its output: ``stdout`` is
+        all of it and ``stdout_cursor`` its length -- the shape a run's projection
+        carries, so a reader appends only what it has not shown. Nothing is held here
+        but the Execution. Empty before any run.
         """
         if not self._run:
             return {}
-        with self._run["guard"]:
-            output = "".join(self._run["output"])
-            return {"run_id": self._run["run_id"], "command": self._run["command"],
-                    "running": self._run["exit_code"] is None,
-                    "exit_code": self._run["exit_code"],
-                    "stdout": output, "stdout_cursor": len(output), "children": []}
+        (execution,) = self._run
+        shown = execution.projection()
+        return {"run_id": shown["run_id"], "command": shown["subject_name"],
+                "running": shown["status"] not in execution.TERMINAL,
+                "exit_code": execution.exit_code,
+                "stdout": shown["stdout"], "stdout_cursor": shown["stdout_cursor"],
+                "children": shown["children"]}
 
     def settings_projection(self) -> dict[str, Any]:
         """Current settings and applicability, decided here rather than by a panel."""
