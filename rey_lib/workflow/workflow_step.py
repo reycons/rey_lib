@@ -39,7 +39,7 @@ from rey_lib.content import Content
 from rey_lib.errors.error_utils import AppError, ConfigError, build_safe_error_payload
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs import AppLogger
-from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED, Run
+from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED, Execution, Run
 
 if TYPE_CHECKING:
     from rey_lib.workflow.workflow_process import WorkflowProcess
@@ -54,8 +54,8 @@ _STEP_SUBJECT = "step"
 
 #: A step's state before it has run.
 PENDING = "PENDING"
-#: A step's state while its Run executes.
-RUNNING = "RUNNING"
+#: A step's state while its Run executes: the Execution's own declaration (O-15).
+RUNNING = Execution.RUNNING
 #: States the common state table defines (#2300); no execution produces them yet.
 QUEUED = "QUEUED"
 WAITING = "WAITING"
@@ -146,6 +146,8 @@ class WorkflowPart(ABC):
         RETRYING: MappingProxyType({"active": True, "settled": False, "successful": False}),
         SUCCEEDED: MappingProxyType({"active": False, "settled": True, "successful": True}),
         FAILED: MappingProxyType({"active": False, "settled": True, "successful": False}),
+        Execution.ABORTED: MappingProxyType(
+            {"active": False, "settled": True, "successful": False}),
         SKIPPED: MappingProxyType({"active": False, "settled": True, "successful": False}),
         NOT_RUN: MappingProxyType({"active": False, "settled": True, "successful": False}),
         CANCELLED: MappingProxyType({"active": False, "settled": True, "successful": False}),
@@ -1185,7 +1187,13 @@ class WorkflowStep(WorkflowPart):
             raise AppError(refusal)
         child = self._start_run(direction)
         self._become(RUNNING)
-        child.execute(self, direction.ctx, sequence=self.ordinal, workflow_name=workflow_name)
+        try:
+            child.execute(self, direction.ctx, sequence=self.ordinal, workflow_name=workflow_name)
+        except SystemExit:
+            # The step's exit ended its Run, which holds the outcome: the step takes it, as
+            # it does on a normal end, and the exit continues unchanged.
+            self._become(child.status)
+            raise
         self._become(child.status)
         return child
 

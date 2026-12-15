@@ -32,8 +32,7 @@ The active run and its stdout (#1311)
 -------------------------------------
 Execution owns the identity, lifecycle, settlement, output, observers and child
 executions of each run. AppExecute inherits these responsibilities and adds the
-inputs and behavior of an application step and capture of the owning process's
-stdout and stderr (:meth:`~AppExecute.capture_process_output`). A child owns its
+inputs and behavior of an application step. A child owns its
 own output; the parent receives notifications and projects the child without
 copying its output. The application's objects decide what is logged and write
 their output to their own run (:meth:`Execution.write`).
@@ -70,13 +69,10 @@ the same parent reads.
 
 from __future__ import annotations
 
-import codecs
-import contextlib
-import os
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Optional
 
 from rey_lib.errors.error_utils import (
     AppError,
@@ -93,14 +89,6 @@ from rey_lib.logs import (
 
 __all__ = ["AppExecute", "Execution", "Run"]
 
-#: A step that is never released for execution, or is released and then skipped.
-#: These are step statuses of AppExecute; the terminal statuses of every execution
-#: are owned by Execution.
-SKIPPED = "SKIPPED"
-#: A step that receives a Run record but is never released for execution,
-#: because a run-time release rule prevents it (backlog 964). Distinct from
-#: SKIPPED: the step was not released, not released and then skipped.
-NOT_RUN = "NOT RUN"
 #: The reason recorded for a NOT RUN step.
 NOT_RELEASED = "not released"
 
@@ -116,8 +104,7 @@ class Execution:
 
     The class is complete on its own and is the single owner of the statuses an
     execution passes through. :class:`AppExecute` derives from it and inherits all
-    of it; the module-level status names ``SUCCEEDED``, ``FAILED`` and ``ABORTED``
-    are bindings to the constants defined here.
+    of it. The module-level status names are bindings to the constants defined here.
     """
 
     #: The status an execution has from the moment it is recorded.
@@ -128,6 +115,18 @@ class Execution:
     #: An execution its application abandoned, by the termination policy its entry
     #: point declared.
     ABORTED = "ABORTED"
+    #: A step released for execution and then skipped.
+    SKIPPED = "SKIPPED"
+    #: A step that received a Run record without being released for execution.
+    NOT_RUN = "NOT RUN"
+    #: Historical terminal values retained for reading existing manifests.
+    ROLLED_BACK = "ROLLED_BACK"
+    PARTIAL_ROLLBACK = "PARTIAL_ROLLBACK"
+
+    NONTERMINAL = frozenset({RUNNING})
+    OUTCOMES = frozenset({SUCCEEDED, FAILED, ABORTED, SKIPPED, NOT_RUN})
+    HISTORICAL = frozenset({ROLLED_BACK, PARTIAL_ROLLBACK})
+    TERMINAL = OUTCOMES | HISTORICAL
 
     def __init__(
         self,
@@ -185,10 +184,12 @@ class Execution:
         self.started_at = started_at
         self.finished_at = finished_at
         #: The outcome, besides the terminal ``status``: what happened, why it
-        #: failed, and what it produced. Set by the code that executes.
+        #: failed, what it produced and the STEP_FAILURE record id when the step
+        #: failed in execution. Only the settlement (:meth:`finish`) sets them.
         self.detail: str = ""
         self.error: Optional[str] = None
         self.artifacts: list[Any] = []
+        self.failure_record_id: Any = None
         #: This execution's own output, in the order it was written. A child's is
         #: its own and is never its parent's.
         self._stdout: list[str] = []
@@ -196,6 +197,9 @@ class Execution:
         #: objects writing and the reader projecting are on different threads. It
         #: guards the output, the observers and the children together.
         self._stdout_guard = threading.Lock()
+        #: Orders settlement: the first valid terminal settlement stands, and a
+        #: later attempt finds the status already terminal.
+        self._lifecycle = threading.Lock()
         #: The executions this one owns, in the order they started, and the one
         #: that owns this one (``start(parent=...)``): a parent projects its
         #: children, each with its own identity and output.
@@ -408,13 +412,40 @@ class Execution:
 
     # -- settlement ---------------------------------------------------------
 
-    def finish(self, status: str, finished_at: Optional[str] = None) -> None:
+    def finish(
+        self,
+        status: str,
+        finished_at: Optional[str] = None,
+        *,
+        error: Optional[str] = None,
+        detail: str = "",
+        artifacts: Optional[list[Any]] = None,
+        failure_record_id: Any = None,
+    ) -> None:
         """Record the terminal status, after which the live execution may disappear.
 
         Written before the live execution is released, so there is never a moment
         when neither it nor the manifest can answer for this id. The settlement is
         a change observers hold a display of, as a write is: they are told after
         the status is recorded, so what they read is the outcome.
+
+        A status outside :attr:`OUTCOMES` -- RUNNING, a historical status the
+        execution never produces, or a word it does not declare -- raises
+        ``ValueError`` before the lock and before anything is written.
+
+        The first valid terminal settlement stands. An execution already in a
+        terminal status refuses any later attempt, even with the same status:
+        nothing is written, changed or announced, and the attempt is reported once
+        as a lifecycle violation. A settlement that could not be persisted is not
+        a settlement, and leaves the execution open to a valid one.
+
+        The settlement carries the whole outcome: the execution holds it only from
+        an accepted settlement, so a refused or unpersisted one leaves ``error``,
+        ``detail``, ``artifacts`` and ``failure_record_id`` as they were. The
+        outcome is taken (``artifacts`` read in full) before anything is persisted,
+        so an argument that cannot be taken raises and settles nothing; the
+        execution keeps the items it was given in a list of its own, and a
+        projection hands out a new list of those items.
 
         Parameters
         ----------
@@ -424,12 +455,47 @@ class Execution:
             also supply a step status such as ``SKIPPED``.
         finished_at : str | None
             When it ended; the database stamps the current time when omitted.
+        error : str | None
+            Why it failed, when it did.
+        detail : str
+            What happened, in the executing owner's words.
+        artifacts : list | None
+            What it produced.
+        failure_record_id : Any
+            The STEP_FAILURE record id when the step failed in execution.
         """
-        self._control.finish_run_manifest(
-            self.run_id, status, finished_at=finished_at, required=True)
-        self.status = status
-        if finished_at:
-            self.finished_at = finished_at
+        if status not in self.OUTCOMES:
+            raise ValueError(
+                f"Run {self.run_id}: {status!r} is not an outcome an execution settles as; "
+                f"expected one of {sorted(self.OUTCOMES)}")
+        with self._lifecycle:
+            settled = self.status in self.TERMINAL
+        if not settled:
+            # A settled run is refused before its outcome is touched. Otherwise the
+            # artifacts are taken before anything is written, so that an argument that
+            # cannot be taken is not a settlement. As a future holds its result, the
+            # execution keeps the items it was given, in a list of its own.
+            held = list(artifacts or [])
+            with self._lifecycle:
+                # An attempt that prepared while another settled finds it settled here.
+                settled = self.status in self.TERMINAL
+                if not settled:
+                    self._control.finish_run_manifest(
+                        self.run_id, status, finished_at=finished_at, required=True)
+                    # The status last: whoever reads a terminal status reads the whole outcome.
+                    self.error = error
+                    self.detail = detail
+                    self.artifacts = held
+                    self.failure_record_id = failure_record_id
+                    if finished_at:
+                        self.finished_at = finished_at
+                    self.status = status
+        if settled:
+            AppError(
+                f"Run {self.run_id} is already settled as {self.status}; "
+                f"a second settlement ({status}) was refused"
+            ).report(f"run {self.run_id} settled again", source=__name__)
+            return
         self.notify(self)
 
     # -- output and observation ---------------------------------------------
@@ -513,13 +579,16 @@ class Execution:
         """Return this execution's durable state, in the shape a reader polls for.
 
         The durable facts only. A finished execution reports what its manifest
-        holds.
+        holds. Read under the settlement's lock, so a settlement is read whole or
+        not at all.
         """
+        with self._lifecycle:
+            status, finished_at = self.status, self.finished_at
         return {
             "run_id":        self.run_id,
             "found":         True,
             "live":          False,
-            "status":        self.status,
+            "status":        status,
             "subject_type":  self.subject_type,
             "subject_id":    self.subject_id,
             "subject_name":  self.subject_name,
@@ -527,7 +596,7 @@ class Execution:
             "parent_run_id": self.parent_run_id,
             "settings":      dict(self.settings),
             "started_at":    self.started_at,
-            "finished_at":   self.finished_at,
+            "finished_at":   finished_at,
         }
 
     def rollback_available(self) -> bool:
@@ -582,11 +651,20 @@ class Execution:
                 f"Run {self.run_id}: stdout cursor {start} is outside its output "
                 f"(0..{len(output)})."
             )
+        # The durable facts and the outcome are read together under the settlement's
+        # lock: a settlement is read whole or not at all. The list of artifacts handed out
+        # is a new one holding the held items, so it is never this execution's own list.
+        with self._lifecycle:
+            status, finished_at = self.status, self.finished_at
+            detail, error = self.detail, self.error
+            artifacts = list(self.artifacts)
         return {
             **self.state(),
-            "detail":        self.detail,
-            "error":         self.error,
-            "artifacts":     list(self.artifacts),
+            "status":        status,
+            "finished_at":   finished_at,
+            "detail":        detail,
+            "error":         error,
+            "artifacts":     artifacts,
             "stdout":        output[start:],
             "stdout_cursor": len(output),
             "children":      [child.projection() for child in children],
@@ -598,6 +676,8 @@ class Execution:
 SUCCEEDED = Execution.SUCCEEDED
 FAILED = Execution.FAILED
 ABORTED = Execution.ABORTED
+SKIPPED = Execution.SKIPPED
+NOT_RUN = Execution.NOT_RUN
 
 
 class AppExecute(Execution):
@@ -607,9 +687,7 @@ class AppExecute(Execution):
     tree, observation, settlement and reporting -- is :class:`Execution`'s and is inherited.
     What this class adds is what only an application operation has: the execution context a
     step's handler receives (``apply``, ``data``, ``metadata``, ``log``), the step's place in
-    its log, the operation itself (:meth:`execute`, :meth:`skip`, :meth:`not_released`), and the
-    process output it captures for the application that runs in the process
-    (:meth:`capture_process_output`).
+    its log, the operation itself (:meth:`execute`, :meth:`skip`, :meth:`not_released`).
     """
 
     def __init__(
@@ -687,8 +765,6 @@ class AppExecute(Execution):
         #: The RunLog this run's records are written through. A child Run
         #: started with ``parent`` writes through its parent's.
         self.log: Any = parent.log if parent is not None else log
-        #: The STEP_FAILURE record id when the step failed in execution.
-        self.failure_record_id: Any = None
         #: The batch step this Run's step opened, and closes (#1989). This Run's
         #: own: steps of a parallel group are open at once on one Control.
         self.batch_step_id: Optional[int] = None
@@ -809,6 +885,10 @@ class AppExecute(Execution):
         # One monotonic mark, read again at whichever STEP_END the step reaches.
         step_started = time.monotonic()
         status = SUCCEEDED
+        error_text: Optional[str] = None
+        detail = ""
+        artifacts: list[Any] = []
+        failure_record_id: Any = None
         # Handler, lifecycle, file and result evidence sits beneath STEP_START, at
         # this Run's own position (#1989).
         self._open_step(run_log, step, step_name, sequence)
@@ -838,33 +918,72 @@ class AppExecute(Execution):
             error.report(
                 f"workflow '{workflow_name}' step '{step.id}'", source=__name__
             )
-            self.failure_record_id = log_step_failure(run_log, run=self, **error_payload)
+            failure_record_id = log_step_failure(run_log, run=self, **error_payload)
             log_step_end(run_log, step_name, "failed", message=failure_message,
                          batch_step_id=self.batch_step_id, run=self,
                          duration_ms=monotonic_ms(step_started))
-            self.error = failure_message
+            error_text = failure_message
             status = FAILED
+        except SystemExit as ended:
+            # An exit is not an error to convert, but it does end this step: the Execution
+            # this boundary owns settles as the process boundary reads the same exit
+            # (Terminated carries its status; any other exit is FAILED on a non-zero code,
+            # otherwise SUCCEEDED), and the exit continues unchanged.
+            exit_status = getattr(ended, "status", None) or (FAILED if ended.code else SUCCEEDED)
+            exit_error = (f"workflow '{workflow_name}' step '{step.id}' ended by exit "
+                          f"status {ended.code}." if exit_status == FAILED else None)
+            # The step's own end is recorded, and the batch step it opened closed, as for
+            # every other ending. What cannot be persisted is reported and is not raised in
+            # the exit's place: the Execution then holds no settlement it did not write.
+            # The batch step's close and the settlement are separately fallible: each is
+            # attempted once, whichever way the other went.
+            try:
+                log_step_end(run_log, step_name,
+                             "ok" if exit_status == SUCCEEDED else exit_status.lower(),
+                             message=exit_error or "", batch_step_id=self.batch_step_id,
+                             run=self, duration_ms=monotonic_ms(step_started))
+            except (AppError, OSError, RuntimeError) as unclosed:
+                unrecorded = unclosed if isinstance(unclosed, AppError) else AppError(
+                    f"workflow '{workflow_name}' step '{step.id}' end could not be recorded")
+                if unrecorded is not unclosed:
+                    unrecorded.__cause__ = unclosed
+                unrecorded.report(f"workflow '{workflow_name}' step '{step.id}'", source=__name__)
+            try:
+                self.finish(exit_status, error=exit_error)
+            except (AppError, OSError, RuntimeError) as unpersisted:
+                unsettled = unpersisted if isinstance(unpersisted, AppError) else AppError(
+                    f"workflow '{workflow_name}' step '{step.id}' exit could not be settled")
+                if unsettled is not unpersisted:
+                    unsettled.__cause__ = unpersisted
+                unsettled.report(f"workflow '{workflow_name}' step '{step.id}'", source=__name__)
+            raise
         else:
             returned = (
                 str(getattr(result, "status", "ok")) if result is not None else "ok"
             )
-            self.detail = (
+            detail = (
                 str(getattr(result, "detail", "")) if result is not None else ""
             )
-            self.artifacts = (
+            artifacts = (
                 list(getattr(result, "artifacts", []) or [])
                 if result is not None else []
             )
-            log_step_end(run_log, step_name, returned, message=self.detail,
+            log_step_end(run_log, step_name, returned, message=detail,
                          batch_step_id=self.batch_step_id, run=self,
                          duration_ms=monotonic_ms(step_started))
-            if returned == "failed":
-                failure_message = self.detail or f"workflow step '{step.id}' failed."
-                self.failure_record_id = log_step_failure(run_log,
+            if returned not in ("ok", "skipped"):
+                failure_message = detail or f"workflow step '{step.id}' failed."
+                if returned != "failed":
+                    # A status the step contract does not declare is not a success.
+                    failure_message = (f"workflow step '{step.id}' returned the "
+                                       f"unrecognised status '{returned}'.")
+                    error_text = failure_message
+                failure_record_id = log_step_failure(run_log,
                     failed_step_id=step.id,
                     failed_step_name=step_name,
                     message=failure_message,
-                    error_type="WorkflowStepFailed",
+                    error_type=("WorkflowStepFailed" if returned == "failed"
+                                else "WorkflowStepUnrecognisedStatus"),
                     error_message=failure_message,
                     sanitized_exception=failure_message,
                     failed_step_sequence=sequence,
@@ -873,7 +992,8 @@ class AppExecute(Execution):
                 status = FAILED
             elif returned == "skipped":
                 status = SKIPPED
-        self.finish(status)
+        self.finish(status, error=error_text, detail=detail, artifacts=artifacts,
+                    failure_record_id=failure_record_id)
 
     def _open_step(self, run_log: Any, step: Any, step_name: str, sequence: int) -> None:
         """Write this Run's STEP_START and open its batch step, at its own position (#1989).
@@ -893,31 +1013,6 @@ class AppExecute(Execution):
         self.log_nest_level += 1
         self.log_parent_run_log_id = started
 
-    def skip(
-        self,
-        detail: str,
-        *,
-        step: Any = None,
-        sequence: Optional[int] = None,
-        workflow_name: str = "",
-    ) -> None:
-        """Record a released WorkflowStep as skipped, then finish this Run ``SKIPPED``.
-
-        A step skipped with a sequence (a dry run) writes STEP_START and STEP_END
-        skipped through the existing logging; one skipped without (an earlier
-        step failed) writes no step record, as the legacy engine did.
-        """
-        self.detail = detail
-        run_log = self.log
-        if run_log is not None and step is not None and sequence is not None:
-            step_name = step.label or step.id
-            step_started = time.monotonic()
-            self._open_step(run_log, step, step_name, sequence)
-            log_step_end(run_log, step_name, "skipped", message=detail,
-                         batch_step_id=self.batch_step_id, run=self,
-                         duration_ms=monotonic_ms(step_started))
-        self.finish(SKIPPED)
-
     def not_released(
         self,
         *,
@@ -933,7 +1028,6 @@ class AppExecute(Execution):
         STEP_START, then STEP_END with the status and the reason -- and the
         manifest holds ``NOT RUN``.
         """
-        self.detail = NOT_RELEASED
         run_log = self.log
         step_name = step.label or step.id
         step_started = time.monotonic()
@@ -941,86 +1035,7 @@ class AppExecute(Execution):
         log_step_end(run_log, step_name, "not run", message=NOT_RELEASED,
                      batch_step_id=self.batch_step_id, run=self,
                      duration_ms=monotonic_ms(step_started))
-        self.finish(NOT_RUN)
-
-    # -- the process this run's application runs in -------------------------
-
-    @contextlib.contextmanager
-    def capture_process_output(self) -> Iterator["AppExecute"]:
-        """Own this process's stdout and stderr for as long as the block runs.
-
-        For the run that owns the process -- a workflow's parent run, whose
-        steps run in-process. Each of file descriptors 1 and 2 is pointed at a
-        pipe this run reads; every byte is written on, unchanged, to the
-        descriptor it was meant for, so the terminal, the launcher's capture and
-        AppLogger's console handler see exactly what they did, and its text is
-        this run's output (:meth:`write`). stdout and stderr are one output, in
-        the order each was read. Restored when the block ends.
-        """
-        held: list[tuple[int, int, threading.Thread]] = []
-        try:
-            for descriptor, stream in ((1, sys.stdout), (2, sys.stderr)):
-                stream.flush()
-                original = os.dup(descriptor)
-                read_end: Optional[int] = None
-                write_end: Optional[int] = None
-                redirected = started = False
-                try:
-                    read_end, write_end = os.pipe()
-                    os.dup2(write_end, descriptor)
-                    redirected = True
-                    # Ownership is cleared before the close, so a reported failure
-                    # to close it is not retried.
-                    closing, write_end = write_end, None
-                    os.close(closing)
-                    relay = threading.Thread(
-                        target=self._relay_descriptor, args=(read_end, original),
-                        name=f"run-{self.run_id}-fd{descriptor}", daemon=True)
-                    relay.start()
-                    # The relay now owns its read end and the saved descriptor is
-                    # held below, restored and closed when the block ends.
-                    started = True
-                    held.append((descriptor, original, relay))
-                finally:
-                    if not started:
-                        # Setup stopped before the relay began: put the descriptor
-                        # back, then close what is still owned here, every close
-                        # attempted even if one before it raises.
-                        try:
-                            if redirected:
-                                os.dup2(original, descriptor)
-                        finally:
-                            try:
-                                if write_end is not None:
-                                    os.close(write_end)
-                            finally:
-                                try:
-                                    if read_end is not None:
-                                        os.close(read_end)
-                                finally:
-                                    os.close(original)
-            yield self
-        finally:
-            for descriptor, original, _relay in held:
-                (sys.stdout if descriptor == 1 else sys.stderr).flush()
-                # Pointing the descriptor back closes the pipe's last write end,
-                # so its relay reads to the end and stops.
-                os.dup2(original, descriptor)
-            for _descriptor, original, relay in held:
-                relay.join(timeout=5)
-                if not relay.is_alive():
-                    os.close(original)
-
-    def _relay_descriptor(self, read_end: int, original: int) -> None:
-        """Copy one captured descriptor on to where it was going, and into this run."""
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        with os.fdopen(read_end, "rb", buffering=0) as source:
-            while chunk := source.read(65536):
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(original, view):]
-                self.write(decoder.decode(chunk))
-        self.write(decoder.decode(b"", final=True))
+        self.finish(NOT_RUN, detail=NOT_RELEASED)
 
 
 #: The compatibility vocabulary (user, 2026-10-16): the same class under its
