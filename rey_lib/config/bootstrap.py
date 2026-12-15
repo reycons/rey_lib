@@ -44,7 +44,7 @@ from rey_lib.logs import (
     AppLogger, classified,
 )
 from rey_lib.db.connection import build_connections, connection_owner
-from rey_lib.run import Run, establish_run_identity
+from rey_lib.run import Execution, establish_run_identity
 from rey_lib.run.app_channel import LaunchedApp
 from rey_lib.runtime import collect_runtime, register_runtime_object
 
@@ -170,7 +170,7 @@ def build_ctx_for_app(
         installation = getattr(ctx, "installation", None)
         if installation is not None and installation.name:
             settings = {**(settings or {}), "installation": installation.name}
-        ctx.run = Run.start(
+        ctx.run = Execution.start(
             ctx.shared_control,
             subject_type=subject_type or "app",
             subject_id=subject_id or app_name or str(getattr(ctx, "app_name", "") or ""),
@@ -805,11 +805,6 @@ def _app_runtime(*args: Any, **kwargs: Any) -> Iterator[Any]:
     try:
         run_log = open_run_log(ctx, phase_started=phase_started)
         register_runtime_object(ctx, run_log)
-        # The run this process started writes through the run log opened for it;
-        # a child Run started under it writes through the same one.
-        started = getattr(ctx, "run", None)
-        if started is not None:
-            started.log = run_log
 
         yield ctx, run_log
     except Terminated as exc:
@@ -883,7 +878,12 @@ def _app_runtime(*args: Any, **kwargs: Any) -> Iterator[Any]:
         # Control decides for itself whether it owns a batch to apply it to.
         control = getattr(ctx, "shared_control", None)
         if control is not None:
-            control.run_outcome = "failed" if failed else "success"
+            # A settled run answers for itself: SUCCEEDED is success, any other terminal
+            # status is failed. Otherwise the outcome is what this block saw (O-16).
+            if run is not None and run.status in Execution.TERMINAL:
+                control.run_outcome = "success" if run.status == Execution.SUCCEEDED else "failed"
+            else:
+                control.run_outcome = "failed" if failed else "success"
 
         # The ambient run binding is process state, not a registered object:
         # a collected run log must not stay bound for whatever runs next.

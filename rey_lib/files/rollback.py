@@ -28,7 +28,7 @@ from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.files.manifest import FileManifest
 
 if TYPE_CHECKING:
-    from rey_lib.run import AppExecute
+    from rey_lib.run import Execution
 
 
 __all__ = ["COMPLETE", "CONFIRMATION", "EXECUTING", "FILE_SCOPES", "MUTATION_SCOPES",
@@ -65,7 +65,7 @@ class Rollback:
         file_manifest_id: Any = None,
         file_mutation_id: Any = None,
         run_id: Any = None,
-        run: AppExecute | None = None,
+        run: Execution | None = None,
     ) -> None:
         """Open the rollback of exactly one identity, requesting, with its default scope.
 
@@ -116,7 +116,7 @@ class Rollback:
     @classmethod
     def for_control(cls, control: Any, **identity: Any) -> "Rollback":
         """The rollback of one identity, performed through this installation's FileManifest."""
-        from rey_lib.run import AppExecute
+        from rey_lib.run import Execution
 
         run_id = identity.get("run_id")
         run = None
@@ -125,7 +125,7 @@ class Rollback:
                 run_id = int(str(run_id).strip())
             except ValueError as exc:
                 raise ConfigError(f"A rollback's run_id is a whole number, not {run_id!r}.") from exc
-            run = AppExecute.open(control, run_id)
+            run = Execution.open(control, run_id)
         return cls(FileManifest(control), run=run, **identity)
 
     # -- its observers -------------------------------------------------------
