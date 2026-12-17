@@ -229,7 +229,7 @@ class LaunchedApp(Execution):
             parent=parent,
         )
         self._io = async_runtime
-        self.phase = STARTING
+        self._phase = STARTING
         #: Each lifecycle point reached, with its monotonic time: launch, process
         #: started, accepting, attached, token accepted/refused, hello, connected,
         #: command sent, event, stdout closed, exit observed. Read when a launch has
@@ -364,7 +364,7 @@ class LaunchedApp(Execution):
             # Before the application is connected, so it has its credential before
             # any command reaches it (#1578).
             await channel.send(waiting)
-        self.phase = CONNECTED
+        self._phase = CONNECTED
         self._mark("connected")
         self._connected.put(True)
         while (message := await channel.receive()) is not None:
@@ -389,8 +389,6 @@ class LaunchedApp(Execution):
     async def _wait(self) -> None:
         await self._process.wait()
         self._mark(f"exit observed ({self.exit_code})")
-        if self.phase != STOPPED:
-            self.phase = EXITED
         if self._listener is not None and self._channel is None:
             # Ended before attaching: it can no longer attach, so the attachment is
             # closed and its accept refused -- the launch is over (#1175).
@@ -413,6 +411,19 @@ class LaunchedApp(Execution):
         Read from its :class:`Process`: this execution keeps no copy of it.
         """
         return None if self._process is None else self._process.exit_code
+
+    @property
+    def phase(self) -> str:
+        """The process and its connection: STARTING, CONNECTED, STOPPED or EXITED.
+
+        STOPPED once this execution asked the process to end (its termination intent), which
+        the exit does not change. Otherwise EXITED exactly when the held :class:`Process`
+        has an observed exit, and what this execution last was before it: a late hello does
+        not reverse an observed exit. This execution stores no copy of the exit.
+        """
+        if self._phase != STOPPED and self.exit_code is not None:
+            return EXITED
+        return self._phase
 
     def connected(self, timeout: Optional[float] = None) -> bool:
         """Wait until the application has attached; False when it was refused or timed out."""
@@ -472,7 +483,7 @@ class LaunchedApp(Execution):
     def stop(self) -> None:
         """Terminate the application."""
         if self.exit_code is None:
-            self.phase = STOPPED
+            self._phase = STOPPED
             self._process.destroy()
 
     def wait(self, timeout: Optional[float] = None) -> Optional[int]:

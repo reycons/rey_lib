@@ -25,15 +25,18 @@ class Process:
     (DEC-3.1, DEC-8.2), and it invents no exit code (DEC-6.9).
     """
 
-    def __init__(self, process: async_runtime.Process) -> None:
-        """Hold ``process``, already started; :meth:`start` is how a Process is made.
+    def __init__(self, process: async_runtime.Process, command: Sequence[str]) -> None:
+        """Hold ``process``, already started with ``command``; :meth:`start` makes a Process.
 
         Parameters
         ----------
         process : anyio.abc.Process
             The started operating-system process.
+        command : Sequence[str]
+            The program and its arguments the process was started with.
         """
         self._process = process
+        self._command = tuple(command)
         #: The exit code :meth:`wait` has observed; None until it has (DEC-1.3, DEC-8.7).
         self._exit_code: Optional[int] = None
         #: Whether :meth:`close` has begun; a second close takes no action.
@@ -63,12 +66,21 @@ class Process:
         env : Mapping | None
             The environment of the process; this process's own when None.
         """
-        return cls(await async_runtime.open_process(command, cwd=cwd, env=env))
+        submitted = tuple(command)
+        return cls(await async_runtime.open_process(submitted, cwd=cwd, env=env), submitted)
 
     @property
     def pid(self) -> int:
         """The operating-system id of the process."""
         return self._process.pid
+
+    @property
+    def command(self) -> tuple[str, ...]:
+        """The program and its arguments the process was started with (Java ``info().command``).
+
+        A copy taken when the process was started: it does not change with the process.
+        """
+        return self._command
 
     @property
     def exit_code(self) -> Optional[int]:
