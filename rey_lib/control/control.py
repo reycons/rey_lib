@@ -1214,7 +1214,7 @@ class Control:
         The one place a selected installation name becomes its registry id
         (backlog 887). ``_open_control`` calls it as soon as this Control exists,
         because the installation is chosen per request and is known by then;
-        everything downstream -- ``Run.start``, ``installation_id`` -- only reads
+        everything downstream -- ``Execution.start``, ``installation_id`` -- only reads
         the settled object and resolves nothing.
 
         Not in ``__init__``: the name is the caller's selection, not something a

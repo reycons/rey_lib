@@ -87,7 +87,7 @@ class TransportNotHeld(AppError):
 class AppTransport:
     """The connection to one launched application, held by its execution context.
 
-    Given the application AppExecute launched; :meth:`start` begins pushing
+    Given the application LaunchedApp launched; :meth:`start` begins pushing
     what it emits. Subscribers are told each event the application emits and
     each chunk of its stdout, as they arrive, until it ends. It never launches,
     attaches or holds another application for the one it carries (#1189).
@@ -226,10 +226,10 @@ class AppTransport:
                 self._pending.pop(request_id, None)
 
     def close(self) -> None:
-        """Close the application through AppExecute, then release this transport's pumps.
+        """Close the application through LaunchedApp, then release this transport's pumps.
 
         How the application is ended -- asked, given its grace, stopped -- is
-        AppExecute's (``close`` on the launched handle); nothing here sequences it.
+        LaunchedApp's (``close`` on the launched handle); nothing here sequences it.
         """
         if self._app is None:
             return
@@ -437,7 +437,7 @@ class AppTransports:
     ) -> tuple[str, AppTransport, Callable[[], None]]:
         """Launch one application operation and hold its transport, started (#1138).
 
-        AppExecute launches the operation from its semantic inputs
+        LaunchedApp launches the operation from its semantic inputs
         (``LaunchedApp.launch_operation``), this context holds the transport,
         ``listener`` is subscribed before anything is pushed, and the pumps start.
 

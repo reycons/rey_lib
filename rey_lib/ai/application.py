@@ -71,7 +71,7 @@ _TRANSPORT_ENDED = "transport_ended"
 def _run_under_way(message: Mapping[str, Any]) -> bool | None:
     """Whether the Run a task's projection states is still under way; None where it states none.
 
-    The Run is AppExecute's own projection of the run the task executes in, carried in the
+    The Run is the Execution's own projection of the run the task executes in, carried in the
     task's projection as ``run``. Its status is the Run's (``RUNNING`` until it finishes),
     never the task's.
     """

@@ -117,7 +117,8 @@ class Workflow(WorkflowContainer):
     config : dict | None
         The workflow's configuration as governed (control.workflow.config).
     control : Any
-        The Control the child Runs are created through (``Run.start``).
+        The Control the child step executions are created through (``StepExecution.start``,
+        the step factory over the common ``Execution.start``).
     processes : tuple[WorkflowProcess, ...]
         The configured Application instances, derived from the held groups.
     groups : tuple[WorkflowStepGroup, ...]

@@ -1,8 +1,8 @@
 """The Rey async wrapper: the one module that reaches AnyIO.
 
-AppExecute's execution and communication run on AnyIO (user, 2026-10-16;
+LaunchedApp's execution and communication run on AnyIO (user, 2026-10-16;
 backlog console.workflow_map), and only through this module: nothing else in
-rey_lib imports AnyIO. It offers exactly what AppExecute uses -- a loop that
+rey_lib imports AnyIO. It offers exactly what LaunchedApp uses -- a loop that
 synchronous callers drive, a child process with its stdout, a localhost TCP
 listener and connection, and a stream of plain JSON messages, one per line --
 and owns no execution or domain behaviour of its own.
