@@ -113,10 +113,10 @@ class LaunchedApp(Execution):
     """
 
     #: What SIGTERM ends an application's run as -- its entry point's termination
-    #: policy (#1182) -- and the exit code that termination leaves with. The one
-    #: interpretation of a process's exit: the application leaves with the code its
-    #: policy names, and :meth:`process_finished` reads that code back as the status
-    #: it stands for.
+    #: policy (#1182) -- and the exit code that termination leaves with: the code the
+    #: application leaves with. This execution does not read a code back as a status;
+    #: :meth:`process_finished` settles from the end it observed and its own
+    #: termination intent.
     TERMINATION_EXIT_CODES: dict[str, int] = {Execution.SUCCEEDED: 0, Execution.ABORTED: 143}
 
     @classmethod
@@ -163,6 +163,7 @@ class LaunchedApp(Execution):
             control, subject_type="app", subject_id=application, subject_name=operation,
             app_name=application, settings=dict(inputs), application=configured, ctx=ctx,
             operation=operation, env={_DATABASE_LOGIN_ENV: "1"} if identity else None)
+        launched.launch()
         if identity:
             launched._carry_credentials(identity)
         return launched
@@ -188,10 +189,11 @@ class LaunchedApp(Execution):
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
     ) -> None:
-        """Construct the execution, then launch the application it is the execution of.
+        """Construct the execution of an application; :meth:`launch` runs it.
 
         Constructed by :meth:`Execution.start`, which records the execution first, so
-        the process never runs under an identity nothing else can resolve.
+        the process never runs under an identity nothing else can resolve. Nothing
+        is launched here: construction and process launch are distinct.
 
         Parameters
         ----------
@@ -247,16 +249,39 @@ class LaunchedApp(Execution):
         self._credential_message: Optional[dict[str, Any]] = None
         self._uncarry: Any = None
         self._carrying = threading.Lock()
-        self._loop = async_runtime.Loop()
+        #: The launch inputs, held for :meth:`launch`; construction runs nothing.
+        self._application = application
+        self._ctx = ctx
+        self._operation = operation
+        self._cwd = cwd
+        self._env = env
+        self._loop: Any = None
         self._listener = None
-        child_env = dict(env or {})
+        #: The accept of the application's attachment, which runs until its event stream
+        #: ends. The settlement waits for it (B3); whether this execution has settled is
+        #: its own status, which only :meth:`Execution.finish` sets.
+        self._attachment: Any = None
+
+    def launch(self) -> None:
+        """Launch the application this execution is the execution of.
+
+        Distinct from construction (:meth:`Execution.start` builds and records the
+        execution; this runs the process). The application builds its invocation
+        (``Application.command_line``), then the process is opened and its output
+        and exit are followed. A launch that fails settles this execution FAILED
+        once, as a process that could not start (no exit code), releases the loop,
+        and raises the launch error unchanged.
+        """
+        application = self._application
         try:
-            command = application.command_line(ctx, operation, self.settings)
+            self._loop = async_runtime.Loop()
+            child_env = dict(self._env or {})
+            command = application.command_line(self._ctx, self._operation, self.settings)
             if application.app_type == "python":
                 self._token = secrets.token_hex(16)
                 listener, port = self._loop.call(async_runtime.listen_local)
                 self._listener = listener
-                self._loop.start(self._accept, listener)
+                self._attachment = self._loop.start(self._accept, listener)
                 child_env = {**os.environ, **child_env,
                              _ADDRESS_ENV: str(port), _TOKEN_ENV: self._token}
             else:
@@ -265,19 +290,40 @@ class LaunchedApp(Execution):
                     child_env.pop(key, None)
                 self._connected.put(False)
                 self._events.put(None)
-            self._process = self._loop.call(self._open, list(command), cwd, child_env)
+            self._process = self._loop.call(self._open, list(command), self._cwd, child_env)
         except Exception as launch_error:
             try:
                 self.process_finished(None)
             except Exception as recording_error:
                 raise launch_error from recording_error
             finally:
-                self._loop.close()
+                # Nothing to release when the loop itself could not be created.
+                if self._loop is not None:
+                    self._loop.close()
             raise
         self._mark("process started")
         self._output_reader = self._loop.start(async_runtime.read_chunks, self._process,
                                                self._received_output)
+        # The end of the output is said however its reader ends, and is not a fact the
+        # settlement waits for (:meth:`_end_output`).
+        self._output_reader.add_done_callback(self._end_output)
         self._exited = self._loop.start(self._wait)
+
+    def _end_output(self, reader: Any) -> None:
+        """Say the end of the output, however its reader ended; report a read failure once.
+
+        The done-callback of the output reader future, not a task: this execution owns the
+        publication of its output and its end, and the reader only reports how it ended --
+        finished, failed or cancelled. The end is always said. A read failure is one
+        diagnostic, whenever it comes -- before or after the settlement -- and never a
+        status; a cancelled reader is not a failure.
+        """
+        self._output.put(None)
+        if reader.cancelled() or reader.exception() is None:
+            return
+        failure = AppError(f"Run {self.run_id}: the application output could not be read.")
+        failure.__cause__ = reader.exception()
+        failure.report(f"run {self.run_id} application output", source=__name__)
 
     async def _open(self, command: list[str], cwd: Optional[str],
                     env: Mapping[str, str]) -> Any:
@@ -302,7 +348,10 @@ class LaunchedApp(Execution):
             self._refused()
             return
         self._mark("attached")
-        hello = await channel.receive()
+        # The hello is the first thing an attaching application says: a connection that
+        # withholds it is bounded by the lifecycle's grace and refused, so it cannot hold
+        # the settlement of an execution whose process has ended.
+        hello = await self._io.receive_within(channel, _CLOSE_GRACE_SECONDS)
         if not hello or hello.get("token") != self._token:
             self._mark("token refused")
             await channel.close()
@@ -334,13 +383,6 @@ class LaunchedApp(Execution):
         self._connected.put(False)
         self._events.put(None)
 
-    def _ended(self, exit_code: int) -> None:
-        """This handle's end, where no exit was observed: its channel is over."""
-        self.exit_code = exit_code
-        self._mark(f"ended ({exit_code})")
-        if self.phase != STOPPED:
-            self.phase = EXITED
-
     def _received_output(self, text: str) -> None:
         self.write(text)
         self._output.put(text)
@@ -354,14 +396,16 @@ class LaunchedApp(Execution):
             # Ended before attaching: it can no longer attach, so the attachment is
             # closed and its accept refused -- the launch is over (#1175).
             await self._listener.aclose()
-        try:
-            await asyncio.wait([asyncio.wrap_future(self._output_reader)])
-            failure = self._output_reader.exception()
-            self.process_finished(self.exit_code, output_failed=failure is not None)
-            if failure is not None:
-                raise failure
-        finally:
-            self._output.put(None)
+        # Settled when the exit is observed and the application's attachment, where there
+        # is one, has been resolved: refused, or its event stream ended. The attempt is
+        # resolved whether it is still waiting for its hello or already attached, so no
+        # connection becomes active after a settlement that left it out. With none, at the
+        # exit. The output is not a fact of the outcome, and is not waited for (a
+        # descendant may hold it open). This task ends with the settlement attempt: a
+        # failure of it is its result, for every waiter.
+        if self._attachment is not None:
+            await asyncio.wait([asyncio.wrap_future(self._attachment)])
+        self.process_finished(self.exit_code)
 
     def connected(self, timeout: Optional[float] = None) -> bool:
         """Wait until the application has attached; False when it was refused or timed out."""
@@ -425,10 +469,15 @@ class LaunchedApp(Execution):
             self._process.terminate()
 
     def wait(self, timeout: Optional[float] = None) -> Optional[int]:
-        """Wait for the application to end, and answer its exit code.
+        """Wait for this execution to settle, and answer the application's exit code.
+
+        It answers at the settlement point: the exit observed and the application's
+        attachment, where there is one, resolved. The end of the output is not waited
+        for: a descendant may hold it open. A settlement that failed is raised, as it
+        was raised, to every caller: success is never answered for it.
 
         Raises:
-            TimeoutError: When it has not ended within ``timeout`` seconds.
+            TimeoutError: When it has not settled within ``timeout`` seconds.
         """
         self._exited.result(timeout=timeout)
         return self.exit_code
@@ -470,68 +519,94 @@ class LaunchedApp(Execution):
         if self._uncarry is not None:
             self._uncarry()
             self._uncarry = None
-        if self._channel is not None and self.exit_code is None:
-            try:
-                self.send({"command": "close"})
-            except async_runtime.CLOSED_ERRORS:
-                # Its channel has ended (:meth:`disconnect`, or the application's own end
-                # of it): there is no one to ask, so it is stopped below.
-                pass
-            else:
-                try:
-                    self.wait(timeout=_CLOSE_GRACE_SECONDS)
-                except TimeoutError:
-                    # It did not end when asked; it is stopped below.
-                    pass
-        self.stop()
-        if self.exit_code is None:
-            # SIGTERM is cooperative where its application declared a termination
-            # policy (#1182): bounded, then killed -- this handle's own process only.
-            try:
-                self.wait(timeout=_KILL_GRACE_SECONDS)
-            except TimeoutError:
-                self._mark("killed after the termination grace")
-                self._process.kill()
-                self.wait()
-        elif not self._exited.done():
-            self.wait()
-        if not self._released:
-            # The process has ended; its transport is released on its own loop now,
-            # not by a collector after the loop is gone, and whatever still writes to
-            # its output keeps a reader (#1168).
-            # Once: a second close finds the loop already closed.
-            self._released = True
-            kept = self._loop.call(async_runtime.release_process, self._process)
-            if kept is not None:
-                async_runtime.drain(kept)
-        self._loop.close()
-        # Its channel is over with the loop, whatever launched it: whatever reads its
-        # events is told so, attached or never, and whatever waits for it to attach
-        # is told it never will (#1175). Said again where it was already said.
-        self._events.put(None)
+        if self._process is None:
+            # No process was opened: there is none to end and no exit to invent. A
+            # launch that failed settled itself; one never launched is settled here.
+            if self._loop is None and self.status not in self.TERMINAL:
+                self.finish(self.NOT_RUN, detail="The application was never launched.")
+            return
         try:
-            self._connected.put_nowait(False)
-        except queue.Full:
-            # It had already attached, or been refused: that answer stands.
-            pass
-        if self.exit_code is None:
-            self._ended(0)
+            if self._channel is not None and self.exit_code is None:
+                try:
+                    self.send({"command": "close"})
+                except async_runtime.CLOSED_ERRORS:
+                    # Its channel has ended (:meth:`disconnect`, or the application's own
+                    # end of it): there is no one to ask, so it is stopped below.
+                    pass
+                else:
+                    try:
+                        self.wait(timeout=_CLOSE_GRACE_SECONDS)
+                    except TimeoutError:
+                        # It did not end when asked; it is stopped below.
+                        pass
+            self.stop()
+            if self.exit_code is None:
+                # SIGTERM is cooperative where its application declared a termination
+                # policy (#1182): bounded, then killed -- this handle's own process only.
+                try:
+                    self.wait(timeout=_KILL_GRACE_SECONDS)
+                except TimeoutError:
+                    self._mark("killed after the termination grace")
+                    self._process.kill()
+            if self.status not in self.TERMINAL:
+                # The process has ended, or is ending: what its settlement still waits for
+                # is the application's attachment, still waiting for its hello or its event
+                # stream still open. Closing ends that itself, so neither a connection that
+                # never says hello nor a stream a descendant holds open can hold this close.
+                if self._attachment is not None:
+                    self._attachment.cancel()
+                self.wait()
+        finally:
+            # What this launch owns is released whatever its settlement did: a settlement
+            # that could not be persisted is raised as it was, uncommitted, and leaves no
+            # transport or loop behind.
+            if not self._released:
+                # The process has ended; its transport is released on its own loop now,
+                # not by a collector after the loop is gone, and whatever still writes to
+                # its output keeps a reader (#1168).
+                # Once: a second close finds the loop already closed.
+                self._released = True
+                # Output a descendant still holds open is not waited for: the reader is
+                # cancelled, which is not a read failure, and the kept read end drains the
+                # rest.
+                self._output_reader.cancel()
+                kept = self._loop.call(async_runtime.release_process, self._process)
+                if kept is not None:
+                    async_runtime.drain(kept)
+            self._loop.close()
+            # Its channel is over with the loop, whatever launched it: whatever reads its
+            # events is told so, attached or never, and whatever waits for it to attach
+            # is told it never will (#1175). Said again where it was already said.
+            self._events.put(None)
+            try:
+                self._connected.put_nowait(False)
+            except queue.Full:
+                # It had already attached, or been refused: that answer stands.
+                pass
 
-    def process_finished(self, exit_code: Optional[int], *, output_failed: bool = False) -> None:
-        """Settle this execution from its process's observed outcome.
+    def process_finished(self, exit_code: Optional[int]) -> None:
+        """Settle this execution from the process's observed end.
 
-        An exit code a termination policy names (``TERMINATION_EXIT_CODES``) is the
-        status that policy declared; any other ends the execution FAILED.
+        The facts are the process's: no exit code (it could not start) or the end it
+        was observed to have. This execution owns the termination intent -- it called
+        :meth:`stop` before the end was observed (``phase`` STOPPED); asking the
+        application to close is a normal-end request, not intent. An end with code 0
+        settles SUCCEEDED. Any other end settles ABORTED under intent and FAILED
+        without it; its error records the observed end, a negative code as the signal
+        that ended the process. No exit code is invented.
         """
-        declared = {code: status for status, code in self.TERMINATION_EXIT_CODES.items()}
-        status = self.FAILED if output_failed else declared.get(exit_code, self.FAILED)
-        if output_failed:
-            self.error = "The application process output could not be read."
-        elif exit_code is None:
-            self.error = "The application process could not start."
-        elif status == self.FAILED:
-            self.error = f"The application process exited with status {exit_code}."
-        self.finish(status)
+        error: Optional[str] = None
+        if exit_code is None:
+            status = self.FAILED
+            error = "The application process could not start."
+        elif exit_code == 0:
+            status = self.SUCCEEDED
+        else:
+            status = self.ABORTED if self.phase == STOPPED else self.FAILED
+            error = (f"The application process ended by signal {-exit_code}."
+                     if exit_code < 0
+                     else f"The application process exited with status {exit_code}.")
+        self.finish(status, error=error)
 
 
 class AttachedApp:
