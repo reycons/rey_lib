@@ -18,6 +18,7 @@ connect_local   Connect to a localhost TCP listener.
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import subprocess
@@ -213,8 +214,19 @@ def drain(fd: int) -> None:
 
 
 async def read_chunks(process: Process, deliver: Callable[[str], None]) -> None:
-    """Hand each chunk of ``process``'s stdout to ``deliver`` until it closes."""
+    """Hand each chunk of ``process``'s stdout to ``deliver`` until it closes.
+
+    A character the process wrote in parts, read apart, is delivered whole: what is
+    complete is delivered at once and the rest waits for its continuation.
+    """
     if process.stdout is None:
         return
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     async for chunk in process.stdout:
-        deliver(chunk.decode("utf-8", errors="replace"))
+        text = decoder.decode(chunk)
+        if text:
+            deliver(text)
+    # A character left incomplete when the stream closes is still delivered, as it was.
+    text = decoder.decode(b"", final=True)
+    if text:
+        deliver(text)
