@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.files.json import json_value
 from rey_lib.run import async_runtime
+from rey_lib.run.process import Process
 from rey_lib.run.run import Execution
 
 if TYPE_CHECKING:
@@ -235,7 +236,6 @@ class LaunchedApp(Execution):
         #: to be explained.
         self.trace: list[tuple[float, str]] = []
         self._mark("launch")
-        self.exit_code: Optional[int] = None
         self._events: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
         self._output: queue.Queue[Optional[str]] = queue.Queue()
         self._connected: queue.Queue[bool] = queue.Queue(maxsize=1)
@@ -302,8 +302,7 @@ class LaunchedApp(Execution):
                     self._loop.close()
             raise
         self._mark("process started")
-        self._output_reader = self._loop.start(async_runtime.read_chunks, self._process,
-                                               self._received_output)
+        self._output_reader = self._loop.start(self._process.read_output, self._received_output)
         # The end of the output is said however its reader ends, and is not a fact the
         # settlement waits for (:meth:`_end_output`).
         self._output_reader.add_done_callback(self._end_output)
@@ -327,7 +326,7 @@ class LaunchedApp(Execution):
 
     async def _open(self, command: list[str], cwd: Optional[str],
                     env: Mapping[str, str]) -> Any:
-        return await self._io.open_process(command, cwd=cwd, env=env)
+        return await Process.start(command, cwd=cwd, env=env)
 
     async def _accept(self, listener: Any) -> None:
         """Accept the application's attachment, check its token, then relay its events.
@@ -388,7 +387,7 @@ class LaunchedApp(Execution):
         self._output.put(text)
 
     async def _wait(self) -> None:
-        self.exit_code = await self._process.wait()
+        await self._process.wait()
         self._mark(f"exit observed ({self.exit_code})")
         if self.phase != STOPPED:
             self.phase = EXITED
@@ -406,6 +405,14 @@ class LaunchedApp(Execution):
         if self._attachment is not None:
             await asyncio.wait([asyncio.wrap_future(self._attachment)])
         self.process_finished(self.exit_code)
+
+    @property
+    def exit_code(self) -> Optional[int]:
+        """The exit code of the application's process; absent until its exit was observed.
+
+        Read from its :class:`Process`: this execution keeps no copy of it.
+        """
+        return None if self._process is None else self._process.exit_code
 
     def connected(self, timeout: Optional[float] = None) -> bool:
         """Wait until the application has attached; False when it was refused or timed out."""
@@ -466,7 +473,7 @@ class LaunchedApp(Execution):
         """Terminate the application."""
         if self.exit_code is None:
             self.phase = STOPPED
-            self._process.terminate()
+            self._process.destroy()
 
     def wait(self, timeout: Optional[float] = None) -> Optional[int]:
         """Wait for this execution to settle, and answer the application's exit code.
@@ -547,7 +554,7 @@ class LaunchedApp(Execution):
                     self.wait(timeout=_KILL_GRACE_SECONDS)
                 except TimeoutError:
                     self._mark("killed after the termination grace")
-                    self._process.kill()
+                    self._process.destroy_forcibly()
             if self.status not in self.TERMINAL:
                 # The process has ended, or is ending: what its settlement still waits for
                 # is the application's attachment, still waiting for its hello or its event
@@ -561,18 +568,15 @@ class LaunchedApp(Execution):
             # that could not be persisted is raised as it was, uncommitted, and leaves no
             # transport or loop behind.
             if not self._released:
-                # The process has ended; its transport is released on its own loop now,
-                # not by a collector after the loop is gone, and whatever still writes to
-                # its output keeps a reader (#1168).
-                # Once: a second close finds the loop already closed.
+                # The process has ended; its Process releases it on this loop now, not by a
+                # collector after the loop is gone, and whatever still writes to its output
+                # keeps a reader (#1168). This execution keeps its flag only to order its
+                # own lifecycle: a second close makes no call through the closed loop.
                 self._released = True
                 # Output a descendant still holds open is not waited for: the reader is
-                # cancelled, which is not a read failure, and the kept read end drains the
-                # rest.
+                # cancelled, which is not a read failure.
                 self._output_reader.cancel()
-                kept = self._loop.call(async_runtime.release_process, self._process)
-                if kept is not None:
-                    async_runtime.drain(kept)
+                self._loop.call(self._process.close)
             self._loop.close()
             # Its channel is over with the loop, whatever launched it: whatever reads its
             # events is told so, attached or never, and whatever waits for it to attach
