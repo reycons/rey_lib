@@ -2965,10 +2965,14 @@ class AI:
         providers: list[Any] = []
 
         def reached(provider_name: str) -> Any:
-            """The provider Pydantic AI named, reached at this engine's base URL."""
-            providers.append(infer_provider_class(provider_name)(
-                base_url=base_url or None, api_key=api_key,
-            ))
+            """The provider Pydantic AI named, given only what this engine states."""
+            # An argument the engine does not state is left to the provider's own default.
+            stated: dict[str, Any] = {}
+            if base_url:
+                stated["base_url"] = base_url
+            if api_key is not None:
+                stated["api_key"] = api_key
+            providers.append(infer_provider_class(provider_name)(**stated))
             return providers[-1]
 
         logger.debug("building the model for engine %s", model_identifier)
