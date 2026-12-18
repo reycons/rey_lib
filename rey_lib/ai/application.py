@@ -815,13 +815,18 @@ class ApplicationAI:
         with self._attaching:
             try:
                 with self._guard:
+                    running = not transport.ended() and any(
+                        getattr(one, "ref", "") == ref for one in self._transports.held())
                     # Another call already attached this very transport: it is held, not
                     # reopened.
-                    if (self._transport is transport and not transport.ended()
-                            and any(getattr(one, "ref", "") == self._ref
-                                    for one in self._transports.held())):
+                    if self._transport is transport and running and self._ref == ref:
                         recorded = True
                         return transport
+                    # An attempt that retired it, or the context that stopped running it, while
+                    # this call waited: it is never subscribed to or opened again.
+                    if not running:
+                        raise AIUnavailableError(
+                            "ai_app stopped running before its AI was attached.")
                     self._ai_object = ""
                 unsubscribe = transport.subscribe(self._pushed)
                 try:
