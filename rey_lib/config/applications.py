@@ -26,7 +26,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Mapping
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Mapping
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -36,6 +36,9 @@ from rey_lib.config.config_paths import _apply_path_resolver
 from rey_lib.config.operation_contract import settings_shape
 from rey_lib.config.registration import REGISTRATION_GROUP, discover_registrations
 from rey_lib.errors.error_utils import ConfigError
+
+if TYPE_CHECKING:
+    from rey_lib.workflow.engine import StepResult
 
 __all__ = [
     "Application",
@@ -727,6 +730,42 @@ class Application:
         """The implementation it approves for its workflow operation ``name`` (#2228);
         None where it approves none -- never resolved by importing a name."""
         return self.approved_implementations.get(name)
+
+    @staticmethod
+    def external_implementation(
+        ctx: Any, run_log: Any, settings: Mapping[str, Any], run: Any, step: Any,
+    ) -> "StepResult":
+        """The approved implementation of an external Application's workflow operation.
+
+        Called by the Step's own Run (:meth:`StepExecution.execute`) with the step it
+        executes. The Step's Application is asked to launch the operation the Step is
+        bound to, through the existing launch, as a child of that Run. The launched
+        Run settles from the process's own end (``LaunchedApp.process_finished``); its
+        outcome is the Step's: ``ok`` when it SUCCEEDED, ``failed`` with its recorded
+        error otherwise. The launch is released before the result is returned.
+
+        Args:
+            ctx: The runtime holding the installation's Applications and its Control.
+            run_log: The Step's run log; the launched process writes its own output.
+            settings: The Step's settings, which are the operation's inputs.
+            run: The Step's Run, the parent of the launched Run.
+            step: The Step executed; its Application and operation are launched.
+
+        Returns:
+            The Step's result, named for the Step.
+        """
+        from rey_lib.run.app_channel import LaunchedApp  # noqa: PLC0415 -- the existing launch
+        from rey_lib.workflow.engine import StepResult  # noqa: PLC0415 -- the Step's result
+
+        launched = LaunchedApp.launch_operation(
+            ctx, step.application.name, step.operation.name, settings, parent=run)
+        try:
+            launched.wait()
+        finally:
+            launched.close()
+        if launched.status == launched.SUCCEEDED:
+            return StepResult(name=step.id, status="ok")
+        return StepResult(name=step.id, status="failed", detail=launched.error or "")
 
     def application_map(self, ctx: Any) -> Any:
         """This live Application's retained, independently navigable input map."""
@@ -1466,6 +1505,7 @@ def _from_declaration(
     """An external application, declared whole in the registry."""
     cli = entry.get("cli")
     cli = cli if isinstance(cli, dict) else {}
+    operations = _operations(entry, name)
     return Application(
         name=name,
         label=str(entry.get("label") or name),
@@ -1486,6 +1526,11 @@ def _from_declaration(
             if isinstance(one, dict)
         ),
         commands=_commands(cli, ctx, name),
+        # From the declaration, as the commands are: the operations the catalogue
+        # publishes for it, each approved with the one implementation that launches it.
+        workflow_operations=operations,
+        approved_implementations={
+            one.name: Application.external_implementation for one in operations},
     )
 
 

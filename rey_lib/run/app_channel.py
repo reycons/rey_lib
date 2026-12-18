@@ -127,6 +127,7 @@ class LaunchedApp(Execution):
         application: str,
         operation: str,
         inputs: Mapping[str, Any],
+        parent: Optional[Execution] = None,
     ) -> "LaunchedApp":
         """Launch one published operation of a configured application.
 
@@ -134,7 +135,8 @@ class LaunchedApp(Execution):
         execution comes to have an identity (:meth:`Execution.start`), and is then
         built with the application it launches: the application builds its own
         invocation from its configuration and the operation's semantic ``inputs``
-        (``Application.command_line``) and says whether it can attach to Rey.
+        (``Application.command_line``) and says whether it can attach to Rey. A
+        ``parent`` execution owns the one launched, as for :meth:`Execution.start`.
 
         Raises:
             ConfigError: When ``ctx`` configures no such application, or holds no
@@ -162,7 +164,8 @@ class LaunchedApp(Execution):
                     if configured.app_type == "python" else "")
         launched = cls.start(
             control, subject_type="app", subject_id=application, subject_name=operation,
-            app_name=application, settings=dict(inputs), application=configured, ctx=ctx,
+            app_name=application, settings=dict(inputs), parent=parent,
+            application=configured, ctx=ctx,
             operation=operation, env={_DATABASE_LOGIN_ENV: "1"} if identity else None)
         launched.launch()
         if identity:
