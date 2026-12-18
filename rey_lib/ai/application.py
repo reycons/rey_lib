@@ -34,7 +34,9 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
-from rey_lib.ai.errors import AIConfigurationError, AIRequestError, AIUnavailableError
+from rey_lib.ai.errors import (
+    AIConfigurationError, AIError, AIRequestError, AIUnavailableError,
+)
 from rey_lib.ai.instructions import AIInstructionKind
 from rey_lib.ai.task import declared_artifact_types
 from rey_lib.artifacts.envelope import ARTIFACT_MEDIA_TYPES
@@ -389,6 +391,10 @@ class ApplicationAI:
         self._transport: AppTransport | None = None
         self._ref = ""
         self._guard = threading.Lock()
+        # Serializes attaching -- subscribing to the launched transport and opening the AI --
+        # alone (#2488). Taken before _guard and the transports' locks; _guard is never held
+        # across the open request.
+        self._attaching = threading.Lock()
         # The object id ai_app holds its live AI under: its opening's first message,
         # {"object", "projection"} (HostedObjects.serve), and what the task command names.
         self._ai_object = ""
@@ -749,20 +755,27 @@ class ApplicationAI:
     def close(self) -> None:
         """The application stops serving: the ai_app it launched ends with it.
 
-        Every call it still relays is ended first (#1900), as when its ai_app ends
-        (``AITaskCall.transport_ended``, #1896): each routed request gets its ending and
-        releases its cancellation registration. Only this AI's own calls -- another
+        The transports are closed first, joining their pumps. Every call this AI still
+        relays is then ended (#1900), as when its ai_app ends (``AITaskCall.transport_ended``,
+        #1896), whether or not that closing completed: each routed request gets its ending
+        and releases its cancellation registration. Only this AI's own calls -- another
         hosted object's AI on the same channel is its own ApplicationAI, untouched.
-        No call's notice is waited for; closing the transports then joins their pumps.
+        No call's notice is waited for. An already-admitted launch may still attach after a
+        closing that was interrupted (#2488, retained); a repeated close ends it.
         """
-        with self._guard:
-            self._transport = None
-            self._ref = ""
-            self._ai_object = ""
-            calls, self._calls = list(self._calls.values()), {}
-        for task_call in calls:
-            task_call.transport_ended()
-        self._transports.close_all()
+        try:
+            self._transports.close_all()
+        finally:
+            # However the transports' closing ends -- interrupted included -- the state is
+            # cleared, with no observer called under the lock, and the calls still
+            # registered are settled; a repeated close completes what an interrupted one left.
+            with self._guard:
+                self._transport = None
+                self._ref = ""
+                self._ai_object = ""
+                calls, self._calls = list(self._calls.values()), {}
+            for task_call in calls:
+                task_call.transport_ended()
 
     def _ai_app(self, runtime: Any) -> AppTransport:
         """This application's running ai_app, launched through its own transports if new.
@@ -774,44 +787,74 @@ class ApplicationAI:
         per context, a concurrent caller handed the same transport. It runs with no
         lock of this AI held, since the transports tell their watchers -- ``_watched``
         among them -- on the launching thread (#2486). What is this AI's own is
-        attaching to that transport, once: subscribing and opening its AI.
+        attaching to that transport, once: subscribing and opening its AI. That is
+        serialized by the attach lock alone (#2488), taken before ``_guard`` and the
+        transports' locks; ``_guard`` is held only to read and to record, never across
+        the open request, so a message ahead of the answer, or the transport's end, is
+        never held up by it. A transport is held only while the transports still list
+        its ref as running.
 
         Raises:
             AIUnavailableError: When ai_app cannot be launched, does not attach, or
-                opens no AI within the IO bound.
+                opens no AI within the IO bound; an AIError raised meanwhile is raised
+                as it was, and anything else that is not an AppError is raised as it
+                was, after the attachment has been retired.
         """
         with self._guard:
-            if self._transport is not None and not self._transport.ended():
+            if (self._transport is not None and not self._transport.ended()
+                    and any(getattr(one, "ref", "") == self._ref
+                            for one in self._transports.held())):
                 return self._transport
         try:
             ref, transport = self._transports.application(
                 runtime, _AI_APPLICATION, _AI_OPERATION)
         except AppError as refused:
             raise AIUnavailableError(f"ai_app could not be launched: {refused}") from refused
-        with self._guard:
-            # Another call already attached this very transport: it is held, not reopened.
-            if self._transport is transport and not transport.ended():
-                return transport
-            self._ai_object = ""
-            transport.subscribe(self._pushed)
-            answer = transport.request({"command": "open", "subject": _AI_SUBJECT,
-                                        "identity": {"kind": "ai"}})
-            opened = not (answer.get("error") or not answer.get("object")
-                          or not isinstance(answer.get("projection"), dict))
-            # Recorded only while the transports still hold it running (#2364 R3): a
-            # change before this is in their running list; one after it is told to
-            # _watched, which runs once this section has recorded the ref.
-            running = opened and any(getattr(one, "ref", "") == ref
-                                     for one in self._transports.held())
-            if running:
-                self._ai_object = str(answer["object"])
-                self._transport, self._ref = transport, ref
-                return transport
-        # Closed with no lock of this AI held: closing tells the watchers too.
-        self._transports.close(ref)
-        if opened:
-            raise AIUnavailableError("ai_app stopped running before its AI was attached.")
-        raise AIUnavailableError(str(answer.get("error") or "ai_app opened no AI."))
+        recorded = False
+        unsubscribe: Optional[Callable[[], None]] = None
+        with self._attaching:
+            try:
+                with self._guard:
+                    # Another call already attached this very transport: it is held, not
+                    # reopened.
+                    if (self._transport is transport and not transport.ended()
+                            and any(getattr(one, "ref", "") == self._ref
+                                    for one in self._transports.held())):
+                        recorded = True
+                        return transport
+                    self._ai_object = ""
+                unsubscribe = transport.subscribe(self._pushed)
+                try:
+                    answer = transport.request({"command": "open", "subject": _AI_SUBJECT,
+                                                "identity": {"kind": "ai"}})
+                except AIError:
+                    raise
+                except AppError as failed:
+                    raise AIUnavailableError(
+                        f"ai_app did not open its AI: {failed}") from failed
+                opened = not (answer.get("error") or not answer.get("object")
+                              or not isinstance(answer.get("projection"), dict))
+                with self._guard:
+                    # Recorded only while the transports still hold it running (#2364 R3):
+                    # a change before this is in their running list; one after it is told
+                    # to _watched, which runs once this section has recorded the ref.
+                    if opened and any(getattr(one, "ref", "") == ref
+                                      for one in self._transports.held()):
+                        self._ai_object = str(answer["object"])
+                        self._transport, self._ref = transport, ref
+                        recorded = True
+                        return transport
+                if opened:
+                    raise AIUnavailableError(
+                        "ai_app stopped running before its AI was attached.")
+                raise AIUnavailableError(str(answer.get("error") or "ai_app opened no AI."))
+            finally:
+                if not recorded:
+                    # Retired with no lock of this AI but the attach lock held, whatever
+                    # ended the attempt: closing tells the watchers too.
+                    if unsubscribe is not None:
+                        unsubscribe()
+                    self._transports.close(ref)
 
     def _watched(self, running: Sequence[Any]) -> None:
         """End every call once this AI's ai_app is no longer running (#1896).
