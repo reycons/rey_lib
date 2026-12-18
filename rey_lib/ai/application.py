@@ -338,7 +338,15 @@ class AITaskCall:
             if self._delivering:
                 self._notice_owed = True
                 return
-        self._relay({"object": self._object_id, _TRANSPORT_ENDED: True})
+        # The relay is the calling application's observer, behaviour this call does not
+        # control: its failure is reported once through AppError and never stops the caller
+        # ending every call (#2548, owner-admitted boundary: this invocation only).
+        try:
+            self._relay({"object": self._object_id, _TRANSPORT_ENDED: True})
+        except Exception as exc:  # noqa: BLE001 -- AITaskCall.transport_ended relay (#2548)
+            error = AppError("An AI task call's observer failed on its transport-ending notice.")
+            error.__cause__ = exc
+            error.report("ai task call observer", source=__name__)
 
     def withdraw(self) -> None:
         """Its waiter stopped waiting: the call ends with no notice, waiting for nothing.
