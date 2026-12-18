@@ -911,15 +911,29 @@ class AttachedApp:
         (#2554): it needs no lock, so the loop never depends on one an emitting thread holds
         while it waits for the loop to take its task. A projection that arrives while another
         is being written replaces the one waiting, and the write already under way carries it.
+
+        A write that fails as the transport documents (``CLOSED_ERRORS``) does not strand the
+        projection waiting behind it (#2553): the newest waiting one is still written, the
+        first failure is kept and raised once none waits -- the write's own error, as
+        ``close`` collects it. The state is reset on every way out, cancellation and a failure
+        outside the transport's contract included, which propagate at once.
         """
         self._unsent_projection = value
         if self._projecting:
             return
         self._projecting = True
-        while self._unsent_projection is not None:
-            value, self._unsent_projection = self._unsent_projection, None
-            await self._channel.send(value)
-        self._projecting = False
+        failure: Optional[BaseException] = None
+        try:
+            while self._unsent_projection is not None:
+                value, self._unsent_projection = self._unsent_projection, None
+                try:
+                    await self._channel.send(value)
+                except async_runtime.CLOSED_ERRORS as closed:
+                    failure = failure or closed
+        finally:
+            self._projecting = False
+        if failure is not None:
+            raise failure
 
     def close(self) -> None:
         """Close the channel and release the loop; a request still waiting is told so.
