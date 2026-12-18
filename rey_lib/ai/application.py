@@ -621,9 +621,21 @@ class ApplicationAI:
         changes: dict[str, Any] = {"prompt": text}
         if context is not None:
             changes["context"] = dict(context)
-        transport.send({"command": "edit", "object": object_id, "changes": changes})
-        transport.send({"command": "run", "object": object_id,
-                        **({"coordinates": dict(coordinates)} if coordinates is not None else {})})
+        sent = False
+        try:
+            transport.send({"command": "edit", "object": object_id, "changes": changes})
+            transport.send({"command": "run", "object": object_id,
+                            **({"coordinates": dict(coordinates)} if coordinates is not None else {})})
+            sent = True
+        finally:
+            if not sent:
+                # A send that failed after registration retires this call as run_to_end does
+                # (#2549): withdrawn with no notice and its own registration released; the
+                # send's own exception propagates unchanged.
+                task_call.withdraw()
+                with self._guard:
+                    if self._calls.get(task_call.object_id) is task_call:
+                        del self._calls[task_call.object_id]
         return task_call
 
     def seat(self, subject: ApplicationAISubject | None = None) -> dict[str, Any]:
