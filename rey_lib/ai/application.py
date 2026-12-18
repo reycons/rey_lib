@@ -68,20 +68,6 @@ _AI_SUBJECT = "ai.settings"
 _TRANSPORT_ENDED = "transport_ended"
 
 
-def _run_under_way(message: Mapping[str, Any]) -> bool | None:
-    """Whether the Run a task's projection states is still under way; None where it states none.
-
-    The Run is the Execution's own projection of the run the task executes in, carried in the
-    task's projection as ``run``. Its status is the Run's (``RUNNING`` until it finishes),
-    never the task's.
-    """
-    projection = message.get("projection")
-    run = projection.get("run") if isinstance(projection, Mapping) else None
-    if not isinstance(run, Mapping):
-        return None
-    return str(run.get("status") or "").lower() == "running"
-
-
 def _task_ended(message: Mapping[str, Any], run_under_way: bool = False) -> bool:
     """Whether one message ai_app emitted about a task is that task's ending.
 
@@ -94,17 +80,17 @@ def _task_ended(message: Mapping[str, Any], run_under_way: bool = False) -> bool
     task's outcome is unknown.
 
     The task's ending is not its Run's: the task's status is past running once its
-    execution has answered, while its Run is still written to and then finished. Where a
-    projection states a Run still under way, or ``run_under_way`` -- the call has heard
-    a Run under way -- an error answering ``run``, the ending is the final Run
-    projection that follows, and what comes before it is evidence the call relays.
+    execution has answered, while its Run is still written to and then finished. Where
+    ``run_under_way`` -- the call has heard a Run under way -- an error answering ``run``
+    is not the ending, and the call (``AITaskCall.deliver``) does not end on a projection
+    that states its Run still under way: the ending is the final Run projection that
+    follows, and what comes before it is evidence the call relays.
     """
     if "error" in message and "projection" not in message:
         return message.get("command") == "run" and not run_under_way
     projection = message.get("projection")
     return isinstance(projection, Mapping) and \
-        str(projection.get("status") or "") not in ("", "idle", "running") and \
-        not _run_under_way(message)
+        str(projection.get("status") or "") not in ("", "idle", "running")
 
 
 def resolved_destination(declared: Mapping[str, Sequence[str]],
@@ -304,8 +290,15 @@ class AITaskCall:
             if self._ended:
                 return
             self._delivering = True
-            ending = _task_ended(message, self._run_under_way)
-            under_way = _run_under_way(message)
+            # The Run the message's projection states, if any: the Execution's own
+            # projection of the run the task executes in, carried as ``run``. Its status
+            # is the Run's (RUNNING until it finishes), never the task's; under_way is
+            # None where the message states no Run.
+            projection = message.get("projection")
+            run = projection.get("run") if isinstance(projection, Mapping) else None
+            under_way = (str(run.get("status") or "").lower() == "running"
+                         if isinstance(run, Mapping) else None)
+            ending = _task_ended(message, self._run_under_way) and not under_way
             if under_way is not None:
                 self._run_under_way = under_way
             if ending:
