@@ -448,13 +448,19 @@ class LaunchedApp(Execution):
 
         The application process, its output and any Run it is executing are left
         as they are; the application sees its channel end. The channel's own
-        close does the ending, on the loop that owns it.
+        close does the ending, on the loop that owns it. The user's credential is
+        no longer carried to it: the watch on it is ended first, as :meth:`close`
+        ends it, so a later withdrawal or refresh is not sent to the ended
+        channel (#2552).
 
         Raises:
             StateError: Before the application has attached.
         """
         if self._channel is None:
             raise StateError("the launched application has not attached yet.")
+        if self._uncarry is not None:
+            self._uncarry()
+            self._uncarry = None
         self._loop.call(self._channel.close)
         self._mark("channel disconnected")
 
