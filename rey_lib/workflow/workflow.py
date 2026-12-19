@@ -1049,11 +1049,14 @@ class Workflow(WorkflowContainer):
                "kind": "precedes", "on_path": (before, after) in lit,
                # A line states the execution state of the part it leaves (#3038): the
                # Workflow for the first, else the step before.
-               **({"state": _LINE_STATES.get(
-                   self.run_state if before is None else before.state,
-                   self.run_state if before is None else before.state)}
-                  if (before, after) in lit else {})}
+               **({"state": self._line_state(before)} if (before, after) in lit else {})}
               for before, after in lines)]
+
+    def _line_state(self, before: Optional[WorkflowStep]) -> str:
+        """The state a line leaving ``before`` -- None for this Workflow -- states (#3038):
+        the state it holds, read once so a change under way cannot split it."""
+        held = self.run_state if before is None else before.state
+        return _LINE_STATES.get(held, held)
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
         """The selection an explain gesture on its map names (#1925, #2142): the object of
