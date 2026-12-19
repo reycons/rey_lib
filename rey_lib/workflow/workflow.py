@@ -64,12 +64,12 @@ from rey_lib.logs import (
     log_step_failure,
 )
 from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
-from rey_lib.run.run import FAILED, NOT_RUN, SKIPPED, SUCCEEDED
+from rey_lib.run.run import ABORTED, FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_process import (
     WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
-    FROM, ONLY, RUNNING, TO, WorkflowPart, WorkflowStep,
+    FROM, ONLY, PENDING, RUNNING, TO, WorkflowPart, WorkflowStep,
     definition_section, fixed_field, setting_form,
 )
 
@@ -80,6 +80,10 @@ _logger = AppLogger(__name__)
 
 #: A Workflow's state before its first ``direct``, and after a refused one.
 IDLE = "IDLE"
+
+#: How a line states its source's state where that is not already one of the line states
+#: (#3038): an idle Workflow is PENDING, an aborted step FAILED.
+_LINE_STATES = {IDLE: PENDING, ABORTED: FAILED}
 
 #: Steps executing at once where a Workflow states no Processors setting (#1989).
 DEFAULT_PROCESSORS = 4
@@ -1043,8 +1047,12 @@ class Workflow(WorkflowContainer):
               for source, target in dict.fromkeys(self.containment())),
             *({"source": self.key if before is None else before.key, "target": after.key,
                "kind": "precedes", "on_path": (before, after) in lit,
-               **({"state": NOT_RUN if before is not None and before.state == NOT_RUN
-                   else after.state} if (before, after) in lit else {})}
+               # A line states the execution state of the part it leaves (#3038): the
+               # Workflow for the first, else the step before.
+               **({"state": _LINE_STATES.get(
+                   self.run_state if before is None else before.state,
+                   self.run_state if before is None else before.state)}
+                  if (before, after) in lit else {})}
               for before, after in lines)]
 
     def explain(self, node_id: str) -> dict[str, Any] | None:
