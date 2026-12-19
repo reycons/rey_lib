@@ -291,6 +291,11 @@ class LaunchedApp(Execution):
                 # A launcher can itself be attached. Its own channel stays private.
                 for key in (_ADDRESS_ENV, _TOKEN_ENV, _DATABASE_LOGIN_ENV):
                     child_env.pop(key, None)
+                # An external command is a name found on the PATH (#3032): the child is
+                # given the parent PATH, so it is found as from the parent, and nothing
+                # else of the parent environment. An environment given to the launch wins.
+                if "PATH" in os.environ:
+                    child_env.setdefault("PATH", os.environ["PATH"])
                 self._connected.put(False)
                 self._events.put(None)
             self._process = self._loop.call(self._open, list(command), self._cwd, child_env)
