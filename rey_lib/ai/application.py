@@ -755,9 +755,13 @@ class ApplicationAI:
     def close(self) -> None:
         """The application stops serving: the ai_app it launched ends with it.
 
-        The transports are closed first, joining their pumps. Every call this AI still
-        relays is then ended (#1900), as when its ai_app ends (``AITaskCall.transport_ended``,
-        #1896), whether or not that closing completed: each routed request gets its ending
+        The transports are closed first, joining their pumps -- except both pumps of a
+        transport this is called from (an observer closing the AI it is told by,
+        #2565): that close returns once the application is closed, and those pumps end
+        by themselves; what they still hold reaches a retired call as nothing.
+        Every call this AI still relays is then ended (#1900), as when its ai_app ends
+        (``AITaskCall.transport_ended``, #1896), whether or not that closing completed:
+        each routed request gets its ending
         and releases its cancellation registration. Only this AI's own calls -- another
         hosted object's AI on the same channel is its own ApplicationAI, untouched.
         No call's notice is waited for. An already-admitted launch may still attach after a

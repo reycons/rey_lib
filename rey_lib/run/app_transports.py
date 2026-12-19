@@ -137,14 +137,20 @@ class AppTransport:
         return unsubscribe
 
     def start(self) -> None:
-        """Begin pushing what the application emits."""
+        """Begin pushing what the application emits.
+
+        Each pump is published to this transport the moment it is running, under the
+        guard :meth:`close` takes its snapshot with: a close that begins while the
+        pumps are being started sees every pump that has been started, never a
+        running pump it does not know of (#2565).
+        """
         sources = ((self._app.events, dict), (self._app.output, _stdout))
         with self._guard:
             self._pumping = len(sources)
-        for source, wrap in sources:
-            pump = threading.Thread(target=self._pump, args=(source, wrap), daemon=True)
-            pump.start()
-            self._pumps.append(pump)
+            for source, wrap in sources:
+                pump = threading.Thread(target=self._pump, args=(source, wrap), daemon=True)
+                pump.start()
+                self._pumps.append(pump)
 
     @property
     def exit_code(self) -> Optional[int]:
@@ -225,16 +231,30 @@ class AppTransport:
             with self._guard:
                 self._pending.pop(request_id, None)
 
-    def close(self) -> None:
+    def close(self, *, requested_by: Optional[threading.Thread] = None) -> None:
         """Close the application through LaunchedApp, then release this transport's pumps.
 
         How the application is ended -- asked, given its grace, stopped -- is
         LaunchedApp's (``close`` on the launched handle); nothing here sequences it.
+
+        Every close returns only once no pump of this transport is alive, except one
+        requested from one of this transport's own pumps (#2565): a pump cannot wait
+        for itself, so that close returns once the application is closed and joins
+        none of this transport's pumps. They keep pushing what they hold until they
+        end, as they would have before the close returned. The requester is
+        ``requested_by`` -- the thread synchronously waiting for this close, which
+        a collection closing on a worker names -- else the calling thread. Name only
+        the thread that is waiting for this close.
         """
         if self._app is None:
             return
         self._app.close()
-        for pump in self._pumps:
+        requester = requested_by if requested_by is not None else threading.current_thread()
+        with self._guard:
+            pumps = list(self._pumps)
+        if requester in pumps:
+            return
+        for pump in pumps:
             pump.join()
 
     def _pump(self, source: Callable[[], Iterator[Any]], wrap: Callable[[Any], dict]) -> None:
@@ -504,7 +524,12 @@ class AppTransports:
             release()
 
     def close(self, ref: str) -> None:
-        """Close and drop the transport held as ``ref``."""
+        """Close and drop the transport held as ``ref``.
+
+        Closed from one of that transport's own pumps, it returns once the application
+        is closed and joins neither of that transport's pumps (:meth:`AppTransport.close`,
+        #2565); from any other thread it waits for the transport's pumps.
+        """
         with self._guard:
             transport = self._held.pop(str(ref or ""), None)
             self._finished.discard(str(ref or ""))
@@ -579,7 +604,14 @@ class AppTransports:
         grace, stopped -- and the context's end takes as long as the slowest of
         them rather than the sum. Every one is attempted; a failure is raised
         once all have returned.
+
+        Closed from one of a held transport's own pumps (an observer closing the
+        context it is told by, #2565), the calling thread is named to each close as
+        the one waiting: that transport returns once its application is closed and
+        joins neither of that transport's pumps, while every other transport is closed and
+        waited for as usual. Any other caller waits for every transport's pumps.
         """
+        requester = threading.current_thread()
         with self._started:
             self._closing = True
             while self._starting:
@@ -592,7 +624,8 @@ class AppTransports:
         self._tell()
         with ThreadPoolExecutor(max_workers=len(held),
                                 thread_name_prefix="app-transport-close") as closing:
-            closed = [closing.submit(transport.close) for transport in held]
+            closed = [closing.submit(transport.close, requested_by=requester)
+                      for transport in held]
         for one in closed:
             one.result()
 
