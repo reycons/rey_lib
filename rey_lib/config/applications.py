@@ -275,6 +275,53 @@ class ApplicationCommandParameter:
     #: being absorbed into a model that cannot hold it.
     load_object: str = ""
 
+    def arguments(self, value: Any, owner: str) -> list[str]:
+        """This parameter's published command-line form of its one semantic value.
+
+        The one rule both scopes share (:meth:`ApplicationCommand.arguments` for a
+        command's parameters, :meth:`Application._application_arguments` for the
+        application's own). A positional parameter gives its value; ``True`` gives
+        ``--name``; a false or empty value gives nothing; any other value gives
+        ``--name value``. A ``json`` parameter (``JSON_VALUE_TYPE``, #1143) is given
+        whenever its value is not None, as ONE argument by canonical JSON
+        serialization -- never ``str()`` or a Python repr.
+
+        Args:
+            value: The semantic value, or None where none was given.
+            owner: What declares this parameter, as its refusals name it
+                (``command 'dump'``).
+
+        Raises:
+            ConfigError: When a required parameter has no value, or a json
+                parameter's value cannot be serialized as JSON.
+        """
+        if self.value_type == JSON_VALUE_TYPE:
+            if value is None:
+                if self.required:
+                    raise ConfigError(f"{owner} requires '{self.name}'.")
+                return []
+            try:
+                rendered = json.dumps(
+                    value, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False, allow_nan=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"{owner} parameter '{self.name}' takes "
+                    f"JSON, and its value cannot be serialized: {exc}"
+                ) from exc
+            return [rendered] if self.positional else [f"--{self.name}", rendered]
+        given = value is not None and value != "" and str(value).lower() != "false"
+        if not given:
+            if self.required:
+                raise ConfigError(f"{owner} requires '{self.name}'.")
+            return []
+        if self.positional:
+            return [str(value)]
+        if value is True or str(value).lower() == "true":
+            return [f"--{self.name}"]
+        return [f"--{self.name}", str(value)]
+
 
 @dataclass(frozen=True)
 class ApplicationParameterGroup:
@@ -340,40 +387,7 @@ class ApplicationCommand:
             )
         arguments: list[str] = []
         for key, parameter in by_input.items():
-            value = inputs.get(key)
-            if parameter.value_type == JSON_VALUE_TYPE:
-                if value is None:
-                    if parameter.required:
-                        raise ConfigError(
-                            f"command '{self.name}' requires '{parameter.name}'."
-                        )
-                    continue
-                try:
-                    rendered = json.dumps(
-                        value, sort_keys=True, separators=(",", ":"),
-                        ensure_ascii=False, allow_nan=False,
-                    )
-                except (TypeError, ValueError) as exc:
-                    raise ConfigError(
-                        f"command '{self.name}' parameter '{parameter.name}' takes "
-                        f"JSON, and its value cannot be serialized: {exc}"
-                    ) from exc
-                arguments += ([rendered] if parameter.positional
-                              else [f"--{parameter.name}", rendered])
-                continue
-            given = value is not None and value != "" and str(value).lower() != "false"
-            if not given:
-                if parameter.required:
-                    raise ConfigError(
-                        f"command '{self.name}' requires '{parameter.name}'."
-                    )
-                continue
-            if parameter.positional:
-                arguments.append(str(value))
-            elif value is True or str(value).lower() == "true":
-                arguments.append(f"--{parameter.name}")
-            else:
-                arguments += [f"--{parameter.name}", str(value)]
+            arguments += parameter.arguments(inputs.get(key), f"command '{self.name}'")
         return arguments
 
 
@@ -1103,14 +1117,17 @@ class Application:
         the operation and its arguments, converted from ``inputs`` by the
         operation itself (:meth:`ApplicationCommand.arguments`). An external
         application's entry point, as the catalogue registers it, is its
-        executable; it is followed by the same arguments, with no interpreter
-        and no subcommand. An executable the host cannot start is the launched
-        process's failure, which its Run records.
+        executable; it is followed by its own application-level parameter values
+        (:meth:`_application_arguments`) and then the same arguments, with no
+        interpreter and no subcommand. An executable the host cannot start is the
+        launched process's failure, which its Run records.
 
         Raises:
             ConfigError: When this application publishes no such operation, the
-                runtime names no Python executable, or a shared-parameter
-                application has no configuration path.
+                runtime names no Python executable, a shared-parameter
+                application has no configuration path, or an external application's
+                parameter values or step inputs are refused
+                (:meth:`_application_arguments`).
         """
         command = self.command(operation)
         if command is None:
@@ -1118,7 +1135,8 @@ class Application:
                 f"application '{self.name}' publishes no operation '{operation}'."
             )
         if self.app_type != "python":
-            return [self.entry_point] + command.arguments(inputs)
+            return ([self.entry_point] + self._application_arguments(inputs)
+                    + command.arguments(inputs))
         runtime = getattr(ctx, "runtime", None)
         python = getattr(getattr(runtime, "python", None), "executable", None)
         if not python:
@@ -1131,6 +1149,54 @@ class Application:
                 raise ConfigError("config_path is required.")
             line += ["--config-path", str(Path(str(config_path)).expanduser())]
         return line + ([command.name] if command.name else []) + command.arguments(inputs)
+
+    def _application_arguments(self, inputs: Mapping[str, Any]) -> list[str]:
+        """The command-line form of this application's own parameter values.
+
+        The values are the installation's, under ``parameters`` in :attr:`settings`
+        (parameter name -> value); each names a parameter this application declares at
+        its own level (:attr:`parameters`). They render in DECLARATION order, by the
+        rule every parameter shares (:meth:`ApplicationCommandParameter.arguments`),
+        whatever order the installation wrote them in. Nothing is written back: the
+        values stay in the settings, and the launch records the step's inputs only.
+
+        A step supplies only its own command's inputs: one naming an
+        application-level parameter is refused, whether or not the installation gave
+        that parameter a value, so a parameter has one level that supplies it.
+
+        Args:
+            inputs: The step's semantic inputs.
+
+        Raises:
+            ConfigError: When the installation's values are not a mapping, name a
+                parameter this application does not declare at its own level, or a
+                step input names an application-level parameter, or a required
+                application-level parameter has no value.
+        """
+        values = self.settings.get("parameters", {})
+        if not isinstance(values, Mapping):
+            raise ConfigError(
+                f"application '{self.name}' settings 'parameters' must map each "
+                "application-level parameter to its value."
+            )
+        by_value = {one.name.replace("-", "_"): one for one in self.parameters}
+        given = {str(name).replace("-", "_"): value for name, value in values.items()}
+        undeclared = sorted(set(given) - set(by_value))
+        if undeclared:
+            raise ConfigError(
+                f"application '{self.name}' declares no application-level parameter for "
+                f"{', '.join(undeclared)}."
+            )
+        supplied = sorted(set(inputs) & set(by_value))
+        if supplied:
+            raise ConfigError(
+                f"application '{self.name}' takes {', '.join(supplied)} at application "
+                "level; a step does not supply it."
+            )
+        arguments: list[str] = []
+        for key, parameter in by_value.items():
+            arguments += parameter.arguments(given.get(key), f"application '{self.name}'")
+        return arguments
 
     @property
     def command_names(self) -> tuple[str, ...]:
