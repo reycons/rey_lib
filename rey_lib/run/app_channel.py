@@ -690,6 +690,10 @@ class AttachedApp:
         self._sends: list[Any] = []
         # Whether close has begun: from then on nothing more is admitted (#2553).
         self._closing = False
+        # One close at a time (#2563): the loop is released once, so a close that overlaps
+        # another waits for it; emit never takes this lock. Whether a close has finished.
+        self._closer = threading.Lock()
+        self._closed = False
         # The newest projection not yet written, and whether a projection write is
         # under way: while one is, a later projection replaces the one waiting, so an
         # unread launcher holds the latest state, never every state (#2132). Only the
@@ -951,19 +955,31 @@ class AttachedApp:
         request still waiting is told only once admission is sealed, so what its thread
         emits on being told is refused. A write the transport cancelled has finished like
         one that failed: it does not keep the channel and the loop from being closed.
+
+        Overlapping and repeated closes are serialised (#2563): a close that arrives while
+        another is under way waits for it, and one that arrives after it has finished
+        returns at once, the channel being closed. The close counts as finished only once
+        the loop has been released. A close that raises before then leaves it unfinished
+        and admission sealed, so the next (or waiting) close runs the lifecycle again; if
+        the failure came after the loop had already stopped, that retry raises the stopped
+        portal's RuntimeError, as a repeated close did before.
         """
-        with self._sending:
-            self._closing = True
-            sends = list(self._sends)
-        self._release_waiting()
-        for send in sends:
-            try:
-                send.exception()
-            except concurrent.futures.CancelledError:
-                # Over, as a failed write is: the rest are still let finish, then the close.
-                continue
-        self._loop.call(self._channel.close)
-        self._loop.close()
+        with self._closer:
+            if self._closed:
+                return
+            with self._sending:
+                self._closing = True
+                sends = list(self._sends)
+            self._release_waiting()
+            for send in sends:
+                try:
+                    send.exception()
+                except concurrent.futures.CancelledError:
+                    # Over, as a failed write is: the rest are still let finish, then the close.
+                    continue
+            self._loop.call(self._channel.close)
+            self._loop.close()
+            self._closed = True
 
 
 def _present_credential(carried: Any) -> str:
