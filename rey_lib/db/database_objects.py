@@ -920,6 +920,15 @@ class DatabaseIndex(DatabaseObject):
 
 
 @dataclass(frozen=True)
+class DatabaseFullTextIndex(DatabaseIndex):
+    """A full-text index (#3040): an index -- its table, name and columns are DatabaseIndex's
+    own -- that serves full-text search."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "full_text_indexes"
+
+
+@dataclass(frozen=True)
 class DatabaseConstraint(DatabaseObject):
     """One constraint, in the provider's own word for what kind it is."""
 
@@ -1905,6 +1914,15 @@ class DatabaseTemporaryTable(DatabaseTable):
 
 
 @dataclass(frozen=True)
+class DatabaseForeignTable(DatabaseTable):
+    """A foreign table (#3040): a table -- its columns, keys and members are DatabaseTable's
+    own -- whose rows the database reads from outside itself."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "foreign_tables"
+
+
+@dataclass(frozen=True)
 class DatabaseView(DatabaseObject):
     """One view: its columns, its definition, and how it opens.
 
@@ -2001,6 +2019,15 @@ class DatabaseView(DatabaseObject):
             "ddl": self.ddl,
             "initial_select": self.initial_select,
         }
+
+
+@dataclass(frozen=True)
+class DatabaseMaterializedView(DatabaseView):
+    """A materialized view (#3040): a view -- its columns and definition are DatabaseView's
+    own -- whose result the database holds."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "materialized_views"
 
 
 class DatabaseRoutine(DatabaseObject):
@@ -2292,6 +2319,21 @@ class DatabaseFunction(DatabaseRoutine):
 
 
 @dataclass(frozen=True)
+class DatabaseAggregate(DatabaseRoutine):
+    """An aggregate (#3040): a routine, so its parameters and what they mean to a caller are
+    DatabaseRoutine's own."""
+
+    identity: DatabaseRoutineIdentity
+    #: Its parameters in call order: None where no source reported them.
+    parameters: tuple[DatabaseParameter, ...] | None = None
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "aggregates"
+    #: Which identity it has (#1141): what identify builds and read_identified takes.
+    IDENTITY: ClassVar[type] = DatabaseRoutineIdentity
+
+
+@dataclass(frozen=True)
 class DatabaseSchema(DatabaseObject):
     """One schema, as the objects it holds.
 
@@ -2489,6 +2531,753 @@ class DatabaseCatalog(DatabaseObject):
         return tuple(cls(connection=connection, catalog=catalog)
                      for connection, catalog in dict.fromkeys(
                          (schema.connection, schema.catalog) for schema in schemas))
+
+
+# -- the object class shells (#3040) -------------------------------------------------
+#
+# Each shell establishes one more database object in the hierarchy: its place under its
+# parent, its kind and, where an identity already names it, that identity. Listing,
+# reading, DDL, dependencies and provider support are later increments and are not here.
+# A shell whose identity does not exist yet states none, and states which requirement of
+# #3040 (R1 to R6) it is waiting for; it never borrows another type's identity.
+
+
+@dataclass(frozen=True)
+class DatabaseCollation(DatabaseObject):
+    """A collation, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "collations"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseConversion(DatabaseObject):
+    """A character set conversion, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "conversions"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseExtendedStatistics(DatabaseObject):
+    """An extended statistics object, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "extended_statistics"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseTextSearchConfiguration(DatabaseObject):
+    """A text search configuration, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "text_search_configurations"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseTextSearchDictionary(DatabaseObject):
+    """A text search dictionary, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "text_search_dictionaries"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseTextSearchParser(DatabaseObject):
+    """A text search parser, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "text_search_parsers"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseTextSearchTemplate(DatabaseObject):
+    """A text search template, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "text_search_templates"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseSynonym(DatabaseObject):
+    """A synonym for another object, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "synonyms"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseSecurityPolicy(DatabaseObject):
+    """A security policy binding row predicates to tables, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "security_policies"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseLegacyRule(DatabaseObject):
+    """A legacy bound rule (CREATE RULE), named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "legacy_rules"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseLegacyDefault(DatabaseObject):
+    """A legacy bound default (CREATE DEFAULT), named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "legacy_defaults"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseQueue(DatabaseObject):
+    """A message queue, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "queues"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseEvent(DatabaseObject):
+    """A scheduled event, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "events"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseMacro(DatabaseObject):
+    """A macro, scalar or table, named within its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "macros"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseModel(DatabaseObject):
+    """A machine learning model, named within its dataset, which is its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "models"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabasePropertyGraph(DatabaseObject):
+    """A property graph, named within its dataset, which is its schema (#3040)."""
+
+    identity: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "property_graphs"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseObjectIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseRule(DatabaseObject):
+    """A rewrite rule, named within the table it applies to (#3040)."""
+
+    name: str
+    #: The table it belongs to: half of its identity, always present (#1141).
+    table: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "rules"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseChildIdentity
+    #: Its identity, as its table and name state it (#2149).
+    identity = property(_child_identity)
+
+
+@dataclass(frozen=True)
+class DatabasePolicy(DatabaseObject):
+    """A row-level policy, named within the table it protects (#3040)."""
+
+    name: str
+    #: The table it belongs to: half of its identity, always present (#1141).
+    table: DatabaseObjectIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "policies"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseChildIdentity
+    #: Its identity, as its table and name state it (#2149).
+    identity = property(_child_identity)
+
+
+# R4: identified by more than its name.
+
+
+@dataclass(frozen=True)
+class DatabaseOperator(DatabaseObject):
+    """An operator, told apart by its operand types (#3040). Awaits identity R4."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "operators"
+
+
+@dataclass(frozen=True)
+class DatabaseOperatorClass(DatabaseObject):
+    """An operator class, told apart by its access method (#3040). Awaits identity R4."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "operator_classes"
+
+
+@dataclass(frozen=True)
+class DatabaseOperatorFamily(DatabaseObject):
+    """An operator family, told apart by its access method (#3040). Awaits identity R4."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "operator_families"
+
+
+@dataclass(frozen=True)
+class DatabaseCast(DatabaseObject):
+    """A cast, named by its source and target types (#3040). Awaits identity R4."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "casts"
+
+
+@dataclass(frozen=True)
+class DatabaseTransform(DatabaseObject):
+    """A transform, named by its type and language (#3040). Awaits identity R4."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "transforms"
+
+
+@dataclass(frozen=True)
+class DatabaseDefaultPrivilege(DatabaseObject):
+    """Default privileges, scoped by role, schema and object type (#3040). Awaits identity R4."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "default_privileges"
+
+
+@dataclass(frozen=True)
+class DatabaseRoleSetting(DatabaseObject):
+    """A per-role and per-database setting (#3040). Awaits identity R4."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "role_settings"
+
+
+# R3: a child of a parent that is neither a table nor a schema.
+
+
+@dataclass(frozen=True)
+class DatabaseUserMapping(DatabaseObject):
+    """A user mapping, a child of a foreign server (#3040). Awaits identity R3."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "user_mappings"
+
+
+# R5: a relationship between objects.
+
+
+@dataclass(frozen=True)
+class DatabaseRoleMembership(DatabaseObject):
+    """A role's membership of another role (#3040). Awaits identity R5."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "role_memberships"
+
+
+@dataclass(frozen=True)
+class DatabasePrivilege(DatabaseObject):
+    """A privilege granted on an object to a grantee (#3040). Awaits identity R5."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "privileges"
+
+
+@dataclass(frozen=True)
+class DatabaseComment(DatabaseObject):
+    """A comment on an object (#3040). Awaits identity R5."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "comments"
+
+
+@dataclass(frozen=True)
+class DatabaseSecurityLabel(DatabaseObject):
+    """A security label on an object (#3040). Awaits identity R5."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "security_labels"
+
+
+@dataclass(frozen=True)
+class DatabaseExtendedProperty(DatabaseObject):
+    """A named extended property of an object (#3040). Awaits identity R5."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "extended_properties"
+
+
+# R1: a database-scoped name.
+
+
+@dataclass(frozen=True)
+class DatabaseExtension(DatabaseObject):
+    """An extension (#3040). Awaits identity R1, or R2 where the provider scopes it so."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "extensions"
+
+
+@dataclass(frozen=True)
+class DatabaseLanguage(DatabaseObject):
+    """A procedural language (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "languages"
+
+
+@dataclass(frozen=True)
+class DatabaseAccessMethod(DatabaseObject):
+    """An access method (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "access_methods"
+
+
+@dataclass(frozen=True)
+class DatabaseEventTrigger(DatabaseObject):
+    """A database or server level trigger (#3040). Awaits identity R1, or R2 at server scope."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "event_triggers"
+
+
+@dataclass(frozen=True)
+class DatabaseForeignDataWrapper(DatabaseObject):
+    """A foreign data wrapper (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "foreign_data_wrappers"
+
+
+@dataclass(frozen=True)
+class DatabaseExternalServer(DatabaseObject):
+    """A foreign, linked or external server definition (#3040). Awaits identity R1 or R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "external_servers"
+
+
+@dataclass(frozen=True)
+class DatabasePublication(DatabaseObject):
+    """A publication (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "publications"
+
+
+@dataclass(frozen=True)
+class DatabaseLargeObject(DatabaseObject):
+    """A large object's metadata and access, not its payload (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "large_objects"
+
+
+@dataclass(frozen=True)
+class DatabaseRole(DatabaseObject):
+    """A role (#3040). Awaits identity R2, or R1 where the provider scopes it to a database."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "roles"
+
+
+@dataclass(frozen=True)
+class DatabaseUser(DatabaseObject):
+    """A user (#3040). Awaits identity R1, or R2 where the provider scopes it to the server."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "users"
+
+
+@dataclass(frozen=True)
+class DatabaseAssembly(DatabaseObject):
+    """A registered assembly (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "assemblies"
+
+
+@dataclass(frozen=True)
+class DatabaseFullTextCatalog(DatabaseObject):
+    """A full-text catalog (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "full_text_catalogs"
+
+
+@dataclass(frozen=True)
+class DatabaseFullTextStopList(DatabaseObject):
+    """A full-text stop list (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "full_text_stop_lists"
+
+
+@dataclass(frozen=True)
+class DatabaseMessageType(DatabaseObject):
+    """A message type of a message broker (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "message_types"
+
+
+@dataclass(frozen=True)
+class DatabaseContract(DatabaseObject):
+    """A contract of a message broker (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "contracts"
+
+
+@dataclass(frozen=True)
+class DatabaseService(DatabaseObject):
+    """A service of a message broker (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "services"
+
+
+@dataclass(frozen=True)
+class DatabaseRoute(DatabaseObject):
+    """A route of a message broker (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "routes"
+
+
+@dataclass(frozen=True)
+class DatabaseRemoteServiceBinding(DatabaseObject):
+    """A remote service binding of a message broker (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "remote_service_bindings"
+
+
+@dataclass(frozen=True)
+class DatabasePartitionFunction(DatabaseObject):
+    """A partition function (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "partition_functions"
+
+
+@dataclass(frozen=True)
+class DatabasePartitionScheme(DatabaseObject):
+    """A partition scheme (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "partition_schemes"
+
+
+@dataclass(frozen=True)
+class DatabaseFilegroup(DatabaseObject):
+    """A filegroup (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "filegroups"
+
+
+@dataclass(frozen=True)
+class DatabaseFile(DatabaseObject):
+    """A database file (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "files"
+
+
+@dataclass(frozen=True)
+class DatabaseKey(DatabaseObject):
+    """An encryption key, its secret values excluded (#3040). Awaits identity R1 or R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "keys"
+
+
+@dataclass(frozen=True)
+class DatabaseCertificate(DatabaseObject):
+    """A certificate, its secret values excluded (#3040). Awaits identity R1 or R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "certificates"
+
+
+@dataclass(frozen=True)
+class DatabaseCredential(DatabaseObject):
+    """A credential, its secret values excluded (#3040). Awaits identity R1 or R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "credentials"
+
+
+@dataclass(frozen=True)
+class DatabaseExternalFileFormat(DatabaseObject):
+    """An external file format (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "external_file_formats"
+
+
+@dataclass(frozen=True)
+class DatabaseAudit(DatabaseObject):
+    """An audit or audit specification (#3040). Awaits identity R1 or R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "audits"
+
+
+@dataclass(frozen=True)
+class DatabaseAttachedDatabase(DatabaseObject):
+    """An attached database, its secret-bearing options excluded (#3040). Awaits identity R1/R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "attached_databases"
+
+
+@dataclass(frozen=True)
+class DatabaseSecret(DatabaseObject):
+    """A secret's structure and scope, never its value (#3040). Awaits identity R1."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "secrets"
+
+
+# R2: a server-scoped name.
+
+
+@dataclass(frozen=True)
+class DatabaseTablespace(DatabaseObject):
+    """A tablespace (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "tablespaces"
+
+
+@dataclass(frozen=True)
+class DatabaseSubscription(DatabaseObject):
+    """A subscription, its connection string excluded (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "subscriptions"
+
+
+@dataclass(frozen=True)
+class DatabaseLogin(DatabaseObject):
+    """A server login (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "logins"
+
+
+@dataclass(frozen=True)
+class DatabaseResourceGroup(DatabaseObject):
+    """A resource group (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "resource_groups"
+
+
+@dataclass(frozen=True)
+class DatabasePlugin(DatabaseObject):
+    """A plugin or component (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "plugins"
+
+
+@dataclass(frozen=True)
+class DatabaseSpatialReferenceSystem(DatabaseObject):
+    """A user-defined spatial reference system (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "spatial_reference_systems"
+
+
+@dataclass(frozen=True)
+class DatabaseLogfileGroup(DatabaseObject):
+    """A logfile group (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "logfile_groups"
+
+
+@dataclass(frozen=True)
+class DatabaseAgentJob(DatabaseObject):
+    """A scheduled agent job (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "agent_jobs"
+
+
+@dataclass(frozen=True)
+class DatabaseAgentSchedule(DatabaseObject):
+    """An agent schedule (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "agent_schedules"
+
+
+@dataclass(frozen=True)
+class DatabaseAgentProxy(DatabaseObject):
+    """An agent proxy (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "agent_proxies"
+
+
+@dataclass(frozen=True)
+class DatabaseMailProfile(DatabaseObject):
+    """A mail profile (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "mail_profiles"
+
+
+@dataclass(frozen=True)
+class DatabaseEndpoint(DatabaseObject):
+    """A server endpoint (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "endpoints"
+
+
+@dataclass(frozen=True)
+class DatabaseResourcePool(DatabaseObject):
+    """A resource pool (#3040). Awaits identity R2."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "resource_pools"
+
+
+# R6: project and location scoped.
+
+
+@dataclass(frozen=True)
+class DatabaseExternalConnection(DatabaseObject):
+    """A connection to an external data source, its secrets excluded (#3040). Awaits R6."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "external_connections"
+
+
+@dataclass(frozen=True)
+class DatabaseScheduledQuery(DatabaseObject):
+    """A scheduled query (#3040). Awaits identity R6."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "scheduled_queries"
+
+
+@dataclass(frozen=True)
+class DatabaseDataTransfer(DatabaseObject):
+    """A data transfer configuration (#3040). Awaits identity R6."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "data_transfers"
+
+
+@dataclass(frozen=True)
+class DatabaseReservation(DatabaseObject):
+    """A capacity reservation (#3040). Awaits identity R6."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "reservations"
+
+
+@dataclass(frozen=True)
+class DatabaseReservationAssignment(DatabaseObject):
+    """The assignment of a reservation to a resource (#3040). Awaits identity R6."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "reservation_assignments"
+
+
+@dataclass(frozen=True)
+class DatabaseCapacityCommitment(DatabaseObject):
+    """A capacity commitment (#3040). Awaits identity R6."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "capacity_commitments"
+
+
+@dataclass(frozen=True)
+class DatabaseBiEngineReservation(DatabaseObject):
+    """An in-memory analysis engine reservation (#3040). Awaits identity R6."""
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "bi_engine_reservations"
 
 
 #: Providers whose server supplies a view's SELECT body rather than a statement;
