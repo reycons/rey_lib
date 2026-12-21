@@ -488,6 +488,12 @@ class SymbolRecord:
             begins. Both are None where the parse cannot locate the name token
             exactly -- absent, never guessed -- and for a re-export or a bare
             export, whose declaration is not in this file.
+        docstring: The declaration's own docstring, raw as written -- not
+            dedented or stripped -- read from that declaration's node (#1968
+            A1-S1). A NUL or a lone surrogate, which the database cannot hold,
+            is written as its ``\\uXXXX`` escape text. None where the
+            declaration has no docstring, and for every declaration the Python
+            extractor does not read one from.
     """
 
     source_path: str
@@ -503,6 +509,7 @@ class SymbolRecord:
     is_generator: bool = False
     name_line: int | None = None
     name_column: int | None = None
+    docstring: Optional[str] = None
 
     @property
     def dotted_identity(self) -> str:
@@ -552,6 +559,7 @@ class SymbolRecord:
             "is_generator": self.is_generator,
             "name_line": self.name_line,
             "name_column": self.name_column,
+            "docstring": self.docstring,
         }
 
 
@@ -782,8 +790,6 @@ class ParameterRecord:
             parser-proven fact and a caller passing positionally depends on it.
         parameter_kind: One of the ``PARAMETER_KIND_*`` constants.
         has_default: Whether the declaration carries a default expression.
-            The expression itself is not stored -- that is source, and storing
-            its text would blur the boundary this index keeps.
         is_optional: Whether the declaration explicitly permits omission --
             the syntactic ``?``, written or not. Independent of
             ``has_default``: TypeScript ``b?: T`` has one and not the other,
@@ -791,6 +797,10 @@ class ParameterRecord:
         annotation: The declared type as written, or None where none is
             declared. None rather than empty, because an empty string is a
             value and absence must stay distinguishable from it.
+        default_expression: The default expression as the parser unparses it
+            (#1968 A1-S1) -- declared, never evaluated. None where the
+            parameter has no default, and for every parameter the Python
+            extractor does not read one from.
     """
 
     source_path: str
@@ -803,6 +813,7 @@ class ParameterRecord:
     has_default: bool = False
     is_optional: bool = False
     annotation: Optional[str] = None
+    default_expression: Optional[str] = None
 
     @property
     def record_id(self) -> str:
@@ -828,6 +839,7 @@ class ParameterRecord:
             "has_default": self.has_default,
             "is_optional": self.is_optional,
             "annotation": self.annotation,
+            "default_expression": self.default_expression,
         }
 
 

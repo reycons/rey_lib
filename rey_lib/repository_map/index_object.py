@@ -206,6 +206,9 @@ class IndexParameter:
     has_default: bool
     is_optional: bool
     annotation: str | None
+    #: Its default expression as published (#1968 A1-S1); None where it has none or the
+    #: read does not state it.
+    default_expression: str | None = None
 
 
 @dataclass(frozen=True)
@@ -315,6 +318,9 @@ class IndexObject:
     return_sites: tuple[IndexReturnSite, ...] = ()
     assignments: tuple[IndexAssignment, ...] = ()
     data_facts_published: bool = False
+    #: Its own docstring, raw, as published (#1968 A1-S1); None where it has none or the
+    #: read does not state it.
+    docstring: str | None = None
 
     @property
     def data_facts_knowledge(self) -> Knowledge:
@@ -439,6 +445,7 @@ class IndexObject:
             ) for one in row.get("assignments") or ()),
             # The read states its Python facts (#1642) when it carries them at all.
             data_facts_published="parameters" in row,
+            docstring=row.get("docstring"),
         )
 
 
@@ -601,6 +608,7 @@ def _parameter(one: dict[str, Any]) -> IndexParameter:
         name=_text(one, "name"), ordinal=int(one["ordinal"]),
         parameter_kind=_text(one, "parameter_kind"), has_default=bool(one.get("has_default")),
         is_optional=bool(one.get("is_optional")), annotation=one.get("annotation"),
+        default_expression=one.get("default_expression"),
     )
 
 

@@ -289,6 +289,7 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
                 "is_generator": record["is_generator"],
                 "name_line": record["name_line"],
                 "name_column": record["name_column"],
+                "docstring": record["docstring"],
             }
         )
 
@@ -344,6 +345,7 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
                 "has_default": record["has_default"],
                 "is_optional": record["is_optional"],
                 "annotation": record["annotation"],
+                "default_expression": record["default_expression"],
             }
         )
 

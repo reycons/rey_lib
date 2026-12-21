@@ -181,6 +181,19 @@ def extract_python_symbols(
     declared_names: set[str] = set()
 
     for node in tree.body:
+        # The node's own raw docstring (#1968 A1-S1), read once; the database
+        # cannot hold a NUL or a lone surrogate, so those are written as their
+        # escape text and every other character is kept.
+        node_docstring = (
+            ast.get_docstring(node, clean=False)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            else None
+        )
+        if node_docstring is not None:
+            node_docstring = "".join(
+                f"\\u{ord(char):04x}" if char == "\x00" or "\ud800" <= char <= "\udfff" else char
+                for char in node_docstring
+            )
         for name, line, column, kind, end_position in _declarations(node):
             declared_names.add(name)
             name_line, name_column = _name_position(source_lines, line, column, name)
@@ -206,6 +219,7 @@ def extract_python_symbols(
                     ),
                     name_line=name_line,
                     name_column=name_column,
+                    docstring=node_docstring,
                 )
             )
         if isinstance(node, ast.ClassDef):
@@ -215,6 +229,20 @@ def extract_python_symbols(
             owner_exported = node.name in exported_names
             for member, line, column, end_position in _methods(node):
                 name_line, name_column = _name_position(source_lines, line, column, member)
+                # This method's own node, found by its exact position so two
+                # methods sharing a name each keep their own docstring.
+                member_node = next(
+                    one for one in node.body
+                    if isinstance(one, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and (one.lineno, one.col_offset) == (line, column)
+                )
+                docstring = ast.get_docstring(member_node, clean=False)
+                if docstring is not None:
+                    docstring = "".join(
+                        f"\\u{ord(char):04x}" if char == "\x00" or "\ud800" <= char <= "\udfff"
+                        else char
+                        for char in docstring
+                    )
                 symbols.append(
                     SymbolRecord(
                         source_path=recorded_path,
@@ -230,6 +258,7 @@ def extract_python_symbols(
                         is_generator=_member_is_generator(node, member),
                         name_line=name_line,
                         name_column=name_column,
+                        docstring=docstring,
                     )
                 )
 
@@ -262,12 +291,19 @@ def extract_python_symbols(
             continue
         owner, _, name = qualified.rpartition(".")
         name_line, name_column = _name_position(source_lines, node.lineno, node.col_offset, name)
+        callable_docstring = ast.get_docstring(node, clean=False)
+        if callable_docstring is not None:
+            callable_docstring = "".join(
+                f"\\u{ord(char):04x}" if char == "\x00" or "\ud800" <= char <= "\udfff" else char
+                for char in callable_docstring
+            )
         symbols.append(SymbolRecord(
             source_path=recorded_path, source_line=node.lineno, source_column=node.col_offset,
             name=name, owner=owner, symbol_kind=SYMBOL_KIND_FUNCTION,
             end_line=node.end_lineno, end_column=node.end_col_offset,
             returns_annotation=ast.unparse(node.returns) if node.returns else None,
-            is_generator=_is_generator(node), name_line=name_line, name_column=name_column))
+            is_generator=_is_generator(node), name_line=name_line, name_column=name_column,
+            docstring=callable_docstring))
 
     symbols.sort(key=lambda symbol: (symbol.source_line, symbol.source_column, symbol.name))
     return SymbolInventory(path=recorded_path, language=language, symbols=tuple(symbols))
@@ -807,23 +843,28 @@ def _parameters_of(
     positional = arguments.posonlyargs + arguments.args
     defaulted_from = len(positional) - len(arguments.defaults)
     keyword_defaults = {
-        argument.arg: default is not None
+        argument.arg: default
         for argument, default in zip(arguments.kwonlyargs, arguments.kw_defaults)
     }
 
-    written: list[tuple[ast.arg, str, bool]] = []
+    # Each parameter with the default expression node it declares, or None
+    # (#1968 A1-S1); has_default is whether one is written.
+    written: list[tuple[ast.arg, str, ast.expr | None]] = []
     for index, argument in enumerate(arguments.posonlyargs):
         written.append((argument, PARAMETER_KIND_POSITIONAL_ONLY,
-                        index >= defaulted_from))
+                        arguments.defaults[index - defaulted_from]
+                        if index >= defaulted_from else None))
     for index, argument in enumerate(arguments.args, start=len(arguments.posonlyargs)):
-        written.append((argument, PARAMETER_KIND_POSITIONAL, index >= defaulted_from))
+        written.append((argument, PARAMETER_KIND_POSITIONAL,
+                        arguments.defaults[index - defaulted_from]
+                        if index >= defaulted_from else None))
     if arguments.vararg is not None:
-        written.append((arguments.vararg, PARAMETER_KIND_VAR_POSITIONAL, False))
+        written.append((arguments.vararg, PARAMETER_KIND_VAR_POSITIONAL, None))
     for argument in arguments.kwonlyargs:
         written.append((argument, PARAMETER_KIND_KEYWORD_ONLY,
-                        keyword_defaults.get(argument.arg, False)))
+                        keyword_defaults.get(argument.arg)))
     if arguments.kwarg is not None:
-        written.append((arguments.kwarg, PARAMETER_KIND_VAR_KEYWORD, False))
+        written.append((arguments.kwarg, PARAMETER_KIND_VAR_KEYWORD, None))
 
     return [
         ParameterRecord(
@@ -834,14 +875,15 @@ def _parameters_of(
             name=argument.arg,
             ordinal=ordinal,
             parameter_kind=kind,
-            has_default=has_default,
+            has_default=default is not None,
             # Python has no syntactic optional marker; a default is the only
             # way a parameter may be omitted, and that is has_default's fact.
             is_optional=False,
             annotation=(ast.unparse(argument.annotation)
                         if argument.annotation is not None else None),
+            default_expression=ast.unparse(default) if default is not None else None,
         )
-        for ordinal, (argument, kind, has_default) in enumerate(written)
+        for ordinal, (argument, kind, default) in enumerate(written)
     ]
 
 

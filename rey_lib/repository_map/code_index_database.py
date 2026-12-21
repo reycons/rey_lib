@@ -72,12 +72,12 @@ _SYMBOL_COLUMNS = (
     "repository_key", "relative_path", "symbol_kind", "name",
     "qualified_name", "owner", "is_public", "start_line", "start_column",
     "end_line", "end_column", "returns_annotation", "dotted_identity",
-    "is_generator", "name_line", "name_column",
+    "is_generator", "name_line", "name_column", "docstring",
 )
 _PARAMETER_COLUMNS = (
     "repository_key", "relative_path", "owner_qualified_name", "owner_line",
     "owner_column", "name", "ordinal", "parameter_kind", "has_default",
-    "is_optional", "annotation",
+    "is_optional", "annotation", "default_expression",
 )
 _ASSIGNMENT_COLUMNS = (
     "repository_key", "relative_path", "owner_qualified_name", "owner_line",
