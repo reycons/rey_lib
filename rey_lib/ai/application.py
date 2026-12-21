@@ -86,10 +86,17 @@ def _task_ended(message: Mapping[str, Any], run_under_way: bool = False) -> bool
     ``run_under_way`` -- the call has heard a Run under way -- an error answering ``run``
     is not the ending, and the call (``AITaskCall.deliver``) does not end on a projection
     that states its Run still under way: the ending is the final Run projection that
-    follows, and what comes before it is evidence the call relays.
+    follows, and what comes before it is evidence the call relays. The one message that
+    carries both the error answering ``run`` and the task's projection is the ending
+    whatever the task's status (#2564).
     """
     if "error" in message and "projection" not in message:
         return message.get("command") == "run" and not run_under_way
+    if "error" in message:
+        # The error answering ``run`` carrying the task as it stands is the host's one
+        # statement that the Run's settlement failed: the ending whatever the task reads,
+        # idle included, as select_task's failure leaves it (#2564).
+        return message.get("command") == "run"
     projection = message.get("projection")
     return isinstance(projection, Mapping) and \
         str(projection.get("status") or "") not in ("", "idle", "running")
@@ -284,7 +291,10 @@ class AITaskCall:
         The run's ending ends the call once it has been relayed: the final projection of the
         Run the task executed in, or a refusal of the run where none was under way. What
         precedes it -- the task's own completed status while its Run is still written to, an
-        error while its Run is still to be finished -- is relayed and the call goes on. A
+        error while its Run is still to be finished -- is relayed and the call goes on. Where
+        the host states in one message the error answering ``run`` and the task past running
+        while its Run still reads under way, the Run's own finish failed and will not be
+        projected: that statement is the ending (#2564). A
         transport-ending notice that fell due meanwhile is relayed after it on this thread,
         unless the message was the run's ending or the call was withdrawn.
         """
@@ -300,7 +310,14 @@ class AITaskCall:
             run = projection.get("run") if isinstance(projection, Mapping) else None
             under_way = (str(run.get("status") or "").lower() == "running"
                          if isinstance(run, Mapping) else None)
-            ending = _task_ended(message, self._run_under_way) and not under_way
+            # A Run whose own finish failed stays RUNNING (Execution leaves an unpersisted
+            # settlement open) and is never projected final. The host says so in one message:
+            # the error answering ``run`` carrying the task's projection. That message is
+            # the call's ending, whatever its Run still reads; the task's status alone, with
+            # its Run still RUNNING, is not, and neither is an error heard before it, such as
+            # the refusal of a second run (#2564).
+            ending = _task_ended(message, self._run_under_way) and (
+                not under_way or "error" in message)
             if under_way is not None:
                 self._run_under_way = under_way
             if ending:
