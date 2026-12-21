@@ -231,11 +231,15 @@ class AppTransport:
             with self._guard:
                 self._pending.pop(request_id, None)
 
-    def close(self, *, requested_by: Optional[threading.Thread] = None) -> None:
+    def close(self, *, requested_by: Optional[threading.Thread] = None,
+              closed: Optional[Callable[[], None]] = None) -> None:
         """Close the application through LaunchedApp, then release this transport's pumps.
 
         How the application is ended -- asked, given its grace, stopped -- is
         LaunchedApp's (``close`` on the launched handle); nothing here sequences it.
+        ``closed``, where given, is called once the application is closed and before any
+        pump is joined: what waits for the application's close, and not for its pumps,
+        is told then (#3035).
 
         Every close returns only once no pump of this transport is alive, except one
         requested from one of this transport's own pumps (#2565): a pump cannot wait
@@ -249,6 +253,8 @@ class AppTransport:
         if self._app is None:
             return
         self._app.close()
+        if closed is not None:
+            closed()
         requester = requested_by if requested_by is not None else threading.current_thread()
         with self._guard:
             pumps = list(self._pumps)
@@ -361,7 +367,9 @@ class AppTransports:
         # applications have ended (no longer running, until they are closed).
         self._watchers: list[Watcher] = []
         self._finished: set[str] = set()
-        self._starting: set[str] = set()
+        # The applications whose startup is pending, each by the reservation of the startup
+        # that holds it: only that startup releases it (#3035).
+        self._starting: dict[str, object] = {}
         self._started = threading.Condition(self._guard)
         self._closing = False
 
@@ -384,7 +392,8 @@ class AppTransports:
             for ref, transport in self._held.items():
                 if transport.application == application and not transport.ended():
                     return ref, transport
-            self._starting.add(application)
+            reservation = object()
+            self._starting[application] = reservation
         ref = ""
         startup: list[dict[str, Any]] = []
         release: Callable[[], None] = lambda: None
@@ -392,7 +401,10 @@ class AppTransports:
             ref, transport, release = self.launch(runtime, application, operation,
                                                   dict(inputs or {}), startup.append)
             if not transport.connected(timeout=IO_REQUEST_SECONDS):
-                self.close(ref)
+                # The pending startup is over once the application that did not attach is
+                # closed: what waits for it (close_all, a retry) waits for no pump, which
+                # may be an observer waiting on that very close (#3035).
+                self.close(ref, closed=lambda: self._startup_over(application, reservation))
                 ref = ""
                 last_line = ""
                 for message in startup:
@@ -402,13 +414,23 @@ class AppTransports:
             return ref, transport
         except BaseException:
             if ref:
-                self.close(ref)
+                self.close(ref, closed=lambda: self._startup_over(application, reservation))
             raise
         finally:
             release()
-            with self._started:
-                self._starting.discard(application)
-                self._started.notify_all()
+            self._startup_over(application, reservation)
+
+    def _startup_over(self, application: str, reservation: object) -> None:
+        """The pending startup holding ``reservation`` is over: whoever waits for it is told.
+
+        A startup releases only its own reservation, and may do so more than once: once
+        released, and a later startup of the same application reserved, a late release
+        leaves that one held (#3035).
+        """
+        with self._started:
+            if self._starting.get(application) is reservation:
+                del self._starting[application]
+            self._started.notify_all()
 
     def open(self, app: Any, application: str = "") -> tuple[str, AppTransport]:
         """Hold a new transport for the launched ``app``, not yet started; answer its ref.
@@ -523,19 +545,21 @@ class AppTransports:
         finally:
             release()
 
-    def close(self, ref: str) -> None:
+    def close(self, ref: str, *, closed: Optional[Callable[[], None]] = None) -> None:
         """Close and drop the transport held as ``ref``.
 
         Closed from one of that transport's own pumps, it returns once the application
         is closed and joins neither of that transport's pumps (:meth:`AppTransport.close`,
-        #2565); from any other thread it waits for the transport's pumps.
+        #2565); from any other thread it waits for the transport's pumps. ``closed`` is
+        called once the application is closed, before its pumps are joined
+        (:meth:`AppTransport.close`, #3035).
         """
         with self._guard:
             transport = self._held.pop(str(ref or ""), None)
             self._finished.discard(str(ref or ""))
         if transport is not None:
             self._tell()
-            transport.close()
+            transport.close(closed=closed)
 
     def requested_by(self, request_id: str) -> Optional[str]:
         """The ref of the application that asked the routed request ``request_id``.
