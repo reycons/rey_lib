@@ -1298,6 +1298,182 @@ def build_applications(
     )
 
 
+def published_registrations(
+    ctx: Any,
+    registrations: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """What every installed Python application publishes, as plain definitions.
+
+    Built through the existing :class:`Application` objects so the published
+    definition is the one the objects already hold, and independent of which
+    applications an installation declares or enables: every registration gets a
+    synthetic declaration. Nothing installation-owned (``app_path``,
+    ``log_level``, ``settings``, ``ai``) is read or returned.
+
+    Args:
+        ctx: Bootstrap context carrying the collections a named choice source
+            reads.
+        registrations: What the installed applications published. None
+            discovers them from the environment.
+
+    Returns:
+        One definition per registration, ordered by application name.
+
+    Raises:
+        ConfigError: If an object refuses a registration.
+    """
+    if registrations is None:
+        registrations = discover_registrations()
+    # The path only satisfies the object's own requirement for one; it is never
+    # published.
+    declarations = [{"name": name, "app_path": "-"} for name in sorted(registrations)]
+    built = build_applications(ctx, registrations, declarations=declarations)
+    return [
+        _published_application(app, registrations[app.name]) for app in built
+    ]
+
+
+def _declared_facts(parameters: Any) -> dict[str, dict[str, Any]]:
+    """The facts a registration declares about a parameter that its object does not hold.
+
+    ``default`` and ``repeatable`` are declared in the registration and read by
+    nothing in the object, so they would be lost if the object alone were the
+    source. They are kept, keyed by parameter name, for the stored definition.
+    """
+    facts: dict[str, dict[str, Any]] = {}
+    for one in (_plain(item) for item in (parameters or [])):
+        if not isinstance(one, dict):
+            continue
+        kept: dict[str, Any] = {}
+        if one.get("default") is not None:
+            kept["default"] = one["default"]
+        if one.get("repeatable"):
+            kept["repeatable"] = True
+        if kept:
+            facts[str(one.get("name"))] = kept
+    return facts
+
+
+def _published_application(app: Application, registration: dict[str, Any]) -> dict[str, Any]:
+    """One application's definition, taken from its object and its registration."""
+    cli = registration.get("cli")
+    cli = cli if isinstance(cli, dict) else {}
+    declared_commands = {
+        str(one.get("name")): _declared_facts(one.get("parameters"))
+        for one in (_plain(item) for item in (cli.get("commands") or []))
+        if isinstance(one, dict)
+    }
+    application_facts = _declared_facts(cli.get("parameters"))
+    return {
+        "name": app.name,
+        # The object falls back to the name; the published fact is only what was said.
+        "label": registration.get("label") or None,
+        "entry_point": app.entry_point or None,
+        "icon": app.icon or None,
+        "panel": app.panel or None,
+        "shared_parameters": bool(app.shared_parameters),
+        "parameters": [
+            _published_parameter(one, application_facts.get(one.name)) for one in app.parameters
+        ],
+        "parameter_groups": [_published_group(one) for one in app.parameter_groups],
+        "commands": [
+            _published_command(one, declared_commands.get(one.name, {})) for one in app.commands
+        ],
+        "operations": [
+            {
+                "name": one.name,
+                "description": one.description,
+                "contract_definition": _plain(one.contract_definition),
+                "contract_sample": _plain(one.contract_sample),
+            }
+            for one in app.workflow_operations
+        ],
+        "capabilities": [
+            {
+                "capability_key": one.key,
+                "description": one.description,
+                "target_kinds": list(one.target_kinds),
+                "input_contract": _plain(one.input_contract),
+                "access": one.access,
+            }
+            for one in app.capabilities
+        ],
+    }
+
+
+def _published_parameter(
+    one: ApplicationCommandParameter, declared: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One parameter as the registration tables hold it."""
+    usage: dict[str, Any] = {}
+    if one.mode_membership:
+        usage["mode_membership"] = {group: list(modes) for group, modes in one.mode_membership}
+    if one.required_when:
+        usage["required_when"] = {group: list(modes) for group, modes in one.required_when}
+    usage.update(declared or {})
+    named = bool(one._choice_source)
+    return {
+        "name": one.name,
+        "description": one.description or None,
+        "value_type": one.value_type or "string",
+        "required": bool(one.required),
+        "positional": bool(one.positional),
+        # Resolved values belong to an installation; only a named source is published.
+        "allowed_values": None if named or not one.possible_values else list(one.possible_values),
+        "allowed_values_from": one._choice_source or None,
+        "placeholder": one.placeholder or None,
+        "placement": one.placement or "form",
+        "load_object": one.load_object or None,
+        "usage_definition": usage or None,
+    }
+
+
+def _published_group(one: ApplicationParameterGroup) -> dict[str, Any]:
+    """One parameter group as the registration tables hold it."""
+    return {
+        "name": one.name,
+        "description": one.description or None,
+        "mutually_exclusive": bool(one.mutually_exclusive),
+        "required": bool(one.required),
+        "members": list(one.members),
+    }
+
+
+def _published_command(
+    one: ApplicationCommand, declared: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """One command as the registration tables hold it."""
+    usage: dict[str, Any] = {}
+    if one.invocation == INVOCATION_HOSTED:
+        usage["invocation"] = INVOCATION_HOSTED
+    if one.mode_groups:
+        usage["mode_groups"] = [
+            {
+                "name": group.name,
+                "label": group.label,
+                **({"default": group.default} if group.default else {}),
+                "modes": [
+                    {
+                        "name": mode.name,
+                        "label": mode.label,
+                        **({"icons": list(mode.icons)} if mode.icons else {}),
+                    }
+                    for mode in group.modes
+                ],
+            }
+            for group in one.mode_groups
+        ]
+    return {
+        "name": one.name,
+        "description": one.description or None,
+        "invocation": one.invocation,
+        "hosted_subject_kinds": list(one.hosted_subject_kinds),
+        "usage_definition": usage or None,
+        "parameters": [_published_parameter(p, declared.get(p.name)) for p in one.parameters],
+        "parameter_groups": [_published_group(g) for g in one.parameter_groups],
+    }
+
+
 def _resolved_declaration(entry: dict[str, Any], ctx: Any) -> dict[str, Any]:
     """Resolve only application paths/settings using the existing path owner."""
     settings = entry.get("settings")
