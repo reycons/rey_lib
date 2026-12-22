@@ -26,7 +26,7 @@ one, so the same value is what the Console's tree draws.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from hashlib import sha1
 from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Iterable, Mapping
@@ -311,6 +311,23 @@ def _read_identified(cls: type, conn: Any, identity: Any, adapter: Any = None) -
     return cls.read(conn, identity, adapter)
 
 
+def _require_table(kind: str, table: Any) -> None:
+    """Refuse an owner that is not a table's identity (#3040).
+
+    A child of a table is identified by its table and its name, and the table is a
+    ``DatabaseObjectIdentity``: a routine's identity, a schema's or a catalog's has the same
+    parts and names no table, so a child owned by one would have the reference of the child
+    of the table of that name.
+
+    Raises:
+        ConfigError: When ``table`` is not a ``DatabaseObjectIdentity``.
+    """
+    if not isinstance(table, DatabaseObjectIdentity):
+        raise ConfigError(
+            f"A '{kind}' is a child of a table, which a DatabaseObjectIdentity names; "
+            f"a {type(table).__name__} is not one.")
+
+
 def _child_identity(self: Any) -> DatabaseChildIdentity:
     """A table child's identity (#1141, #2149): its table's identity and its own name, so
     its subject reference is the one construction's (``DatabaseObject.subject_reference``)."""
@@ -323,8 +340,15 @@ class DatabaseObjectReference:
 
     Kind, schema and name address it. A child's table and a routine's
     signature are carried as well, so two objects are never collapsed into one
-    reference. A value with no behaviour; an empty name is a reference the
-    inventory could not state.
+    reference. Any further part its identity is made of -- a scope, a host, an
+    access method, an operand type -- is carried in ``parts``, by name, in one
+    order, so no identity is stated by fewer parts than it has (#3040). The
+    connection is the listing's context and is never in it. The catalog is the
+    listing's too for the identities that existed before, and is in ``parts``
+    for every other, where it tells one native object from another. Its parts
+    are held in one order and each is named once, so two references to one
+    object are equal and none loses a part. A value with little behaviour; an
+    empty name is a reference the inventory could not state.
     """
 
     kind: str
@@ -332,6 +356,1120 @@ class DatabaseObjectReference:
     name: str
     table: str = ""
     signature: str = ""
+    parts: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        """Hold its parts in one order, each named once (#3040).
+
+        Raises:
+            ConfigError: When the parts are not a sequence of pairs (a mapping is not one: it
+                iterates as its keys and its values would be lost), a part is not a pair of a
+                name and a value, either is not text, the name is empty, or a name is given
+                twice. A pair as JSON writes it, a list of two, is a pair; nothing is turned
+                into text.
+        """
+        # a mapping iterates as its keys, so its values would be discarded unread: it is no
+        # sequence of pairs, however its keys look
+        if (isinstance(self.parts, (str, bytes, Mapping))
+                or not isinstance(self.parts, Iterable)):
+            raise ConfigError("A reference part is a name and a value; its parts are not.")
+        held: list[tuple[str, str]] = []
+        for part in self.parts:
+            if (not isinstance(part, (tuple, list)) or len(part) != 2
+                    or not isinstance(part[0], str) or not part[0]
+                    or not isinstance(part[1], str)):
+                raise ConfigError("A reference part is a name and a value; this one is not.")
+            held.append((part[0], part[1]))
+        names = [name for name, _ in held]
+        if len(set(names)) != len(names):
+            raise ConfigError("A reference names each of its parts once; one is named twice.")
+        object.__setattr__(self, "parts", tuple(sorted(held)))
+
+
+# -- the identities of the objects that are not in a schema (#3040) -------------------
+#
+# Each follows the existing identities: a frozen value of named parts, built by from_parts
+# from exactly the parts it takes, written back by to_dict as from_parts takes it. What each
+# names is whole: where an object may be named in a catalog or at the server, its scope says
+# which; an account is its user and its host; a relationship is what it relates. A value is
+# whole however it is made: from_parts and a direct construction state one contract.
+
+#: The parts of a target that are its own five fields, and what prefixes any further part.
+_TARGET_FIELDS: tuple[str, ...] = (
+    "target_kind", "target_schema", "target_name", "target_table", "target_signature")
+_TARGET_PART: str = "target_part_"
+
+
+def _exact(given: Mapping[str, Any], takes: tuple[str, ...], of: str) -> dict[str, str]:
+    """The named parts an identity takes, exactly as given; one it does not take is refused.
+
+    Nothing is stripped, unlike ``_parts``: a quoted identifier may begin or end with a space,
+    and a value that read back differently from how it was held would be two identities. A
+    part not given is empty, and a part given is text.
+
+    Raises:
+        ConfigError: When a part outside ``takes`` carries a value, or a part is not text.
+    """
+    for part, value in given.items():
+        if part not in takes and value not in (None, ""):
+            raise ConfigError(f"A '{of}' is not identified by its {part}.")
+    held: dict[str, str] = {}
+    for part in takes:
+        value = given.get(part)
+        if value is not None and not isinstance(value, str):
+            raise ConfigError(f"A '{of}' states its {part} as text.")
+        held[part] = value or ""
+    return held
+
+
+def _hosted(given: dict[str, str], *hosts: str) -> dict[str, str]:
+    """The parts with each named host in lower case, the other parts as they are.
+
+    MySQL compares a host without regard to case and a user name with it, so alice@LOCALHOST
+    is the account alice@localhost and Alice@localhost is another. Only a host is folded, in
+    the identities that have one: no other part, of any provider, is.
+    """
+    return {**given, **{host: given[host].lower() for host in hosts}}
+
+
+def _host_scope(
+    given: Mapping[str, str], of: str, *hosts: str, anonymous: tuple[str, ...] = (),
+) -> None:
+    """Refuse a MySQL account in a catalog: accounts are server level, hosted or anonymous.
+
+    So one hosted account, and the one anonymous account of a host, a blank one included, has
+    one identity, not one for each catalog it was reached through. An identity without a host
+    that is not anonymous, another provider's, may be in either scope.
+
+    Raises:
+        ConfigError: When a named host is stated, or an anonymous marker is, and the scope is
+            not the server.
+    """
+    if any(given[host] for host in hosts) and given["scope"] != "server":
+        raise ConfigError(
+            f"A '{of}' with a host is named at the server: an account with a host is the "
+            f"server's, not a catalog's.")
+    if any(given[marker] for marker in anonymous) and given["scope"] != "server":
+        raise ConfigError(
+            f"A '{of}' that is anonymous is named at the server: the anonymous account of a "
+            f"host is the server's, not a catalog's.")
+
+
+def _anonymity(given: Mapping[str, str], of: str, name: str, marker: str, who: str) -> None:
+    """Refuse an account stated two ways: unnamed without saying it is anonymous, or both.
+
+    An anonymous account (MySQL: a blank user name, any host, a blank one included) says so
+    with its marker, ``true``, and has no name; every other is named. So one native account
+    has one identity, and a blank name by omission is never taken for it.
+
+    Raises:
+        ConfigError: When the marker is neither ``true`` nor empty, an anonymous account is
+            named, or an account is neither named nor anonymous.
+    """
+    if given[marker] not in ("", "true"):
+        raise ConfigError(f"A '{of}' is anonymous or not: its {marker} is 'true' or empty.")
+    if given[marker] and given[name]:
+        raise ConfigError(f"A '{of}' that is anonymous has no {name}.")
+    if not given[marker] and not given[name]:
+        raise ConfigError(
+            f"A '{of}' is identified by its {name}, or is the anonymous {who} of a host.")
+
+
+class _WholeIdentity:
+    """What the identities of #3040 share: one statement of what makes each whole.
+
+    A subclass states ``_given``: the parts it takes, and what it refuses. ``from_parts``
+    builds the identity from it, and a direct construction states the same contract by
+    asking it of its own serialization, and is refused unless it holds exactly what that
+    gives, so no value is whole in one way and not the other, or held in two ways.
+    """
+
+    @classmethod
+    def from_parts(cls, of: str, **parts: Any) -> Any:
+        """The identity of a ``of`` from its named parts.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or it is not whole.
+        """
+        return cls(**cls._given(of, parts))
+
+    def __post_init__(self) -> None:
+        """Refuse a value that is not whole, as :meth:`from_parts` refuses it.
+
+        Raises:
+            ConfigError: When it is not whole.
+        """
+        given = type(self)._given(type(self).__name__, self.to_dict())
+        held = {item.name: getattr(self, item.name) for item in dataclass_fields(self)}
+        if given != held:
+            raise ConfigError(
+                f"A '{type(self).__name__}' states each part as text, empty for none; "
+                f"hosts are in lower case; this one does not.")
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """The fields of a whole identity from its named parts; each subclass states it."""
+        raise NotImplementedError
+
+
+def _scoped(given: Mapping[str, str], of: str) -> None:
+    """Refuse a scope that is neither catalog nor server, or a catalog that disagrees with it.
+
+    An object named at the server has no catalog and one named in a catalog has it, so one
+    object is never named two ways by the catalog it was reached through.
+
+    Raises:
+        ConfigError: When the scope is neither, or the catalog does not agree with it.
+    """
+    if given["scope"] not in ("catalog", "server"):
+        raise ConfigError(f"A '{of}' is scoped to its catalog or to the server.")
+    if given["scope"] == "server" and given["catalog"]:
+        raise ConfigError(f"A '{of}' named at the server has no catalog.")
+    if given["scope"] == "catalog" and not given["catalog"]:
+        raise ConfigError(f"A '{of}' named in a catalog is identified by its catalog.")
+
+
+def _target_split(
+    parts: Mapping[str, Any], of: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The given parts without the target's further parts, and those further parts by name.
+
+    Raises:
+        ConfigError: When a further part is not text.
+    """
+    rest: dict[str, Any] = {}
+    extra: dict[str, str] = {}
+    for key, value in parts.items():
+        if not key.startswith(_TARGET_PART):
+            rest[key] = value
+        elif value is not None and not isinstance(value, str):
+            raise ConfigError(f"A '{of}' states its {key} as text.")
+        else:
+            part = key[len(_TARGET_PART):]
+            hosted = part == "host" or part.endswith("_host")
+            extra[part] = (value or "").lower() if hosted else value or ""
+    return rest, extra
+
+
+def _target_dict(target: DatabaseObjectReference) -> dict[str, Any]:
+    """A target's named parts flat, as from_parts takes them: its five fields, and one
+    further part for each of its parts."""
+    return {
+        "target_kind": target.kind, "target_schema": target.schema, "target_name": target.name,
+        "target_table": target.table, "target_signature": target.signature,
+        **{f"{_TARGET_PART}{key}": value for key, value in target.parts},
+    }
+
+
+def _target_given(
+    parts: Mapping[str, Any], takes: tuple[str, ...], of: str,
+) -> tuple[dict[str, str], DatabaseObjectReference]:
+    """The parts of a relationship that has a target, and the target it names, whole.
+
+    The target is complete as its own kind's identity states: it is reconstructed by that
+    identity, and refused when that identity refuses it (``_whole_target``).
+
+    Raises:
+        ConfigError: When a part it is not identified by is given, the connection or the
+            target is absent, the scope and the catalog disagree, or the target is not whole.
+    """
+    rest, extra = _target_split(parts, of)
+    given = _exact(rest, takes, of)
+    if not (given["connection"] and given["target_kind"]):
+        raise ConfigError(f"A '{of}' is identified by its connection and target.")
+    _scoped(given, of)
+    target = DatabaseObjectReference(
+        kind=given["target_kind"], schema=given["target_schema"], name=given["target_name"],
+        table=given["target_table"], signature=given["target_signature"],
+        parts=tuple((key, value) for key, value in extra.items() if value))
+    _whole_target(target, given["connection"], given["catalog"], of)
+    return given, target
+
+
+@dataclass(frozen=True)
+class DatabaseCatalogObjectIdentity(_WholeIdentity):
+    """Which object is named in a catalog, or at the server, by the scope it states.
+
+    For the objects that providers scope differently, and only those: an extension, event
+    trigger, credential or external server is in a catalog for one provider and at
+    the server for another. Its scope is ``catalog``, with the catalog it is in, or
+    ``server``, with none: what a provider scopes where, not what the catalog it was reached
+    through happens to be. An object every provider scopes one way has the identity of that
+    scope (``DatabaseServerObjectIdentity``, ``DatabaseCatalogOnlyObjectIdentity``), and one
+    that has a native category of its own states it (``DatabaseKeyIdentity``,
+    ``DatabaseAuditIdentity``, ``DatabaseSecretIdentity``).
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, scope, catalog, name; the connection and name are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection or
+                name is absent, or the scope and the catalog do not agree.
+        """
+        given = _exact(parts, ("connection", "scope", "catalog", "name"), of)
+        if not (given["connection"] and given["name"]):
+            raise ConfigError(f"A '{of}' is identified by its connection and name.")
+        _scoped(given, of)
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseServerObjectIdentity(_WholeIdentity):
+    """Which object is named at the server, and nowhere else: its connection and its name.
+
+    A tablespace, login, endpoint, agent job or resource pool belongs to the server instance,
+    not to a database. It has no catalog and no scope, and one given is refused, never
+    ignored, so one native object is never named by the catalog it was reached through.
+    """
+
+    connection: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection and name; both are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "name"), of)
+        if not all(given.values()):
+            raise ConfigError(f"A '{of}' is identified by its connection and name.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseCatalogOnlyObjectIdentity(_WholeIdentity):
+    """Which object is named in a catalog, and nowhere else: its catalog and its name.
+
+    A publication, language, assembly or filegroup belongs to one database: the same name in
+    two databases is two objects, and none is whole without its catalog. It has no scope, and
+    one given is refused, as it can never be named at the server.
+    """
+
+    connection: str
+    catalog: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog, "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog and name; all are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "name"), of)
+        if not all(given.values()):
+            raise ConfigError(f"A '{of}' is identified by its connection, catalog and name.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseSecretIdentity(_WholeIdentity):
+    """Which secret: the storage it is in and its name, at the server instance.
+
+    DuckDB keeps secrets in storages (a temporary one in memory for the life of the instance,
+    a persistent one on disk) and a secret of one name may be in more than one: the storage is
+    part of what names it, and required. A secret has no catalog and no scope. Nothing here is,
+    or reads, its value.
+    """
+
+    connection: str
+    storage: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "storage": self.storage, "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, storage and name; all are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "storage", "name"), of)
+        if not all(given.values()):
+            raise ConfigError(f"A '{of}' is identified by its connection, storage and name.")
+        return given
+
+
+class _CategorizedIdentity(_WholeIdentity):
+    """What the identities of an object of a native category share: the category is required,
+    is one the provider has, and states the scope.
+
+    A subclass states ``_CATEGORIES``, each category with the scope its objects have, and the
+    fields connection, scope, catalog, category and name. The scope is not a free part: it is
+    the category's, enforced however the identity is made, so one native object has one
+    identity and none is named in the scope it does not have.
+    """
+
+    _CATEGORIES: ClassVar[dict[str, str]] = {}
+    #: The categories of which there is one, in the scope they have, each with the one name
+    #: its object has: no other name is that object's, and no other category takes the name.
+    _SINGLETONS: ClassVar[dict[str, str]] = {}
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {item.name: getattr(self, item.name) for item in dataclass_fields(self)}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, scope, catalog, category, name; the catalog follows the scope.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection,
+                category or name is absent, or the category is not one the provider has, or
+                the scope is not the category's, or the catalog does not agree with it.
+        """
+        given = _exact(parts, ("connection", "scope", "catalog", "category", "name"), of)
+        if not (given["connection"] and given["category"] and given["name"]):
+            raise ConfigError(f"A '{of}' is identified by its connection, category and name.")
+        if given["category"] not in cls._CATEGORIES:
+            raise ConfigError(
+                f"A '{of}' is one of {', '.join(sorted(cls._CATEGORIES))}; "
+                f"'{given['category']}' is not.")
+        _scoped(given, of)
+        expected = cls._CATEGORIES[given["category"]]
+        if given["scope"] != expected:
+            where = "at the server" if expected == "server" else "in a catalog"
+            raise ConfigError(
+                f"A '{of}' of the category '{given['category']}' is named {where}, not in "
+                f"the scope '{given['scope']}'.")
+        single = cls._SINGLETONS
+        if given["category"] in single and given["name"] != single[given["category"]]:
+            raise ConfigError(
+                f"A '{of}' of the category '{given['category']}' is the one native object "
+                f"named '{single[given['category']]}'; '{given['name']}' is not.")
+        for category, name in single.items():
+            if given["category"] != category and given["name"] == name:
+                raise ConfigError(
+                    f"A '{of}' of the category '{given['category']}' is not named '{name}': "
+                    f"that is the name of the {category}.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseEncryptionKeyIdentity(_WholeIdentity):
+    """Which database encryption key: the one of a database, by its connection and catalog.
+
+    SQL Server transparent data encryption keeps one key in a user database. It is created and
+    dropped by statements that take no name and no argument, and the view that lists it has the
+    database id and no name column (Microsoft: CREATE and DROP DATABASE ENCRYPTION KEY,
+    Transparent Data Encryption, sys.dm_database_encryption_keys), so it is addressed by its
+    database alone: an unnamed, catalog-scoped singleton. It has no name, no scope (it is never
+    at the server) and no category, and none is invented for it: its reference states its
+    kind and its catalog only. A catalog's own identity has the same two parts and is another
+    thing (it is not a key and has no reference), so this is a class of its own. Never key
+    material.
+    """
+
+    connection: str
+    catalog: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection and catalog; both are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog"), of)
+        if not all(given.values()):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection and catalog: a database has one "
+                f"database encryption key, and it has no name.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseKeyIdentity(_CategorizedIdentity):
+    """Which encryption key: its category, its name, and the scope its category has.
+
+    SQL Server: the service master key belongs to the instance; the database master key,
+    symmetric and asymmetric keys and the column master and column encryption keys belong to
+    a database, where a name is unique (Microsoft documentation of SQL Server and database
+    encryption keys, sys.symmetric_keys, sys.asymmetric_keys, sys.column_master_keys and
+    sys.column_encryption_keys). There is one of the service master key (an instance's) and
+    one of the database master key (a database's, made by CREATE MASTER KEY without a name):
+    each has the one name the catalog views show it under, which is the only name it has and
+    is no other category's. The database encryption key is not a category here: it has no
+    name (it is keyed by its database), and what names it is for the owner to decide. Never
+    key material.
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    category: str
+    name: str
+
+    _CATEGORIES: ClassVar[dict[str, str]] = {
+        "service_master_key": "server",
+        "database_master_key": "catalog",
+        "symmetric_key": "catalog",
+        "asymmetric_key": "catalog",
+        "column_master_key": "catalog",
+        "column_encryption_key": "catalog",
+    }
+    _SINGLETONS: ClassVar[dict[str, str]] = {
+        "service_master_key": "##MS_ServiceMasterKey##",
+        "database_master_key": "##MS_DatabaseMasterKey##",
+    }
+
+
+@dataclass(frozen=True)
+class DatabaseAuditIdentity(_CategorizedIdentity):
+    """Which audit object: its category, its name, and the scope its category has.
+
+    SQL Server: a server audit and a server audit specification belong to the instance; a
+    database audit specification belongs to a database (Microsoft documentation of SQL Server
+    Audit, the audit and server audit specification being at the instance scope and the
+    database audit specification at the database scope).
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    category: str
+    name: str
+
+    _CATEGORIES: ClassVar[dict[str, str]] = {
+        "server_audit": "server",
+        "server_audit_specification": "server",
+        "database_audit_specification": "catalog",
+    }
+
+
+@dataclass(frozen=True)
+class DatabaseAccountIdentity(_WholeIdentity):
+    """Which account: its user and its host, in the scope it states.
+
+    A role of a provider whose accounts have hosts is its name and its host together: one
+    name on two hosts is two accounts. The host is empty where the provider has none. A role
+    is always named: the user part of a role name cannot be blank, so there is no anonymous
+    role. The anonymous account is the user's (``DatabaseUserIdentity``).
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    name: str
+    host: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                "name": self.name, "host": self.host}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, scope, catalog, name, host; the connection and name are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection or
+                name is absent, or the scope and the catalog disagree.
+        """
+        given = _hosted(
+            _exact(parts, ("connection", "scope", "catalog", "name", "host"), of), "host")
+        if not (given["connection"] and given["name"]):
+            raise ConfigError(f"A '{of}' is identified by its connection and name.")
+        _scoped(given, of)
+        _host_scope(given, of, "host")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseUserIdentity(_WholeIdentity):
+    """Which user: its name and its host, in the scope it states; or the anonymous user.
+
+    A user of a provider whose accounts have hosts is its name and its host together. A MySQL
+    account with a blank user name is the anonymous user, which matches any user name; it is
+    for a host, and a blank host is one (it matches any host). It says so with its
+    ``anonymous`` marker, ``true``, and has no name; every other user is named and has the
+    marker empty. It is named at the server, as an account with a host is, whatever its host:
+    so one native account has one identity.
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    name: str
+    host: str
+    anonymous: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                "name": self.name, "host": self.host, "anonymous": self.anonymous}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, scope, catalog, name, host, anonymous; a name, or the marker.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection is
+                absent, or it is neither named nor anonymous, or both, or the scope and the
+                catalog disagree.
+        """
+        given = _hosted(_exact(
+            parts, ("connection", "scope", "catalog", "name", "host", "anonymous"), of), "host")
+        if not given["connection"]:
+            raise ConfigError(f"A '{of}' is identified by its connection.")
+        _anonymity(given, of, "name", "anonymous", "user")
+        _scoped(given, of)
+        _host_scope(given, of, "host", anonymous=("anonymous",))
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseLocatedObjectIdentity(_WholeIdentity):
+    """Which object is named within a project and a location: its catalog, location and name."""
+
+    connection: str
+    catalog: str
+    location: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog,
+                "location": self.location, "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog (the project), location, name; all required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "location", "name"), of)
+        if not all(given.values()):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, location and name.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseReservationAssignmentIdentity(_WholeIdentity):
+    """Which assignment: the reservation it is of, in its project and location, and its name."""
+
+    connection: str
+    catalog: str
+    location: str
+    reservation: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog,
+                "location": self.location, "reservation": self.reservation, "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog (the project), location, reservation, name; all required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "location", "reservation", "name"), of)
+        if not all(given.values()):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, location, "
+                f"reservation and name.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseUserMappingIdentity(_WholeIdentity):
+    """Which user mapping: the server it is of, in its catalog, and the user it maps.
+
+    A user mapping lives in one database, so it states its catalog.
+    """
+
+    connection: str
+    catalog: str
+    server: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog,
+                "server": self.server, "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog, server, name; all required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "server", "name"), of)
+        if not all(given.values()):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, server and name.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseMethodObjectIdentity(_WholeIdentity):
+    """Which object is named within a schema for an access method: operator class or family.
+
+    Two of one name in a schema differ by the access method they are for, so the access
+    method is part of the identity, as a routine's signature is of a routine's. Each lives in
+    one database, so it states its catalog.
+    """
+
+    connection: str
+    catalog: str
+    schema: str
+    name: str
+    access_method: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog, "schema": self.schema,
+                "name": self.name, "access_method": self.access_method}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog, schema, name, access method; all required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "schema", "name", "access_method"), of)
+        if not all(given.values()):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, schema, name and "
+                f"access method.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseOperatorIdentity(_WholeIdentity):
+    """Which operator: its name in its schema and the types of its operands.
+
+    Operators of one name differ by their operands. Either operand may be absent, a prefix
+    operator having no left one, but not both; an absent operand is empty. An operator lives
+    in one database, so it states its catalog: the same operator of two databases is two.
+    """
+
+    connection: str
+    catalog: str
+    schema: str
+    name: str
+    left_type: str
+    right_type: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog, "schema": self.schema,
+                "name": self.name, "left_type": self.left_type, "right_type": self.right_type}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog, schema, name and the operand types, one at least.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection,
+                catalog, schema or name is absent, or it has no operand type.
+        """
+        given = _exact(parts, (
+            "connection", "catalog", "schema", "name", "left_type", "right_type"), of)
+        if not (given["connection"] and given["catalog"] and given["schema"]
+                and given["name"]):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, schema and name.")
+        if not (given["left_type"] or given["right_type"]):
+            raise ConfigError(f"A '{of}' is identified by its operand types.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseCastIdentity(_WholeIdentity):
+    """Which cast: it has no name, only the type it converts from and the type it converts to.
+
+    A cast lives in one database, so it states its catalog.
+    """
+
+    connection: str
+    catalog: str
+    source: str
+    target: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog,
+                "source": self.source, "target": self.target}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog, source, target; all required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "source", "target"), of)
+        if not all(given.values()):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, source and target.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseTransformIdentity(_WholeIdentity):
+    """Which transform: it has no name, only the data type it transforms and its language.
+
+    A transform lives in one database, so it states its catalog.
+    """
+
+    connection: str
+    catalog: str
+    data_type: str
+    language: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog,
+                "data_type": self.data_type, "language": self.language}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog, data type, language; all required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or one is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "data_type", "language"), of)
+        if not all(given.values()):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, data type and language.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseDefaultPrivilegeIdentity(_WholeIdentity):
+    """Which default privileges: the role they are for, the schema they hold in, the object type.
+
+    The schema is empty where they hold for every schema. They live in one database, so they
+    state their catalog.
+    """
+
+    connection: str
+    catalog: str
+    role: str
+    schema: str
+    object_type: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog, "role": self.role,
+                "schema": self.schema, "object_type": self.object_type}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog, role, schema, object type; the schema is optional.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection,
+                catalog, role or object type is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "role", "schema", "object_type"), of)
+        if not (given["connection"] and given["catalog"] and given["role"]
+                and given["object_type"]):
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, catalog, role and object type.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseRoleSettingIdentity(_WholeIdentity):
+    """Which setting: the parameter, for a role, a catalog, both, or every role and catalog.
+
+    The role is empty for every role and the catalog for every catalog, so a setting for
+    neither is the one that holds everywhere.
+    """
+
+    connection: str
+    catalog: str
+    role: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "catalog": self.catalog,
+                "role": self.role, "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """Connection, catalog, role, name; the connection and name are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection or
+                name is absent.
+        """
+        given = _exact(parts, ("connection", "catalog", "role", "name"), of)
+        if not (given["connection"] and given["name"]):
+            raise ConfigError(f"A '{of}' is identified by its connection and name.")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabaseMembershipIdentity(_WholeIdentity):
+    """Which membership: the role, the member it was granted to, and who granted it.
+
+    A role and a member are accounts, so each has its host where the provider has hosts. The
+    grantor is empty where the provider records none. Both are named: roles cannot be granted
+    to anonymous users, and a role has no anonymous form.
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    role: str
+    role_host: str
+    member: str
+    member_host: str
+    grantor: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                "role": self.role, "role_host": self.role_host, "member": self.member,
+                "member_host": self.member_host, "grantor": self.grantor}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """The parts of a membership; the connection, role and member are required.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection,
+                role or member is absent, or the scope and the catalog disagree.
+        """
+        given = _hosted(_exact(parts, (
+            "connection", "scope", "catalog", "role", "role_host", "member", "member_host",
+            "grantor"), of), "role_host", "member_host")
+        if not (given["connection"] and given["role"] and given["member"]):
+            raise ConfigError(f"A '{of}' is identified by its connection, role and member.")
+        _scoped(given, of)
+        _host_scope(given, of, "role_host", "member_host")
+        return given
+
+
+@dataclass(frozen=True)
+class DatabasePrivilegeIdentity(_WholeIdentity):
+    """Which privilege: granted on a target to a grantee by a grantor, in the scope it states.
+
+    The target is a canonical reference, with the parts that tell it from its namesakes, and
+    whole as its own kind's identity states. The grantee is an account, so it has its host
+    where the provider has hosts; privileges may be granted to an anonymous user, which says
+    so with ``grantee_anonymous`` and has no name, as a user does, and every other grantee is
+    named. The grantor is empty where the provider records none. A binding that holds only
+    under a condition (BigQuery IAM) states the condition: its expression, its title and
+    its description, each exactly. A conditional binding is removed only by the condition that
+    matches exactly, the description included, so a binding without the condition or under
+    another is another binding. A condition has an expression and a title (IAM Conditions
+    requires both) and may have a description; none is stated without an expression, and an
+    empty expression is unconditional. A grantee with a host, and the anonymous grantee, are an
+    account's: such a grant is named at the server and has no condition, which is an IAM
+    binding's; a named grantee with no host may have either scope and a condition.
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    target: DatabaseObjectReference
+    privilege: str
+    grantee: str
+    grantee_anonymous: str
+    grantee_host: str
+    grantor: str
+    condition: str
+    condition_title: str
+    condition_description: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them: the target's own flat."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                **_target_dict(self.target), "privilege": self.privilege,
+                "grantee": self.grantee, "grantee_anonymous": self.grantee_anonymous,
+                "grantee_host": self.grantee_host, "grantor": self.grantor,
+                "condition": self.condition, "condition_title": self.condition_title,
+                "condition_description": self.condition_description}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """The parts of a privilege, the target's flat; its target whole.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection,
+                target or privilege is absent, or the grantee is neither named nor
+                anonymous, or both, or the scope and the catalog disagree, or the target is
+                not whole, or a condition has a title or description and no expression, or
+                an expression and no title, or a host or the anonymous grantee is stated in a
+                catalog, or a condition is stated with either.
+        """
+        given, target = _target_given(parts, (
+            "connection", "scope", "catalog", *_TARGET_FIELDS, "privilege", "grantee",
+            "grantee_anonymous", "grantee_host", "grantor", "condition", "condition_title",
+            "condition_description"), of)
+        given = _hosted(given, "grantee_host")
+        if not given["privilege"]:
+            raise ConfigError(
+                f"A '{of}' is identified by its connection, target, privilege and grantee.")
+        _anonymity(given, of, "grantee", "grantee_anonymous", "grantee")
+        _host_scope(given, of, "grantee_host", anonymous=("grantee_anonymous",))
+        if (given["condition_title"] or given["condition_description"]) and not (
+                given["condition"]):
+            raise ConfigError(
+                f"A '{of}' condition is identified by its expression; a title or description "
+                f"alone is not one.")
+        if given["condition"] and not given["condition_title"]:
+            raise ConfigError(
+                f"A '{of}' condition is identified by its title as well as its expression; "
+                f"only its description is optional.")
+        if given["condition"] and (given["grantee_host"] or given["grantee_anonymous"]):
+            raise ConfigError(
+                f"A '{of}' to an account with a host, or to the anonymous user, is not "
+                f"conditional: a condition is an IAM binding's, and a host is an account's.")
+        return {"connection": given["connection"], "scope": given["scope"],
+                "catalog": given["catalog"], "target": target,
+                "privilege": given["privilege"], "grantee": given["grantee"],
+                "grantee_anonymous": given["grantee_anonymous"],
+                "grantee_host": given["grantee_host"], "grantor": given["grantor"],
+                "condition": given["condition"], "condition_title": given["condition_title"],
+                "condition_description": given["condition_description"]}
+
+
+@dataclass(frozen=True)
+class DatabaseCommentIdentity(_WholeIdentity):
+    """Which comment: the one a target has, in the scope it states.
+
+    The target is a canonical reference, with the parts that tell it from its namesakes, and
+    whole as its own kind's identity states.
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    target: DatabaseObjectReference
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them: the target's own flat."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                **_target_dict(self.target)}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """The parts of a comment, the target's flat; its target whole.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection or
+                target is absent, or the scope and the catalog disagree, or the target is
+                not whole.
+        """
+        given, target = _target_given(
+            parts, ("connection", "scope", "catalog", *_TARGET_FIELDS), of)
+        return {"connection": given["connection"], "scope": given["scope"],
+                "catalog": given["catalog"], "target": target}
+
+
+@dataclass(frozen=True)
+class DatabaseSecurityLabelIdentity(_WholeIdentity):
+    """Which security label: the one a target has from a label provider, in the scope it states.
+
+    The target is a canonical reference, with the parts that tell it from its namesakes, and
+    whole as its own kind's identity states.
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    target: DatabaseObjectReference
+    provider: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them: the target's own flat."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                **_target_dict(self.target), "provider": self.provider}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """The parts of a security label, the target's flat; its target whole.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection,
+                target or provider is absent, or the scope and the catalog disagree, or the
+                target is not whole.
+        """
+        given, target = _target_given(
+            parts, ("connection", "scope", "catalog", *_TARGET_FIELDS, "provider"), of)
+        if not given["provider"]:
+            raise ConfigError(f"A '{of}' is identified by its provider.")
+        return {"connection": given["connection"], "scope": given["scope"],
+                "catalog": given["catalog"], "target": target, "provider": given["provider"]}
+
+
+@dataclass(frozen=True)
+class DatabaseExtendedPropertyIdentity(_WholeIdentity):
+    """Which extended property: the one a target has by name, in the scope it states.
+
+    The target is a canonical reference, with the parts that tell it from its namesakes, and
+    whole as its own kind's identity states.
+    """
+
+    connection: str
+    scope: str
+    catalog: str
+    target: DatabaseObjectReference
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Its named parts, exactly as :meth:`from_parts` takes them: the target's own flat."""
+        return {"connection": self.connection, "scope": self.scope, "catalog": self.catalog,
+                **_target_dict(self.target), "name": self.name}
+
+    @classmethod
+    def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
+        """The parts of an extended property, the target's flat; its target whole.
+
+        Raises:
+            ConfigError: When a part it is not identified by is given, or the connection,
+                target or name is absent, or the scope and the catalog disagree, or the
+                target is not whole.
+        """
+        given, target = _target_given(
+            parts, ("connection", "scope", "catalog", *_TARGET_FIELDS, "name"), of)
+        if not given["name"]:
+            raise ConfigError(f"A '{of}' is identified by its name.")
+        return {"connection": given["connection"], "scope": given["scope"],
+                "catalog": given["catalog"], "target": target, "name": given["name"]}
 
 
 #: The canonical kind words, and the words a provider's inventory uses for
@@ -430,6 +1568,156 @@ def _address(obj: Any) -> tuple[Any, ...]:
     return (obj.identity,)
 
 
+#: The identities of the objects that are listed in a catalog: the catalog is the listing's
+#: context, so a reference to one never states it, as it never did. Every other identity
+#: states its catalog in the reference, where it is not empty (#3040).
+_LISTED_IN_CATALOG: tuple[type, ...] = (
+    DatabaseObjectIdentity, DatabaseRoutineIdentity, DatabaseChildIdentity,
+    DatabaseSchemaIdentity)
+
+
+def _reference_of(kind: str, identity: Any) -> DatabaseObjectReference:
+    """The canonical reference of an object of ``kind`` that ``identity`` names (#3040).
+
+    The reference states what its identity states: schema, name and signature in their own
+    fields and every other part, the catalog of an identity not listed in one among them, by
+    name in ``parts``. The connection is never stated.
+
+    Raises:
+        AttributeError: For a catalog's identity, which has never had a reference: it is in
+            no schema, and stating its empty name would collapse every catalog into one.
+    """
+    if isinstance(identity, DatabaseCatalogIdentity):
+        raise AttributeError("'DatabaseCatalogIdentity' object has no attribute 'schema'")
+    if isinstance(identity, DatabaseSchemaIdentity):
+        return DatabaseObjectReference(kind=kind, schema=identity.schema, name=identity.schema)
+    if isinstance(identity, DatabaseChildIdentity):
+        return DatabaseObjectReference(
+            kind=kind, schema=identity.table.schema, name=identity.name,
+            table=identity.table.name)
+    given = identity.to_dict()
+    left_out = {"connection", "schema", "name", "signature"}
+    if isinstance(identity, _LISTED_IN_CATALOG):
+        left_out.add("catalog")
+    parts = tuple((part, str(value or "")) for part, value in given.items()
+                  if part not in left_out and str(value or ""))
+    return DatabaseObjectReference(
+        kind=kind, schema=str(given.get("schema") or ""), name=str(given.get("name") or ""),
+        signature=str(given.get("signature") or ""), parts=parts,
+    )
+
+
+def _subtypes(root: type) -> list[type]:
+    """Every type derived from ``root``, at any depth."""
+    found: list[type] = []
+    for sub in root.__subclasses__():
+        found.append(sub)
+        found.extend(_subtypes(sub))
+    return found
+
+
+def _identity_of_kind(kind: str) -> type:
+    """The identity of the objects of ``kind``, as the type that states the kind states it.
+
+    A column is not a database object but a member of a table, and the identity it has is
+    the one a table child has (``DatabaseColumn.subject_reference``).
+
+    Raises:
+        ConfigError: When no database object states the kind.
+    """
+    if kind == DatabaseColumn.KIND:
+        return DatabaseChildIdentity
+    for owner in _subtypes(DatabaseObject):
+        if getattr(owner, "KIND", None) == kind:
+            return owner.IDENTITY
+    raise ConfigError(f"A '{kind}' is not a kind of database object, so it cannot be a target.")
+
+
+def _legacy_exact(owner: type, given: Mapping[str, str]) -> Any:
+    """The identity of an existing kind, from its parts exactly as stated.
+
+    The five existing identities strip what they are given, and are not changed: a target
+    is whole when they say it is (``_whole_target``), and is then built here as it was
+    stated, so a quoted identifier that begins or ends with a space is the identifier.
+    """
+    where = {"connection": given["connection"], "catalog": given["catalog"],
+             "schema": given["schema"]}
+    if owner is DatabaseSchemaIdentity:
+        return DatabaseSchemaIdentity(**where)
+    if owner is DatabaseChildIdentity:
+        return DatabaseChildIdentity(
+            table=DatabaseObjectIdentity(**where, name=given["table"]), name=given["name"])
+    if owner is DatabaseRoutineIdentity:
+        return DatabaseRoutineIdentity(**where, name=given["name"], signature=given["signature"])
+    return DatabaseObjectIdentity(**where, name=given["name"])
+
+
+def _whole_target(
+    target: DatabaseObjectReference, connection: str, catalog: str, of: str,
+) -> None:
+    """Refuse a target that is not whole as its own kind's identity states it (#3040).
+
+    The target is rebuilt as the identity of its kind from what it states, with the
+    connection and, for an object listed in a catalog, the catalog of the relationship it is
+    the target of; the identity refuses what is missing or foreign, and what that identity
+    would state back must be the target itself, so a target is stated one way only.
+
+    A comment, label, privilege or property is kept with the object it is on: PostgreSQL keeps
+    them in the database of an object of a database, and in the shared catalogs for a role,
+    database or tablespace; a provider with no catalog keeps them with objects that have
+    none. So one named at the server, without a catalog, targets only an object that has
+    none, and one named in a catalog targets only an object of that catalog. A cluster-wide
+    role is therefore never stated with a catalog, and a target of a catalog is only ever
+    stated with that catalog, so two of them in two catalogs are two.
+
+    Raises:
+        ConfigError: When the target's kind is not a database object's, its identity refuses
+            it, it is not the reference its identity states, or it is not where its
+            relationship is named.
+    """
+    owner = _identity_of_kind(target.kind)
+    if owner is DatabaseCatalogIdentity:
+        raise ConfigError(f"A '{of}' cannot target a catalog: a catalog has no reference.")
+    if owner is DatabaseSchemaIdentity:
+        stated = {"schema": target.schema}
+    elif owner is DatabaseChildIdentity:
+        stated = {"schema": target.schema, "table": target.table, "name": target.name}
+    else:
+        stated = {**dict(target.parts), "schema": target.schema, "name": target.name,
+                  "signature": target.signature}
+    stated["connection"] = connection
+    if issubclass(owner, _LISTED_IN_CATALOG):
+        stated["catalog"] = catalog
+    try:
+        if issubclass(owner, _LISTED_IN_CATALOG):
+            # The existing identities decide what is whole, on the same parts with each value
+            # that is stated made one character: they strip, and a name of spaces is a name.
+            owner.from_parts(target.kind, **{
+                part: "x" if value else "" for part, value in stated.items()})
+            identity = _legacy_exact(owner, stated)
+        else:
+            identity = owner.from_parts(target.kind, **stated)
+    except ConfigError as exc:
+        raise ConfigError(f"A '{of}' target is not a whole '{target.kind}': {exc}") from exc
+    if _reference_of(target.kind, identity) != target:
+        raise ConfigError(
+            f"A '{of}' target is not the canonical reference of a '{target.kind}'.")
+    in_catalog = str(identity.to_dict().get("catalog") or "")
+    if in_catalog == catalog:
+        return
+    if not catalog:
+        raise ConfigError(
+            f"A '{of}' named at the server cannot target a '{target.kind}' of the catalog "
+            f"'{in_catalog}': that is named in the catalog.")
+    if not in_catalog:
+        raise ConfigError(
+            f"A '{of}' named in the catalog '{catalog}' cannot target a '{target.kind}' "
+            f"named at the server: that is named at the server.")
+    raise ConfigError(
+        f"A '{of}' named in the catalog '{catalog}' cannot target a '{target.kind}' of the "
+        f"catalog '{in_catalog}'.")
+
+
 def _reference(obj: Any) -> DatabaseObjectReference:
     """The object's canonical reference, from its own identity."""
     kind = type(obj).KIND
@@ -439,11 +1727,7 @@ def _reference(obj: Any) -> DatabaseObjectReference:
         return DatabaseObjectReference(
             kind=kind, schema=obj.table.schema, name=obj.name, table=obj.table.name,
         )
-    identity = obj.identity
-    return DatabaseObjectReference(
-        kind=kind, schema=identity.schema, name=identity.name,
-        signature=str(getattr(identity, "signature", "") or ""),
-    )
+    return _reference_of(kind, obj.identity)
 
 
 @dataclass(frozen=True)
@@ -469,6 +1753,32 @@ class DatabaseObject:
     identify = classmethod(_identify)
     read_identified = classmethod(_read_identified)
     reference = property(_reference)
+
+    def __post_init__(self) -> None:
+        """Refuse an identity that is not this type's kind of identity (#3040).
+
+        Construction, copying and replacing state what ``identify`` and ``read_identified``
+        state: a shell holding another class's identity would have a reference its kind has no
+        identity for. A table child holds no identity field, and has the one it is built from.
+
+        Raises:
+            ConfigError: When the identity it holds is not an instance of its ``IDENTITY``, or
+                a table child is owned by anything but a ``DatabaseObjectIdentity``.
+        """
+        held = self.__dict__.get("identity")
+        if "identity" in self.__dict__ and not isinstance(held, type(self).IDENTITY):
+            raise ConfigError(
+                f"A '{type(self).KIND}' is identified by a {type(self).IDENTITY.__name__}, "
+                f"not a {type(held).__name__}.")
+        if getattr(type(self), "IDENTITY", None) is DatabaseChildIdentity:
+            # the identity of a table child is computed from its table, so it is the table
+            # that is held to be one: a routine's identity names no table
+            _require_table(type(self).KIND, getattr(self, "table", None))
+        # a type that is also something else (a mapped object holds its own state) keeps
+        # what it did: this one is cooperative, so neither shadows the other
+        after = getattr(super(), "__post_init__", None)
+        if after is not None:
+            after()
 
     @classmethod
     def list(
@@ -516,7 +1826,12 @@ class DatabaseColumn:
     def subject_reference(self, table: DatabaseObjectIdentity) -> dict[str, Any]:
         """This column as a subject (#1955, #2149): a child of its table. The table that
         holds it supplies its identity; the column names itself within it, as every table
-        child is identified (``DatabaseChildIdentity``)."""
+        child is identified (``DatabaseChildIdentity``).
+
+        Raises:
+            ConfigError: When ``table`` is not a ``DatabaseObjectIdentity``.
+        """
+        _require_table(self.KIND, table)
         return {"kind": self.KIND, **DatabaseChildIdentity(table=table, name=self.name).to_dict()}
 
     def definition(self, conn: Any, adapter: Any = None) -> str:
@@ -2536,10 +3851,10 @@ class DatabaseCatalog(DatabaseObject):
 # -- the object class shells (#3040) -------------------------------------------------
 #
 # Each shell establishes one more database object in the hierarchy: its place under its
-# parent, its kind and, where an identity already names it, that identity. Listing,
-# reading, DDL, dependencies and provider support are later increments and are not here.
-# A shell whose identity does not exist yet states none, and states which requirement of
-# #3040 (R1 to R6) it is waiting for; it never borrows another type's identity.
+# parent, its kind and the identity that names it. Listing, reading, DDL, dependencies and
+# provider support are later increments and are not here. A shell is named by an existing
+# identity where one fits and otherwise by the identity its object needed (the requirements
+# R1 to R6 of #3040), each of which is defined above, before the kind vocabulary.
 
 
 @dataclass(frozen=True)
@@ -2766,518 +4081,780 @@ class DatabasePolicy(DatabaseObject):
     identity = property(_child_identity)
 
 
-# R4: identified by more than its name.
+# Identified by more than a name (R4).
 
 
 @dataclass(frozen=True)
 class DatabaseOperator(DatabaseObject):
-    """An operator, told apart by its operand types (#3040). Awaits identity R4."""
+    """An operator, told apart by its operand types (#3040)."""
+
+    identity: DatabaseOperatorIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "operators"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseOperatorIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseOperatorClass(DatabaseObject):
-    """An operator class, told apart by its access method (#3040). Awaits identity R4."""
+    """An operator class, told apart by its access method (#3040)."""
+
+    identity: DatabaseMethodObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "operator_classes"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseMethodObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseOperatorFamily(DatabaseObject):
-    """An operator family, told apart by its access method (#3040). Awaits identity R4."""
+    """An operator family, told apart by its access method (#3040)."""
+
+    identity: DatabaseMethodObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "operator_families"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseMethodObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseCast(DatabaseObject):
-    """A cast, named by its source and target types (#3040). Awaits identity R4."""
+    """A cast, named by its source and target types (#3040)."""
+
+    identity: DatabaseCastIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "casts"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCastIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseTransform(DatabaseObject):
-    """A transform, named by its type and language (#3040). Awaits identity R4."""
+    """A transform, named by its type and language (#3040)."""
+
+    identity: DatabaseTransformIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "transforms"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseTransformIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseDefaultPrivilege(DatabaseObject):
-    """Default privileges, scoped by role, schema and object type (#3040). Awaits identity R4."""
+    """Default privileges, scoped by role, schema and object type (#3040)."""
+
+    identity: DatabaseDefaultPrivilegeIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "default_privileges"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseDefaultPrivilegeIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseRoleSetting(DatabaseObject):
-    """A per-role and per-database setting (#3040). Awaits identity R4."""
+    """A per-role and per-database setting (#3040)."""
+
+    identity: DatabaseRoleSettingIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "role_settings"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseRoleSettingIdentity
 
 
-# R3: a child of a parent that is neither a table nor a schema.
+# A child of a parent that is neither a table nor a schema (R3).
 
 
 @dataclass(frozen=True)
 class DatabaseUserMapping(DatabaseObject):
-    """A user mapping, a child of a foreign server (#3040). Awaits identity R3."""
+    """A user mapping, a child of a foreign server (#3040)."""
+
+    identity: DatabaseUserMappingIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "user_mappings"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseUserMappingIdentity
 
 
-# R5: a relationship between objects.
+# A relationship between objects (R5).
 
 
 @dataclass(frozen=True)
 class DatabaseRoleMembership(DatabaseObject):
-    """A role's membership of another role (#3040). Awaits identity R5."""
+    """A role's membership of another role (#3040)."""
+
+    identity: DatabaseMembershipIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "role_memberships"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseMembershipIdentity
 
 
 @dataclass(frozen=True)
 class DatabasePrivilege(DatabaseObject):
-    """A privilege granted on an object to a grantee (#3040). Awaits identity R5."""
+    """A privilege granted on an object to a grantee (#3040)."""
+
+    identity: DatabasePrivilegeIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "privileges"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabasePrivilegeIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseComment(DatabaseObject):
-    """A comment on an object (#3040). Awaits identity R5."""
+    """A comment on an object (#3040)."""
+
+    identity: DatabaseCommentIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "comments"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCommentIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseSecurityLabel(DatabaseObject):
-    """A security label on an object (#3040). Awaits identity R5."""
+    """A security label on an object (#3040)."""
+
+    identity: DatabaseSecurityLabelIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "security_labels"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseSecurityLabelIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseExtendedProperty(DatabaseObject):
-    """A named extended property of an object (#3040). Awaits identity R5."""
+    """A named extended property of an object (#3040)."""
+
+    identity: DatabaseExtendedPropertyIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "extended_properties"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseExtendedPropertyIdentity
 
 
-# R1: a database-scoped name.
+# Named in a catalog, at the server, or either as providers differ (#3040): each shell
+# states the identity of the scope its providers give it, and none falls back to another.
 
 
 @dataclass(frozen=True)
 class DatabaseExtension(DatabaseObject):
-    """An extension (#3040). Awaits identity R1, or R2 where the provider scopes it so."""
+    """An extension (#3040)."""
+
+    identity: DatabaseCatalogObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "extensions"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseLanguage(DatabaseObject):
-    """A procedural language (#3040). Awaits identity R1."""
+    """A procedural language (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "languages"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseAccessMethod(DatabaseObject):
-    """An access method (#3040). Awaits identity R1."""
+    """An access method (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "access_methods"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseEventTrigger(DatabaseObject):
-    """A database or server level trigger (#3040). Awaits identity R1, or R2 at server scope."""
+    """A database or server level trigger (#3040)."""
+
+    identity: DatabaseCatalogObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "event_triggers"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseForeignDataWrapper(DatabaseObject):
-    """A foreign data wrapper (#3040). Awaits identity R1."""
+    """A foreign data wrapper (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "foreign_data_wrappers"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseExternalServer(DatabaseObject):
-    """A foreign, linked or external server definition (#3040). Awaits identity R1 or R2."""
+    """A foreign, linked or external server definition (#3040)."""
+
+    identity: DatabaseCatalogObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "external_servers"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabasePublication(DatabaseObject):
-    """A publication (#3040). Awaits identity R1."""
+    """A publication (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "publications"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseLargeObject(DatabaseObject):
-    """A large object's metadata and access, not its payload (#3040). Awaits identity R1."""
+    """A large object's metadata and access, not its payload (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "large_objects"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseRole(DatabaseObject):
-    """A role (#3040). Awaits identity R2, or R1 where the provider scopes it to a database."""
+    """A role (#3040)."""
+
+    identity: DatabaseAccountIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "roles"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseAccountIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseUser(DatabaseObject):
-    """A user (#3040). Awaits identity R1, or R2 where the provider scopes it to the server."""
+    """A user (#3040)."""
+
+    identity: DatabaseUserIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "users"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseUserIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseAssembly(DatabaseObject):
-    """A registered assembly (#3040). Awaits identity R1."""
+    """A registered assembly (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "assemblies"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseFullTextCatalog(DatabaseObject):
-    """A full-text catalog (#3040). Awaits identity R1."""
+    """A full-text catalog (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "full_text_catalogs"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseFullTextStopList(DatabaseObject):
-    """A full-text stop list (#3040). Awaits identity R1."""
+    """A full-text stop list (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "full_text_stop_lists"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseMessageType(DatabaseObject):
-    """A message type of a message broker (#3040). Awaits identity R1."""
+    """A message type of a message broker (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "message_types"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseContract(DatabaseObject):
-    """A contract of a message broker (#3040). Awaits identity R1."""
+    """A contract of a message broker (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "contracts"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseService(DatabaseObject):
-    """A service of a message broker (#3040). Awaits identity R1."""
+    """A service of a message broker (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "services"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseRoute(DatabaseObject):
-    """A route of a message broker (#3040). Awaits identity R1."""
+    """A route of a message broker (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "routes"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseRemoteServiceBinding(DatabaseObject):
-    """A remote service binding of a message broker (#3040). Awaits identity R1."""
+    """A remote service binding of a message broker (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "remote_service_bindings"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabasePartitionFunction(DatabaseObject):
-    """A partition function (#3040). Awaits identity R1."""
+    """A partition function (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "partition_functions"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabasePartitionScheme(DatabaseObject):
-    """A partition scheme (#3040). Awaits identity R1."""
+    """A partition scheme (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "partition_schemes"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseFilegroup(DatabaseObject):
-    """A filegroup (#3040). Awaits identity R1."""
+    """A filegroup (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "filegroups"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseFile(DatabaseObject):
-    """A database file (#3040). Awaits identity R1."""
+    """A database file (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "files"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseKey(DatabaseObject):
-    """An encryption key, its secret values excluded (#3040). Awaits identity R1 or R2."""
+    """An encryption key, its secret values excluded (#3040)."""
+
+    identity: DatabaseKeyIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "keys"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseKeyIdentity
+
+
+@dataclass(frozen=True)
+class DatabaseEncryptionKey(DatabaseObject):
+    """The database encryption key of one database, its key material excluded (#3040).
+
+    Unnamed: a database has one, and its identity is its connection and its catalog. It is not
+    a ``DatabaseKey``, whose every key has a name and a category.
+    """
+
+    identity: DatabaseEncryptionKeyIdentity
+
+    #: Its kind in the canonical vocabulary.
+    KIND: ClassVar[str] = "database_encryption_keys"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseEncryptionKeyIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseCertificate(DatabaseObject):
-    """A certificate, its secret values excluded (#3040). Awaits identity R1 or R2."""
+    """A certificate, its secret values excluded (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "certificates"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseCredential(DatabaseObject):
-    """A credential, its secret values excluded (#3040). Awaits identity R1 or R2."""
+    """A credential, its secret values excluded (#3040)."""
+
+    identity: DatabaseCatalogObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "credentials"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseExternalFileFormat(DatabaseObject):
-    """An external file format (#3040). Awaits identity R1."""
+    """An external file format (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "external_file_formats"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseAudit(DatabaseObject):
-    """An audit or audit specification (#3040). Awaits identity R1 or R2."""
+    """An audit or audit specification (#3040)."""
+
+    identity: DatabaseAuditIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "audits"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseAuditIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseAttachedDatabase(DatabaseObject):
-    """An attached database, its secret-bearing options excluded (#3040). Awaits identity R1/R2."""
+    """An attached database, its secret-bearing options excluded (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "attached_databases"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseSecret(DatabaseObject):
-    """A secret's structure and scope, never its value (#3040). Awaits identity R1."""
+    """A secret's structure and scope, never its value (#3040)."""
+
+    identity: DatabaseSecretIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "secrets"
-
-
-# R2: a server-scoped name.
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseSecretIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseTablespace(DatabaseObject):
-    """A tablespace (#3040). Awaits identity R2."""
+    """A tablespace (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "tablespaces"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseSubscription(DatabaseObject):
-    """A subscription, its connection string excluded (#3040). Awaits identity R2."""
+    """A subscription, its connection string excluded (#3040)."""
+
+    identity: DatabaseCatalogOnlyObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "subscriptions"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseCatalogOnlyObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseLogin(DatabaseObject):
-    """A server login (#3040). Awaits identity R2."""
+    """A server login (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "logins"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseResourceGroup(DatabaseObject):
-    """A resource group (#3040). Awaits identity R2."""
+    """A resource group (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "resource_groups"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabasePlugin(DatabaseObject):
-    """A plugin or component (#3040). Awaits identity R2."""
+    """A plugin or component (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "plugins"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseSpatialReferenceSystem(DatabaseObject):
-    """A user-defined spatial reference system (#3040). Awaits identity R2."""
+    """A user-defined spatial reference system (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "spatial_reference_systems"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseLogfileGroup(DatabaseObject):
-    """A logfile group (#3040). Awaits identity R2."""
+    """A logfile group (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "logfile_groups"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseAgentJob(DatabaseObject):
-    """A scheduled agent job (#3040). Awaits identity R2."""
+    """A scheduled agent job (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "agent_jobs"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseAgentSchedule(DatabaseObject):
-    """An agent schedule (#3040). Awaits identity R2."""
+    """An agent schedule (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "agent_schedules"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseAgentProxy(DatabaseObject):
-    """An agent proxy (#3040). Awaits identity R2."""
+    """An agent proxy (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "agent_proxies"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseMailProfile(DatabaseObject):
-    """A mail profile (#3040). Awaits identity R2."""
+    """A mail profile (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "mail_profiles"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseEndpoint(DatabaseObject):
-    """A server endpoint (#3040). Awaits identity R2."""
+    """A server endpoint (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "endpoints"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseResourcePool(DatabaseObject):
-    """A resource pool (#3040). Awaits identity R2."""
+    """A resource pool (#3040)."""
+
+    identity: DatabaseServerObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "resource_pools"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseServerObjectIdentity
 
 
-# R6: project and location scoped.
+# Project and location scoped (R6).
 
 
 @dataclass(frozen=True)
 class DatabaseExternalConnection(DatabaseObject):
-    """A connection to an external data source, its secrets excluded (#3040). Awaits R6."""
+    """A connection to an external data source, its secrets excluded (#3040)."""
+
+    identity: DatabaseLocatedObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "external_connections"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseLocatedObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseScheduledQuery(DatabaseObject):
-    """A scheduled query (#3040). Awaits identity R6."""
+    """A scheduled query (#3040)."""
+
+    identity: DatabaseLocatedObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "scheduled_queries"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseLocatedObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseDataTransfer(DatabaseObject):
-    """A data transfer configuration (#3040). Awaits identity R6."""
+    """A data transfer configuration (#3040)."""
+
+    identity: DatabaseLocatedObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "data_transfers"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseLocatedObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseReservation(DatabaseObject):
-    """A capacity reservation (#3040). Awaits identity R6."""
+    """A capacity reservation (#3040)."""
+
+    identity: DatabaseLocatedObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "reservations"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseLocatedObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseReservationAssignment(DatabaseObject):
-    """The assignment of a reservation to a resource (#3040). Awaits identity R6."""
+    """The assignment of a reservation to a resource (#3040)."""
+
+    identity: DatabaseReservationAssignmentIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "reservation_assignments"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseReservationAssignmentIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseCapacityCommitment(DatabaseObject):
-    """A capacity commitment (#3040). Awaits identity R6."""
+    """A capacity commitment (#3040)."""
+
+    identity: DatabaseLocatedObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "capacity_commitments"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseLocatedObjectIdentity
 
 
 @dataclass(frozen=True)
 class DatabaseBiEngineReservation(DatabaseObject):
-    """An in-memory analysis engine reservation (#3040). Awaits identity R6."""
+    """An in-memory analysis engine reservation (#3040)."""
+
+    identity: DatabaseLocatedObjectIdentity
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "bi_engine_reservations"
+    #: Which identity it has (#1141).
+    IDENTITY: ClassVar[type] = DatabaseLocatedObjectIdentity
 
 
 #: Providers whose server supplies a view's SELECT body rather than a statement;
