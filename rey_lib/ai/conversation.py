@@ -70,15 +70,27 @@ def supported_conversation_statuses() -> list[str]:
 
 
 def _exchanges(history: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """The history as exchanges, in order: consecutive messages of one run together; a
-    message with no run is an exchange of its own (#2076)."""
+    """The history as exchanges, in order: a run's messages together; a message with no run
+    is an exchange of its own (#2076).
+
+    An exchange is never split (#2076, #2090, #3031): when sessions holding one conversation
+    record at once, another run's messages may lie between a run's prompt and its answer.
+    Runs whose messages interleave are then one exchange, so that what is offered, omitted
+    or stored as a segment is always a whole run, and no exchange's sequences overlap
+    another's.
+    """
+    last = {message["run_id"]: index for index, message in enumerate(history)
+            if message.get("run_id") is not None}
     exchanges: list[list[dict[str, Any]]] = []
-    for message in history:
+    reach = -1
+    for index, message in enumerate(history):
+        if index > reach:
+            exchanges.append([])
+            reach = index
+        exchanges[-1].append(message)
         run_id = message.get("run_id")
-        if exchanges and run_id is not None and exchanges[-1][-1].get("run_id") == run_id:
-            exchanges[-1].append(message)
-        else:
-            exchanges.append([message])
+        if run_id is not None:
+            reach = max(reach, last[run_id])
     return exchanges
 
 
@@ -204,10 +216,6 @@ class AIConversation:
         self.conversation_id: Optional[int] = (
             None if conversation_id is None else int(conversation_id))
         self._messages: list[dict[str, Any]] = [dict(one) for one in (messages or [])]
-        # The runs already recorded, so an ended run told twice is recorded once.
-        self._recorded: set[int] = {
-            int(one["run_id"]) for one in self._messages if one.get("run_id") is not None
-        }
         self._guard = threading.Lock()
         # Typed answer projections supplied by the live task. Stored messages
         # remain unchanged and can carry their own explicit Markdown declaration.
@@ -294,8 +302,6 @@ class AIConversation:
                 dict(one) for one in self._control.ai_conversation_messages(
                     self.conversation_id, **visibility)
             ]
-            self._recorded |= {int(one["run_id"]) for one in self._messages
-                               if one.get("run_id") is not None}
 
     def present_answer(self, run_id: int, answer: Mapping[str, Any]) -> None:
         """Retain the live task's canonical artifact projection for its exchange."""
@@ -372,8 +378,12 @@ class AIConversation:
         """Record one exchange that reached a run; whether anything was recorded.
 
         The prompt is always recorded with its run; the answer only when there
-        is one -- a failed run's exchange has none, and none is made up. A run
-        already recorded is not recorded again. The first exchange begins the
+        is one -- a failed run's exchange has none, and none is made up. Both are
+        recorded by one call, so no other session's message can fall between them
+        (#3031). Whether the run is already recorded is the database's to say, by
+        comparing the exchange: an identical one is not recorded again (False), a
+        different one is refused. This session keeps no record of its own. The first
+        exchange begins the
         conversation in the database, under its owner (#2045). The answer names
         the engine profile and the task whose execution gave it (#1725), and the
         engine and model when known (#2439); the prompt names none of them.
@@ -387,29 +397,25 @@ class AIConversation:
                 "An AI exchange is recorded against the run it reached; none was given.")
         run = int(run_id)
         with self._guard:
-            if run in self._recorded:
-                return False
             if self.conversation_id is None:
                 self.conversation_id = int(self._control.create_ai_conversation(
                     self.installation_id, self.application_id, self.subject_identity,
                     owner_user_id=self.owner_user_id))
             visibility = {"require_tree_visibility": True} if self._require_tree_visibility else {}
-            self._control.append_ai_conversation_message(
+            recorded = self._control.append_ai_conversation_message(
                 self.conversation_id, run_id=run, role=_USER, content=str(prompt or ""),
-                author_user_id=self._requester_user_id, **visibility)
-            if answer is not None:
-                self._control.append_ai_conversation_message(
-                    self.conversation_id, run_id=run, role=_ASSISTANT, content=str(answer),
-                    profile_key=profile_key or None, task_key=task_key or None,
-                    engine_key=engine_key or None,
-                    model_identifier=model_identifier or None, **visibility)
-            self._recorded.add(run)
-            # Read back, so each message carries its run's status as recorded.
+                author_user_id=self._requester_user_id, exchange=True,
+                answer_content=None if answer is None else str(answer),
+                answer_profile_key=profile_key or None, answer_task_key=task_key or None,
+                answer_engine_key=engine_key or None,
+                answer_model_identifier=model_identifier or None, **visibility)
+            # Read back, so each message carries its run's status as recorded; a refused
+            # exchange raised above and leaves what this session holds as it was.
             self._messages = [
                 dict(one) for one in self._control.ai_conversation_messages(
                     self.conversation_id, **visibility)
             ]
-            return True
+            return recorded is not None
 
     def archive(self) -> None:
         """Archive this conversation until it is reopened from Saved Conversations."""
@@ -667,7 +673,9 @@ class AIConversation:
         configured segment size, as ``measure`` counts the segment's original messages;
         then that segment is complete and stored. An exchange larger than the size on
         its own is a segment by itself: an exchange is never split. The newest, not yet
-        complete segment is not established. Boundaries already stored are never
+        complete segment is not established. An exchange whose prompt is unanswered while
+        its run has not failed may yet be answered: no segment is established over it or
+        after it (#3031). Boundaries already stored are never
         recomputed, whatever the size or the measure now; nothing of the history is
         changed. ``measure`` is given the segment's original messages in their one
         projection (``_original``). Answers the segments established now.
@@ -689,7 +697,16 @@ class AIConversation:
             return []
         with self._guard:
             history = [dict(one) for one in self._messages]
-        exchanges = _exchanges(history)
+        exchanges = []
+        for exchange in _exchanges(history):
+            # An exchange whose run has recorded a prompt and no answer, and has not failed,
+            # may still be answered by the session that holds it: a boundary stored over it
+            # could lie between its prompt and its answer, and boundaries never change
+            # (#3031). Segments are established up to it, never over it.
+            if any(one.get("role") == _USER and one.get("run_id") is not None
+                   and self._outcome(one, history) == _UNANSWERED for one in exchange):
+                break
+            exchanges.append(exchange)
         while True:
             after = max((int(one.get("last_sequence") or 0) for one in self.segments()),
                         default=0)

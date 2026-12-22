@@ -113,6 +113,13 @@ def _name_of(record: Any) -> str:
 
 
 # Runtime operations whose existing routine grants allow the data_engine login.
+# The routine inputs a binding of insert_ai_conversation_message must map for an exchange to
+# be recorded in one call. A map without them would drop the answer silently (#3031).
+_EXCHANGE_INPUTS = frozenset({
+    "p_answer_content", "p_answer_profile_key", "p_answer_task_key",
+    "p_answer_engine_key", "p_answer_model_identifier", "p_exchange",
+})
+
 _DATA_ENGINE_ACTIONS = frozenset({
     "enrich_data_profile",
     "get_analysis_contract",
@@ -1980,8 +1987,20 @@ class Control:
                                        model_identifier: Optional[str] = None,
                                        author_user_id: Optional[int] = None,
                                        require_tree_visibility: bool = False,
+                                       exchange: bool = False,
+                                       answer_content: Optional[str] = None,
+                                       answer_profile_key: Optional[str] = None,
+                                       answer_task_key: Optional[str] = None,
+                                       answer_engine_key: Optional[str] = None,
+                                       answer_model_identifier: Optional[str] = None,
                                        required: bool = True) -> Optional[int]:
         """Append one message to an active AI conversation; return its id.
+
+        With ``exchange`` the prompt and its answer (``answer_content`` when given) are
+        recorded by the one call, so no other recording can fall between them (#3031). The
+        routine compares an exchange already recorded for the run: an identical one is not
+        recorded again and the id is None; a different one is refused. A binding that does
+        not map the exchange inputs is a ConfigError, never a silently dropped answer.
 
         Its order is the routine's: the conversation's next sequence. An assistant
         message names the engine profile and task that gave it (#1725). The routine
@@ -2002,14 +2021,41 @@ class Control:
             "model_identifier": model_identifier,
             "author_user_id": author_user_id,
             "require_tree_visibility": require_tree_visibility,
+            "exchange": bool(exchange),
+            "answer_content": answer_content,
+            "answer_profile_key": answer_profile_key,
+            "answer_task_key": answer_task_key,
+            "answer_engine_key": answer_engine_key,
+            "answer_model_identifier": answer_model_identifier,
         }
         if not require_tree_visibility:
+            if exchange or answer_content is not None:
+                self._require_exchange_binding(self._action_handle(
+                    "insert_ai_conversation_message", required))
             return self._call("insert_ai_conversation_message", values, required=required)
         connection = connection_owner().configuration_connection(self._ctx)
         if connection is None:
             raise ConfigError("Contributing to a shared conversation requires a signed-in connection.")
+        if exchange or answer_content is not None:
+            self._require_exchange_binding(connection.handle())
         result = self._signed_in_call(connection, "insert_ai_conversation_message", values)
         return next(iter((result.get("outputs") or {}).values()), None)
+
+    def _require_exchange_binding(self, handle: Any) -> None:
+        """Refuse an exchange when the message binding does not map its inputs (#3031).
+
+        An older map would otherwise record the prompt alone and drop the answer without
+        a sign. With no handle there is nothing to resolve, and the call itself decides.
+        """
+        if handle is None:
+            return
+        inputs = self._procedure("insert_ai_conversation_message", handle).inputs
+        missing = sorted(_EXCHANGE_INPUTS - set(inputs))
+        if missing:
+            raise ConfigError(
+                "The insert_ai_conversation_message binding does not map "
+                f"{', '.join(missing)}; install the map that records an exchange in one call."
+            )
 
     def update_ai_conversation_status(self, conversation_id: int, status: str,
                                       required: bool = True) -> None:
