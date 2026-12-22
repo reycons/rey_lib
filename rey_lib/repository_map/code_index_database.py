@@ -66,13 +66,14 @@ _REPOSITORY_COLUMNS = (
 )
 _FILE_COLUMNS = (
     "repository_key", "relative_path", "language", "content_hash",
-    "is_generated", "is_vendor", "is_test",
+    "is_generated", "is_vendor", "is_test", "module_docstring",
 )
 _SYMBOL_COLUMNS = (
     "repository_key", "relative_path", "symbol_kind", "name",
     "qualified_name", "owner", "is_public", "start_line", "start_column",
     "end_line", "end_column", "returns_annotation", "dotted_identity",
     "is_generator", "name_line", "name_column", "docstring",
+    "is_async", "decorators", "class_keywords",
 )
 _PARAMETER_COLUMNS = (
     "repository_key", "relative_path", "owner_qualified_name", "owner_line",
@@ -93,7 +94,12 @@ _ACCESS_COLUMNS = (
 _CLASS_ATTRIBUTE_COLUMNS = (
     "repository_key", "relative_path", "owner_qualified_name", "owner_line",
     "owner_column", "name", "ordinal", "declaration_form", "is_annotated",
-    "has_default", "is_optional", "annotation", "modifiers",
+    "has_default", "is_optional", "annotation", "modifiers", "default_expression",
+)
+_COMMENT_COLUMNS = (
+    "repository_key", "relative_path", "start_line", "start_column", "end_line",
+    "end_column", "text", "comment_form", "associated_kind", "associated_line",
+    "associated_column", "associated_name",
 )
 _RETURN_SITE_COLUMNS = (
     "repository_key", "relative_path", "owner_qualified_name", "owner_line",
@@ -116,7 +122,7 @@ _SEMANTIC_COVERAGE_COLUMNS = (
 )
 _DEFINITION_EVIDENCE_COLUMNS = (
     "repository_key", "relative_path", "qualified_name", "name_line",
-    "name_column", "symbol", "producer",
+    "name_column", "symbol", "producer", "documentation",
 )
 _REFERENCE_EVIDENCE_COLUMNS = (
     "repository_key", "relative_path", "end_line", "end_column", "symbol",
@@ -125,7 +131,8 @@ _REFERENCE_EVIDENCE_COLUMNS = (
 _EDGE_COLUMNS = (
     "repository_key", "relative_path", "source_line", "source_column",
     "from_id", "from_symbol", "from_symbol_line", "from_symbol_column",
-    "to_reference", "edge_kind", "evidence", "end_line", "end_column",
+    "to_reference", "edge_kind", "evidence", "end_line", "end_column", "access_role",
+    "is_augmented_write",
 )
 
 
@@ -334,6 +341,11 @@ class CodeIndexDatabaseWriter:
         ]
         self._stage("call_argument_stage", call_arguments,
                     _CALL_ARGUMENT_COLUMNS)
+        comments = [
+            {"repository_key": entry.header["repository_key"], **row}
+            for entry in indexed for row in entry.comments
+        ]
+        self._stage("comment_stage", comments, _COMMENT_COLUMNS)
         for kind, attribute in (("node", "control_flow_nodes"), ("edge", "control_flow_edges"),
                                 ("coverage", "control_flow_coverage")):
             rows = [{"repository_key": entry.header["repository_key"], **row}
@@ -385,7 +397,7 @@ class CodeIndexDatabaseWriter:
             "edges": len(edges), "parameters": len(parameters), "writes": len(writes),
             "accesses": len(accesses), "class_attributes": len(class_attributes),
             "return_sites": len(return_sites), "raise_sites": len(raise_sites),
-            "call_arguments": len(call_arguments),
+            "call_arguments": len(call_arguments), "comments": len(comments),
             "semantic_coverage": len(semantic_coverage),
             "definition_evidence": len(definition_evidence),
             "reference_evidence": len(reference_evidence),

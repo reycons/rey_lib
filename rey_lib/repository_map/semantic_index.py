@@ -457,9 +457,16 @@ def _read_documents(
     encodings: set[str] = set()
     refused = 0
     defined: set[str] = set()
+    # What the producer says each defined symbol is documented as: the
+    # SymbolInformation entries, kept in the producer's own order and unsplit
+    # (#3047). Never interpreted, only carried beside the definition.
+    documentation: dict[tuple[str, str], tuple[str, ...]] = {}
     for path, document in documents:
         if file_languages.get(path) not in producer.languages:
             continue
+        for information in document.symbols:
+            if information.documentation:
+                documentation[(path, information.symbol)] = tuple(information.documentation)
         declared = scip_pb2.PositionEncoding.Name(document.position_encoding)
         encoding = (
             declared if declared != _UNSPECIFIED
@@ -512,6 +519,7 @@ def _read_documents(
                         name_column=start_column,
                         symbol=symbol,
                         producer=producer.key,
+                        documentation=documentation.get((path, symbol)),
                     ))
                 continue
             if (path, end_line, end_column) not in edge_ends:

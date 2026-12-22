@@ -29,6 +29,7 @@ from rey_lib.repository_map.dispatchers import inventory_dispatchers_and_switche
 from rey_lib.repository_map.entry_points import extract_runtime_entry_points
 from rey_lib.repository_map.extractors import (
     extract_call_arguments,
+    extract_comments,
     extract_class_attributes,
     extract_raise_sites,
     extract_return_sites,
@@ -111,7 +112,7 @@ class ScanContext:
         list[Any], list[dict[str, Any]], list[dict[str, Any]],
         list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]],
         list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]],
-        list[dict[str, Any]],
+        list[dict[str, Any]], dict[str, str | None], list[dict[str, Any]],
     ]:
         """Return references, symbols, edges and parameters from one pass.
 
@@ -128,6 +129,8 @@ class ScanContext:
         return_sites: list[dict[str, Any]] = []
         raise_sites: list[dict[str, Any]] = []
         call_arguments: list[dict[str, Any]] = []
+        module_docstrings: dict[str, str | None] = {}
+        comments: list[dict[str, Any]] = []
         for file_record in self.files:
             if file_record.language not in LANGUAGE_EXTRACTORS:
                 continue
@@ -145,6 +148,12 @@ class ScanContext:
             file_references = attributed_edges(inventory.symbols, file_references)
             references.extend(file_references)
             symbols.extend(inventory.to_records())
+            module_docstrings[file_record.path] = inventory.module_docstring
+            comments.extend(
+                record.to_dict() for record in extract_comments(
+                    path, file_record.language, file_record.path
+                )
+            )
             edges.extend(edge.to_dict() for edge in file_references)
             parameters.extend(
                 parameter.to_dict() for parameter in extract_declared_parameters(
@@ -177,7 +186,17 @@ class ScanContext:
                 )
             )
         return (references, symbols, edges, parameters, writes, accesses,
-                class_attributes, return_sites, raise_sites, call_arguments)
+                class_attributes, return_sites, raise_sites, call_arguments,
+                module_docstrings, comments)
+
+    @cached_property
+    def file_records(self) -> list[dict[str, Any]]:
+        """Return each file's record, carrying the module docstring it was parsed for."""
+        docstrings = self._extraction[10]
+        return [
+            {**record.to_dict(), "module_docstring": docstrings.get(record.path)}
+            for record in self.files
+        ]
 
     @cached_property
     def control_flow(self) -> list[dict[str, Any]]:
@@ -271,7 +290,7 @@ class ScanContext:
 # each emitter's own key applies. Adding a record type is one entry plus its
 # acquisition, and no central sequence changes.
 RECORD_EMITTERS: tuple[RecordEmitter, ...] = (
-    RecordEmitter("file", lambda ctx: [r.to_dict() for r in ctx.files]),
+    RecordEmitter("file", lambda ctx: ctx.file_records),
     RecordEmitter("symbol", lambda ctx: list(ctx._extraction[1])),
     RecordEmitter("dependency_edge", lambda ctx: list(ctx._extraction[2])),
     RecordEmitter("parameter", lambda ctx: list(ctx._extraction[3])),
@@ -281,6 +300,7 @@ RECORD_EMITTERS: tuple[RecordEmitter, ...] = (
     RecordEmitter("return_site", lambda ctx: list(ctx._extraction[7])),
     RecordEmitter("raise_site", lambda ctx: list(ctx._extraction[8])),
     RecordEmitter("call_argument", lambda ctx: list(ctx._extraction[9])),
+    RecordEmitter("comment", lambda ctx: list(ctx._extraction[11])),
     *(RecordEmitter(kind, lambda ctx, kind=kind: [r for r in ctx.control_flow
                                                  if r["record_type"] == kind])
       for kind in ("control_flow_node", "control_flow_edge", "control_flow_coverage")),

@@ -35,6 +35,7 @@ from rey_lib.repository_map.records import (
     RECORD_TYPE_ASSIGNMENT,
     RECORD_TYPE_CLASS_ATTRIBUTE,
     RECORD_TYPE_CALL_ARGUMENT,
+    RECORD_TYPE_COMMENT,
     RECORD_TYPE_RAISE_SITE,
     RECORD_TYPE_RETURN_SITE,
     RECORD_TYPE_DEPENDENCY_EDGE,
@@ -99,7 +100,7 @@ class IndexedRepository:
                  "writes", "accesses", "class_attributes", "return_sites",
                  "raise_sites", "call_arguments", "semantic_coverage",
                  "definition_evidence", "reference_evidence", "control_flow_nodes",
-                 "control_flow_edges", "control_flow_coverage")
+                 "control_flow_edges", "control_flow_coverage", "comments")
 
     def __init__(
         self,
@@ -120,7 +121,9 @@ class IndexedRepository:
         control_flow_nodes: list[dict[str, Any]] | None = None,
         control_flow_edges: list[dict[str, Any]] | None = None,
         control_flow_coverage: list[dict[str, Any]] | None = None,
+        comments: list[dict[str, Any]] | None = None,
     ) -> None:
+        self.comments = comments if comments is not None else []
         self.control_flow_nodes = control_flow_nodes or []
         self.control_flow_edges = control_flow_edges or []
         self.control_flow_coverage = control_flow_coverage or []
@@ -160,7 +163,11 @@ _ASSIGNMENT_FIELDS = (
 _CLASS_ATTRIBUTE_FIELDS = (
     "owner_qualified_name", "owner_line", "owner_column", "name", "ordinal",
     "declaration_form", "is_annotated", "has_default", "is_optional",
-    "annotation", "modifiers",
+    "annotation", "modifiers", "default_expression",
+)
+_COMMENT_FIELDS = (
+    "start_line", "start_column", "end_line", "end_column", "text", "comment_form",
+    "associated_kind", "associated_line", "associated_column", "associated_name",
 )
 _RETURN_SITE_FIELDS = (
     "owner_qualified_name", "owner_line", "owner_column", "source_line",
@@ -177,7 +184,7 @@ _CALL_ARGUMENT_FIELDS = (
     "expression",
 )
 _DEFINITION_EVIDENCE_FIELDS = (
-    "qualified_name", "name_line", "name_column", "symbol", "producer",
+    "qualified_name", "name_line", "name_column", "symbol", "producer", "documentation",
 )
 _REFERENCE_EVIDENCE_FIELDS = (
     "end_line", "end_column", "symbol", "occurrence_kind", "package",
@@ -258,6 +265,7 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
             "is_generated": classification["generated"],
             "is_vendor": classification["vendor"],
             "is_test": classification["test"],
+            "module_docstring": record["module_docstring"],
             "symbols": [],
         }
 
@@ -290,6 +298,9 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
                 "name_line": record["name_line"],
                 "name_column": record["name_column"],
                 "docstring": record["docstring"],
+                "is_async": record["is_async"],
+                "decorators": record["decorators"],
+                "class_keywords": record["class_keywords"],
             }
         )
 
@@ -319,6 +330,8 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
                 "evidence": record["evidence"],
                 "end_line": record["end_line"],
                 "end_column": record["end_column"],
+                "access_role": record["access_role"],
+                "is_augmented_write": record["is_augmented_write"],
             }
         )
 
@@ -383,6 +396,10 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
         call_arguments=_owned_rows(
             repository, repository_map, files,
             RECORD_TYPE_CALL_ARGUMENT, _CALL_ARGUMENT_FIELDS,
+        ),
+        comments=_owned_rows(
+            repository, repository_map, files,
+            RECORD_TYPE_COMMENT, _COMMENT_FIELDS,
         ),
         control_flow_nodes=_owned_rows(repository, repository_map, files, "control_flow_node",
             ("owner_qualified_name", "owner_line", "owner_column", "node_key", "kind", "source_line", "source_column", "end_line", "end_column",

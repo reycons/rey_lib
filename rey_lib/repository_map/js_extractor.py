@@ -78,6 +78,7 @@ from rey_lib.repository_map.records import (
     CallArgumentRecord,
     AssignmentRecord,
     ClassAttributeRecord,
+    CommentRecord,
     ParameterRecord,
     RaiseSiteRecord,
     ReturnSiteRecord,
@@ -630,6 +631,10 @@ def _js_class_attribute(
         is_optional=any(child.type == "?" for child in member.children),
         annotation=annotation,
         modifiers=modifiers,
+        default_expression=(
+            _text(member.child_by_field_name("value"))
+            if member.child_by_field_name("value") is not None else None
+        ),
     )
 
 
@@ -677,6 +682,10 @@ def _js_parameters_of(
             # A value child, not the node type: 'b = 2' is a required_parameter
             # that carries one.
             has_default=node.child_by_field_name("value") is not None,
+            default_expression=(
+                _text(node.child_by_field_name("value"))
+                if node.child_by_field_name("value") is not None else None
+            ),
             # The syntactic '?', written or not. Not an inference about what a
             # caller may omit.
             is_optional=node.type == "optional_parameter",
@@ -1308,7 +1317,290 @@ def _symbol(
         is_generator=_js_is_generator(declaration),
         name_line=line if named_here else None,
         name_column=column if named_here else None,
+        docstring=_js_jsdoc(declaration),
+        is_async=_js_is_async(declaration),
+        decorators=_js_decorators(declaration),
+        # A Python class's keyword arguments: no such thing here, so absent.
+        class_keywords=None,
     )
+
+
+#: Wrappers that sit between a declaration and the statement it is written in.
+_OUTER_WRAPPERS = frozenset({"export_statement", "lexical_declaration", "variable_declaration"})
+
+
+def _js_outer(declaration: Node) -> Node:
+    """Return the outermost statement a declaration is written within.
+
+    Args:
+        declaration: A declaration, member or declarator node.
+
+    Returns:
+        The enclosing export or variable statement, or the node itself.
+    """
+    node = declaration
+    while node.parent is not None and node.parent.type in _OUTER_WRAPPERS:
+        node = node.parent
+    return node
+
+
+def _js_decorator_nodes(declaration: Node) -> list[Node]:
+    """Return a declaration's decorator nodes in source order.
+
+    Args:
+        declaration: A declaration, member or declarator node.
+
+    Returns:
+        Decorators written on the declaration, on its export statement, or --
+        for a class member, where tree-sitter makes them siblings -- directly
+        before the member inside the class body.
+    """
+    outer = _js_outer(declaration)
+    found = [child for child in declaration.children if child.type == "decorator"]
+    if outer is not declaration:
+        found += [child for child in outer.children if child.type == "decorator"]
+    if declaration.type in _METHOD_MEMBERS or declaration.type in _FIELD_MEMBERS:
+        previous = declaration.prev_sibling
+        # Comments may sit between decorators; anything else ends the run.
+        while previous is not None and previous.type in {"decorator", "comment"}:
+            if previous.type == "decorator":
+                found.append(previous)
+            previous = previous.prev_sibling
+    return sorted(found, key=lambda one: one.start_byte)
+
+
+def _js_decorators(declaration: Node) -> tuple[str, ...]:
+    """Return a declaration's decorators as written, without the ``@``.
+
+    Args:
+        declaration: A declaration, member or declarator node.
+
+    Returns:
+        The decorators' expression text, outermost first.
+    """
+    return tuple(_text(one).removeprefix("@").strip() for one in _js_decorator_nodes(declaration))
+
+
+def _js_is_async(declaration: Node) -> bool:
+    """Return whether a declaration is written ``async``.
+
+    Args:
+        declaration: A declaration, member or declarator node. For a declarator
+            the function it binds is read.
+
+    Returns:
+        True when an ``async`` keyword is part of the declaration.
+    """
+    node = declaration
+    if node.type == "variable_declarator":
+        value = node.child_by_field_name("value")
+        if value is None:
+            return False
+        node = value
+    return any(child.type == "async" for child in node.children)
+
+
+def _js_first_row(declaration: Node) -> int:
+    """Return the zero-based row a declaration's written form begins on.
+
+    Args:
+        declaration: A declaration, member or declarator node.
+
+    Returns:
+        The first row of its decorators or its outer statement.
+    """
+    rows = [_js_outer(declaration).start_point[0]]
+    rows += [one.start_point[0] for one in _js_decorator_nodes(declaration)]
+    return min(rows)
+
+
+def _js_jsdoc(declaration: Node) -> str | None:
+    """Return the JSDoc block directly above a declaration, as written.
+
+    Args:
+        declaration: A declaration, member or declarator node.
+
+    Returns:
+        The ``/** ... */`` comment text, delimiters included, where one ends on
+        the row before the declaration's first row; otherwise None.
+    """
+    first_row = _js_first_row(declaration)
+    outer = _js_outer(declaration)
+    # Class-member decorators are siblings of the member, and an ordinary
+    # comment may sit between them. Everything from the first decorator on
+    # belongs to the member's own header; the JSDoc is what precedes it.
+    decorators = _js_decorator_nodes(declaration)
+    header_start = decorators[0].start_byte if decorators else outer.start_byte
+    previous = outer.prev_sibling
+    while previous is not None and (
+        previous.type == "decorator"
+        or (previous.type == "comment" and previous.start_byte >= header_start)
+    ):
+        previous = previous.prev_sibling
+    if (
+        previous is not None
+        and previous.type == "comment"
+        and _text(previous).startswith("/**")
+        and previous.end_point[0] + 1 == first_row
+    ):
+        return _text(previous)
+    return None
+
+
+def extract_js_comments(
+    path: Path,
+    language: str,
+    source_path: str | None = None,
+) -> list[CommentRecord]:
+    """Return every comment a JS, TS or TSX file contains, as written (#3046).
+
+    Association is optional and follows the Python rule over the same four
+    kinds -- symbol, class attribute, parameter and assignment: an own-line
+    block ending on the row before a fact's first row (its first decorator
+    included), or a trailing comment on a row where a fact is anchored. Every
+    other comment is stored unassociated.
+
+    Args:
+        path: Source file to read and parse.
+        language: One of the names in ``supported_js_languages()``.
+        source_path: Path to record. Defaults to POSIX ``path``.
+
+    Returns:
+        The comments in source order.
+    """
+    root = _parse(path, language)
+    recorded_path = source_path if source_path is not None else path.as_posix()
+    source_lines = read_bytes_file(path).replace(b"\r\n", b"\n").split(b"\n")
+
+    # (first row, anchor row, column, kind, line, column, name) per fact, the
+    # same shape the Python extractor uses; rows are one-based.
+    facts: list[tuple[int, int, int, str, int, int, str]] = []
+    for symbol in extract_js_symbols(path, language, recorded_path).symbols:
+        point = (symbol.source_line - 1, symbol.source_column)
+        located = root.descendant_for_point_range(point, point)
+        declaration = located
+        while declaration is not None and not (
+            declaration.type in _DECLARATION_KINDS
+            or declaration.type in _METHOD_MEMBERS
+            or declaration.type == "variable_declarator"
+        ):
+            declaration = declaration.parent
+        first_row = _js_first_row(declaration) if declaration is not None else point[0]
+        facts.append((first_row + 1, symbol.source_line, symbol.source_column, "symbol",
+                      symbol.source_line, symbol.source_column, symbol.name))
+    facts.extend(_js_comment_member_facts(root))
+    writes, _accesses = extract_js_writes_and_accesses(path, language, recorded_path)
+    for one in writes:
+        facts.append((one.source_line, one.source_line, one.source_column, "assignment",
+                      one.source_line, one.source_column,
+                      one.target_chain or one.attribute_name or ""))
+    by_first: dict[int, list] = {}
+    by_anchor: dict[int, list] = {}
+    for fact in facts:
+        by_first.setdefault(fact[0], []).append(fact)
+        by_anchor.setdefault(fact[1], []).append(fact)
+
+    nodes = [node for node in _walk(root) if node.type == "comment"]
+    own_line = [
+        source_lines[node.start_point[0]][:node.start_point[1]].strip() == b""
+        if node.start_point[0] < len(source_lines) else False
+        for node in nodes
+    ]
+    comments: list[CommentRecord] = []
+    for index, node in enumerate(nodes):
+        start_line, start_column = node.start_point[0] + 1, node.start_point[1]
+        end_line, end_column = node.end_point[0] + 1, node.end_point[1]
+        if own_line[index]:
+            block_end = end_line
+            for later in range(index + 1, len(nodes)):
+                if own_line[later] and nodes[later].start_point[0] + 1 == block_end + 1:
+                    block_end = nodes[later].end_point[0] + 1
+                else:
+                    break
+            candidates = by_first.get(block_end + 1, [])
+        else:
+            candidates = by_anchor.get(start_line, [])
+        chosen = min(candidates, key=lambda f: (f[2], _JS_ASSOCIATION_ORDER[f[3]]), default=None)
+        comments.append(CommentRecord(
+            source_path=recorded_path,
+            start_line=start_line, start_column=start_column,
+            end_line=end_line, end_column=end_column,
+            text=_text(node),
+            comment_form="own_line" if own_line[index] else "trailing",
+            associated_kind=chosen[3] if chosen else None,
+            associated_line=chosen[4] if chosen else None,
+            associated_column=chosen[5] if chosen else None,
+            associated_name=chosen[6] if chosen else None,
+        ))
+    return comments
+
+
+#: Preference among facts anchored at the same column, as the Python rule has it.
+_JS_ASSOCIATION_ORDER = {"symbol": 0, "class_attribute": 1, "parameter": 2, "assignment": 3}
+
+
+def _js_comment_member_facts(root: Node) -> list[tuple[int, int, int, str, int, int, str]]:
+    """Return the class attributes and parameters comments may associate with.
+
+    Both are addressed by their owner's recorded position and their own name,
+    as their records are, over the same declarations those extractors cover.
+
+    Args:
+        root: The parsed module.
+
+    Returns:
+        Facts as (first row, anchor row, column, kind, owner line, owner
+        column, name), rows one-based.
+    """
+    facts: list[tuple[int, int, int, str, int, int, str]] = []
+    for statement, _exported in _top_level_statements(root):
+        name_node = statement.child_by_field_name("name")
+        if name_node is None:
+            continue
+        if statement.type in _CLASS_DECLARATIONS:
+            body = statement.child_by_field_name("body")
+            owner_line, owner_column = _js_owner_position(statement)
+            for member in (body.named_children if body is not None else ()):
+                member_name = member.child_by_field_name("name")
+                if member_name is None:
+                    continue
+                if member.type in _FIELD_MEMBERS:
+                    facts.append((_js_first_row(member) + 1, member.start_point[0] + 1,
+                                  member.start_point[1], "class_attribute",
+                                  owner_line, owner_column, _text(member_name)))
+                elif member.type in _METHOD_MEMBERS:
+                    facts.extend(_js_parameter_facts(member, member_name))
+            continue
+        facts.extend(_js_parameter_facts(statement, name_node))
+    return facts
+
+
+def _js_parameter_facts(
+    declaration: Node,
+    locating: Node,
+) -> list[tuple[int, int, int, str, int, int, str]]:
+    """Return one declaration's parameters as comment-association facts.
+
+    Args:
+        declaration: The function, method or signature node.
+        locating: The node the owning symbol is located at.
+
+    Returns:
+        Facts in the shape ``_js_comment_member_facts`` returns.
+    """
+    formal = declaration.child_by_field_name("parameters")
+    if formal is None:
+        return []
+    line, column = locating.start_point
+    facts = []
+    for node in (child for child in formal.named_children if child.type != "comment"):
+        name_node = node.child_by_field_name("pattern") or _js_first_identifier(node)
+        if name_node is None:
+            continue
+        facts.append((node.start_point[0] + 1, node.start_point[0] + 1, node.start_point[1],
+                      "parameter", line + 1, column,
+                      _text(_js_first_identifier(name_node) or name_node)))
+    return facts
 
 
 #: Declaration node types that are generators by their own grammar.

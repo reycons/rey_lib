@@ -11,6 +11,8 @@ hand them to us as executable nodes in the first place.
 from __future__ import annotations
 
 import ast
+import io
+import tokenize
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +72,7 @@ from rey_lib.repository_map.records import (
     AssignmentRecord,
     CallArgumentRecord,
     ClassAttributeRecord,
+    CommentRecord,
     ParameterRecord,
     RaiseSiteRecord,
     ReturnSiteRecord,
@@ -82,6 +85,7 @@ from rey_lib.data.errors import DataStructureError
 __all__ = [
     "extract_python_call_arguments",
     "extract_python_class_attributes",
+    "extract_python_comments",
     "extract_python_raise_sites",
     "extract_python_return_sites",
     "extract_python_parameters",
@@ -173,6 +177,7 @@ def extract_python_symbols(
     # The source as the parser numbered it, one bytes line per line, so a
     # declared name is located in the byte offsets ast itself reports.
     source_lines = _source_lines(path)
+    source_text = read_text_file(path)
     exported_names = _collect_dunder_all(tree)
     imports = _collect_imports(tree)
     imported_names = {record.local_name: record for record in imports}
@@ -220,6 +225,9 @@ def extract_python_symbols(
                     name_line=name_line,
                     name_column=name_column,
                     docstring=node_docstring,
+                    is_async=isinstance(node, ast.AsyncFunctionDef),
+                    decorators=_decorators_of(node, source_text),
+                    class_keywords=_class_keywords_of(node, source_text),
                 )
             )
         if isinstance(node, ast.ClassDef):
@@ -259,6 +267,8 @@ def extract_python_symbols(
                         name_line=name_line,
                         name_column=name_column,
                         docstring=docstring,
+                        is_async=isinstance(member_node, ast.AsyncFunctionDef),
+                        decorators=_decorators_of(member_node, source_text),
                     )
                 )
 
@@ -303,10 +313,72 @@ def extract_python_symbols(
             end_line=node.end_lineno, end_column=node.end_col_offset,
             returns_annotation=ast.unparse(node.returns) if node.returns else None,
             is_generator=_is_generator(node), name_line=name_line, name_column=name_column,
-            docstring=callable_docstring))
+            docstring=callable_docstring,
+            is_async=isinstance(node, ast.AsyncFunctionDef),
+            decorators=_decorators_of(node, source_text)))
 
     symbols.sort(key=lambda symbol: (symbol.source_line, symbol.source_column, symbol.name))
-    return SymbolInventory(path=recorded_path, language=language, symbols=tuple(symbols))
+    module_docstring = ast.get_docstring(tree, clean=False)
+    if module_docstring is not None:
+        module_docstring = _escaped(module_docstring)
+    return SymbolInventory(
+        path=recorded_path, language=language, symbols=tuple(symbols),
+        module_docstring=module_docstring,
+    )
+
+
+def _escaped(text: str) -> str:
+    """Return text with a NUL or lone surrogate written as its ``\\uXXXX`` escape.
+
+    The database cannot hold either; every other character is kept.
+
+    Args:
+        text: Raw text as written in source.
+
+    Returns:
+        The text, storable.
+    """
+    return "".join(
+        f"\\u{ord(char):04x}" if char == "\x00" or "\ud800" <= char <= "\udfff" else char
+        for char in text
+    )
+
+
+def _decorators_of(node: ast.AST, source_text: str) -> tuple[str, ...]:
+    """Return a declaration's decorators as written, outermost first.
+
+    Args:
+        node: Any node; only a function or class carries decorators.
+        source_text: The source the node was parsed from.
+
+    Returns:
+        Each decorator's expression text, without its ``@``.
+    """
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return ()
+    return tuple(
+        ast.get_source_segment(source_text, one) or ast.unparse(one)
+        for one in node.decorator_list
+    )
+
+
+def _class_keywords_of(node: ast.AST, source_text: str) -> tuple[str, ...]:
+    """Return a class's keyword arguments as written, such as ``metaclass=M``.
+
+    Args:
+        node: Any node; only a class carries keywords.
+        source_text: The source the node was parsed from.
+
+    Returns:
+        ``name=expression`` per keyword, ``**expression`` for an unpacking.
+    """
+    if not isinstance(node, ast.ClassDef):
+        return ()
+    found = []
+    for keyword in node.keywords:
+        value = ast.get_source_segment(source_text, keyword.value) or ast.unparse(keyword.value)
+        found.append(f"{keyword.arg}={value}" if keyword.arg is not None else f"**{value}")
+    return tuple(found)
 
 
 def extract_python_references(
@@ -343,6 +415,15 @@ def extract_python_references(
     # property access, so the callee expression is excluded from attribute
     # reporting below.
     callee_nodes = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    # An augmented assignment both reads and writes its target. The context ast
+    # gives that target is Store alone, so the role stays store and the read is
+    # stated beside it as is_augmented_write (#3049).
+    augmented_targets = {
+        id(node.target) for node in ast.walk(tree)
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Attribute)
+    }
+    # self./cls. references that name the method's own first parameter.
+    resolvable_internal = _resolvable_internal_attributes(tree)
 
     callable_names = {node.name for node in ast.walk(tree)
                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
@@ -427,7 +508,9 @@ def extract_python_references(
                     )
         elif isinstance(node, ast.Attribute) and id(node) not in callee_nodes:
             target = _dotted_name(node)
-            if target is not None and not _is_internal(target):
+            if target is not None and (
+                not _is_internal(target) or id(node) in resolvable_internal
+            ):
                 edges.append(
                     _edge(
                         recorded_path,
@@ -436,6 +519,8 @@ def extract_python_references(
                         target,
                         EDGE_KIND_PROPERTY_ACCESS,
                         "ast.Attribute",
+                        access_role=_access_role(node),
+                        is_augmented_write=id(node) in augmented_targets,
                     )
                 )
 
@@ -451,6 +536,8 @@ def _edge(
     edge_kind: str,
     evidence: str,
     end: ast.AST | None = None,
+    access_role: str | None = None,
+    is_augmented_write: bool | None = None,
 ) -> ReferenceEdge:
     """Build one reference edge from a located syntax node.
 
@@ -463,6 +550,9 @@ def _edge(
         evidence: The syntax node kind proving the reference.
         end: The node the referenced name ends with, when it is not ``node``
             itself -- a call's callee.
+        access_role: How an attribute is used where it is written, or None.
+        is_augmented_write: Whether the attribute is an augmented-assignment
+            target, or None where the edge is not an attribute reference.
 
     Returns:
         The edge.
@@ -478,7 +568,80 @@ def _edge(
         evidence=evidence,
         end_line=end_line,
         end_column=end_column,
+        access_role=access_role,
+        is_augmented_write=is_augmented_write,
     )
+
+
+def _resolvable_internal_attributes(tree: ast.Module) -> set[int]:
+    """Return the ids of ``self.``/``cls.`` attributes that name a method's own receiver.
+
+    An attribute whose root is ``self`` or ``cls`` is a reference to the
+    receiver only where that name is the first parameter of the enclosing
+    instance or class method. A plain function, a staticmethod, or a nested
+    function that rebinds the name is not, and its attributes stay unrecorded.
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        The ``id`` of every attribute node resolvable to a receiver.
+    """
+    found: set[int] = set()
+
+    def parameter_names(function: ast.AST) -> set[str]:
+        arguments = function.args
+        every = arguments.posonlyargs + arguments.args + arguments.kwonlyargs
+        every += [one for one in (arguments.vararg, arguments.kwarg) if one is not None]
+        return {one.arg for one in every}
+
+    def visit(node: ast.AST, receiver: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = receiver
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(node, ast.ClassDef):
+                    positional = child.args.posonlyargs + child.args.args
+                    first = positional[0].arg if positional else None
+                    static = any(
+                        isinstance(one, ast.Name) and one.id == "staticmethod"
+                        for one in child.decorator_list
+                    )
+                    inner = first if first in _SELF_ROOTS and not static else None
+                elif receiver in parameter_names(child):
+                    inner = None
+            elif isinstance(child, ast.Lambda) and receiver in parameter_names(child):
+                inner = None
+            elif isinstance(child, ast.ClassDef):
+                inner = None
+            if (
+                isinstance(child, ast.Attribute)
+                and receiver is not None
+                and (_dotted_name(child) or "").split(".", 1)[0] == receiver
+            ):
+                found.add(id(child))
+            visit(child, inner)
+
+    visit(tree, None)
+    return found
+
+
+def _access_role(node: ast.Attribute) -> str:
+    """Return how an attribute is used where it is written.
+
+    Syntax only: the context the parser attaches. An augmented target is a
+    store like any other; that it also reads is ``is_augmented_write``.
+
+    Args:
+        node: The attribute expression.
+
+    Returns:
+        ``load``, ``store`` or ``delete``.
+    """
+    if isinstance(node.ctx, ast.Store):
+        return "store"
+    if isinstance(node.ctx, ast.Del):
+        return "delete"
+    return "load"
 
 
 def _reference_end(node: ast.AST) -> tuple[int | None, int | None]:
@@ -657,6 +820,164 @@ def _declarations(node: ast.stmt) -> list[tuple[str, int, int, str, tuple[int, i
     return []
 
 
+#: Which fact wins where several start at one column of one line.
+_ASSOCIATION_ORDER = {"symbol": 0, "class_attribute": 1, "parameter": 2, "assignment": 3}
+
+
+def extract_python_comments(
+    path: Path,
+    language: str,
+    source_path: str | None = None,
+) -> list[CommentRecord]:
+    """Return every comment a Python file contains, as written (#3046).
+
+    Comments come from the tokenizer, so a ``#`` inside a string is never one.
+    Nothing is dropped for having no neighbour: association with an indexed
+    fact is optional and recorded only where it is positional and exact. An
+    own-line block whose last line is directly above a fact's first line (its
+    first decorator included, no blank line between) associates every comment
+    of the block; a trailing comment associates with the first fact written on
+    its line. Anything else is stored unassociated. Columns are UTF-8 byte
+    offsets, as every other position here.
+
+    Args:
+        path: Python file to read and parse.
+        language: Language name. Accepted for registry symmetry; unused.
+        source_path: Path to record. Defaults to POSIX ``path``.
+
+    Returns:
+        The comments in source order.
+
+    Raises:
+        ValueError: If the file is not parseable Python.
+    """
+    tree = _parse(path)
+    recorded_path = source_path if source_path is not None else path.as_posix()
+    text = read_text_file(path)
+    first_lines = {
+        (node.lineno, node.col_offset): min([node.lineno] + [one.lineno for one in node.decorator_list])
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    # (first line, anchor line, column, kind, line, column, name) per fact.
+    facts: list[tuple[int, int, int, str, int, int, str]] = []
+    indexed = extract_python_symbols(path, language, recorded_path).symbols
+    for symbol in indexed:
+        first = first_lines.get((symbol.source_line, symbol.source_column), symbol.source_line)
+        facts.append((first, symbol.source_line, symbol.source_column, "symbol",
+                      symbol.source_line, symbol.source_column, symbol.name))
+    facts.extend(_comment_member_facts(
+        tree, {(symbol.source_line, symbol.source_column) for symbol in indexed}))
+    assignments, _accesses = extract_python_writes_and_accesses(path, language, recorded_path)
+    for one in assignments:
+        facts.append((one.source_line, one.source_line, one.source_column, "assignment",
+                      one.source_line, one.source_column,
+                      one.target_chain or one.attribute_name or ""))
+    by_first: dict[int, list] = {}
+    by_anchor: dict[int, list] = {}
+    for fact in facts:
+        by_first.setdefault(fact[0], []).append(fact)
+        by_anchor.setdefault(fact[1], []).append(fact)
+
+    raw = _comment_tokens(text)
+    comments: list[CommentRecord] = []
+    for index, (line, column, end_line, end_column, own_line, comment_text) in enumerate(raw):
+        if own_line:
+            block_end = end_line
+            for later in raw[index + 1:]:
+                if later[4] and later[0] == block_end + 1:
+                    block_end = later[2]
+                else:
+                    break
+            candidates = by_first.get(block_end + 1, [])
+        else:
+            candidates = by_anchor.get(line, [])
+        chosen = min(candidates, key=lambda f: (f[2], _ASSOCIATION_ORDER[f[3]]), default=None)
+        comments.append(CommentRecord(
+            source_path=recorded_path,
+            start_line=line, start_column=column, end_line=end_line, end_column=end_column,
+            text=_escaped(comment_text),
+            comment_form="own_line" if own_line else "trailing",
+            associated_kind=chosen[3] if chosen else None,
+            associated_line=chosen[4] if chosen else None,
+            associated_column=chosen[5] if chosen else None,
+            associated_name=chosen[6] if chosen else None,
+        ))
+    return comments
+
+
+def _comment_tokens(text: str) -> list[tuple[int, int, int, int, bool, str]]:
+    """Return each comment token: position in UTF-8 bytes, form and text.
+
+    Args:
+        text: The source as the parser read it.
+
+    Returns:
+        Start line, start byte, end line, end byte, whether only whitespace
+        precedes it on its line, and its text -- in source order.
+
+    Raises:
+        DataStructureError: Where the tokenizer cannot read the source.
+    """
+    found = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type != tokenize.COMMENT:
+                continue
+            line_text = token.line
+            start_byte = len(line_text[:token.start[1]].encode("utf-8"))
+            found.append((
+                token.start[0], start_byte,
+                token.end[0], len(line_text[:token.end[1]].encode("utf-8")),
+                line_text[:token.start[1]].strip() == "", token.string,
+            ))
+    except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+        raise DataStructureError(f"Could not tokenize Python source: {exc}") from exc
+    return found
+
+
+def _comment_member_facts(
+    tree: ast.Module,
+    indexed_owners: set[tuple[int, int]],
+) -> list[tuple[int, int, int, str, int, int, str]]:
+    """Return the class attributes and parameters comments may associate with.
+
+    Both are addressed by their owner's position and their own name, as their
+    records are. The line and column used to find them are their own. A
+    parameter is a candidate only where its function is an indexed symbol: a
+    comment never names a fact the index does not hold.
+
+    Args:
+        tree: The parsed module.
+        indexed_owners: The (line, column) of every indexed symbol.
+
+    Returns:
+        Facts as (first line, anchor line, column, kind, owner line, owner
+        column, name).
+    """
+    facts = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node in tree.body:
+            for statement in node.body:
+                names = []
+                if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+                    names = [statement.target.id]
+                elif isinstance(statement, ast.Assign):
+                    names = [t.id for t in statement.targets if isinstance(t, ast.Name)]
+                for name in names:
+                    facts.append((statement.lineno, statement.lineno, statement.col_offset,
+                                  "class_attribute", node.lineno, node.col_offset, name))
+        elif (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and (node.lineno, node.col_offset) in indexed_owners):
+            arguments = node.args
+            every = (arguments.posonlyargs + arguments.args + arguments.kwonlyargs
+                     + [a for a in (arguments.vararg, arguments.kwarg) if a is not None])
+            for argument in every:
+                facts.append((argument.lineno, argument.lineno, argument.col_offset,
+                              "parameter", node.lineno, node.col_offset, argument.arg))
+    return facts
+
+
 def extract_python_parameters(
     path: Path,
     language: str,
@@ -758,6 +1079,9 @@ def _class_attributes_of(
                     is_annotated=True,
                     has_default=statement.value is not None,
                     annotation=ast.unparse(statement.annotation),
+                    default_expression=(
+                        ast.unparse(statement.value) if statement.value is not None else None
+                    ),
                 )
             )
         elif isinstance(statement, ast.Assign):
@@ -773,6 +1097,7 @@ def _class_attributes_of(
                         is_annotated=False,
                         has_default=True,
                         annotation=None,
+                        default_expression=ast.unparse(statement.value),
                     )
                 )
     return attributes
@@ -787,6 +1112,7 @@ def _class_attribute(
     is_annotated: bool,
     has_default: bool,
     annotation: str | None,
+    default_expression: str | None = None,
 ) -> ClassAttributeRecord:
     """Return one class attribute record, owned by the class that binds it.
 
@@ -818,6 +1144,7 @@ def _class_attribute(
         # Python has no field modifiers. ClassVar and Final are annotation
         # text and stay in `annotation` rather than being decomposed here.
         modifiers=(),
+        default_expression=default_expression,
     )
 
 

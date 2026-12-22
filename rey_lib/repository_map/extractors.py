@@ -16,6 +16,7 @@ from pathlib import Path
 from rey_lib.repository_map.js_extractor import (
     extract_js_class_attributes,
     extract_js_call_arguments,
+    extract_js_comments,
     extract_js_raise_sites,
     extract_js_return_sites,
     extract_js_parameters,
@@ -27,6 +28,7 @@ from rey_lib.repository_map.js_extractor import (
 from rey_lib.repository_map.python_extractor import (
     extract_python_class_attributes,
     extract_python_call_arguments,
+    extract_python_comments,
     extract_python_raise_sites,
     extract_python_return_sites,
     extract_python_parameters,
@@ -35,7 +37,7 @@ from rey_lib.repository_map.python_extractor import (
     extract_python_symbols,
 )
 from rey_lib.repository_map.control_flow import FlowFact, python_control_flow, javascript_control_flow
-from rey_lib.repository_map.records import ReferenceEdge, SymbolInventory
+from rey_lib.repository_map.records import CommentRecord, ReferenceEdge, SymbolInventory
 from rey_lib.errors.error_utils import ConfigError
 
 __all__ = [
@@ -86,6 +88,7 @@ class LanguageExtractor:
         tuple[list[AssignmentRecord], list[AccessRecord]],
     ]
     call_arguments: Callable[[Path, str, str | None], list[CallArgumentRecord]]
+    comments: Callable[[Path, str, str | None], list[CommentRecord]]
 
 
 # The registry is data: language name to the object that owns that language.
@@ -102,6 +105,7 @@ LANGUAGE_EXTRACTORS: dict[str, LanguageExtractor] = {
         raise_sites=extract_python_raise_sites,
         writes_and_accesses=extract_python_writes_and_accesses,
         call_arguments=extract_python_call_arguments,
+        comments=extract_python_comments,
     ),
 }
 
@@ -120,6 +124,7 @@ LANGUAGE_EXTRACTORS.update(
             raise_sites=extract_js_raise_sites,
             writes_and_accesses=extract_js_writes_and_accesses,
             call_arguments=extract_js_call_arguments,
+            comments=extract_js_comments,
         )
         for language in supported_js_languages()
     }
@@ -294,6 +299,31 @@ def extract_call_arguments(
     if extractor is None:
         return []
     return extractor.call_arguments(path, language, source_path)
+
+
+def extract_comments(
+    path: Path,
+    language: str,
+    source_path: str | None = None,
+) -> list[CommentRecord]:
+    """Return every comment one file contains, as written (#3046).
+
+    Text and position, never meaning: a comment is stored whether or not it
+    relates to an indexed fact, and association is recorded only where it is
+    positional and exact.
+
+    Args:
+        path: Source file to read and parse.
+        language: Language name as the inventory recorded it.
+        source_path: Path to record. Defaults to POSIX ``path``.
+
+    Returns:
+        The comments, empty for a language with no registered extractor.
+    """
+    extractor = LANGUAGE_EXTRACTORS.get(language)
+    if extractor is None:
+        return []
+    return extractor.comments(path, language, source_path)
 
 
 def extract_executable_references(

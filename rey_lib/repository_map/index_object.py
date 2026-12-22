@@ -189,6 +189,11 @@ class IndexClassAttribute:
     is_optional: bool
     annotation: str | None
     modifiers: tuple[str, ...]
+    #: Its default expression as written (#3045); None where it has none or the read
+    #: does not state it.
+    default_expression: str | None = None
+    #: The comments associated with this attribute (#3046), as stored; empty where none.
+    comments: tuple[IndexComment, ...] = ()
 
     @property
     def identity(self) -> IndexIdentity:
@@ -209,6 +214,8 @@ class IndexParameter:
     #: Its default expression as published (#1968 A1-S1); None where it has none or the
     #: read does not state it.
     default_expression: str | None = None
+    #: The comments associated with this parameter (#3046), as stored; empty where none.
+    comments: tuple[IndexComment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -247,6 +254,32 @@ class IndexAssignment:
     target_chain: str
     attribute_name: str | None
     is_augmented: bool
+    #: The comments associated with this assignment (#3046), as stored; empty where none.
+    comments: tuple[IndexComment, ...] = ()
+
+
+@dataclass(frozen=True)
+class IndexComment:
+    """One source comment associated with a symbol (code.comment_vw, #3046): its text and
+    position exactly as stored, and whether it stood on its own line or trailed code.
+    Nothing is interpreted: a comment is never read as documentation."""
+
+    start_line: int
+    start_column: int
+    end_line: int
+    end_column: int
+    text: str
+    comment_form: str
+
+
+@dataclass(frozen=True)
+class IndexDefinitionDocumentation:
+    """What one semantic producer documents a symbol's definition as (#3047): the
+    producer's own text, unsplit and in its order. None where it emitted none."""
+
+    producer: str
+    symbol: str
+    documentation: tuple[str, ...] | None
 
 
 @dataclass(frozen=True)
@@ -277,6 +310,11 @@ class IndexRelationship:
     code_edge_id: int | None = None
     arguments: tuple[IndexArgument, ...] = ()
     target_parameters: tuple[IndexParameter, ...] = ()
+    #: How an attribute reference is used where it is written -- load, store or delete
+    #: (#3049) -- and whether the one store also reads (an augmented assignment). None
+    #: where the relationship is not an attribute use or the read does not state them.
+    access_role: str | None = None
+    is_augmented_write: bool | None = None
 
     @property
     def target_knowledge(self) -> Knowledge:
@@ -321,6 +359,17 @@ class IndexObject:
     #: Its own docstring, raw, as published (#1968 A1-S1); None where it has none or the
     #: read does not state it.
     docstring: str | None = None
+    #: Its own declaration facts as written (#3045, #3048): whether it is written async,
+    #: its decorators in order, and a Python class's keyword arguments. None where the
+    #: language has none or the read does not state them -- unknown, never empty.
+    is_async: bool | None = None
+    decorators: tuple[str, ...] | None = None
+    class_keywords: tuple[str, ...] | None = None
+    #: The comments associated with this symbol (#3046) and what each semantic producer
+    #: documents its definition as (#3047), as stored. File-level and repository-level
+    #: facts, such as the module docstring, belong to their own object and are not here.
+    comments: tuple[IndexComment, ...] = ()
+    definition_documentation: tuple[IndexDefinitionDocumentation, ...] = ()
 
     @property
     def data_facts_knowledge(self) -> Knowledge:
@@ -430,6 +479,8 @@ class IndexObject:
                 is_optional=bool(one.get("is_optional")),
                 annotation=one.get("annotation"),
                 modifiers=tuple(str(word) for word in one.get("modifiers") or ()),
+                default_expression=one.get("default_expression"),
+                comments=_comments(one),
             ) for one in row.get("class_attributes") or ()),
             parameters=tuple(_parameter(one) for one in row.get("parameters") or ()),
             return_sites=tuple(IndexReturnSite(
@@ -442,10 +493,19 @@ class IndexObject:
                 target_kind=_text(one, "target_kind"), target_chain=_text(one, "target_chain"),
                 attribute_name=one.get("attribute_name"),
                 is_augmented=bool(one.get("is_augmented")),
+                comments=_comments(one),
             ) for one in row.get("assignments") or ()),
             # The read states its Python facts (#1642) when it carries them at all.
             data_facts_published="parameters" in row,
             docstring=row.get("docstring"),
+            is_async=row.get("is_async"),
+            decorators=_words(row.get("decorators")),
+            class_keywords=_words(row.get("class_keywords")),
+            comments=_comments(row),
+            definition_documentation=tuple(IndexDefinitionDocumentation(
+                producer=_text(one, "producer"), symbol=_text(one, "symbol"),
+                documentation=_words(one.get("documentation")),
+            ) for one in row.get("definition_documentation") or ()),
         )
 
 
@@ -599,7 +659,15 @@ def _relationship(one: dict[str, Any]) -> IndexRelationship:
             expression=arg.get("expression"),
         ) for arg in one.get("arguments") or ()),
         target_parameters=tuple(_parameter(each) for each in one.get("target_parameters") or ()),
+        access_role=one.get("access_role"),
+        is_augmented_write=one.get("is_augmented_write"),
     )
+
+
+def _words(value: Any) -> tuple[str, ...] | None:
+    """A list of texts as published; None where the read states none (never empty by
+    assumption)."""
+    return None if value is None else tuple(str(each) for each in value)
 
 
 def _parameter(one: dict[str, Any]) -> IndexParameter:
@@ -609,7 +677,17 @@ def _parameter(one: dict[str, Any]) -> IndexParameter:
         parameter_kind=_text(one, "parameter_kind"), has_default=bool(one.get("has_default")),
         is_optional=bool(one.get("is_optional")), annotation=one.get("annotation"),
         default_expression=one.get("default_expression"),
+        comments=_comments(one),
     )
+
+
+def _comments(one: dict[str, Any]) -> tuple[IndexComment, ...]:
+    """The comments a published fact carries (#3046), as stored; empty where it states none."""
+    return tuple(IndexComment(
+        start_line=int(each["start_line"]), start_column=int(each["start_column"]),
+        end_line=int(each["end_line"]), end_column=int(each["end_column"]),
+        text=_text(each, "text"), comment_form=_text(each, "comment_form"),
+    ) for each in one.get("comments") or ())
 
 
 def _text(row: dict[str, Any], key: str) -> str:

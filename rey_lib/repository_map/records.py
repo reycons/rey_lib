@@ -92,6 +92,7 @@ LANGUAGE_UNKNOWN = "unknown"
 # never a YAML document, and every record carries record_type and record_id.
 RECORD_TYPE_REPOSITORY_MAP = "repository_map"
 RECORD_TYPE_FILE = "file"
+RECORD_TYPE_COMMENT = "comment"
 RECORD_TYPE_SYMBOL = "symbol"
 RECORD_TYPE_DEPENDENCY_EDGE = "dependency_edge"
 RECORD_TYPE_PARAMETER = "parameter"
@@ -494,6 +495,12 @@ class SymbolRecord:
             is written as its ``\\uXXXX`` escape text. None where the
             declaration has no docstring, and for every declaration the Python
             extractor does not read one from.
+        is_async: True where the declaration is written ``async`` (#3045).
+        decorators: The declaration's decorators as written, outermost first,
+            each the expression text without its ``@``. Syntax only: it says
+            what is written above the declaration, never what that does.
+        class_keywords: A Python class's keyword arguments as written, such as
+            ``metaclass=ABCMeta``. Empty for everything else (#3048).
     """
 
     source_path: str
@@ -510,6 +517,9 @@ class SymbolRecord:
     name_line: int | None = None
     name_column: int | None = None
     docstring: Optional[str] = None
+    is_async: bool = False
+    decorators: tuple[str, ...] = ()
+    class_keywords: tuple[str, ...] | None = ()
 
     @property
     def dotted_identity(self) -> str:
@@ -560,6 +570,12 @@ class SymbolRecord:
             "name_line": self.name_line,
             "name_column": self.name_column,
             "docstring": self.docstring,
+            "is_async": self.is_async,
+            "decorators": list(self.decorators),
+            # None where the language has no such thing (JavaScript, TypeScript).
+            "class_keywords": (
+                list(self.class_keywords) if self.class_keywords is not None else None
+            ),
         }
 
 
@@ -574,11 +590,14 @@ class SymbolInventory:
         path: Path of the analysed file.
         language: Language the file was parsed as.
         symbols: The file's top-level declarations, deterministically ordered.
+        module_docstring: The module's own docstring, raw as written, or None
+            where it has none. An empty docstring is "", not None (#3045).
     """
 
     path: str
     language: str
     symbols: tuple[SymbolRecord, ...] = ()
+    module_docstring: Optional[str] = None
 
     def to_records(self) -> list[dict[str, Any]]:
         """Return one JSONL 'symbol' record per declaration."""
@@ -646,6 +665,11 @@ class ReferenceEdge:
     from_symbol_column: int = 0
     end_line: int | None = None
     end_column: int | None = None
+    access_role: str | None = None
+    # True where the attribute is the target of an augmented assignment, so the
+    # one store also reads. Stated beside the role, never as a fourth role, and
+    # present only on a Python attribute reference (None everywhere else).
+    is_augmented_write: bool | None = None
 
     @property
     def record_id(self) -> str:
@@ -680,6 +704,8 @@ class ReferenceEdge:
             "evidence": self.evidence,
             "end_line": self.end_line,
             "end_column": self.end_column,
+            "access_role": self.access_role,
+            "is_augmented_write": self.is_augmented_write,
         }
 
 
@@ -1036,6 +1062,7 @@ class ClassAttributeRecord:
     is_optional: bool = False
     annotation: Optional[str] = None
     modifiers: tuple[str, ...] = ()
+    default_expression: Optional[str] = None
 
     @property
     def record_id(self) -> str:
@@ -1063,6 +1090,72 @@ class ClassAttributeRecord:
             "is_optional": self.is_optional,
             "annotation": self.annotation,
             "modifiers": list(self.modifiers),
+            "default_expression": self.default_expression,
+        }
+
+
+@dataclass(frozen=True)
+class CommentRecord:
+    """One source comment, stored as written (#3046).
+
+    Every comment is a fact whether or not it relates to anything: association
+    with an indexed fact is optional, and a comment with none is kept
+    unassociated rather than dropped.
+
+    Attributes:
+        source_path: The file the comment is written in.
+        start_line: 1-indexed line the comment begins on.
+        start_column: UTF-8 byte offset it begins at on that line.
+        end_line: 1-indexed line it ends on.
+        end_column: Exclusive UTF-8 byte offset it ends at.
+        text: The comment exactly as written, delimiters included.
+        comment_form: ``own_line`` when only whitespace precedes it on its
+            line, otherwise ``trailing``.
+        associated_kind: ``symbol``, ``parameter``, ``class_attribute`` or
+            ``assignment`` where an own-line block ends on the line before
+            the fact (its first decorator included) or a trailing comment
+            shares its line; None otherwise.
+        associated_line: That fact's line, and
+        associated_column: its column, as the fact's own record reports them.
+        associated_name: Its name where it has one.
+    """
+
+    source_path: str
+    start_line: int
+    start_column: int
+    end_line: int
+    end_column: int
+    text: str
+    comment_form: str
+    associated_kind: Optional[str] = None
+    associated_line: Optional[int] = None
+    associated_column: Optional[int] = None
+    associated_name: Optional[str] = None
+
+    @property
+    def record_id(self) -> str:
+        """Return the stable identity of this comment fact."""
+        return (
+            f"{RECORD_TYPE_COMMENT}:{self.source_path}"
+            f":{self.start_line}:{self.start_column}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return this comment as a JSONL 'comment' record."""
+        return {
+            "record_type": RECORD_TYPE_COMMENT,
+            "record_id": self.record_id,
+            "source_path": self.source_path,
+            "start_line": self.start_line,
+            "start_column": self.start_column,
+            "end_line": self.end_line,
+            "end_column": self.end_column,
+            "text": self.text,
+            "comment_form": self.comment_form,
+            "associated_kind": self.associated_kind,
+            "associated_line": self.associated_line,
+            "associated_column": self.associated_column,
+            "associated_name": self.associated_name,
         }
 
 
@@ -1342,6 +1435,7 @@ class FileRecord:
     is_vendor: bool
     is_test: bool
     entry_point_load_state: str = ENTRY_POINT_LOAD_UNKNOWN
+    module_docstring: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return this file as a JSONL 'file' record.
@@ -1364,6 +1458,7 @@ class FileRecord:
                 "test": self.is_test,
             },
             "entry_point_load_state": self.entry_point_load_state,
+            "module_docstring": self.module_docstring,
         }
 
 
@@ -2326,6 +2421,7 @@ class DefinitionEvidence:
     name_column: int
     symbol: str
     producer: str
+    documentation: tuple[str, ...] | None = None
 
     @property
     def source_line(self) -> int:
@@ -2352,6 +2448,9 @@ class DefinitionEvidence:
             "name_column": self.name_column,
             "symbol": self.symbol,
             "producer": self.producer,
+            # NULL, not an empty list, where the producer emitted none: absence
+            # is a fact about the producer and is stored as absence.
+            "documentation": list(self.documentation) if self.documentation else None,
         }
 
 
