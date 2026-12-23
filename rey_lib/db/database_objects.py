@@ -75,32 +75,6 @@ __all__ = [
 ]
 
 
-def _identity_addressed(
-    cls: type, kind: str, given: tuple[Any, ...],
-) -> tuple[Any, Any]:
-    """The identity an object is addressed by and the adapter that may follow it (#3040).
-
-    An identity addresses its object as ``read_identified`` does: by itself, and perhaps an
-    adapter after it. An identity that is addressed by more states its own ``from_address``.
-
-    Raises:
-        TypeError: When it is not addressed by its identity, and perhaps an adapter.
-    """
-    if not 1 <= len(given) <= 2 or not isinstance(given[0], cls):
-        raise TypeError(
-            f"A '{kind}' is addressed by its {cls.__name__}, and perhaps an adapter; "
-            f"{', '.join(type(one).__name__ for one in given) or 'nothing'} was given.")
-    return given[0], given[1] if len(given) > 1 else None
-
-
-def _held_as_identity(self: Any, cls: type, **state: Any) -> Any:
-    """The object of ``cls`` that holds this identity in its ``identity`` field (#3040).
-
-    ``state`` is what else the object holds, by name, as its own fields take it.
-    """
-    return cls(identity=self, **state)
-
-
 def _require_schema(kind: str, row: Mapping[str, Any]) -> None:
     """Refuse an inventory row that does not state its schema (#3040).
 
@@ -131,9 +105,27 @@ class DatabaseObjectIdentity:
     schema: str
     name: str
 
-    #: How an object of this identity is addressed, and holds it (#3040).
-    from_address = classmethod(_identity_addressed)
-    held_by = _held_as_identity
+    @classmethod
+    def from_address(
+        cls, kind: str, given: tuple[Any, ...],
+    ) -> tuple["DatabaseObjectIdentity", Any]:
+        """The identity an object is addressed by and the adapter that may follow it (#3040).
+
+        It addresses its object as ``read_identified`` does: by itself, and perhaps an
+        adapter after it.
+
+        Raises:
+            TypeError: When it is not addressed by its identity, and perhaps an adapter.
+        """
+        if not 1 <= len(given) <= 2 or not isinstance(given[0], cls):
+            raise TypeError(
+                f"A '{kind}' is addressed by its {cls.__name__}, and perhaps an adapter; "
+                f"{', '.join(type(one).__name__ for one in given) or 'nothing'} was given.")
+        return given[0], given[1] if len(given) > 1 else None
+
+    def held_by(self, cls: type, **state: Any) -> Any:
+        """The object of ``cls`` that holds this identity in its ``identity`` field (#3040)."""
+        return cls(identity=self, **state)
 
     @classmethod
     def from_row(
@@ -212,9 +204,27 @@ class DatabaseRoutineIdentity:
     name: str
     signature: str
 
-    #: How an object of this identity is addressed, and holds it (#3040).
-    from_address = classmethod(_identity_addressed)
-    held_by = _held_as_identity
+    @classmethod
+    def from_address(
+        cls, kind: str, given: tuple[Any, ...],
+    ) -> tuple["DatabaseRoutineIdentity", Any]:
+        """The identity a routine is addressed by and the adapter that may follow it (#3040).
+
+        It addresses its routine as ``read_identified`` does: by itself, and perhaps an
+        adapter after it.
+
+        Raises:
+            TypeError: When it is not addressed by its identity, and perhaps an adapter.
+        """
+        if not 1 <= len(given) <= 2 or not isinstance(given[0], cls):
+            raise TypeError(
+                f"A '{kind}' is addressed by its {cls.__name__}, and perhaps an adapter; "
+                f"{', '.join(type(one).__name__ for one in given) or 'nothing'} was given.")
+        return given[0], given[1] if len(given) > 1 else None
+
+    def held_by(self, cls: type, **state: Any) -> Any:
+        """The routine of ``cls`` that holds this identity in its ``identity`` field (#3040)."""
+        return cls(identity=self, **state)
 
     @classmethod
     def from_row(
@@ -337,8 +347,23 @@ class DatabaseSchemaIdentity:
     catalog: str
     schema: str
 
-    #: How a schema is addressed (#3040): by its identity, as every object is.
-    from_address = classmethod(_identity_addressed)
+    @classmethod
+    def from_address(
+        cls, kind: str, given: tuple[Any, ...],
+    ) -> tuple["DatabaseSchemaIdentity", Any]:
+        """The identity a schema is addressed by and the adapter that may follow it (#3040).
+
+        A schema is addressed by its identity, as every object is, and perhaps an adapter
+        after it.
+
+        Raises:
+            TypeError: When it is not addressed by its identity, and perhaps an adapter.
+        """
+        if not 1 <= len(given) <= 2 or not isinstance(given[0], cls):
+            raise TypeError(
+                f"A '{kind}' is addressed by its {cls.__name__}, and perhaps an adapter; "
+                f"{', '.join(type(one).__name__ for one in given) or 'nothing'} was given.")
+        return given[0], given[1] if len(given) > 1 else None
 
     @classmethod
     def from_parts(cls, of: str, **parts: Any) -> "DatabaseSchemaIdentity":
@@ -382,8 +407,22 @@ class DatabaseCatalogIdentity:
     connection: str
     catalog: str
 
-    #: How a catalog is addressed (#3040): by its identity.
-    from_address = classmethod(_identity_addressed)
+    @classmethod
+    def from_address(
+        cls, kind: str, given: tuple[Any, ...],
+    ) -> tuple["DatabaseCatalogIdentity", Any]:
+        """The identity a catalog is addressed by and the adapter that may follow it (#3040).
+
+        A catalog is addressed by its identity, and perhaps an adapter after it.
+
+        Raises:
+            TypeError: When it is not addressed by its identity, and perhaps an adapter.
+        """
+        if not 1 <= len(given) <= 2 or not isinstance(given[0], cls):
+            raise TypeError(
+                f"A '{kind}' is addressed by its {cls.__name__}, and perhaps an adapter; "
+                f"{', '.join(type(one).__name__ for one in given) or 'nothing'} was given.")
+        return given[0], given[1] if len(given) > 1 else None
 
     @classmethod
     def from_parts(cls, of: str, **parts: Any) -> "DatabaseCatalogIdentity":
@@ -518,8 +557,11 @@ class DatabaseObjectReference:
             raise ConfigError("A reference names each of its parts once; one is named twice.")
         object.__setattr__(self, "parts", tuple(sorted(held)))
 
-    def to_dict(self) -> dict[str, Any]:
-        """The reference as it is written (#3040): every part it has, its parts as pairs."""
+    def _to_dict(self) -> dict[str, Any]:
+        """The reference as it is written (#3040): every part it has, its parts as pairs.
+
+        Protected: it is reached only by the writing of what an object depends on.
+        """
         return {
             "kind": self.kind,
             "schema": self.schema,
@@ -650,9 +692,25 @@ class _WholeIdentity:
                 f"A '{type(self).__name__}' states each part as text, empty for none; "
                 f"hosts are in lower case; this one does not.")
 
-    #: How an object of this identity is addressed, and holds it (#3040).
-    from_address = classmethod(_identity_addressed)
-    held_by = _held_as_identity
+    @classmethod
+    def from_address(cls, kind: str, given: tuple[Any, ...]) -> tuple[Any, Any]:
+        """The identity an object is addressed by and the adapter that may follow it (#3040).
+
+        It addresses its object as ``read_identified`` does: by itself, and perhaps an
+        adapter after it.
+
+        Raises:
+            TypeError: When it is not addressed by its identity, and perhaps an adapter.
+        """
+        if not 1 <= len(given) <= 2 or not isinstance(given[0], cls):
+            raise TypeError(
+                f"A '{kind}' is addressed by its {cls.__name__}, and perhaps an adapter; "
+                f"{', '.join(type(one).__name__ for one in given) or 'nothing'} was given.")
+        return given[0], given[1] if len(given) > 1 else None
+
+    def held_by(self, cls: type, **state: Any) -> Any:
+        """The object of ``cls`` that holds this identity in its ``identity`` field (#3040)."""
+        return cls(identity=self, **state)
 
     @classmethod
     def from_row(
@@ -1913,6 +1971,8 @@ def _written(value: Any) -> Any:
     """
     if isinstance(value, (tuple, list)):
         return [_written(one) for one in value]
+    if isinstance(value, DatabaseObjectReference):
+        return value._to_dict()
     own = getattr(value, "to_dict", None)
     return value if own is None else own()
 
@@ -1948,7 +2008,7 @@ class DatabaseObject:
         default=None, kw_only=True, metadata=_WRITTEN)
     #: Whether it is written as its identity (#3040). Every type is, except where its own
     #: fields state what its identity is made of.
-    WRITES_IDENTITY: ClassVar[bool] = True
+    _WRITES_IDENTITY: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         """Refuse an identity that is not this type's kind of identity (#3040).
@@ -2270,7 +2330,7 @@ class DatabaseObject:
         references where there are some -- never one for another.
         """
         written: dict[str, Any] = {}
-        if type(self).WRITES_IDENTITY:
+        if type(self)._WRITES_IDENTITY:
             written["identity"] = self.identity.to_dict()
         written.update(self._derived())
         for item in dataclass_fields(self):
@@ -2483,7 +2543,7 @@ class DatabasePrimaryKey(DatabaseObject):
 
     #: Whether it is written as its identity (#3040): not where its own fields
     #: state it, as a table child's name and a schema's parts do.
-    WRITES_IDENTITY: ClassVar[bool] = False
+    _WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlogs 723, 1102): its own, not
     #: the provider's shared word for every constraint.
     KIND: ClassVar[str] = "primary_keys"
@@ -2548,7 +2608,7 @@ class DatabaseForeignKey(DatabaseObject):
 
     #: Whether it is written as its identity (#3040): not where its own fields
     #: state it, as a table child's name and a schema's parts do.
-    WRITES_IDENTITY: ClassVar[bool] = False
+    _WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlogs 723, 1102): its own, not
     #: the provider's shared word for every constraint.
     KIND: ClassVar[str] = "foreign_keys"
@@ -2604,7 +2664,7 @@ class DatabaseIndex(DatabaseObject):
 
     #: Whether it is written as its identity (#3040): not where its own fields
     #: state it, as a table child's name and a schema's parts do.
-    WRITES_IDENTITY: ClassVar[bool] = False
+    _WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "indexes"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
@@ -2696,7 +2756,7 @@ class DatabaseConstraint(DatabaseObject):
 
     #: Whether it is written as its identity (#3040): not where its own fields
     #: state it, as a table child's name and a schema's parts do.
-    WRITES_IDENTITY: ClassVar[bool] = False
+    _WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "constraints"
     #: The kind a unique constraint carries (#1426: the map marks its columns).
@@ -2864,7 +2924,7 @@ class DatabaseTrigger(DatabaseObject):
 
     #: Whether it is written as its identity (#3040): not where its own fields
     #: state it, as a table child's name and a schema's parts do.
-    WRITES_IDENTITY: ClassVar[bool] = False
+    _WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "triggers"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
@@ -3365,6 +3425,9 @@ class DatabaseTable(DatabaseObject):
                 answer -- refused rather than run without the guarantee.
         """
         adapter = adapter or _adapter()
+        # Replacing drops this table, so the provider is asked, as every drop is, by this
+        # type's kind: a kind it states no drop for is refused here (#3040).
+        cls._require_operation(conn, adapter, "drop")
         if not adapter.supports_provider_capability(conn, "replace_table_plan"):
             raise UnsupportedDatabaseCapabilityError(
                 f"DatabaseTable.replace_table: provider '{adapter.provider(conn)}' has no "
@@ -3465,7 +3528,7 @@ class DatabaseTable(DatabaseObject):
             conn, identity.schema, identity.name, database_name=database_name,
         )
         _found(columns, identity)
-        # Options a bare identity clause would not recreate are
+        # Options a bare GENERATED ... AS IDENTITY would not recreate are
         # refused, never dropped: the table is their only owner (backlog 911).
         refused = _custom_identity_columns(columns)
         if refused:
@@ -3508,7 +3571,11 @@ class DatabaseTable(DatabaseObject):
             DatabaseError: Where its columns are not available (#3040): then it cannot be
                 said that it has none of that name.
         """
-        return _column_named(self, name)
+        if self.columns is None:
+            raise DatabaseError(
+                f"{_named(self.identity)}: its columns are not available, so none can be "
+                f"looked up as {name!r}.")
+        return next((one for one in self.columns if one.name == name), None)
 
 
 @dataclass(frozen=True)
@@ -3566,26 +3633,6 @@ class DatabaseForeignTable(DatabaseTable):
         return super(DatabaseTable, cls)._definition(conn, identity, adapter, **options)
 
     @classmethod
-    def replace_table(
-        cls,
-        conn: Any,
-        identity: DatabaseObjectIdentity,
-        staging: DatabaseObjectIdentity,
-        adapter: Any = None,
-    ) -> None:
-        """Refused: replacing a table drops it as a table, and a foreign table never is.
-
-        Raises:
-            UnsupportedDatabaseCapabilityError: Always, naming the type, provider, kind and
-                operation.
-        """
-        adapter = adapter or _adapter()
-        raise UnsupportedDatabaseCapabilityError(
-            f"{cls.__name__}: 'replace_table' of '{cls.KIND}' on provider "
-            f"'{adapter.provider(conn)}' has no statement of its own, and a foreign table "
-            "is never dropped as a table.")
-
-    @classmethod
     def _drop(cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any) -> None:
         """Refused: a foreign table is not a table to drop, and no other statement is stated.
 
@@ -3638,7 +3685,11 @@ class DatabaseView(DatabaseObject):
             DatabaseError: Where its columns are not available (#3040): then it cannot be
                 said that it has none of that name.
         """
-        return _column_named(self, name)
+        if self.columns is None:
+            raise DatabaseError(
+                f"{_named(self.identity)}: its columns are not available, so none can be "
+                f"looked up as {name!r}.")
+        return next((one for one in self.columns if one.name == name), None)
 
     @classmethod
     def _read_one(
@@ -3999,7 +4050,7 @@ class DatabaseSchema(DatabaseObject):
 
     #: Whether it is written as its identity (#3040): not where its own fields
     #: state it, as a table child's name and a schema's parts do.
-    WRITES_IDENTITY: ClassVar[bool] = False
+    _WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "schemas"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
@@ -5968,20 +6019,6 @@ def _described(
             identity=column.identity,
         ))
     return tuple(described)
-
-
-def _column_named(owner: Any, name: str) -> DatabaseColumn | None:
-    """One column of a table or view by name; refused where its columns are not available.
-
-    Raises:
-        DatabaseError: When ``owner`` holds no column list (None), which says nothing of
-            whether it has a column of that name.
-    """
-    if owner.columns is None:
-        raise DatabaseError(
-            f"{_named(owner.identity)}: its columns are not available, so none can be "
-            f"looked up as {name!r}.")
-    return next((one for one in owner.columns if one.name == name), None)
 
 
 def _columns(read: Any) -> tuple[DatabaseColumn, ...] | None:

@@ -37,7 +37,6 @@ import math
 import re
 from dataclasses import replace
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from rey_lib.db.routine_call import InvocationShape, RoutineCall
@@ -4454,10 +4453,6 @@ def open_statement(conn: Any, relation: str, columns: list[str]) -> str:
     return f"SELECT\n    {listed}\nFROM {relation};"
 
 
-#: The SQL file, beside this module, holding the head of a view's creation statement.
-VIEW_HEAD_FILE: Path = Path(__file__).with_name("postgres_view_head.sql")
-
-
 def column_states_null(conn: Any) -> bool:
     """Whether a nullable column's definition says NULL: PostgreSQL's does."""
     return True
@@ -4486,20 +4481,37 @@ def identity_clause(conn: Any, identity: str) -> str:
 def view_definition(conn: Any, schema: str, view: str) -> str:
     """One view's own DDL: its creation around the body the server reports.
 
-    The server states only the body. The head is SQL, which rule 147 keeps out of this module:
-    it is the text of ``VIEW_HEAD_FILE``, filled with the quoted name. SQLAlchemy 2.0, the
-    lower bound of the declared range, has no construct for a view's creation.
+    The server states only the body. The head is written by SQLAlchemy's own view-creation
+    construct, as the heads of a table's statements are, so this module holds no SQL text
+    (rule 147). That construct came in SQLAlchemy 2.1, above the lower bound of the declared
+    range, so it is asked for here and not at import.
+
+    Outstanding limitation (#3040): the declared range is ``sqlalchemy>=2.0.0,<3.0.0``, so on
+    SQLAlchemy 2.0.x this refuses and PostgreSQL view DDL is not available; from 2.1 it is.
+    This is recorded as a limitation, not as completed coverage.
 
     Raises:
-        DatabaseError: When the head's file cannot be read.
+        UnsupportedDatabaseCapabilityError: When the installed SQLAlchemy has no such construct.
     """
-    qualified = f"{quote_identifier(schema)}.{quote_identifier(view)}"
     try:
-        head = VIEW_HEAD_FILE.read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise DatabaseError(f"postgres view DDL: cannot read {VIEW_HEAD_FILE}: {exc}") from exc
+        from sqlalchemy.schema import CreateView  # noqa: PLC0415
+    except ImportError as exc:
+        raise UnsupportedDatabaseCapabilityError(
+            "postgres view DDL needs SQLAlchemy's CreateView, which the installed SQLAlchemy "
+            "does not have (it came in 2.1)") from exc
+    from sqlalchemy import literal_column, select  # noqa: PLC0415
+    from sqlalchemy.dialects import postgresql  # noqa: PLC0415
+    from sqlalchemy.sql import quoted_name  # noqa: PLC0415
+
+    # The construct is given every name quoted, as this provider quotes them, and a placeholder
+    # body; what it writes before that body is the head.
+    construct = CreateView(
+        select(literal_column("0")), quoted_name(view, True),
+        schema=quoted_name(schema, True), or_replace=True,
+    )
+    head = str(construct.compile(dialect=postgresql.dialect())).strip().rsplit(" SELECT 0", 1)[0]
     body = view_native_definition(conn, schema, view)
-    return f"{head.format(qualified=qualified)}\n{body};"
+    return f"{head}\n{body};"
 
 
 def table_definition(conn: Any, schema: str, table: str, column_definitions: list[str]) -> str:
