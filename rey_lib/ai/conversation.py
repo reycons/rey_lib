@@ -283,6 +283,25 @@ class AIConversation:
         with self._guard:
             return [dict(one) for one in self._messages]
 
+    def where_it_stands(self) -> dict[str, Any]:
+        """What task selection is told of this conversation (#1737): where it stands.
+
+        The task that gave the last answer -- as recorded on it (#1725), None where it
+        predates that -- and the AI's last message, in the shape the conversation is
+        offered in (:meth:`context`), so a follow-up, or an answer to the AI's own
+        question, is read with what it follows.
+        """
+        history = self.messages()
+        last = next((one for one in reversed(history) if one.get("role") == "assistant"), None)
+        return {
+            "conversation_id": self.conversation_id,
+            "message_count": len(history),
+            "omitted": len(history) - (0 if last is None else 1),
+            "previous_task": None if last is None else last.get("task_key"),
+            "messages": [] if last is None else [
+                {key: last.get(key) for key in ("sequence", "role", "content", "run_id")}],
+        }
+
     def refresh(self) -> None:
         """Read this conversation's history again from the database (#2064).
 
