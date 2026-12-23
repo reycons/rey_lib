@@ -80,11 +80,13 @@ class ScanContext:
         repo_root: Repository being scanned.
         rules: That repository's scan rules.
         publication_roots: Every repository checkout in the same publication.
+        scope: The repository-relative paths the Codebase owns.
+        repository: The Codebase's stable key, or None outside one.
     """
 
     def __init__(
         self, repo_root: Path, rules: ScanRules, publication_roots: tuple[Path, ...] = (),
-        scope: tuple[str, ...] = (),
+        scope: tuple[str, ...] = (), repository: str | None = None,
     ) -> None:
         """Initialize the context.
 
@@ -96,11 +98,14 @@ class ScanContext:
             scope: The repository-relative paths a Codebase owns (#2036); empty is
                 the whole repository. Every emitter reads :attr:`files`, so the
                 scope applies to every fact acquired here.
+            repository: The Codebase's stable key (#2036). A semantic producer
+                names a project that declares no distribution by it (#3051).
         """
         self.repo_root = repo_root
         self.rules = rules
         self.publication_roots = publication_roots
         self.scope = scope
+        self.repository = repository
 
     @cached_property
     def files(self) -> list[Any]:
@@ -256,16 +261,17 @@ class ScanContext:
 
     @cached_property
     def semantic(self) -> SemanticEvidence:
-        """Return the semantic producers' evidence about the extracted facts.
+        """Return the semantic producers' evidence about this Codebase's files.
 
-        Asked for after extraction, because evidence only attaches where an
-        extracted edge ends or a recorded declaration is named.
+        The producers see exactly the inventoried files in scope, and run for the
+        Codebase's scope under its key (#3051).
         """
         return semantic_evidence(
             self.repo_root,
             {file_record.path: file_record.language for file_record in self.files},
-            self.references,
             self.publication_roots,
+            scope=self.scope,
+            codebase_key=self.repository,
         )
 
     @cached_property
@@ -323,5 +329,13 @@ RECORD_EMITTERS: tuple[RecordEmitter, ...] = (
     ),
     RecordEmitter(
         "reference_evidence", lambda ctx: [r.to_dict() for r in ctx.semantic.references]
+    ),
+    RecordEmitter(
+        "symbol_relationship_evidence",
+        lambda ctx: [r.to_dict() for r in ctx.semantic.relationships],
+    ),
+    RecordEmitter(
+        "external_symbol_evidence",
+        lambda ctx: [r.to_dict() for r in ctx.semantic.external_symbols],
     ),
 )

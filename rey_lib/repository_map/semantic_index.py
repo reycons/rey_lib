@@ -3,14 +3,24 @@
 Rey's extractors decide which facts exist: every symbol, every edge. A
 language's semantic indexer -- SCIP's, here -- knows what a reference *names*,
 which a syntactic extractor cannot. This module runs the pinned indexers over
-one repository and keeps only what attaches to a fact Rey already has:
+one repository and keeps what they say, losslessly, beside Rey's own facts:
 
 * **definition evidence** -- a definition of a declaration Rey records, with
   the fields Rey's symbol identity resolves by (file, qualified name, name
   token position) and the producer's symbol name;
-* **reference evidence** -- the producer's symbol for the name that ends
-  exactly where an extracted edge ends;
+* **reference evidence** -- every occurrence the producer emits without the
+  Definition role, with its whole range and raw roles (#1968 A6). It creates
+  no edge: an edge meets its evidence only where their end positions match;
+* **relationship evidence** -- every relationship the producer states, with
+  its four flags, sourced where the producer states it: a document's symbol,
+  local or not, or an external symbol (#1968 A2);
+* **external symbol evidence** -- every symbol the producer describes without
+  the repository defining it (#1968 A3);
 * **coverage** -- per producer, whether it ran, failed or does not apply.
+
+An occurrence, relationship or external symbol identical to one already kept
+is counted, never kept twice; two that differ under one key are conflicting
+evidence, and the producer fails rather than choose between them.
 
 Nothing here resolves anything. Publication correlates references with
 definitions across every repository and resolves them to Rey ids; a symbol
@@ -44,9 +54,10 @@ from typing import Any
 from rey_lib.logs.app_logger import AppLogger
 from rey_lib.repository_map.records import (
     DefinitionEvidence,
-    ReferenceEdge,
+    ExternalSymbolEvidence,
     ReferenceEvidence,
     SemanticCoverage,
+    SymbolRelationshipEvidence,
 )
 
 __all__ = [
@@ -75,6 +86,10 @@ OCCURRENCE_EXTERNAL = "external"
 
 #: SCIP SymbolRole.Definition.
 _DEFINITION_ROLE = 0x1
+
+#: The project version a Codebase without distribution metadata is indexed
+#: under (#3051, P2-D3): fixed, so its symbols do not change with every commit.
+_UNVERSIONED = "0"
 
 #: The SCIP PositionEncoding values, by name, and the unit each counts.
 _UTF8 = "UTF8CodeUnitOffsetFromLineStart"
@@ -138,12 +153,16 @@ class SemanticEvidence:
     Attributes:
         coverage: One entry per producer.
         definitions: Definitions of declarations Rey records.
-        references: References ending exactly where an extracted edge ends.
+        references: Every reference occurrence the producers emitted.
+        relationships: Every relationship they stated.
+        external_symbols: Every symbol they described without defining it here.
     """
 
     coverage: list[SemanticCoverage] = field(default_factory=list)
     definitions: list[DefinitionEvidence] = field(default_factory=list)
     references: list[ReferenceEvidence] = field(default_factory=list)
+    relationships: list[SymbolRelationshipEvidence] = field(default_factory=list)
+    external_symbols: list[ExternalSymbolEvidence] = field(default_factory=list)
 
 
 class _ProducerFailed(Exception):
@@ -153,31 +172,31 @@ class _ProducerFailed(Exception):
 def semantic_evidence(
     repo_root: Path,
     file_languages: dict[str, str],
-    edges: list[ReferenceEdge],
     import_roots: tuple[Path, ...] = (),
+    *,
+    scope: tuple[str, ...] = (),
+    codebase_key: str | None = None,
 ) -> SemanticEvidence:
-    """Run every applicable producer over one repository.
+    """Run every applicable producer over one Codebase.
 
     A producer that fails yields no evidence and a ``failed`` coverage entry;
     indexing carries on without it. Rey's own resolution is unaffected either
     way.
 
     Args:
-        repo_root: The repository.
-        file_languages: Each inventoried file Rey extracts facts from, by
+        repo_root: The repository checkout.
+        file_languages: Each inventoried file in the Codebase's scope, by
             repository-relative path, with its language.
-        edges: The extracted edges, carrying their end positions.
         import_roots: The source roots a producer may resolve imports
             against: the repositories of this publication, and nothing else.
+        scope: The repository-relative paths the Codebase owns; empty is the
+            whole checkout (#3051).
+        codebase_key: The Codebase's stable key, which names a Python project
+            that declares no distribution (#3051, P2-D3).
 
     Returns:
         The evidence and the coverage that qualifies it.
     """
-    edge_ends = {
-        (edge.source_path, edge.end_line, edge.end_column)
-        for edge in edges
-        if edge.end_line is not None and edge.end_column is not None
-    }
     evidence = SemanticEvidence()
     for producer in PRODUCERS:
         if not any(language in producer.languages for language in file_languages.values()):
@@ -190,7 +209,8 @@ def semantic_evidence(
             version = _provisioned_version(producer)
             logger.info("%s: running %s %s", repo_root.name, producer.key, version)
             produced = _produce(
-                producer, version, repo_root, file_languages, edge_ends, import_roots
+                producer, version, repo_root, file_languages, import_roots,
+                scope=scope, codebase_key=codebase_key,
             )
         except _ProducerFailed as failure:
             logger.warning("%s: %s failed: %s", repo_root.name, producer.key, failure)
@@ -206,6 +226,8 @@ def semantic_evidence(
         evidence.coverage.extend(produced.coverage)
         evidence.definitions.extend(produced.definitions)
         evidence.references.extend(produced.references)
+        evidence.relationships.extend(produced.relationships)
+        evidence.external_symbols.extend(produced.external_symbols)
     return evidence
 
 
@@ -247,18 +269,21 @@ def _produce(
     version: str,
     repo_root: Path,
     file_languages: dict[str, str],
-    edge_ends: set[tuple[str, int, int]],
     import_roots: tuple[Path, ...],
+    *,
+    scope: tuple[str, ...] = (),
+    codebase_key: str | None = None,
 ) -> SemanticEvidence:
-    """Run one producer over one repository and read what it says.
+    """Run one producer over one Codebase and read what it says.
 
     Args:
         producer: The producer.
         version: Its pinned version.
-        repo_root: The repository.
-        file_languages: Inventoried files by path, with language.
-        edge_ends: Every extracted edge's file and end position.
+        repo_root: The repository checkout.
+        file_languages: Inventoried files in scope by path, with language.
         import_roots: The publication's source roots.
+        scope: The repository-relative paths the Codebase owns.
+        codebase_key: The Codebase's stable key.
 
     Returns:
         This producer's evidence, with its one coverage entry.
@@ -267,51 +292,95 @@ def _produce(
         _ProducerFailed: Where it cannot run, or its output cannot be read.
     """
     documents: list[tuple[str, Any]] = []
+    external_symbols: list[Any] = []
     with tempfile.TemporaryDirectory(prefix="rey_semantic_") as scratch:
-        for ordinal, project_dir in enumerate(_project_dirs(producer, repo_root, file_languages)):
+        projects = _project_dirs(producer, repo_root, file_languages, scope)
+        for ordinal, (project_dir, target) in enumerate(projects):
             output = Path(scratch) / f"{ordinal}.scip"
-            _run(producer, version, repo_root, project_dir, output, import_roots)
+            _run(producer, version, repo_root, project_dir, output, import_roots,
+                 target=target, codebase_key=codebase_key)
             index = _read_index(output)
             reported = (index.metadata.tool_info.name, index.metadata.tool_info.version)
             if reported != (producer.key, version):
                 raise _ProducerFailed(f"producer_reports_{reported[0]}_{reported[1]}")
-            prefix = project_dir.relative_to(repo_root).as_posix()
+            # --target-only reports paths relative to the target (measured
+            # 2026-12-22, scip-python 0.6.6), so they are placed under it.
+            prefix = target if target is not None else project_dir.relative_to(repo_root).as_posix()
             for document in index.documents:
                 path = (
                     document.relative_path if prefix == "."
                     else f"{prefix}/{document.relative_path}"
                 )
                 documents.append((path, document))
+            external_symbols.extend(index.external_symbols)
 
-    return _read_documents(producer, version, repo_root, file_languages, edge_ends, documents)
+    return _read_documents(
+        producer, version, repo_root, file_languages, documents,
+        external_symbols=external_symbols,
+    )
 
 
 def _project_dirs(
-    producer: Producer, repo_root: Path, file_languages: dict[str, str]
-) -> list[Path]:
-    """Return the directories one producer is run in.
+    producer: Producer,
+    repo_root: Path,
+    file_languages: dict[str, str],
+    scope: tuple[str, ...] = (),
+) -> list[tuple[Path, str | None]]:
+    """Return where one producer is run, and the target it is confined to.
 
-    Python is indexed from the repository root. TypeScript is indexed once per
-    inventoried ``tsconfig.json``, because a TypeScript project is what its
-    configuration says it is.
+    Python is indexed from the checkout root: the whole checkout, or each scope
+    path as its ``--target-only`` target (#3051, P2-D3). TypeScript is indexed
+    once per project, a project being the nearest ``tsconfig.json`` on disk at
+    or above an inventoried TypeScript file and no higher than the scope path
+    holding the file, or the checkout root (#3051, P2-D4). A configuration file
+    is not inventoried, so it is looked for where it is.
 
     Args:
         producer: The producer.
-        repo_root: The repository.
-        file_languages: Inventoried files by path.
+        repo_root: The repository checkout.
+        file_languages: Inventoried files in scope by path.
+        scope: The repository-relative paths the Codebase owns.
 
     Returns:
-        The project directories.
+        Each run's directory and target, the target None where the run is not
+        confined.
 
     Raises:
         _ProducerFailed: Where TypeScript files exist but no project declares them.
     """
     if producer.key != "scip-typescript":
-        return [repo_root]
-    configs = sorted(path for path in file_languages if Path(path).name == "tsconfig.json")
-    if not configs:
+        return [(repo_root, target) for target in scope] or [(repo_root, None)]
+    bounds = [repo_root / path for path in scope] or [repo_root]
+    projects: set[Path] = set()
+    for path, language in file_languages.items():
+        if language not in producer.languages:
+            continue
+        source = repo_root / path
+        bound = next((root for root in bounds if source.is_relative_to(root)), None)
+        project = None if bound is None else _nearest_configuration(source.parent, bound)
+        if project is not None:
+            projects.add(project)
+    if not projects:
         raise _ProducerFailed("no_tsconfig")
-    return [(repo_root / config).parent for config in configs]
+    return [(project, None) for project in sorted(projects)]
+
+
+def _nearest_configuration(directory: Path, bound: Path) -> Path | None:
+    """Return the nearest directory holding a tsconfig.json, searching no higher than bound.
+
+    Args:
+        directory: Where the search starts.
+        bound: The highest directory searched.
+
+    Returns:
+        The directory, or None where none up to the bound holds one.
+    """
+    for candidate in (directory, *directory.parents):
+        if (candidate / "tsconfig.json").is_file():
+            return candidate
+        if candidate == bound:
+            return None
+    return None
 
 
 def _run(
@@ -321,21 +390,28 @@ def _run(
     project_dir: Path,
     output: Path,
     import_roots: tuple[Path, ...],
+    *,
+    target: str | None = None,
+    codebase_key: str | None = None,
 ) -> None:
     """Run one pinned indexer in one project directory.
 
     scip-python names the project by the repository's own distribution name
     and version: that is how every other repository's installed copy names it,
     which is what lets independently produced symbol names line up across
-    repositories. Name and version are inputs to the producer, never identity.
+    repositories. A Codebase with no distribution is named by its own key at a
+    fixed version (#3051, P2-D3). Name and version are inputs to the producer,
+    never identity.
 
     Args:
         producer: The producer.
         version: Its pinned version.
-        repo_root: The repository.
+        repo_root: The repository checkout.
         project_dir: Where to run it.
         output: Where it writes its index.
         import_roots: The publication's source roots.
+        target: The scope path a scip-python run is confined to, or None.
+        codebase_key: The Codebase's stable key.
 
     Raises:
         _ProducerFailed: Where it cannot be started, fails or times out.
@@ -343,8 +419,10 @@ def _run(
     entry = TOOLS / "node_modules" / producer.package / producer.entry
     command = ["node", str(entry), "index", "--output", str(output)]
     if producer.key == "scip-python":
-        name, project_version = _distribution(repo_root)
+        name, project_version = _distribution(repo_root, codebase_key)
         command += ["--project-name", name, "--project-version", project_version]
+        if target is not None:
+            command += ["--target-only", target]
     # scip-python resolves imports against the first python on PATH. That is
     # the interpreter running this scan, whatever shell launched it -- so the
     # repositories installed beside the indexer are the ones it resolves to.
@@ -379,18 +457,23 @@ def _run(
         raise _ProducerFailed(f"exited_{completed.returncode}: {' '.join(tail)}")
 
 
-def _distribution(repo_root: Path) -> tuple[str, str]:
-    """Return the repository's distribution name and version.
+def _distribution(repo_root: Path, codebase_key: str | None = None) -> tuple[str, str]:
+    """Return the project name and version a checkout is indexed under.
 
     Args:
-        repo_root: The repository.
+        repo_root: The repository checkout.
+        codebase_key: The Codebase's stable key, or None.
 
     Returns:
-        Name and version from its ``pyproject.toml``.
+        Name and version from its ``pyproject.toml``; where it has none, the
+        Codebase key at the fixed version (#3051, P2-D3).
 
     Raises:
-        _ProducerFailed: Where it declares neither.
+        _ProducerFailed: Where a pyproject.toml declares neither, or there is
+            none and no Codebase key.
     """
+    if codebase_key and not (repo_root / "pyproject.toml").exists():
+        return codebase_key, _UNVERSIONED
     try:
         project = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
         return str(project["project"]["name"]), str(project["project"]["version"])
@@ -432,24 +515,25 @@ def _read_documents(
     version: str,
     repo_root: Path,
     file_languages: dict[str, str],
-    edge_ends: set[tuple[str, int, int]],
     documents: list[tuple[str, Any]],
+    external_symbols: list[Any] | tuple[Any, ...] = (),
 ) -> SemanticEvidence:
-    """Convert one producer's documents into evidence.
+    """Convert one producer's documents and external symbols into evidence.
 
     Args:
         producer: The producer.
         version: Its pinned version.
-        repo_root: The repository.
-        file_languages: Inventoried files by path, with language.
-        edge_ends: Every extracted edge's file and end position.
+        repo_root: The repository checkout.
+        file_languages: Inventoried files in scope by path, with language.
         documents: Each document with its repository-relative path.
+        external_symbols: The indexes' external SymbolInformation entries.
 
     Returns:
         This producer's evidence, with its one coverage entry.
 
     Raises:
-        _ProducerFailed: Where a document's position encoding is unknown.
+        _ProducerFailed: Where a document's position encoding is unknown, or
+            the producer's output conflicts with itself.
     """
     from rey_lib.repository_map import scip_pb2
 
@@ -461,12 +545,21 @@ def _read_documents(
     # SymbolInformation entries, kept in the producer's own order and unsplit
     # (#3047). Never interpreted, only carried beside the definition.
     documentation: dict[tuple[str, str], tuple[str, ...]] = {}
+    # Each SymbolInformation that states relationships, with its document's
+    # path: the document is where the producer states them (A2).
+    stated: list[tuple[str, Any]] = []
     for path, document in documents:
+        # The Codebase's scope: a document for a file this Codebase does not
+        # inventory in the producer's languages belongs to no fact here. A
+        # TypeScript program reaching into another Codebase's files is that
+        # Codebase's evidence, and its own run states it.
         if file_languages.get(path) not in producer.languages:
             continue
         for information in document.symbols:
             if information.documentation:
                 documentation[(path, information.symbol)] = tuple(information.documentation)
+            if information.relationships:
+                stated.append((path, information))
         declared = scip_pb2.PositionEncoding.Name(document.position_encoding)
         encoding = (
             declared if declared != _UNSPECIFIED
@@ -498,52 +591,127 @@ def _read_documents(
 
     evidence = SemanticEvidence()
     occurrences = 0
-    # A producer may report one occurrence twice -- scip-typescript 0.4.0 does,
-    # for some library types -- and a repeat says nothing the first did not.
-    # Each fact is kept once: a definition per (file, name position, symbol), a
-    # reference per (file, end position, symbol).
-    seen: set[tuple[str, str, int, int, str]] = set()
+    duplicates = 0
+    # SCIP gives an occurrence no identity of its own: it is a range, a symbol,
+    # roles and metadata, and a producer may repeat one -- scip-typescript 0.4.0
+    # does, for some library types. A reference is kept once per the identity
+    # its record owns (file, whole range, symbol, roles, producer), so
+    # occurrences differing in any of those are distinct facts, however their
+    # ends coincide. A definition is kept per (file, name start, symbol), the
+    # identity definition evidence has. A repeat identical
+    # to the first in every field the producer emitted is counted; one under the
+    # same key that differs elsewhere -- in metadata this reader does not keep,
+    # or a definition's end -- is conflicting evidence, and nothing is chosen
+    # between the two (#1968 A6).
+    kept: dict[tuple[Any, ...], tuple[int, int, bytes]] = {}
     for path, converted, defined_locals in read:
         for occurrence, start_line, start_column, end_line, end_column in converted:
             occurrences += 1
             symbol = occurrence.symbol
-            if occurrence.symbol_roles & _DEFINITION_ROLE:
+            roles = occurrence.symbol_roles
+            is_definition = bool(roles & _DEFINITION_ROLE)
+            qualified = None
+            reference = None
+            if is_definition:
                 qualified = None if symbol.startswith("local ") else _qualified_name(symbol)
-                key = ("definition", path, start_line, start_column, symbol)
-                if qualified is not None and key not in seen:
-                    seen.add(key)
-                    evidence.definitions.append(DefinitionEvidence(
-                        source_path=path,
-                        qualified_name=qualified,
-                        name_line=start_line,
-                        name_column=start_column,
-                        symbol=symbol,
-                        producer=producer.key,
-                        documentation=documentation.get((path, symbol)),
-                    ))
+                if qualified is None:
+                    continue
+                key: tuple[Any, ...] = ("definition", path, start_line, start_column, symbol)
+            else:
+                package = _package(symbol)
+                reference = ReferenceEvidence(
+                    source_path=path,
+                    end_line=end_line,
+                    end_column=end_column,
+                    symbol=symbol,
+                    occurrence_kind=(
+                        (OCCURRENCE_LOCAL if symbol in defined_locals
+                         else OCCURRENCE_LOCAL_NO_DEFINITION)
+                        if symbol.startswith("local ")
+                        else OCCURRENCE_INDEXED if symbol in defined
+                        else OCCURRENCE_EXTERNAL
+                    ),
+                    package=package,
+                    is_standard_library=package in producer.standard_packages,
+                    producer=producer.key,
+                    start_line=start_line,
+                    start_column=start_column,
+                    symbol_roles=roles,
+                )
+                key = ("reference", reference.identity)
+            emitted = scip_pb2.Occurrence()
+            emitted.CopyFrom(occurrence)
+            emitted.ClearField("range")
+            whole = (end_line, end_column, emitted.SerializeToString(deterministic=True))
+            previous = kept.get(key)
+            if previous is not None:
+                if previous != whole:
+                    raise _ProducerFailed(
+                        f"conflicting_occurrence: {path}:{start_line}:{start_column}:{symbol}"
+                    )
+                duplicates += 1
                 continue
-            if (path, end_line, end_column) not in edge_ends:
-                continue
-            key = ("reference", path, end_line, end_column, symbol)
-            if key in seen:
-                continue
-            seen.add(key)
-            package = _package(symbol)
-            evidence.references.append(ReferenceEvidence(
-                source_path=path,
-                end_line=end_line,
-                end_column=end_column,
-                symbol=symbol,
-                occurrence_kind=(
-                    (OCCURRENCE_LOCAL if symbol in defined_locals else OCCURRENCE_LOCAL_NO_DEFINITION)
-                    if symbol.startswith("local ")
-                    else OCCURRENCE_INDEXED if symbol in defined
-                    else OCCURRENCE_EXTERNAL
-                ),
-                package=package,
-                is_standard_library=package in producer.standard_packages,
-                producer=producer.key,
-            ))
+            kept[key] = whole
+            if reference is not None:
+                evidence.references.append(reference)
+            elif qualified is not None:
+                evidence.definitions.append(DefinitionEvidence(
+                    source_path=path,
+                    qualified_name=qualified,
+                    name_line=start_line,
+                    name_column=start_column,
+                    symbol=symbol,
+                    producer=producer.key,
+                    documentation=documentation.get((path, symbol)),
+                ))
+
+    # A relationship is sourced where the producer states it (A2). A document's
+    # SymbolInformation belongs to that document, so its source is (document,
+    # symbol): SCIP's document-scoped identity, the only one a local symbol
+    # has, and one that needs no definition occurrence -- SCIP lets a document
+    # describe a symbol it defines once, several times or not at all.
+    stated_relationships = [
+        _relationship(producer, path, information.symbol, relationship)
+        for path, information in stated
+        for relationship in information.relationships
+    ]
+    # An external symbol is kept once per symbol (A3): an identical entry --
+    # two projects of one Codebase each describing it -- is counted; a
+    # different one under the same symbol is conflicting evidence. An entry
+    # naming a local symbol is refused first and counted apart: a local belongs
+    # to one document, which an external entry does not name, so it is neither
+    # published as external nor given an owner. Only that entry is refused --
+    # the occurrences naming the local are evidence of their own and stay.
+    described: dict[str, bytes] = {}
+    duplicate_external_symbols = 0
+    refused_external_symbols = 0
+    for information in external_symbols:
+        if information.symbol.startswith("local "):
+            refused_external_symbols += 1
+            continue
+        whole = information.SerializeToString(deterministic=True)
+        previous = described.get(information.symbol)
+        if previous is not None:
+            if previous != whole:
+                raise _ProducerFailed(f"conflicting_external_symbol: {information.symbol}")
+            duplicate_external_symbols += 1
+            continue
+        described[information.symbol] = whole
+        evidence.external_symbols.append(_external_symbol(producer, information))
+        stated_relationships.extend(
+            _relationship(producer, None, information.symbol, relationship)
+            for relationship in information.relationships
+        )
+    # A relationship stated again under the identity its record owns -- a
+    # document repeating a symbol's SymbolInformation -- is kept once, counted.
+    seen_relationships: set[tuple[Any, ...]] = set()
+    duplicate_relationships = 0
+    for relationship in stated_relationships:
+        if relationship.identity in seen_relationships:
+            duplicate_relationships += 1
+            continue
+        seen_relationships.add(relationship.identity)
+        evidence.relationships.append(relationship)
     evidence.coverage.append(SemanticCoverage(
         producer=producer.key,
         producer_version=version,
@@ -552,8 +720,68 @@ def _read_documents(
         documents=len(read),
         occurrences=occurrences,
         refused_occurrences=refused,
+        duplicate_occurrences=duplicates,
+        duplicate_relationships=duplicate_relationships,
+        duplicate_external_symbols=duplicate_external_symbols,
+        refused_external_symbols=refused_external_symbols,
     ))
     return evidence
+
+
+def _relationship(
+    producer: Producer,
+    source_path: str | None,
+    source_symbol: str,
+    relationship: Any,
+) -> SymbolRelationshipEvidence:
+    """Return one stated relationship as evidence, its four flags as emitted.
+
+    Args:
+        producer: The producer.
+        source_path: The document stating it, or None for an external source.
+        source_symbol: The producer's symbol for the source, local or not.
+        relationship: The SCIP Relationship.
+
+    Returns:
+        The evidence.
+    """
+    return SymbolRelationshipEvidence(
+        source_path=source_path,
+        source_symbol=source_symbol,
+        symbol=relationship.symbol,
+        is_reference=relationship.is_reference,
+        is_implementation=relationship.is_implementation,
+        is_type_definition=relationship.is_type_definition,
+        is_definition=relationship.is_definition,
+        producer=producer.key,
+    )
+
+
+def _external_symbol(producer: Producer, information: Any) -> ExternalSymbolEvidence:
+    """Return one external SymbolInformation as evidence, every field as given.
+
+    Args:
+        producer: The producer.
+        information: The SCIP SymbolInformation.
+
+    Returns:
+        The evidence; a field the producer left empty is None.
+    """
+    from rey_lib.repository_map import scip_pb2
+
+    return ExternalSymbolEvidence(
+        symbol=information.symbol,
+        package=_package(information.symbol),
+        kind=scip_pb2.SymbolInformation.Kind.Name(information.kind),
+        display_name=information.display_name or None,
+        documentation=tuple(information.documentation) or None,
+        signature_documentation=(
+            information.signature_documentation.text
+            if information.HasField("signature_documentation") else None
+        ),
+        enclosing_symbol=information.enclosing_symbol or None,
+        producer=producer.key,
+    )
 
 
 def _source_lines(path: Path) -> list[str]:

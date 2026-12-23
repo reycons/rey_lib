@@ -49,7 +49,7 @@ logger = AppLogger(__name__)
 
 # Bumped when the generated fact model changes, so a stale map is detectable
 # even when the commit and rules are unchanged.
-GENERATOR_VERSION = "1.8.0"
+GENERATOR_VERSION = "1.9.0"
 
 # Wall-clock only. Excluded from hashing and byte-equivalence so two runs of
 # the same commit agree.
@@ -149,7 +149,7 @@ def build_repository_map(
     Returns:
         The map, with records in emission order.
     """
-    context = ScanContext(repo_root, rules, publication_roots, scope)
+    context = ScanContext(repo_root, rules, publication_roots, scope, repository=repository)
 
     records: list[dict[str, Any]] = []
     for emitter in RECORD_EMITTERS:

@@ -119,6 +119,8 @@ _CALL_ARGUMENT_COLUMNS = (
 _SEMANTIC_COVERAGE_COLUMNS = (
     "repository_key", "producer", "producer_version", "status", "reason",
     "position_encoding", "documents", "occurrences", "refused_occurrences",
+    "duplicate_occurrences", "duplicate_relationships", "duplicate_external_symbols",
+    "refused_external_symbols",
 )
 _DEFINITION_EVIDENCE_COLUMNS = (
     "repository_key", "relative_path", "qualified_name", "name_line",
@@ -127,6 +129,19 @@ _DEFINITION_EVIDENCE_COLUMNS = (
 _REFERENCE_EVIDENCE_COLUMNS = (
     "repository_key", "relative_path", "end_line", "end_column", "symbol",
     "occurrence_kind", "package", "is_standard_library", "producer",
+    "start_line", "start_column", "symbol_roles",
+)
+#: A relationship's source is the symbol where the producer stated it: a
+#: document's symbol (relative_path and source_symbol, SCIP's document-scoped
+#: identity) or an external symbol (relative_path NULL) (#1968 A2).
+_SYMBOL_RELATIONSHIP_EVIDENCE_COLUMNS = (
+    "repository_key", "relative_path",
+    "source_symbol", "symbol", "is_reference", "is_implementation",
+    "is_type_definition", "is_definition", "producer",
+)
+_EXTERNAL_SYMBOL_EVIDENCE_COLUMNS = (
+    "repository_key", "symbol", "package", "kind", "display_name", "documentation",
+    "signature_documentation", "enclosing_symbol", "producer",
 )
 _EDGE_COLUMNS = (
     "repository_key", "relative_path", "source_line", "source_column",
@@ -371,12 +386,27 @@ class CodeIndexDatabaseWriter:
                     _DEFINITION_EVIDENCE_COLUMNS)
         self._stage("reference_evidence_stage", reference_evidence,
                     _REFERENCE_EVIDENCE_COLUMNS)
+        # Package 2 (#1968 A2, A3): external symbols before the relationships
+        # that may name them as their source.
+        external_symbol_evidence = [
+            {"repository_key": entry.header["repository_key"], **row}
+            for entry in indexed for row in entry.external_symbol_evidence
+        ]
+        symbol_relationship_evidence = [
+            {"repository_key": entry.header["repository_key"], **row}
+            for entry in indexed for row in entry.symbol_relationship_evidence
+        ]
+        self._stage("external_symbol_evidence_stage", external_symbol_evidence,
+                    _EXTERNAL_SYMBOL_EVIDENCE_COLUMNS)
+        self._stage("symbol_relationship_evidence_stage", symbol_relationship_evidence,
+                    _SYMBOL_RELATIONSHIP_EVIDENCE_COLUMNS)
 
         logger.info(
             "Staged %d repositories, %d files, %d symbols, %d edges, "
             "%d parameters, %d writes, %d accesses, %d class attributes, "
             "%d return sites, %d raise sites, %d call arguments, "
-            "%d semantic coverage, %d definition evidence, %d reference evidence",
+            "%d semantic coverage, %d definition evidence, %d reference evidence, "
+            "%d external symbol evidence, %d symbol relationship evidence",
             len(repositories),
             len(files),
             len(symbols),
@@ -391,6 +421,8 @@ class CodeIndexDatabaseWriter:
             len(semantic_coverage),
             len(definition_evidence),
             len(reference_evidence),
+            len(external_symbol_evidence),
+            len(symbol_relationship_evidence),
         )
         return {
             "repositories": len(repositories), "files": len(files), "symbols": len(symbols),
@@ -401,6 +433,8 @@ class CodeIndexDatabaseWriter:
             "semantic_coverage": len(semantic_coverage),
             "definition_evidence": len(definition_evidence),
             "reference_evidence": len(reference_evidence),
+            "external_symbol_evidence": len(external_symbol_evidence),
+            "symbol_relationship_evidence": len(symbol_relationship_evidence),
         }
 
     def clear(self, parent_batch_step_id: Any) -> None:

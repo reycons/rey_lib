@@ -43,8 +43,10 @@ from rey_lib.repository_map.records import (
     RECORD_TYPE_FILE,
     RECORD_TYPE_SYMBOL,
     RECORD_TYPE_DEFINITION_EVIDENCE,
+    RECORD_TYPE_EXTERNAL_SYMBOL_EVIDENCE,
     RECORD_TYPE_REFERENCE_EVIDENCE,
     RECORD_TYPE_SEMANTIC_COVERAGE,
+    RECORD_TYPE_SYMBOL_RELATIONSHIP_EVIDENCE,
 )
 from rey_lib.repository_map.writer import RepositoryMap
 
@@ -91,16 +93,22 @@ class IndexedRepository:
             failed or does not apply to this repository (backlog 872).
         definition_evidence: A producer's definitions of declarations this
             repository records, carrying the symbol identity's fields.
-        reference_evidence: A producer's symbol for each name ending exactly
-            where an extracted edge ends. Publication correlates it with
-            definition evidence from every repository and resolves to ids.
+        reference_evidence: A producer's symbol for every reference occurrence
+            it emits (#1968 A6). Publication correlates it with definition
+            evidence from every repository and resolves to ids.
+        symbol_relationship_evidence: Every relationship a producer states,
+            from a recorded definition or from one of its external symbols
+            (#1968 A2); an external source carries no file.
+        external_symbol_evidence: The symbols a producer describes without
+            this repository defining them (#1968 A3). Owned by the repository.
     """
 
     __slots__ = ("repository", "header", "files", "edges", "parameters",
                  "writes", "accesses", "class_attributes", "return_sites",
                  "raise_sites", "call_arguments", "semantic_coverage",
                  "definition_evidence", "reference_evidence", "control_flow_nodes",
-                 "control_flow_edges", "control_flow_coverage", "comments")
+                 "control_flow_edges", "control_flow_coverage", "comments",
+                 "symbol_relationship_evidence", "external_symbol_evidence")
 
     def __init__(
         self,
@@ -122,7 +130,15 @@ class IndexedRepository:
         control_flow_edges: list[dict[str, Any]] | None = None,
         control_flow_coverage: list[dict[str, Any]] | None = None,
         comments: list[dict[str, Any]] | None = None,
+        symbol_relationship_evidence: list[dict[str, Any]] | None = None,
+        external_symbol_evidence: list[dict[str, Any]] | None = None,
     ) -> None:
+        self.symbol_relationship_evidence = (
+            symbol_relationship_evidence if symbol_relationship_evidence is not None else []
+        )
+        self.external_symbol_evidence = (
+            external_symbol_evidence if external_symbol_evidence is not None else []
+        )
         self.comments = comments if comments is not None else []
         self.control_flow_nodes = control_flow_nodes or []
         self.control_flow_edges = control_flow_edges or []
@@ -188,11 +204,20 @@ _DEFINITION_EVIDENCE_FIELDS = (
 )
 _REFERENCE_EVIDENCE_FIELDS = (
     "end_line", "end_column", "symbol", "occurrence_kind", "package",
-    "is_standard_library", "producer",
+    "is_standard_library", "producer", "start_line", "start_column", "symbol_roles",
 )
 _SEMANTIC_COVERAGE_FIELDS = (
     "producer", "producer_version", "status", "reason", "position_encoding",
-    "documents", "occurrences", "refused_occurrences",
+    "documents", "occurrences", "refused_occurrences", "duplicate_occurrences",
+    "duplicate_relationships", "duplicate_external_symbols", "refused_external_symbols",
+)
+_SYMBOL_RELATIONSHIP_EVIDENCE_FIELDS = (
+    "source_symbol", "symbol",
+    "is_reference", "is_implementation", "is_type_definition", "is_definition", "producer",
+)
+_EXTERNAL_SYMBOL_EVIDENCE_FIELDS = (
+    "symbol", "package", "kind", "display_name", "documentation",
+    "signature_documentation", "enclosing_symbol", "producer",
 )
 _ACCESS_FIELDS = (
     "owner_qualified_name", "owner_line", "owner_column", "source_line",
@@ -422,4 +447,21 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
             repository, repository_map, files,
             RECORD_TYPE_REFERENCE_EVIDENCE, _REFERENCE_EVIDENCE_FIELDS,
         ),
+        # Every relationship the producer stated, none dropped here (#1968 A2):
+        # a document's is owned by that document, which the reader only takes
+        # from the inventory, and an external symbol's carries no file.
+        symbol_relationship_evidence=[
+            {
+                "relative_path": record["source_path"],
+                **{field: record[field] for field in _SYMBOL_RELATIONSHIP_EVIDENCE_FIELDS},
+            }
+            for record in repository_map.records
+            if record["record_type"] == RECORD_TYPE_SYMBOL_RELATIONSHIP_EVIDENCE
+        ],
+        # An external symbol belongs to the repository, not to a file (#1968 A3).
+        external_symbol_evidence=[
+            {field: record[field] for field in _EXTERNAL_SYMBOL_EVIDENCE_FIELDS}
+            for record in repository_map.records
+            if record["record_type"] == RECORD_TYPE_EXTERNAL_SYMBOL_EVIDENCE
+        ],
     )

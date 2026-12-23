@@ -10,6 +10,7 @@ commit. The generated factual map is JSONL, never a YAML document.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
@@ -108,13 +109,14 @@ RECORD_TYPE_GLOBAL_PUBLICATION = "global_publication"
 RECORD_TYPE_GLOBAL_CONSUMER = "global_consumer"
 RECORD_TYPE_REACHABILITY = "reachability"
 RECORD_TYPE_ARCHITECTURE_VIOLATION = "architecture_violation"
-# Semantic reference evidence (backlog 872): what a language's own semantic
-# indexer says a reference names. Evidence beside the extracted facts, never a
-# fact of its own -- an occurrence is only recorded where an extracted edge or
-# a recorded declaration already stands.
+# Semantic evidence (backlog 872; Better Index Package 2, #1968): what a
+# language's own semantic indexer says. Evidence beside the extracted facts,
+# never a fact of its own: no evidence record creates an edge or a symbol.
 RECORD_TYPE_SEMANTIC_COVERAGE = "semantic_coverage"
 RECORD_TYPE_DEFINITION_EVIDENCE = "definition_evidence"
 RECORD_TYPE_REFERENCE_EVIDENCE = "reference_evidence"
+RECORD_TYPE_SYMBOL_RELATIONSHIP_EVIDENCE = "symbol_relationship_evidence"
+RECORD_TYPE_EXTERNAL_SYMBOL_EVIDENCE = "external_symbol_evidence"
 
 # The derived architecture projection: authored meaning joined to current
 # structure. Its own artifact, never records inside a repository map.
@@ -2341,6 +2343,14 @@ def _require_str_mapping(data: dict[str, Any], key: str) -> dict[str, str]:
     return value
 
 
+def _encoded_identity(record_type: str, identity: tuple[Any, ...]) -> str:
+    """Return a record id for an identity: the type, then the identity as a JSON
+    array, so a delimiter inside a path or symbol can never join two identities
+    into one id, and None stays distinct from an empty string."""
+    return f"{record_type}:" + json.dumps(list(identity), ensure_ascii=False,
+                                          separators=(",", ":"))
+
+
 @dataclass(frozen=True)
 class SemanticCoverage:
     """Whether one semantic producer covered one repository, and how.
@@ -2363,6 +2373,19 @@ class SemanticCoverage:
         occurrences: Occurrences converted to Rey's canonical position.
         refused_occurrences: Occurrences in a shape this reader does not
             support, refused rather than reinterpreted.
+        duplicate_occurrences: Occurrences identical in every field to one
+            already kept, so kept once and counted here, never dropped
+            unaccounted (#1968 A6).
+        duplicate_relationships: Relationships stated again, for the same
+            source, target and flags, so kept once and counted (#1968 A2).
+        duplicate_external_symbols: External SymbolInformation entries
+            identical to one already kept -- several projects of one
+            Codebase each describing it -- so kept once and counted (#1968 A3).
+        refused_external_symbols: External SymbolInformation entries naming
+            a local symbol, which belongs to one document and so cannot be an
+            external symbol: refused at ingestion and counted, never published
+            as external or given an owner (#1968 A3). What they carried is
+            lost, and this count is that loss.
     """
 
     producer: str
@@ -2373,6 +2396,10 @@ class SemanticCoverage:
     documents: int = 0
     occurrences: int = 0
     refused_occurrences: int = 0
+    duplicate_occurrences: int = 0
+    duplicate_relationships: int = 0
+    duplicate_external_symbols: int = 0
+    refused_external_symbols: int = 0
 
     @property
     def record_id(self) -> str:
@@ -2392,6 +2419,10 @@ class SemanticCoverage:
             "documents": self.documents,
             "occurrences": self.occurrences,
             "refused_occurrences": self.refused_occurrences,
+            "duplicate_occurrences": self.duplicate_occurrences,
+            "duplicate_relationships": self.duplicate_relationships,
+            "duplicate_external_symbols": self.duplicate_external_symbols,
+            "refused_external_symbols": self.refused_external_symbols,
         }
 
 
@@ -2456,10 +2487,12 @@ class DefinitionEvidence:
 
 @dataclass(frozen=True)
 class ReferenceEvidence:
-    """What a semantic producer says the name ending at an extracted edge is.
+    """What a semantic producer says one reference occurrence names.
 
-    Recorded only where an extracted edge ends at exactly this position in
-    this file, so it attaches evidence to a fact and never creates one.
+    Every occurrence the producer emits without the Definition role is one
+    (#1968 A6), whether or not an extracted edge ends there. It never creates an
+    edge: an edge and its evidence still meet only where their end positions
+    are equal.
 
     Attributes:
         source_path: The file the reference is written in.
@@ -2476,6 +2509,10 @@ class ReferenceEvidence:
         is_standard_library: True where that package is the language's own
             library, as the producer names it.
         producer: The producer's key.
+        start_line: Zero-based line the referenced name starts on.
+        start_column: UTF-8 byte offset it starts at.
+        symbol_roles: The producer's SymbolRole bits for the occurrence, as
+            emitted and never interpreted.
     """
 
     source_path: str
@@ -2486,6 +2523,9 @@ class ReferenceEvidence:
     package: str
     is_standard_library: bool
     producer: str
+    start_line: int
+    start_column: int
+    symbol_roles: int
 
     @property
     def source_line(self) -> int:
@@ -2493,12 +2533,16 @@ class ReferenceEvidence:
         return self.end_line + 1
 
     @property
+    def identity(self) -> tuple[str, int, int, int, int, str, int, str]:
+        """Return what makes this occurrence one fact: file, whole range, symbol,
+        roles and the producer that stated it (#1968 A6)."""
+        return (self.source_path, self.start_line, self.start_column, self.end_line,
+                self.end_column, self.symbol, self.symbol_roles, self.producer)
+
+    @property
     def record_id(self) -> str:
-        """Return the stable identity of this evidence fact."""
-        return (
-            f"{RECORD_TYPE_REFERENCE_EVIDENCE}:{self.source_path}"
-            f":{self.end_line}:{self.end_column}:{self.symbol}"
-        )
+        """Return the stable identity, encoded so no two identities share it."""
+        return _encoded_identity(RECORD_TYPE_REFERENCE_EVIDENCE, self.identity)
 
     def to_dict(self) -> dict[str, Any]:
         """Return this evidence as a JSONL 'reference_evidence' record."""
@@ -2513,5 +2557,122 @@ class ReferenceEvidence:
             "occurrence_kind": self.occurrence_kind,
             "package": self.package,
             "is_standard_library": self.is_standard_library,
+            "producer": self.producer,
+            "start_line": self.start_line,
+            "start_column": self.start_column,
+            "symbol_roles": self.symbol_roles,
+        }
+
+
+@dataclass(frozen=True)
+class SymbolRelationshipEvidence:
+    """One relationship a semantic producer states from one symbol to another.
+
+    Kept exactly as emitted (#1968 A2): the target is the producer's full symbol
+    string and the four flags are its own. The source is the symbol the
+    producer states the relationship for, where it states it: a document's
+    SymbolInformation is owned by that document, so its source is the file and
+    the symbol -- SCIP's document-scoped identity, which a local symbol needs
+    and which holds whether the document defines the symbol once, more than
+    once or not at all. An external SymbolInformation has no document; its
+    source is the producer's external symbol.
+
+    Attributes:
+        source_path: The document stating the relationship; None for an
+            external source.
+        source_symbol: The producer's symbol for the source, local or not.
+        symbol: The producer's symbol for the target.
+        is_reference: The relationship's is_reference flag, as emitted.
+        is_implementation: Its is_implementation flag, as emitted.
+        is_type_definition: Its is_type_definition flag, as emitted.
+        is_definition: Its is_definition flag, as emitted.
+        producer: The producer's key.
+    """
+
+    source_path: str | None
+    source_symbol: str
+    symbol: str
+    is_reference: bool
+    is_implementation: bool
+    is_type_definition: bool
+    is_definition: bool
+    producer: str
+
+    @property
+    def identity(self) -> tuple[str | None, str, str, bool, bool, bool, bool, str]:
+        """Return what makes this relationship one fact: its source (document
+        and symbol, or None for an external source), target, all four flags and
+        the producer that stated it (#1968 A2)."""
+        return (self.source_path, self.source_symbol, self.symbol, self.is_reference,
+                self.is_implementation, self.is_type_definition, self.is_definition,
+                self.producer)
+
+    @property
+    def record_id(self) -> str:
+        """Return the stable identity, encoded so no two identities share it."""
+        return _encoded_identity(RECORD_TYPE_SYMBOL_RELATIONSHIP_EVIDENCE, self.identity)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return this evidence as a JSONL 'symbol_relationship_evidence' record."""
+        return {
+            "record_type": RECORD_TYPE_SYMBOL_RELATIONSHIP_EVIDENCE,
+            "record_id": self.record_id,
+            "source_path": self.source_path,
+            "source_symbol": self.source_symbol,
+            "symbol": self.symbol,
+            "is_reference": self.is_reference,
+            "is_implementation": self.is_implementation,
+            "is_type_definition": self.is_type_definition,
+            "is_definition": self.is_definition,
+            "producer": self.producer,
+        }
+
+
+@dataclass(frozen=True)
+class ExternalSymbolEvidence:
+    """A symbol a semantic producer describes without this repository defining it.
+
+    One per producer and symbol (#1968 A3), owned by the repository whose index
+    described it. Every field is the producer's own; a field it left empty is
+    absence (None), never an empty value.
+
+    Attributes:
+        symbol: The producer's symbol.
+        package: The package the producer names the symbol under.
+        kind: The producer's SymbolInformation.Kind, by its enum name.
+        display_name: Its display name, or None.
+        documentation: Its documentation entries, unsplit and in order, or None.
+        signature_documentation: The text of its signature documentation, or
+            None.
+        enclosing_symbol: The symbol it names as enclosing it, or None.
+        producer: The producer's key.
+    """
+
+    symbol: str
+    package: str
+    kind: str
+    display_name: str | None
+    documentation: tuple[str, ...] | None
+    signature_documentation: str | None
+    enclosing_symbol: str | None
+    producer: str
+
+    @property
+    def record_id(self) -> str:
+        """Return the stable identity of this evidence fact."""
+        return f"{RECORD_TYPE_EXTERNAL_SYMBOL_EVIDENCE}:{self.producer}:{self.symbol}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return this evidence as a JSONL 'external_symbol_evidence' record."""
+        return {
+            "record_type": RECORD_TYPE_EXTERNAL_SYMBOL_EVIDENCE,
+            "record_id": self.record_id,
+            "symbol": self.symbol,
+            "package": self.package,
+            "kind": self.kind,
+            "display_name": self.display_name,
+            "documentation": list(self.documentation) if self.documentation else None,
+            "signature_documentation": self.signature_documentation,
+            "enclosing_symbol": self.enclosing_symbol,
             "producer": self.producer,
         }
