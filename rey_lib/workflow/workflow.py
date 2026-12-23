@@ -50,7 +50,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 
 from rey_lib.config.applications import Application
 from rey_lib.config.config_namespace import Namespace
-from rey_lib.config.config_paths import resolve_config_paths
+from rey_lib.config.config_paths import PathResolver, resolve_config_paths
 from rey_lib.config.config_utils import record_config_file_references
 from rey_lib.config.inventory import to_plain_data
 from rey_lib.config.bootstrap import open_shared_control
@@ -640,7 +640,13 @@ class Workflow(WorkflowContainer):
     def resolved_settings(self, configured: Mapping[str, Any]) -> dict[str, Any]:
         """Settings resolved as hydration resolves them, through this Workflow's paths."""
         tree = Namespace({"settings": deepcopy(dict(configured))})
-        resolve_config_paths(tree, (self.configured_config or {}).get("paths") or [])
+        declared = (self.configured_config or {}).get("paths") or []
+        resolver = getattr(self.runtime, "paths", None)
+        if isinstance(resolver, PathResolver):
+            # The runtime's resolver owns the run-time tokens (backlog 3109).
+            resolver.resolve_tree(tree, declared)
+        else:
+            resolve_config_paths(tree, declared)
         return dict(to_plain_data(tree)["settings"])
 
     def act(self) -> Any:

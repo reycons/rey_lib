@@ -170,6 +170,18 @@ class PathResolver:
         """
         return PathResolver({**self._paths, str(name): path}, self._allowed)
 
+    def resolve_tree(self, tree: Namespace, declared_paths: Any) -> None:
+        """Resolve ``tree`` in place with this resolver's own run-time tokens (backlog 3109).
+
+        Args:
+            tree: The configuration to resolve, mutated in place.
+            declared_paths: The ``paths:`` list of ``{name, path}`` entries.
+
+        Raises:
+            ConfigError: For a path key left with an unresolved token.
+        """
+        resolve_config_paths(tree, declared_paths, self._runtime_tokens)
+
     def __repr__(self) -> str:
         return f"PathResolver({list(self._paths)})"
 
