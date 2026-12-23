@@ -312,10 +312,14 @@ def _produce(
             # same name is the run's: what the run describes is kept under it.
             prefix = target if target is not None else project_dir.relative_to(repo_root).as_posix()
             for document in index.documents:
-                path = (
-                    document.relative_path if prefix == "."
-                    else f"{prefix}/{document.relative_path}"
-                )
+                if prefix == ".":
+                    path = document.relative_path
+                elif not document.relative_path and (repo_root / prefix).is_file():
+                    # A file scope path: the producer states the file's own document
+                    # with an empty path, and the file is that document.
+                    path = prefix
+                else:
+                    path = f"{prefix}/{document.relative_path}"
                 documents.append((path, document))
             external_symbols.extend((prefix, information) for information in index.external_symbols)
 
