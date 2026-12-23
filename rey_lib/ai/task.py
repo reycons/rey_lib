@@ -93,6 +93,12 @@ class AITask:
             Claude Agent SDK. Required: a task reaches one engine.
         execution_mechanism: How that engine is run, as its governed row
             states it: ``pydantic_ai`` or ``claude_agent_sdk`` (backlog 1136).
+        engine_key, provider, model: The catalogue identity of that engine, as its
+            governed row states it when this task was hydrated (#2497, #2498): the
+            engine's key, its provider, and its model's catalogue name -- which is
+            not ``model_identifier`` for a Pydantic AI engine. What this task ran,
+            kept with it, so what is recorded is never the profile as it stands
+            later. Empty where the row states none.
         base_url: Where that engine is reached; empty is the provider default.
         credential_ref: A reference to the engine's credential, never the value.
         timeout_seconds: How long one call may take; ``None`` is the default.
@@ -168,6 +174,9 @@ class AITask:
     effort: str = ""
     model_identifier: str
     execution_mechanism: str = "pydantic_ai"
+    engine_key: str = ""
+    provider: str = ""
+    model: str = ""
     base_url: str = ""
     credential_ref: str = ""
     #: What the engine's profile declares about its Pydantic AI model (#2130): applied
@@ -555,6 +564,10 @@ class AITask:
             # The column's own default where a row predates it, so a hydrated
             # engine runs exactly as its row states.
             execution_mechanism=str(engine.get("execution_mechanism") or "pydantic_ai"),
+            # The engine's catalogue identity, as the row states it (#2497, #2498).
+            engine_key=str(engine.get("engine_key") or ""),
+            provider=str(engine.get("provider") or ""),
+            model=str(engine.get("model") or ""),
             base_url=str(engine.get("base_url") or ""),
             credential_ref=str(engine.get("credential_ref") or ""),
             model_profile=cls._model_profile(engine, key),

@@ -1532,6 +1532,7 @@ class AI:
                     execution=AIExecutionInfo(
                         execution_id=execution_id,
                         profile_id=task.profile_key,
+                        provider=task.provider,
                         model=task.model_identifier,
                         instruction_id=task.instruction_key,
                         started_at=started.isoformat(),
