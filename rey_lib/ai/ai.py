@@ -48,6 +48,7 @@ from rey_lib.ai.results import (
     AIUsage,
 )
 from rey_lib.ai.streaming import AIEvent, AIEventKind
+from rey_lib.ai.session import AISession
 from rey_lib.ai.task import AITask
 from rey_lib.ai.tools import AIToolCall, AIToolResult, AIToolSet, Operation
 from rey_lib.artifacts.envelope import (
@@ -469,16 +470,13 @@ class AI:
         # Each running execution's tries, by task id, under the same lock: what the
         # model answered each time and what became of it.
         self._attempts: dict[str, list[AIAttempt]] = {}
-        # The installation's AI settings (#1191, #1763): per installation, each
-        # scope's STATED values -- "default" and each task_key -- as freshly read
-        # from governed configuration, and only the explicit field edits made here,
-        # by scope. The settings are presented as the saved values with those edits;
-        # Save re-reads first and writes only the edited scopes. No task hydrates
+        # The installation's AI settings (#1191, #1763) are Control's, and the state of
+        # editing them -- the Workbench's selection and task, the unsaved edits -- is its
+        # holder's, the hosted object's. This AI keeps none: it answers what the settings
+        # are (``saved_settings``), whether an edit is offered (``offered_setting``), what a
+        # save must write (``settings_changes``) and what a Workbench task is made from
+        # (``workbench_choices``), each from Control's present answers. No task hydrates
         # from an unsaved edit.
-        self._workbench_selection: dict[str, str] = {}
-        self._workbench_tasks: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
-        self._governed_settings: dict[str, dict[str, dict[str, Any]]] = {}
-        self._setting_edits: dict[str, dict[str, dict[str, Any]]] = {}
         # EACH CONVERSATION'S ENGINE SESSION (#1725), by the conversation it continues --
         # or, for a retained stateless execution (task selection), by the name its
         # caller gave it. What the engine itself keeps is the engine's: a connected
@@ -487,7 +485,7 @@ class AI:
         # last conversation sequence the session has, and the runs it served.
         # Released when the engine changes, a request on it fails, its caller releases
         # it, or serving ends (release_sessions).
-        self._sessions: dict[Any, dict[str, Any]] = {}
+        self._sessions: dict[Any, AISession] = {}
         # THE CONDENSATION TASK HELD PER INSTALLATION (#2091): one held task, rehydrated
         # against the saved configuration for each segment it condenses.
         self._condensers: dict[str, str] = {}
@@ -497,7 +495,8 @@ class AI:
         # first held Claude session is.
         self._loop: Any = None
 
-    def projection(self, control: Any, installation: str) -> dict[str, Any]:
+    def projection(self, control: Any, installation: str, *, workbench_scope: str = "",
+                   edits: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
         """What this AI offers an installation, as plain data (backlog 1041).
 
         Every section is read from the governed AI configuration through
@@ -506,14 +505,20 @@ class AI:
         The tasks its governed configuration offers, in configured order, each as
         its key, its label and whether it is composed before it runs; the enabled
         engines and the instructions a task's choices may name (backlog 1047,
-        D2); and ``settings``, the defaults and each configured task as this
-        session holds them, with the edits and the Save they declare (#1191).
+        D2); and ``settings``, the defaults and each configured task as saved,
+        with the ``edits`` its holder has made and the Save they declare (#1191).
+
+        Args:
+            workbench_scope: The scope the holder's Workbench is selected on: a
+                task_key, or "" for Default.
+            edits: The holder's unsaved edits, by scope and field, each value as
+                :meth:`offered_setting` gave it. None or empty: nothing is edited.
         """
         configuration = control.ai_configuration(installation)
         engines = control.ai_engine_profiles(installation)
         instructions = control.ai_instructions()
-        saved = self._settings_of(control, installation, configuration)
-        stated = self._edited_settings(installation, saved)
+        saved = _stated_scopes(configuration)
+        stated = self._with_edits(saved, edits)
         tasks = [
             {
                 "task_key": str(row.get("task_key") or ""),
@@ -526,7 +531,7 @@ class AI:
         ]
         return {
             "workbench": {
-                "scope": self._workbench_selection.get(installation, _DEFAULT_SCOPE),
+                "scope": workbench_scope or _DEFAULT_SCOPE,
                 "select": {"role": {"act": "select", "on": "task"},
                            "command": {"command": "select_task"}, "inputs": {"scope": ["scope"]}},
                 "open": {"role": {"act": "open", "on": "workbench"},
@@ -665,20 +670,26 @@ class AI:
 
     # -- the installation's AI settings (#1191) -----------------------------
 
-    def select_workbench_task(self, control: Any, installation: str, scope: str = "") -> None:
-        """Select the configured task for this AI's Workbench; unset means Default.
+    def selectable_scope(self, control: Any, installation: str, scope: str = "") -> str:
+        """The scope a Workbench may be selected on: the task_key, or Default for unset.
 
         Only a selectable task (#2093: its definition says so) may be selected; an
-        internal one still runs when named explicitly, never by this selection.
+        internal one still runs when named explicitly, never by this selection. The
+        AI keeps no selection: its holder does, and asks here whether one is offered.
+
+        Raises:
+            AISelectionError: when the installation holds no such scope, or the task
+                is not offered for selection.
         """
         scope = scope or _DEFAULT_SCOPE
-        if scope not in self._settings_of(control, installation):
+        configuration = control.ai_configuration(installation)
+        if scope not in _stated_scopes(configuration):
             raise AISelectionError(f"This installation's AI settings hold no scope {scope!r}.")
         if scope != _DEFAULT_SCOPE and any(
                 str(row.get("task_key") or "") == scope and row.get("is_selectable") is False
-                for row in control.ai_configuration(installation)):
+                for row in configuration):
             raise AISelectionError(f"AI task {scope!r} is not offered for selection.")
-        self._workbench_selection[installation] = scope
+        return scope
 
     # -- engine sessions (#1725, #1737) ----------------------------------------
 
@@ -691,7 +702,7 @@ class AI:
         with self._sessions_lock:
             held = self._sessions.get(conversation)
         if held is not None:
-            with held["lock"]:
+            with held.lock:
                 self._release_session(conversation, held)
 
     def release_sessions(self) -> None:
@@ -702,7 +713,7 @@ class AI:
         with self._sessions_lock:
             held = list(self._sessions.items())
         for key, session in held:
-            with session["lock"]:
+            with session.lock:
                 self._release_session(key, session)
         with self._sessions_lock:
             loop, self._loop = self._loop, None
@@ -710,7 +721,7 @@ class AI:
             loop.close()
 
     def _session(self, task: AITask, conversation: AIConversation | None,
-                 retained: str) -> dict[str, Any] | None:
+                 retained: str) -> AISession | None:
         """The engine session this execution continues, made where there is none.
 
         Kept per conversation, or per retained name where the engine has a session to
@@ -731,65 +742,24 @@ class AI:
         stale = None
         with self._sessions_lock:
             held = self._sessions.get(key)
-            if held is not None and self._session_replacement(held, engine) is not None:
+            if held is not None and held.replacement(engine) is not None:
                 stale = self._sessions.pop(key)
                 held = None
             if held is None:
-                held = {
-                    "engine": engine,
-                    "stateless": conversation is None,
-                    "lock": threading.Lock(),
-                    # The last conversation sequence the session has; None until it is
-                    # established, so its first request is given Rey's history.
-                    "seen": None,
-                    "runs": set(),
-                    # The instructions last carried in the session; None before any.
-                    "instructions": None,
-                    # The context the engine reported holding after its last model call
-                    # (#2078); None until it has reported.
-                    "context_tokens": None,
-                    "client": None,
-                    "session_id": "",
-                    "connected": None,
-                    "toolset": None,
-                }
+                held = AISession(engine, stateless=conversation is None)
                 self._sessions[key] = held
         if stale is not None:
-            with stale["lock"]:
+            with stale.lock:
                 self._disconnect(stale)
         return held
 
     @staticmethod
-    def _session_replacement(held: Mapping[str, Any], engine: Any,
-                             need: Mapping[str, Any] | None = None) -> str | None:
-        """Why a held engine session is replaced rather than continued; None to keep it.
-
-        THE ONE DECISION (#1847): an engine session is disposable -- Rey owns the
-        conversation and recreates the session from Rey-prepared context whenever its
-        retained context is no longer what Rey would give. Another engine; or, for a
-        session in use, ``need`` (``_held_need``): the context the engine reports it
-        holds -- tool traffic included -- with the whole next request no longer fits the
-        budget (#2078), or the held context is unknown, so it cannot be shown to fit. A
-        replaced conversation (New, Select) releases its sessions itself (#2060, #2061).
-        An unset capacity never reaches here: the request was refused (#2079).
-        """
-        if held["engine"] != engine:
-            return "engine"
-        if need is None or held["seen"] is None:
-            return None
-        if need["budget_tokens"] is None or need["request"]["tokens"] is None:
-            return None
-        if need["held_context"] is None:
-            return "context unknown"
-        return "budget" if need["needed_tokens"] > need["budget_tokens"] else None
-
-    @staticmethod
-    def _held_need(task: AITask, session: Mapping[str, Any], request: str) -> dict[str, Any]:
+    def _held_need(task: AITask, session: AISession, request: str) -> dict[str, Any]:
         """What continuing a held session takes (#2078): the context the engine reported it
         holds after its last model call, and the whole next request as delivered,
         estimated through the one path (``_estimate``), against the request budget
         (``_budget``). The engine's count and Rey's estimate are stated as each."""
-        held = session.get("context_tokens")
+        held = session.context_tokens
         asked = AI._estimate(task, len(request))
         budget = AI._budget(task)
         return {"held_context": (None if held is None
@@ -798,13 +768,12 @@ class AI:
                 "needed_tokens": (None if held is None or asked["tokens"] is None
                                   else int(held) + asked["tokens"])}
 
-    def _renew(self, session: dict[str, Any]) -> None:
+    def _renew(self, session: AISession) -> None:
         """Replace a held engine session in place (#2078): its client ended, nothing of it
         resumed, the next request establishing it again from Rey's prepared context. The
         conversation and the session's lock are untouched. The caller holds the lock."""
         self._disconnect(session)
-        session.update(seen=None, runs=set(), instructions=None, session_id="",
-                       connected=None, context_tokens=None)
+        session.renewed()
 
     @staticmethod
     def _keeps_session(task: AITask) -> bool:
@@ -981,7 +950,7 @@ class AI:
         produced["duration_ms"] = round((time.monotonic() - started) * 1000, 1)
         return produced
 
-    def _continuing(self, task: AITask, conversation: AIConversation, session: dict[str, Any],
+    def _continuing(self, task: AITask, conversation: AIConversation, session: AISession,
                     prompt: str, toolset: AIToolSet, runtime: Any = None,
                     run_log: Any = None,
                     ) -> tuple[str, int, dict[str, Any]]:
@@ -1009,7 +978,7 @@ class AI:
                                         (time.monotonic() - started) * 1000, 1)}
         if task.execution_mechanism == "claude_agent_sdk":
             instructions = task.task_instructions()
-            if instructions != session["instructions"]:
+            if not session.carries(instructions):
                 parts.append(_GOVERNING.format(instructions or "(none)"))
                 # Measured, not changed (#2043): what the governing block took.
                 supplied["governing_characters"] = len(parts[-1])
@@ -1017,7 +986,7 @@ class AI:
         # rest of the request takes, as delivered, and what remains for the conversation.
         budget = AI._request_budget(
             task, toolset, parts, prompt,
-            conversing=task.execution_mechanism == "claude_agent_sdk" and not session["stateless"])
+            conversing=task.execution_mechanism == "claude_agent_sdk" and not session.stateless)
         supplied["budget"] = budget
         # REQUIRED CAPACITY (#2079): a conversation request is never run on a capacity
         # it cannot state -- never read as unlimited, never a default. What the profile
@@ -1055,7 +1024,7 @@ class AI:
         # model one (#2085).
         retrieve_with = next((tool.name for tool in toolset.tools()
                               if tool.capability_key == RETRIEVAL_CAPABILITY), None)
-        if condenser is not None and (session["seen"] is None
+        if condenser is not None and (not session.established
                                       or not AI._keeps_session(task)):
             # STABLE SEGMENTS FIRST (#2090): the complete ones after the last stored
             # boundary, at the condensation task's configured size, measured through the
@@ -1077,7 +1046,7 @@ class AI:
         # A NEW SESSION, OR AN ENGINE THAT KEEPS NOTHING BETWEEN REQUESTS (#2077), is given
         # the context Rey prepares -- every request, for a stateless engine -- never an
         # update relying on what an engine kept.
-        if session["seen"] is None or not AI._keeps_session(task):
+        if not session.established or not AI._keeps_session(task):
             if history:
                 # Rey chooses what the session is given (#1847): AIConversation.prepare,
                 # within the conversation budget, each candidate measured as delivered,
@@ -1108,10 +1077,7 @@ class AI:
                                         for one in offered.get("omissions") or []]})
                 budget["applied"] = remaining is not None
         else:
-            unseen = [{key: one.get(key) for key in ("sequence", "role", "content", "run_id")}
-                      for one in history
-                      if int(one.get("sequence") or 0) > session["seen"]
-                      and str(one.get("run_id")) not in session["runs"]]
+            unseen = session.unseen(history)
             if unseen:
                 parts.append(_UPDATE.format(json.dumps(unseen, indent=2, default=str)))
                 supplied.update(supplied="update", messages=len(unseen),
@@ -1123,16 +1089,13 @@ class AI:
         return "\n\n".join(parts), seen, supplied
 
     @staticmethod
-    def _continued(task: AITask, session: dict[str, Any], seen: int | None) -> None:
+    def _continued(task: AITask, session: AISession, seen: int | None) -> None:
         """What a session now has: the conversation as it stood, this run, and -- on an
         engine whose session carries them -- the task's instructions it was given."""
-        session["seen"] = seen
-        session["runs"].add(task.run_id)
-        if task.execution_mechanism == "claude_agent_sdk":
-            session["instructions"] = task.task_instructions()
-        session.pop("delivered", None)
+        session.continued(seen, task.run_id,
+                          task.task_instructions() if AI._keeps_session(task) else None)
 
-    def _release_session(self, key: Any, session: dict[str, Any]) -> None:
+    def _release_session(self, key: Any, session: AISession) -> None:
         """Forget ``session`` under ``key`` and end what its engine holds for it.
 
         The caller holds the session's lock.
@@ -1142,9 +1105,9 @@ class AI:
                 del self._sessions[key]
         self._disconnect(session)
 
-    def _disconnect(self, session: dict[str, Any]) -> None:
+    def _disconnect(self, session: AISession) -> None:
         """End a held Claude client, on the loop it lives on."""
-        client, session["client"] = session.get("client"), None
+        client = session.release_client()
         if client is None or self._loop is None:
             return
         from claude_agent_sdk import ClaudeSDKError
@@ -1164,54 +1127,22 @@ class AI:
                 self._loop = Loop()
             return self._loop
 
-    def workbench_scope(self, installation: str) -> str:
-        """The scope this AI's Workbench is selected on: a task_key, or "" for Default."""
-        scope = self._workbench_selection.get(installation, _DEFAULT_SCOPE)
-        return "" if scope == _DEFAULT_SCOPE else scope
+    def saved_settings(self, control: Any, installation: str) -> dict[str, dict[str, Any]]:
+        """The installation's saved settings, by scope, freshly read (#1763).
 
-    def workbench_task(self, control: Any, installation: str,
-                       profile_key: str = "") -> AITask:
-        """The selected live task, with the saved settings; an unsaved edit never reaches it.
-
-        The AI owns selection, default fallback, resolution and task lifetime.
-        Reopening retains the task's identity and prompt. Changed settings edit
-        that task through the existing hydration boundary; unrelated tasks stay as-is.
-
-        ``profile_key`` is the Workbench's explicit engine (#1741), or "" for none.
-        The scope's engine is never made a choice: it resolves at its own level, so
-        with no explicit engine the task's saved engine, else the installation's
-        saved default, applies. An unsaved engine edit never does (#1760); a save
-        does, on the held task too.
+        Each scope's STATED values -- "default" and each task_key -- as Control holds
+        them now. Nothing is remembered: the answer is Control's at this call.
         """
-        scope = self._workbench_selection.get(installation, _DEFAULT_SCOPE)
-        effective = _effective(self._settings_of(control, installation), scope)
-        choices = {choice: effective[field] for field, choice in _CHOICE_OF_SETTING.items()
-                   if field != "profile_id"}
-        choices["profile_key"] = str(profile_key or "")
-        # What the held task was made from: its choices and the saved engines it
-        # resolved, so a change of either -- a save -- edits it.
-        made = {"choices": dict(choices), "engines": self._saved_engines(installation)}
-        key = (installation, scope)
-        held = self._workbench_tasks.get(key)
-        if held is None:
-            task = self.hydrate_task(control, installation,
-                                     task_key="" if scope == _DEFAULT_SCOPE else scope, **choices)
-        else:
-            task = self.task(held[0])
-            if task is None:
-                raise AISelectionError(f"This session holds no AI task {held[0]!r}.")
-            if held[1] != made:
-                task = self.rehydrate_task(control, task.id, choices)
-        self._workbench_tasks[key] = (task.id, made)
-        return task
+        return _stated_scopes(control.ai_configuration(installation))
 
-    def set_setting(self, control: Any, installation: str, scope: str, field: str,
-                    value: Any) -> None:
-        """Record one explicit edit of one setting of one scope.
+    def offered_setting(self, control: Any, installation: str, scope: str, field: str,
+                        value: Any) -> Any:
+        """One edit of one setting of one scope, validated: the value as it would be kept.
 
-        Nothing is written: Save persists the edits. An empty value is no value --
-        for a task, inheritance of the default. An unsaved edit never reaches a
-        task or execution (#1763); only its save does.
+        Nothing is recorded and nothing written: the holder of the edit keeps it, and
+        a save persists it. An empty value is no value -- for a task, inheritance of
+        the default. An unsaved edit never reaches a task or execution (#1763); only
+        its save does.
 
         Raises:
             AIRequestError: when the field is not an editable setting, or the
@@ -1221,71 +1152,70 @@ class AI:
         """
         if field not in _EDITABLE_SETTINGS:
             raise AIRequestError(f"AI settings take no editable field {field!r}.")
-        scopes = self._settings_of(control, installation)
-        if scope not in scopes:
+        if scope not in self.saved_settings(control, installation):
             raise AISelectionError(f"This installation's AI settings hold no scope {scope!r}.")
         if scope != _DEFAULT_SCOPE and field in _DEFAULT_ONLY_SETTINGS:
             raise AIRequestError("Temperature is set on the installation's defaults; "
                                  "every task inherits it.")
         if field == "max_turns" and scope == _DEFAULT_SCOPE and AITask.turn_limit(value) is None:
             raise AIRequestError("The default maximum AI turns must be a positive integer.")
-        offered = self._offered_setting(control, installation, field, value)
-        self._setting_edits.setdefault(installation, {}).setdefault(scope, {})[field] = offered
+        return self._offered_setting(control, installation, field, value)
 
-    def save_settings(self, control: Any, installation: str) -> None:
-        """Persist the explicit edits over freshly read settings, then re-read them.
+    def settings_changes(self, control: Any, installation: str,
+                         edits: Mapping[str, Mapping[str, Any]],
+                         ) -> dict[str, dict[str, Any]]:
+        """What saving ``edits`` must write: each changed scope's STATED values, by column.
 
-        The saved settings are read again first, so a scope's values are what is
-        saved now with only the fields edited here changed. Only a scope with an
-        edit that differs from them is written, and each with exactly its stated
-        values: an inherited task value is written as NULL, never as the default
-        it resolves to. Every edited value is validated again before anything is
-        written.
+        The saved settings are read afresh, so a scope's values are what is saved now
+        with only the fields edited changed. Only a scope with an edit that differs
+        from them appears, and each with exactly the values stated: an inherited task
+        value is written as NULL, never as the default it resolves to. Every edited
+        value is validated again before anything is answered, so a refusal precedes
+        any write. The holder writes the answer through Control (the default scope
+        through ``update_ai_installation_defaults``, a task through
+        ``update_ai_installation_task``) and then drops its edits.
 
         Raises:
-            AIRequestError, AISelectionError: as :meth:`set_setting` does, before
-                any write.
+            AIRequestError, AISelectionError: as :meth:`offered_setting` does.
         """
-        governed = self._settings_of(control, installation)
-        edits = self._setting_edits.get(installation) or {}
+        governed = self.saved_settings(control, installation)
         for scope, fields in edits.items():
             if scope not in governed:
                 raise AISelectionError(
                     f"This installation's AI settings hold no scope {scope!r}.")
             for field, value in fields.items():
-                self._offered_setting(control, installation, field, value)
-        scopes = self._edited_settings(installation, governed)
-        changed = [scope for scope in edits if scopes[scope] != governed[scope]]
-        for scope in changed:
-            # Only the fields edited here, as this AI holds them (#1763); what a value
-            # means as stored, inheritance included, is the database's.
-            changes = {_SETTING_SAVED_AS[field]: value for field, value in edits[scope].items()}
-            logger.debug("saving AI settings %s for installation %s", scope, installation)
-            if scope == _DEFAULT_SCOPE:
-                control.update_ai_installation_defaults(installation, changes)
-            else:
-                control.update_ai_installation_task(installation, scope, changes)
-        self._setting_edits.pop(installation, None)
-        self._settings_of(control, installation)
+                self.offered_setting(control, installation, scope, field, value)
+        stated = self._with_edits(governed, edits)
+        return {scope: {_SETTING_SAVED_AS[field]: value for field, value in fields.items()}
+                for scope, fields in edits.items() if stated[scope] != governed[scope]}
 
-    def _settings_of(self, control: Any, installation: str,
-                     configuration: Iterable[Mapping[str, Any]] | None = None,
-                     ) -> dict[str, dict[str, Any]]:
-        """The installation's saved settings, by scope, freshly read (#1763).
+    def workbench_choices(self, control: Any, installation: str, scope: str = "",
+                          profile_key: str = "") -> tuple[dict[str, Any], dict[str, str]]:
+        """What a Workbench task is hydrated with on ``scope``, and what it resolved from.
 
-        ``configuration`` is the installation's rows where the caller has them
-        already (``projection``), so the one read is not repeated.
+        The first is the choices -- the scope's effective saved settings, plus the
+        Workbench's explicit engine ``profile_key`` (#1741), or "" for none; the
+        scope's own engine is never made a choice: it resolves at its own level, so
+        with no explicit engine the task's saved engine, else the installation's saved
+        default, applies. An unsaved engine edit never does (#1760); a save does. The
+        second is the saved engines by scope, so a holder that compares both with what
+        its held task was made from knows that a save changed it and re-hydrates it.
+        The holder owns the task, its lifetime and which scope is selected.
         """
-        rows = control.ai_configuration(installation) if configuration is None else configuration
-        governed = _stated_scopes(rows)
-        self._governed_settings[installation] = governed
-        return governed
+        governed = self.saved_settings(control, installation)
+        effective = _effective(governed, scope or _DEFAULT_SCOPE)
+        choices = {choice: effective[field] for field, choice in _CHOICE_OF_SETTING.items()
+                   if field != "profile_id"}
+        choices["profile_key"] = str(profile_key or "")
+        engines = {name: str(values.get("profile_id") or "") for name, values in governed.items()}
+        return choices, engines
 
-    def _edited_settings(self, installation: str,
-                         saved: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-        """The saved settings with only the explicit edits made here applied."""
+    @staticmethod
+    def _with_edits(saved: Mapping[str, Mapping[str, Any]],
+                    edits: Mapping[str, Mapping[str, Any]] | None) -> dict[str, dict[str, Any]]:
+        """The saved settings with only the explicit ``edits`` applied; neither is changed."""
         stated = deepcopy(dict(saved))
-        for scope, fields in (self._setting_edits.get(installation) or {}).items():
+        for scope, fields in (edits or {}).items():
             if scope in stated:
                 stated[scope].update(fields)
         return stated
@@ -1317,17 +1247,6 @@ class AI:
         if field == "connection" and chosen not in self._connections:
             raise AISelectionError(f"No connection is offered to AI as {chosen!r}.")
         return chosen
-
-    def _saved_engines(self, installation: str) -> dict[str, str]:
-        """The engines this session last read as saved, by scope (#1760).
-
-        What a held Workbench task resolved its engine from, so a save that
-        changes one re-resolves it; a task's empty value inherits the default.
-        Unsaved edits are not read.
-        """
-        governed = self._governed_settings.get(installation) or {}
-        return {scope: str(values.get("profile_id") or "")
-                for scope, values in governed.items()}
 
     def execute_task(
         self,
@@ -1478,7 +1397,7 @@ class AI:
             started = datetime.now(timezone.utc)
             if session is not None:
                 # One execution at a time on a session: a request continues the one before.
-                session["lock"].acquire()
+                session.lock.acquire()
             try:
                 steps = {
                     "pydantic_ai": self._run_pydantic_ai,
@@ -1507,7 +1426,7 @@ class AI:
                         seen = None
                         if session is not None and conversation is not None:
                             asked = prompt
-                            was_held = session["seen"] is not None
+                            was_held = session.established
                             prompt, seen, supplied = self._continuing(
                                 task, conversation, session, asked, toolset, runtime, run_log)
                             if AI._keeps_session(task):
@@ -1516,7 +1435,7 @@ class AI:
                                 # session is replaced and established again from the context
                                 # Rey prepares -- never history resent into a held session.
                                 need = AI._held_need(task, session, prompt)
-                                reason = AI._session_replacement(session, session["engine"], need)
+                                reason = session.replacement(session.engine, need)
                                 if reason is not None:
                                     self._renew(session)
                                     prompt, seen, supplied = self._continuing(
@@ -1543,7 +1462,7 @@ class AI:
                                     conversing=(task.execution_mechanism == "claude_agent_sdk"
                                                 and session is not None
                                                 and conversation is not None
-                                                and not session["stateless"]))),
+                                                and not session.stateless))),
                             }))
                     except BaseException:
                         # A FAILED REQUEST ENDS ITS SESSION ONLY WHERE THE SESSION IS GONE
@@ -1553,10 +1472,10 @@ class AI:
                         # session as the engine keeps it, with the request in it where it was
                         # delivered.
                         if session is not None:
-                            if session.pop("broken", False):
+                            if session.take_breakage():
                                 self._release_session(conversation if conversation is not None
                                                       else retained, session)
-                            elif conversation is not None and session.pop("delivered", False):
+                            elif conversation is not None and session.take_delivery():
                                 self._continued(task, session, seen)
                         raise
                     if session is not None and conversation is not None:
@@ -1631,7 +1550,7 @@ class AI:
                 return result
             finally:
                 if session is not None:
-                    session["lock"].release()
+                    session.lock.release()
         finally:
             with self._running_lock:
                 del self._running[task.id]
@@ -1884,7 +1803,7 @@ class AI:
         token: Any,
         tell: Callable[[AIEvent], None] | None,
         execution_id: str,
-        session: dict[str, Any] | None = None,
+        session: AISession | None = None,
         streamed: bool = True,
     ) -> tuple[AIOutput, AIUsage, tuple[tuple[AIToolCall, ...], tuple[AIToolResult, ...]]]:
         """Run one execution through Pydantic AI: :meth:`execute_task`'s step.
@@ -2197,7 +2116,7 @@ class AI:
         token: Any,
         tell: Callable[[AIEvent], None] | None,
         execution_id: str,
-        session: dict[str, Any] | None = None,
+        session: AISession | None = None,
         streamed: bool = True,
     ) -> tuple[AIOutput, AIUsage, tuple[tuple[AIToolCall, ...], tuple[AIToolResult, ...]]]:
         """Run one execution through Claude tooling: :meth:`execute_task`'s step.
@@ -2265,12 +2184,12 @@ class AI:
             ) from missing
 
         structured = task.output.is_structured() and schema is not None
-        conversing = session is not None and not session["stateless"]
+        conversing = session is not None and not session.stateless
         if session is not None:
             # The calls of a held session are carried out by the current execution.
-            session["toolset"] = toolset
+            session.holds(toolset)
         tools = toolset.sdk_tools(
-            current=(lambda: session["toolset"]) if session is not None else None)
+            current=(lambda: session.toolset) if session is not None else None)
         system_prompt = ("\n\n".join(part for part in (
                              _SESSION_SYSTEM_PROMPT, task.system_wide_instructions()) if part)
                          if conversing else task.system_instructions() or None)
@@ -2329,7 +2248,7 @@ class AI:
             while True:
                 await client.query(message)
                 if session is not None:
-                    session["delivered"] = True
+                    session.mark_delivered()
                 outcome: Any = None
                 async for item in client.receive_response():
                     if isinstance(item, ResultMessage):
@@ -2367,7 +2286,7 @@ class AI:
                     engine_session["session_id"] = outcome.session_id
                 if session is not None and outcome.session_id:
                     # The engine's own session identity: what a reconnection resumes.
-                    session["session_id"] = outcome.session_id
+                    session.identified(outcome.session_id)
                 if outcome.is_error:
                     if outcome.subtype == "error_max_turns":
                         limited = AIExecutionError(f"AI task '{key}' reached a usage limit.")
@@ -2470,7 +2389,7 @@ class AI:
                     held = [call.get(name) for name in ("input_tokens", "cache_read_tokens",
                                                          "cache_write_tokens", "output_tokens")]
                     if None not in held:
-                        session["context_tokens"] = sum(int(one) for one in held)
+                        session.context_reported(sum(int(one) for one in held))
                 for block in item.content or ():
                     if isinstance(block, ToolUseBlock):
                         call["tool_requests"] += 1
@@ -2519,12 +2438,12 @@ class AI:
 
         async def continued() -> tuple[AIOutput, AIUsage]:
             """The held session's next execution, reconnected where its connection changed."""
-            client = session["client"]
-            if client is None or session["connected"] != connection:
+            client = session.client
+            if client is None or session.connected != connection:
                 if client is not None:
-                    session["client"] = None
+                    session.release_client()
                     await client.disconnect()
-                resumed = "" if session["stateless"] else session["session_id"]
+                resumed = "" if session.stateless else session.session_id
                 engine_session.update(
                     state="resumed" if resumed else "established",
                     reason="connection changed" if client is not None else "no held client")
@@ -2533,8 +2452,8 @@ class AI:
                 client = ClaudeSDKClient(
                     options=replace(options, resume=resumed) if resumed else options)
                 await client.connect()
-                session["client"], session["connected"] = client, connection
-            elif session["stateless"]:
+                session.connect(client, connection)
+            elif session.stateless:
                 # A stateless session starts each execution from its system prompt.
                 engine_session["state"] = "cleared"
                 await client.query(_CLEAR)
@@ -2553,7 +2472,7 @@ class AI:
             "session %s)",
             key, task.model_identifier, task.instruction_key or "(none)",
             "structured" if structured else "text",
-            "none" if session is None else "held" if session["client"] is not None else "new",
+            "none" if session is None else "held" if session.client is not None else "new",
         )
         try:
             output, used = (asyncio.run(run()) if session is None
@@ -2567,7 +2486,7 @@ class AI:
         except (CLIConnectionError, ProcessError) as error:
             if session is not None:
                 # The CLI's process or its connection is gone: so is the session.
-                session["broken"] = True
+                session.mark_broken()
             unreached = AIProviderError(
                 f"The engine for AI task '{key}' refused or could not be reached.",
                 cause=error,
@@ -2578,7 +2497,7 @@ class AI:
         except Exception as unexpected:
             if session is not None and not isinstance(unexpected, AIError):
                 # A failure Rey cannot place leaves the session in a state it cannot know.
-                session["broken"] = True
+                session.mark_broken()
             # Any other failure keeps what the completed queries measured, unless it
             # already carries its own (#1748 S2); it is raised unchanged.
             if getattr(unexpected, "usage", None) is None:

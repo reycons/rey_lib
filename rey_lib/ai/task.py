@@ -24,13 +24,14 @@ It resolves no configuration and executes no AI. Explicit Save delegates text wr
 
 from __future__ import annotations
 
+import json
 import uuid
 import re
 from pathlib import Path
 
 import yaml
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
 from typing import Any, ClassVar, Mapping, Sequence, get_args
 
@@ -185,7 +186,9 @@ class AITask:
     contract_key: str = ""
     contract_version: str = ""
     contract_body: str = ""
-    output_schema: dict[str, Any] | None = None
+    #: The shape the contract requires, held as its JSON text (V11) so that no reader
+    #: can change what the task will execute; :attr:`output_schema` decodes it afresh.
+    output_schema_json: str | None = field(default=None, init=False)
     #: The shared instructions that apply to this task (#1337), in the order its
     #: installation states (ai.ai_installation_vw.instructions): each record its
     #: instruction_key, contract_key, contract_version and body. They come before
@@ -238,8 +241,25 @@ class AITask:
     refusal: str = field(default="", init=False)
     run_id: str = field(default="", init=False)
 
-    def __post_init__(self) -> None:
-        """Refuse a unit of work that names no engine."""
+    def _decoded_output_schema(self) -> dict[str, Any] | None:
+        """The shape the contract requires, when it states one: a copy decoded from the held
+        JSON text on every read, so changing it changes nothing the task will execute."""
+        if self.output_schema_json is None:
+            return None
+        return json.loads(self.output_schema_json)
+
+    #: Read as a property, and still accepted by the constructor as it always was: the
+    #: keyword is an init-only name whose default is this read-only property, which
+    #: ``__post_init__`` recognises as "not given" and otherwise stores as JSON text.
+    output_schema: InitVar[dict[str, Any] | None] = property(_decoded_output_schema)
+
+    def __post_init__(self, output_schema: Any) -> None:
+        """Take the output schema keyword as stored text, then refuse a task with no engine."""
+        if not isinstance(output_schema, property):
+            object.__setattr__(
+                self, "output_schema_json",
+                None if output_schema is None
+                else json.dumps(output_schema, separators=(",", ":"), ensure_ascii=False))
         if not str(self.model_identifier or "").strip():
             raise AIConfigurationError(
                 f"AI task '{self.task_key or '(default)'}' names no engine."
@@ -1029,3 +1049,4 @@ class AITask:
             raise AttributeError(f"AITask facts are fixed: {', '.join(sorted(facts))}")
         for name, value in lifecycle.items():
             object.__setattr__(self, name, value)
+
