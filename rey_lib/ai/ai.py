@@ -2168,7 +2168,6 @@ class AI:
                 AssistantMessage,
                 ClaudeAgentOptions,
                 ClaudeSDKClient,
-                ClaudeSDKError,
                 CLIConnectionError,
                 CLINotFoundError,
                 ProcessError,
@@ -2325,7 +2324,13 @@ class AI:
             """The engine's own reading of its execution context, or why it gave none."""
             try:
                 stated = await client.get_context_usage()
-            except ClaudeSDKError as error:
+            # A MEASUREMENT NEVER DECIDES THE OUTCOME (#2352 F5/V08). The SDK raises a plain
+            # Exception, not a ClaudeSDKError, when the control request behind this reading
+            # times out. Exception is caught here, and only here, by the owner's
+            # authorization (2026-12-23): a failed reading is unavailable, and the
+            # execution's own outcome stands. BaseException is never caught: a task
+            # cancellation is not suppressed.
+            except Exception as error:  # noqa: BLE001 -- the authorized measurement boundary
                 return {"unavailable": str(error)}
             return {ours: stated.get(theirs) for theirs, ours in _CONTEXT_STATED.items()}
 
