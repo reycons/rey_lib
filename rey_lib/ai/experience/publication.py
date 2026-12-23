@@ -34,20 +34,46 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final, Iterable, Mapping
 
+from rey_lib.ai.experience.reconciliation import (
+    CONSOLIDATE,
+    INTRODUCE,
+    INVALIDATE,
+    LEAVE,
+    REFUSE,
+    VALIDATE,
+    Reconciled,
+)
+from rey_lib.ai.experience.verification import (
+    REJECTED,
+    VALIDATED,
+    VerificationSubject,
+    VerifiedLesson,
+)
 from rey_lib.db.database_objects import DatabaseObjectIdentity, DatabaseTable
 from rey_lib.db.procedure_map import ProcedureMap
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs import AppLogger
 
 __all__ = [
-    "ExperienceIdentity", "ExperiencePublisher", "PublicationError",
+    "ExperienceIdentity", "ExperienceProvenance", "ExperiencePublisher",
+    "PublicationError",
     "StagedCodeEvidence", "StagedDependency", "StagedEvidence", "StagedExperience",
     "StagedGeneration",
 ]
 
 _logger = AppLogger(__name__)
+
+#: The recording acts, the knowledge level and the claim kinds staged as code evidence.
+_EXTRACTION: Final = "extraction"
+_VALIDATION_ACT: Final = "validation"
+_KNOWLEDGE: Final = "knowledge"
+_CLAIM_KINDS: Final = {"db_member_present": "db_member", "db_member_absent": "db_member_absent"}
+_OPPOSITE: Final = {"db_member_present": "db_member_absent", "db_member_absent": "db_member_present"}
+
+#: One claim as what it asserts.
+_Claim = tuple[str, str, str]
 
 #: The map these routines are bound in, and the bindings. Named once.
 _MAP = "control"
@@ -175,6 +201,18 @@ class StagedGeneration:
     recording_act: str
     recording_run_manifest_id: int | None = None
     experiences: tuple[StagedExperience, ...] = field(default_factory=tuple)
+    submitted_by_user_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ExperienceProvenance:
+    """Where the lessons came from: the extraction's task run, task and contract."""
+
+    task_run_id: int | None
+    ai_task_id: int | None
+    ai_contract_id: int | None
+    generator: str
+    generated_ts: Any
     submitted_by_user_id: int | None = None
 
 
@@ -314,6 +352,176 @@ class ExperiencePublisher:
             for one in generation.experiences
             for item in one.dependencies
         ])
+
+    @staticmethod
+    def reconcile(lessons: Iterable[VerifiedLesson],
+                  existing: Iterable[Mapping[str, Any]]) -> tuple[Reconciled, ...]:
+        """Each verified lesson's change to the subject's experience, by the rules stated in
+        ``rey_lib.ai.experience.reconciliation``.
+
+        Args:
+            lessons: The verifier's lessons for one subject.
+            existing: The subject's experience as ``Control.ai_experiences`` answers it.
+        """
+        rows = [dict(one) for one in existing]
+        recorded = {str(row.get("experience_key") or "") for row in rows}
+        authoritative = {
+            str(row.get("experience_key") or ""): row for row in rows
+            if row.get("is_authoritative") and row.get("validation_state") == VALIDATED
+            and row.get("staleness") == "current"
+        }
+        return tuple(ExperiencePublisher._decision(lesson, recorded, authoritative) for lesson in lessons)
+
+
+    @staticmethod
+    def _decision(lesson: VerifiedLesson, recorded: set[str],
+             authoritative: dict[str, dict[str, Any]]) -> Reconciled:
+        claims = {ExperiencePublisher._asserted(one) for one in lesson.verified_claims}
+        # What this lesson's verified claims contradict, whatever its own key.
+        contradicted = tuple(
+            int(row["ai_experience_id"]) for row in authoritative.values()
+            if any((_OPPOSITE.get(kind, ""), source, identity) in claims
+                   for kind, source, identity in map(ExperiencePublisher._asserted, row.get("verified_claims") or ()))
+        )
+        key = lesson.experience_key
+        if lesson.state != VALIDATED:
+            if key in recorded:
+                return Reconciled(lesson, LEAVE, "not validated: unverified claims never alter "
+                                                 "what is recorded")
+            if lesson.state == REJECTED:
+                return Reconciled(lesson, LEAVE, "a rejected proposal of a new key changes nothing")
+            return Reconciled(lesson, INTRODUCE, "a new key, recorded as a candidate")
+        if contradicted:
+            return Reconciled(lesson, INVALIDATE, "its verified claims contradict authoritative "
+                                                  "experience", invalidates=contradicted)
+        current = authoritative.get(key)
+        if current is None:
+            if key in recorded:
+                return Reconciled(lesson, VALIDATE, "the key has no authoritative experience yet")
+            return Reconciled(lesson, INTRODUCE, "a new key, validated by its claims")
+        if claims == {ExperiencePublisher._asserted(one) for one in current.get("verified_claims") or ()}:
+            return Reconciled(lesson, CONSOLIDATE, "the same verified claims as the authoritative "
+                                                   "experience", supports=int(current["ai_experience_id"]))
+        return Reconciled(lesson, REFUSE, "the same key with materially different verified claims "
+                                          "is never merged automatically")
+
+
+    @staticmethod
+    def _asserted(claim: Mapping[str, Any]) -> _Claim:
+        """A claim as what it asserts: its kind, source and identity."""
+        return (str(claim.get("kind") or ""), str(claim.get("source") or ""),
+                str(claim.get("identity") or ""))
+
+    @staticmethod
+    def generations_for(subject: VerificationSubject, decisions: Iterable[Reconciled],
+                        existing: Iterable[Mapping[str, Any]],
+                        provenance: ExperienceProvenance) -> tuple[StagedGeneration, ...]:
+        """The recording acts the decisions call for: an extraction, a validation, or both.
+
+        Args:
+            subject: The subject the lessons are about.
+            decisions: Reconciliation's decisions for its verified lessons.
+            existing: The subject's experience, as ``Control.ai_experiences`` answers it --
+                the rows an invalidation rejects.
+            provenance: The extraction's task run, task and contract.
+        """
+        by_id = {int(row["ai_experience_id"]): dict(row) for row in existing}
+        introduced: dict[str, StagedExperience] = {}
+        validated: dict[str, StagedExperience] = {}
+        decision_count = 0
+        for decision in decisions:
+            decision_count += 1
+            lesson = decision.lesson
+            if decision.action == INTRODUCE:
+                staged = ExperiencePublisher._experience(subject, lesson, provenance)
+                if staged is not None:
+                    introduced[lesson.experience_key] = staged
+            elif decision.action in (CONSOLIDATE, VALIDATE):
+                staged = ExperiencePublisher._experience(subject, lesson, provenance, supports=decision.supports)
+                if staged is not None:
+                    validated[lesson.experience_key] = staged
+            elif decision.action == INVALIDATE:
+                for target in decision.invalidates:
+                    row = by_id.get(int(target))
+                    if row is not None:
+                        key = str(row.get("experience_key") or "")
+                        validated[key] = ExperiencePublisher._rejection(subject, row, lesson, provenance)
+        if provenance.submitted_by_user_id is not None:
+            return (StagedGeneration(
+                generated_ts=provenance.generated_ts, generator=provenance.generator,
+                recording_act="submission", experiences=tuple(introduced.values()),
+                submitted_by_user_id=provenance.submitted_by_user_id,
+            ),) if len(introduced) == decision_count and introduced else ()
+        acts = ((_EXTRACTION, introduced), (_VALIDATION_ACT, validated))
+        return tuple(
+            StagedGeneration(generated_ts=provenance.generated_ts, generator=provenance.generator,
+                             recording_act=act, recording_run_manifest_id=provenance.task_run_id,
+                             experiences=tuple(staged.values()))
+            for act, staged in acts if staged
+        )
+
+
+    @staticmethod
+    def _experience(subject: VerificationSubject, lesson: VerifiedLesson,
+                    provenance: ExperienceProvenance,
+                    supports: int | None = None) -> StagedExperience | None:
+        """One verified lesson as a staged experience; None when nothing of it resolved."""
+        evidence: list[StagedEvidence] = []
+        code: list[StagedCodeEvidence] = []
+        for check in lesson.evidence:
+            if not check.resolved:
+                continue
+            kind = str(check.item.get("kind") or "")
+            if kind == "execution":
+                evidence.append(StagedEvidence("outcome", run_log_id=check.record_id))
+            elif kind == "message":
+                evidence.append(StagedEvidence("recommendation", message_id=check.record_id))
+            elif kind in ("db_object", "db_member"):
+                code.append(StagedCodeEvidence("recommendation", str(check.item.get("source") or ""),
+                                               str(check.item.get("identity") or ""), kind))
+        code.extend(ExperiencePublisher._claims(lesson.verified_claims))
+        if supports is not None:
+            evidence.append(StagedEvidence("validation", supporting_ai_experience_id=supports))
+        if not evidence and not code:
+            return None
+        return StagedExperience(
+            identity=ExperiencePublisher._identity(subject, lesson.experience_key),
+            experience_level=_KNOWLEDGE, statement=lesson.statement,
+            knowledge_kind=lesson.knowledge_kind, validation_state=lesson.state,
+            originating_run_manifest_id=provenance.task_run_id,
+            ai_task_id=provenance.ai_task_id, ai_contract_id=provenance.ai_contract_id,
+            evidence=tuple(evidence), code_evidence=tuple(code),
+        )
+
+
+    @staticmethod
+    def _rejection(subject: VerificationSubject, row: Mapping[str, Any], lesson: VerifiedLesson,
+                   provenance: ExperienceProvenance) -> StagedExperience:
+        """A rejected generation of the identity the lesson's verified claims contradict."""
+        return StagedExperience(
+            identity=ExperiencePublisher._identity(subject, str(row.get("experience_key") or "")),
+            experience_level=str(row.get("experience_level") or _KNOWLEDGE),
+            statement=str(row.get("statement") or ""),
+            knowledge_kind=str(row.get("knowledge_kind") or ""),
+            validation_state=REJECTED,
+            originating_run_manifest_id=provenance.task_run_id,
+            ai_task_id=provenance.ai_task_id, ai_contract_id=provenance.ai_contract_id,
+            code_evidence=tuple(ExperiencePublisher._claims(lesson.verified_claims)),
+        )
+
+
+    @staticmethod
+    def _claims(claims: Iterable[Mapping[str, Any]]) -> list[StagedCodeEvidence]:
+        """Verified claims as validation-role code evidence."""
+        return [StagedCodeEvidence("validation", str(one.get("source") or ""),
+                                   str(one.get("identity") or ""), _CLAIM_KINDS[str(one.get("kind"))])
+                for one in claims if str(one.get("kind")) in _CLAIM_KINDS]
+
+
+    @staticmethod
+    def _identity(subject: VerificationSubject, key: str) -> ExperienceIdentity:
+        return ExperienceIdentity(subject.installation_id, subject.application_id,
+                                  dict(subject.subject_identity), key)
 
     def _insert(self, table: str, columns: tuple[str, ...], rows: list[dict[str, Any]]) -> None:
         """Stage rows through the table's bulk insert."""

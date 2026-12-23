@@ -21,19 +21,19 @@ The rules (user, 2026-11-12):
   never alter what is recorded. A rejected proposal of a new key changes nothing.
 
 Claims are compared as what they assert -- kind, source and identity -- never by key
-or statement.
+or statement. ExperiencePublisher applies these rules (``reconcile``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Final, Iterable, Mapping
+from typing import Final
 
-from rey_lib.ai.experience.verification import REJECTED, VALIDATED, VerifiedLesson
+from rey_lib.ai.experience.verification import VerifiedLesson
 
 __all__ = [
     "CONSOLIDATE", "INTRODUCE", "INVALIDATE", "LEAVE", "REFUSE", "VALIDATE",
-    "Reconciled", "reconcile",
+    "Reconciled",
 ]
 
 INTRODUCE: Final = "introduce"
@@ -42,12 +42,6 @@ VALIDATE: Final = "validate"
 INVALIDATE: Final = "invalidate"
 REFUSE: Final = "refuse"
 LEAVE: Final = "leave"
-
-_OPPOSITE: Final = {"db_member_present": "db_member_absent", "db_member_absent": "db_member_present"}
-
-#: One claim as what it asserts.
-_Claim = tuple[str, str, str]
-
 
 @dataclass(frozen=True)
 class Reconciled:
@@ -60,59 +54,3 @@ class Reconciled:
     supports: int | None = None
     #: The authoritative experiences this lesson's verified claims contradict.
     invalidates: tuple[int, ...] = field(default_factory=tuple)
-
-
-def reconcile(lessons: Iterable[VerifiedLesson],
-              existing: Iterable[Mapping[str, Any]]) -> tuple[Reconciled, ...]:
-    """Each verified lesson's change to the subject's experience, by the rules above.
-
-    Args:
-        lessons: The verifier's lessons for one subject.
-        existing: The subject's experience as ``Control.ai_experiences`` answers it.
-    """
-    rows = [dict(one) for one in existing]
-    recorded = {str(row.get("experience_key") or "") for row in rows}
-    authoritative = {
-        str(row.get("experience_key") or ""): row for row in rows
-        if row.get("is_authoritative") and row.get("validation_state") == VALIDATED
-        and row.get("staleness") == "current"
-    }
-    return tuple(_one(lesson, recorded, authoritative) for lesson in lessons)
-
-
-def _one(lesson: VerifiedLesson, recorded: set[str],
-         authoritative: dict[str, dict[str, Any]]) -> Reconciled:
-    claims = {_asserted(one) for one in lesson.verified_claims}
-    # What this lesson's verified claims contradict, whatever its own key.
-    contradicted = tuple(
-        int(row["ai_experience_id"]) for row in authoritative.values()
-        if any((_OPPOSITE.get(kind, ""), source, identity) in claims
-               for kind, source, identity in map(_asserted, row.get("verified_claims") or ()))
-    )
-    key = lesson.experience_key
-    if lesson.state != VALIDATED:
-        if key in recorded:
-            return Reconciled(lesson, LEAVE, "not validated: unverified claims never alter "
-                                             "what is recorded")
-        if lesson.state == REJECTED:
-            return Reconciled(lesson, LEAVE, "a rejected proposal of a new key changes nothing")
-        return Reconciled(lesson, INTRODUCE, "a new key, recorded as a candidate")
-    if contradicted:
-        return Reconciled(lesson, INVALIDATE, "its verified claims contradict authoritative "
-                                              "experience", invalidates=contradicted)
-    current = authoritative.get(key)
-    if current is None:
-        if key in recorded:
-            return Reconciled(lesson, VALIDATE, "the key has no authoritative experience yet")
-        return Reconciled(lesson, INTRODUCE, "a new key, validated by its claims")
-    if claims == {_asserted(one) for one in current.get("verified_claims") or ()}:
-        return Reconciled(lesson, CONSOLIDATE, "the same verified claims as the authoritative "
-                                               "experience", supports=int(current["ai_experience_id"]))
-    return Reconciled(lesson, REFUSE, "the same key with materially different verified claims "
-                                      "is never merged automatically")
-
-
-def _asserted(claim: Mapping[str, Any]) -> _Claim:
-    """A claim as what it asserts: its kind, source and identity."""
-    return (str(claim.get("kind") or ""), str(claim.get("source") or ""),
-            str(claim.get("identity") or ""))
