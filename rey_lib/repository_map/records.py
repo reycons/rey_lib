@@ -2370,6 +2370,10 @@ class SemanticCoverage:
         position_encoding: The encoding its positions were read in, empty
             where none were read.
         documents: Documents read and matched to inventoried files.
+        out_of_scope_documents: Documents the producer returned for files
+            this Codebase does not inventory in its languages -- another
+            Codebase's files a project reaches -- so never its evidence, and
+            counted here (G2P2RC1 P2-D4).
         occurrences: Occurrences converted to Rey's canonical position.
         refused_occurrences: Occurrences in a shape this reader does not
             support, refused rather than reinterpreted.
@@ -2379,8 +2383,8 @@ class SemanticCoverage:
         duplicate_relationships: Relationships stated again, for the same
             source, target and flags, so kept once and counted (#1968 A2).
         duplicate_external_symbols: External SymbolInformation entries
-            identical to one already kept -- several projects of one
-            Codebase each describing it -- so kept once and counted (#1968 A3).
+            identical in every byte to one already kept from the same producer
+            run, so kept once and counted (#1968 A3, G2P2RC1 P2-D2).
         refused_external_symbols: External SymbolInformation entries naming
             a local symbol, which belongs to one document and so cannot be an
             external symbol: refused at ingestion and counted, never published
@@ -2394,6 +2398,7 @@ class SemanticCoverage:
     reason: str = ""
     position_encoding: str = ""
     documents: int = 0
+    out_of_scope_documents: int = 0
     occurrences: int = 0
     refused_occurrences: int = 0
     duplicate_occurrences: int = 0
@@ -2417,6 +2422,7 @@ class SemanticCoverage:
             "reason": self.reason,
             "position_encoding": self.position_encoding,
             "documents": self.documents,
+            "out_of_scope_documents": self.out_of_scope_documents,
             "occurrences": self.occurrences,
             "refused_occurrences": self.refused_occurrences,
             "duplicate_occurrences": self.duplicate_occurrences,
@@ -2575,7 +2581,9 @@ class SymbolRelationshipEvidence:
     the symbol -- SCIP's document-scoped identity, which a local symbol needs
     and which holds whether the document defines the symbol once, more than
     once or not at all. An external SymbolInformation has no document; its
-    source is the producer's external symbol.
+    source is the producer's external symbol as one run described it -- the
+    run and the digest of that description, so a relationship is owned by the
+    description that states it (G2P2RC1 P2-D2).
 
     Attributes:
         source_path: The document stating the relationship; None for an
@@ -2587,6 +2595,10 @@ class SymbolRelationshipEvidence:
         is_type_definition: Its is_type_definition flag, as emitted.
         is_definition: Its is_definition flag, as emitted.
         producer: The producer's key.
+        source_producer_run: For an external source, the run that described
+            it; None for a document's.
+        source_description_digest: For an external source, the digest of the
+            description stating the relationship; None for a document's.
     """
 
     source_path: str | None
@@ -2597,15 +2609,20 @@ class SymbolRelationshipEvidence:
     is_type_definition: bool
     is_definition: bool
     producer: str
+    source_producer_run: str | None = None
+    source_description_digest: str | None = None
 
     @property
-    def identity(self) -> tuple[str | None, str, str, bool, bool, bool, bool, str]:
+    def identity(
+        self,
+    ) -> tuple[str | None, str, str, bool, bool, bool, bool, str, str | None, str | None]:
         """Return what makes this relationship one fact: its source (document
-        and symbol, or None for an external source), target, all four flags and
-        the producer that stated it (#1968 A2)."""
+        and symbol, or an external symbol's run, symbol and description
+        digest), target, all four flags and the producer that stated it
+        (#1968 A2, G2P2RC1)."""
         return (self.source_path, self.source_symbol, self.symbol, self.is_reference,
                 self.is_implementation, self.is_type_definition, self.is_definition,
-                self.producer)
+                self.producer, self.source_producer_run, self.source_description_digest)
 
     @property
     def record_id(self) -> str:
@@ -2625,6 +2642,8 @@ class SymbolRelationshipEvidence:
             "is_type_definition": self.is_type_definition,
             "is_definition": self.is_definition,
             "producer": self.producer,
+            "source_producer_run": self.source_producer_run,
+            "source_description_digest": self.source_description_digest,
         }
 
 
@@ -2632,9 +2651,12 @@ class SymbolRelationshipEvidence:
 class ExternalSymbolEvidence:
     """A symbol a semantic producer describes without this repository defining it.
 
-    One per producer and symbol (#1968 A3), owned by the repository whose index
-    described it. Every field is the producer's own; a field it left empty is
-    absence (None), never an empty value.
+    One per producer run, symbol and description (#1968 A3, G2P2RC1 P2-D2),
+    owned by the repository whose index described it: a run describes a symbol
+    as its own context shows it, so two runs -- or one -- may describe it
+    differently, and every distinct description is kept. Every field is the
+    producer's own; a field it left empty is absence (None), never an empty
+    value.
 
     Attributes:
         symbol: The producer's symbol.
@@ -2646,6 +2668,11 @@ class ExternalSymbolEvidence:
             None.
         enclosing_symbol: The symbol it names as enclosing it, or None.
         producer: The producer's key.
+        producer_run: The run that described it: its ``--target-only`` path,
+            or its project directory relative to the checkout (``.`` for the
+            checkout itself).
+        description_digest: SHA-256, hex, of the whole SymbolInformation's
+            deterministic serialization, relationships included.
     """
 
     symbol: str
@@ -2656,11 +2683,19 @@ class ExternalSymbolEvidence:
     signature_documentation: str | None
     enclosing_symbol: str | None
     producer: str
+    producer_run: str
+    description_digest: str
+
+    @property
+    def identity(self) -> tuple[str, str, str, str]:
+        """Return what makes this description one fact: producer, run, symbol
+        and the digest of the description (G2P2RC1 P2-D2)."""
+        return (self.producer, self.producer_run, self.symbol, self.description_digest)
 
     @property
     def record_id(self) -> str:
-        """Return the stable identity of this evidence fact."""
-        return f"{RECORD_TYPE_EXTERNAL_SYMBOL_EVIDENCE}:{self.producer}:{self.symbol}"
+        """Return the stable identity, encoded so no two identities share it."""
+        return _encoded_identity(RECORD_TYPE_EXTERNAL_SYMBOL_EVIDENCE, self.identity)
 
     def to_dict(self) -> dict[str, Any]:
         """Return this evidence as a JSONL 'external_symbol_evidence' record."""
@@ -2675,4 +2710,6 @@ class ExternalSymbolEvidence:
             "signature_documentation": self.signature_documentation,
             "enclosing_symbol": self.enclosing_symbol,
             "producer": self.producer,
+            "producer_run": self.producer_run,
+            "description_digest": self.description_digest,
         }

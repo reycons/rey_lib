@@ -120,7 +120,7 @@ _SEMANTIC_COVERAGE_COLUMNS = (
     "repository_key", "producer", "producer_version", "status", "reason",
     "position_encoding", "documents", "occurrences", "refused_occurrences",
     "duplicate_occurrences", "duplicate_relationships", "duplicate_external_symbols",
-    "refused_external_symbols",
+    "refused_external_symbols", "out_of_scope_documents",
 )
 _DEFINITION_EVIDENCE_COLUMNS = (
     "repository_key", "relative_path", "qualified_name", "name_line",
@@ -133,15 +133,18 @@ _REFERENCE_EVIDENCE_COLUMNS = (
 )
 #: A relationship's source is the symbol where the producer stated it: a
 #: document's symbol (relative_path and source_symbol, SCIP's document-scoped
-#: identity) or an external symbol (relative_path NULL) (#1968 A2).
+#: identity) or an external symbol (relative_path NULL) as one run described
+#: it (source_producer_run, source_description_digest) (#1968 A2, G2P2RC1).
 _SYMBOL_RELATIONSHIP_EVIDENCE_COLUMNS = (
     "repository_key", "relative_path",
     "source_symbol", "symbol", "is_reference", "is_implementation",
     "is_type_definition", "is_definition", "producer",
+    "source_producer_run", "source_description_digest",
 )
 _EXTERNAL_SYMBOL_EVIDENCE_COLUMNS = (
     "repository_key", "symbol", "package", "kind", "display_name", "documentation",
     "signature_documentation", "enclosing_symbol", "producer",
+    "producer_run", "description_digest",
 )
 _EDGE_COLUMNS = (
     "repository_key", "relative_path", "source_line", "source_column",

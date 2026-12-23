@@ -210,14 +210,17 @@ _SEMANTIC_COVERAGE_FIELDS = (
     "producer", "producer_version", "status", "reason", "position_encoding",
     "documents", "occurrences", "refused_occurrences", "duplicate_occurrences",
     "duplicate_relationships", "duplicate_external_symbols", "refused_external_symbols",
+    "out_of_scope_documents",
 )
 _SYMBOL_RELATIONSHIP_EVIDENCE_FIELDS = (
     "source_symbol", "symbol",
     "is_reference", "is_implementation", "is_type_definition", "is_definition", "producer",
+    "source_producer_run", "source_description_digest",
 )
 _EXTERNAL_SYMBOL_EVIDENCE_FIELDS = (
     "symbol", "package", "kind", "display_name", "documentation",
     "signature_documentation", "enclosing_symbol", "producer",
+    "producer_run", "description_digest",
 )
 _ACCESS_FIELDS = (
     "owner_qualified_name", "owner_line", "owner_column", "source_line",

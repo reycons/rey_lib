@@ -18,9 +18,12 @@ one repository and keeps what they say, losslessly, beside Rey's own facts:
   the repository defining it (#1968 A3);
 * **coverage** -- per producer, whether it ran, failed or does not apply.
 
-An occurrence, relationship or external symbol identical to one already kept
-is counted, never kept twice; two that differ under one key are conflicting
-evidence, and the producer fails rather than choose between them.
+An occurrence or relationship identical to one already kept is counted, never
+kept twice; two occurrences that differ under one key are conflicting
+evidence, and the producer fails rather than choose between them. An external
+symbol is described per producer run, and every distinct description is kept:
+only an entry identical in every byte within one run is merged, and counted
+(G2P2RC1).
 
 Nothing here resolves anything. Publication correlates references with
 definitions across every repository and resolves them to Rey ids; a symbol
@@ -40,6 +43,7 @@ read. Nothing outside the repository-map scan reaches this module.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -292,7 +296,7 @@ def _produce(
         _ProducerFailed: Where it cannot run, or its output cannot be read.
     """
     documents: list[tuple[str, Any]] = []
-    external_symbols: list[Any] = []
+    external_symbols: list[tuple[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="rey_semantic_") as scratch:
         projects = _project_dirs(producer, repo_root, file_languages, scope)
         for ordinal, (project_dir, target) in enumerate(projects):
@@ -304,7 +308,8 @@ def _produce(
             if reported != (producer.key, version):
                 raise _ProducerFailed(f"producer_reports_{reported[0]}_{reported[1]}")
             # --target-only reports paths relative to the target (measured
-            # 2026-12-22, scip-python 0.6.6), so they are placed under it.
+            # 2026-12-22, scip-python 0.6.6), so they are placed under it. The
+            # same name is the run's: what the run describes is kept under it.
             prefix = target if target is not None else project_dir.relative_to(repo_root).as_posix()
             for document in index.documents:
                 path = (
@@ -312,7 +317,7 @@ def _produce(
                     else f"{prefix}/{document.relative_path}"
                 )
                 documents.append((path, document))
-            external_symbols.extend(index.external_symbols)
+            external_symbols.extend((prefix, information) for information in index.external_symbols)
 
     return _read_documents(
         producer, version, repo_root, file_languages, documents,
@@ -331,9 +336,11 @@ def _project_dirs(
     Python is indexed from the checkout root: the whole checkout, or each scope
     path as its ``--target-only`` target (#3051, P2-D3). TypeScript is indexed
     once per project, a project being the nearest ``tsconfig.json`` on disk at
-    or above an inventoried TypeScript file and no higher than the scope path
-    holding the file, or the checkout root (#3051, P2-D4). A configuration file
-    is not inventoried, so it is looked for where it is.
+    or above an inventoried TypeScript file, searched up to the checkout root
+    and never above it (G2P2RC1 P2-D4). Only the Codebase's own files start a
+    search; what a project indexes beyond them is no evidence here
+    (``_read_documents``). A configuration file is not inventoried, so it is
+    looked for where it is.
 
     Args:
         producer: The producer.
@@ -350,14 +357,11 @@ def _project_dirs(
     """
     if producer.key != "scip-typescript":
         return [(repo_root, target) for target in scope] or [(repo_root, None)]
-    bounds = [repo_root / path for path in scope] or [repo_root]
     projects: set[Path] = set()
     for path, language in file_languages.items():
         if language not in producer.languages:
             continue
-        source = repo_root / path
-        bound = next((root for root in bounds if source.is_relative_to(root)), None)
-        project = None if bound is None else _nearest_configuration(source.parent, bound)
+        project = _nearest_configuration((repo_root / path).parent, repo_root)
         if project is not None:
             projects.add(project)
     if not projects:
@@ -368,6 +372,14 @@ def _project_dirs(
 def _nearest_configuration(directory: Path, bound: Path) -> Path | None:
     """Return the nearest directory holding a tsconfig.json, searching no higher than bound.
 
+    A configuration is one of the checkout's own files: a regular file at its own
+    place in the checkout, so that its resolved path is exactly that place under
+    the resolved bound. A symbolic link -- the file itself or any directory between
+    it and the bound, wherever it points -- is passed over as absent, with no
+    exception for a link resolving inside the checkout (G2P2RC1 P2-D4; owner
+    G2P2D5 item 3). A search whose start does not resolve inside the bound finds
+    nothing, and probes nothing: it never goes above the checkout root.
+
     Args:
         directory: Where the search starts.
         bound: The highest directory searched.
@@ -375,8 +387,13 @@ def _nearest_configuration(directory: Path, bound: Path) -> Path | None:
     Returns:
         The directory, or None where none up to the bound holds one.
     """
+    root = bound.resolve()
+    if not directory.is_relative_to(bound) or not directory.resolve().is_relative_to(root):
+        return None
     for candidate in (directory, *directory.parents):
-        if (candidate / "tsconfig.json").is_file():
+        configuration = candidate / "tsconfig.json"
+        if (configuration.is_file()
+                and configuration.resolve() == root / configuration.relative_to(bound)):
             return candidate
         if candidate == bound:
             return None
@@ -516,7 +533,7 @@ def _read_documents(
     repo_root: Path,
     file_languages: dict[str, str],
     documents: list[tuple[str, Any]],
-    external_symbols: list[Any] | tuple[Any, ...] = (),
+    external_symbols: list[tuple[str, Any]] | tuple[tuple[str, Any], ...] = (),
 ) -> SemanticEvidence:
     """Convert one producer's documents and external symbols into evidence.
 
@@ -526,7 +543,8 @@ def _read_documents(
         repo_root: The repository checkout.
         file_languages: Inventoried files in scope by path, with language.
         documents: Each document with its repository-relative path.
-        external_symbols: The indexes' external SymbolInformation entries.
+        external_symbols: The indexes' external SymbolInformation entries,
+            each with the name of the run that described it.
 
     Returns:
         This producer's evidence, with its one coverage entry.
@@ -540,6 +558,7 @@ def _read_documents(
     read: list[tuple[str, list[tuple[Any, int, int, int, int]], set[str]]] = []
     encodings: set[str] = set()
     refused = 0
+    out_of_scope = 0
     defined: set[str] = set()
     # What the producer says each defined symbol is documented as: the
     # SymbolInformation entries, kept in the producer's own order and unsplit
@@ -552,8 +571,9 @@ def _read_documents(
         # The Codebase's scope: a document for a file this Codebase does not
         # inventory in the producer's languages belongs to no fact here. A
         # TypeScript program reaching into another Codebase's files is that
-        # Codebase's evidence, and its own run states it.
+        # Codebase's evidence, and its own run states it. Each is counted.
         if file_languages.get(path) not in producer.languages:
+            out_of_scope += 1
             continue
         for information in document.symbols:
             if information.documentation:
@@ -675,31 +695,34 @@ def _read_documents(
         for path, information in stated
         for relationship in information.relationships
     ]
-    # An external symbol is kept once per symbol (A3): an identical entry --
-    # two projects of one Codebase each describing it -- is counted; a
-    # different one under the same symbol is conflicting evidence. An entry
-    # naming a local symbol is refused first and counted apart: a local belongs
-    # to one document, which an external entry does not name, so it is neither
-    # published as external nor given an owner. Only that entry is refused --
-    # the occurrences naming the local are evidence of their own and stay.
-    described: dict[str, bytes] = {}
+    # An external symbol is kept per description, per run (A3, G2P2RC1
+    # P2-D2): a run describes a symbol as its own context shows it, and two
+    # runs -- or one -- may describe it differently, so each distinct
+    # description is its own fact, identified by (run, symbol, digest of the
+    # whole entry). Only an entry identical in every byte to one already kept
+    # from the same run is merged, and counted; nothing is chosen between
+    # descriptions. An entry naming a local symbol is refused first and
+    # counted apart: a local belongs to one document, which an external entry
+    # does not name, so it is neither published as external nor given an
+    # owner. Only that entry is refused -- the occurrences naming the local
+    # are evidence of their own and stay.
+    described: set[tuple[str, bytes]] = set()
     duplicate_external_symbols = 0
     refused_external_symbols = 0
-    for information in external_symbols:
+    for run, information in external_symbols:
         if information.symbol.startswith("local "):
             refused_external_symbols += 1
             continue
         whole = information.SerializeToString(deterministic=True)
-        previous = described.get(information.symbol)
-        if previous is not None:
-            if previous != whole:
-                raise _ProducerFailed(f"conflicting_external_symbol: {information.symbol}")
+        if (run, whole) in described:
             duplicate_external_symbols += 1
             continue
-        described[information.symbol] = whole
-        evidence.external_symbols.append(_external_symbol(producer, information))
+        described.add((run, whole))
+        digest = hashlib.sha256(whole).hexdigest()
+        evidence.external_symbols.append(_external_symbol(producer, run, digest, information))
         stated_relationships.extend(
-            _relationship(producer, None, information.symbol, relationship)
+            _relationship(producer, None, information.symbol, relationship,
+                          source_producer_run=run, source_description_digest=digest)
             for relationship in information.relationships
         )
     # A relationship stated again under the identity its record owns -- a
@@ -718,6 +741,7 @@ def _read_documents(
         status=COVERAGE_RAN,
         position_encoding=",".join(sorted(encodings)),
         documents=len(read),
+        out_of_scope_documents=out_of_scope,
         occurrences=occurrences,
         refused_occurrences=refused,
         duplicate_occurrences=duplicates,
@@ -733,6 +757,9 @@ def _relationship(
     source_path: str | None,
     source_symbol: str,
     relationship: Any,
+    *,
+    source_producer_run: str | None = None,
+    source_description_digest: str | None = None,
 ) -> SymbolRelationshipEvidence:
     """Return one stated relationship as evidence, its four flags as emitted.
 
@@ -741,6 +768,8 @@ def _relationship(
         source_path: The document stating it, or None for an external source.
         source_symbol: The producer's symbol for the source, local or not.
         relationship: The SCIP Relationship.
+        source_producer_run: For an external source, the run that described it.
+        source_description_digest: For an external source, its description's digest.
 
     Returns:
         The evidence.
@@ -754,14 +783,21 @@ def _relationship(
         is_type_definition=relationship.is_type_definition,
         is_definition=relationship.is_definition,
         producer=producer.key,
+        source_producer_run=source_producer_run,
+        source_description_digest=source_description_digest,
     )
 
 
-def _external_symbol(producer: Producer, information: Any) -> ExternalSymbolEvidence:
+def _external_symbol(
+    producer: Producer, producer_run: str, description_digest: str, information: Any,
+) -> ExternalSymbolEvidence:
     """Return one external SymbolInformation as evidence, every field as given.
 
     Args:
         producer: The producer.
+        producer_run: The run that described it.
+        description_digest: SHA-256, hex, of the whole entry's deterministic
+            serialization.
         information: The SCIP SymbolInformation.
 
     Returns:
@@ -781,6 +817,8 @@ def _external_symbol(producer: Producer, information: Any) -> ExternalSymbolEvid
         ),
         enclosing_symbol=information.enclosing_symbol or None,
         producer=producer.key,
+        producer_run=producer_run,
+        description_digest=description_digest,
     )
 
 
