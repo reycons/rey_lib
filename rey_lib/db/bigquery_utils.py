@@ -201,10 +201,26 @@ def get_current_database(conn: BigQueryConnection) -> str:
     return conn.database
 
 
+def object_capabilities(conn: Any) -> dict[str, frozenset[str]]:
+    """What BigQuery does with each kind of object: the one statement of it (#3040).
+
+    Its inventory lists its datasets, as schemas, and nothing else: a kind that is not there
+    is one it does not list, and is unsupported where it would otherwise read as an object
+    that is not there. A table's definition is composed from the columns its catalogue states,
+    which its inventory does not list. It creates and drops nothing by a statement of its own.
+    A provider's own statement, not the object model's: coverage is not widened by it.
+    """
+    return {"schemas": frozenset({"inventory"}), "tables": frozenset({"definition"})}
+
+
 def list_database_objects(
     conn: BigQueryConnection, database: str | None = None,
+    kinds: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Return the data project's datasets, as schemas.
+
+    ``kinds`` is the filter the adapter passes for a targeted lookup (#3040); this provider
+    answers every kind, and each database object type claims its own entries.
 
     Datasets only. A dataset's tables and views are read for that dataset alone,
     by :func:`schema_metadata`; a public project holds hundreds of datasets, and
@@ -270,19 +286,21 @@ def _table(conn: BigQueryConnection, project: str, schema: str, table: str) -> A
 
 def table_column_catalog(
     conn: BigQueryConnection, schema: str, table: str, *, database_name: str = "",
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """One table's or view's columns as BigQuery's schema states them, in column order.
 
     A metadata primitive (backlog 724): the type is BigQuery's field type, a
     column is nullable unless its mode is REQUIRED, and the default is the
-    column's default value expression. Empty when there is no such table.
+    column's default value expression. ``None`` when BigQuery holds no such table: its
+    columns are not available. A table it holds whose schema states no field is empty,
+    and is answered so -- the one source here that establishes it (#3040).
 
     Returns:
-        ``{"name", "type", "default", "nullable"}`` per column.
+        ``{"name", "type", "default", "nullable"}`` per column, or ``None``.
     """
     found = _table(conn, database_name or get_current_database(conn), schema, table)
     if found is None:
-        return []
+        return None
     return [
         {
             "name": str(field.name),
@@ -306,6 +324,48 @@ def table_exists(conn: BigQueryConnection, catalog: str, schema: str, table: str
 def quote_identifier(name: str) -> str:
     """Quote one identifier in GoogleSQL: backticks, with backslash and backtick escaped."""
     return "`" + str(name).replace("\\", "\\\\").replace("`", "\\`") + "`"
+
+
+def table_definition(
+    conn: BigQueryConnection, schema: str, table: str, column_definitions: list[str],
+) -> str:
+    """One table's creation composed from its columns' definitions, as GoogleSQL writes it.
+
+    The statement head is built by SQLAlchemy from the quoted name, as every provider that
+    rule 147 does not exempt states its creation statements.
+    """
+    from rey_lib.db._sqlalchemy import table_statement_head  # noqa: PLC0415
+
+    qualified = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    listed = ",\n".join("    " + one for one in column_definitions)
+    return f"{table_statement_head(qualified)} (\n{listed}\n);"
+
+
+def create_table_statement(conn: BigQueryConnection, table: str, listed: str) -> str:
+    """The statement that creates ``table`` from its column lines, one tab-indented each."""
+    from rey_lib.db._sqlalchemy import table_statement_head  # noqa: PLC0415
+
+    return f"{table_statement_head(table)} (\n\t{listed}\n)"
+
+
+def drop_table_statement(conn: BigQueryConnection, table: str) -> str:
+    """The statement that drops ``table`` itself, with no CASCADE."""
+    return f"DROP TABLE {table}"
+
+
+def delete_rows_statement(conn: BigQueryConnection, table: str) -> str:
+    """The statement that removes every row of ``table``, written by SQLAlchemy's construct."""
+    from rey_lib.db._sqlalchemy import delete_statement  # noqa: PLC0415
+
+    return delete_statement(table)
+
+
+def open_statement(conn: BigQueryConnection, relation: str, columns: list[str]) -> str:
+    """The statement that opens a relation: on every column, or on those named, one a line."""
+    if not columns:
+        return f"SELECT * FROM {relation};"
+    listed = ",\n    ".join(columns)
+    return f"SELECT\n    {listed}\nFROM {relation};"
 
 
 def relation_reference(conn: BigQueryConnection, catalog: str, schema: str, name: str) -> str:

@@ -1008,18 +1008,20 @@ def schema_metadata(
 
 def table_column_catalog(
     conn: duckdb.DuckDBPyConnection, schema: str, table: str, *, database_name: str = "",
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """One table's or view's columns as DuckDB's catalog states them, in column order.
 
     ``database_name`` is accepted and not used: DuckDB reads the connection's catalog
     (backlog 727; SQL Server's reads use it).
 
     A metadata primitive (backlog 724): what the server says, not DDL, read
-    from ``duckdb_columns()``. The default is already SQL text. Empty when
-    there is no such table.
+    from ``duckdb_columns()``. The default is already SQL text. ``None`` when
+    the catalog returns no column: a table or view has at least one, so none
+    means it is absent or not shown to this connection -- the columns are not
+    available, which is not the same as there being none (#3040).
 
     Returns:
-        ``{"name", "type", "default", "nullable"}`` per column.
+        ``{"name", "type", "default", "nullable"}`` per column, or ``None``.
     """
     rows = fetch_rows(
         conn,
@@ -1029,6 +1031,8 @@ def table_column_catalog(
         "ORDER BY column_index",
         {"schema": schema, "table": table},
     )
+    if not rows:
+        return None
     return [
         {
             "name": str(row["column_name"]),
@@ -1056,6 +1060,75 @@ def table_exists(
     ))
 
 
+def schema_definition(conn: duckdb.DuckDBPyConnection, schema: str) -> str:
+    """One schema's own definition: made where it is not already there."""
+    return f"CREATE SCHEMA IF NOT EXISTS {quote_identifier(schema)};"
+
+
+def stored_source_definition(conn: duckdb.DuckDBPyConnection, definition: str) -> str:
+    """A stored source, ended with a semicolon as DuckDB's script is."""
+    return definition if definition.endswith(";") else definition + ";"
+
+
+# What a table's creation statement creates besides the table, as DuckDB states it.
+_CREATION_INCLUDES: dict[str, bool] = {"constraints": True, "indexes": False}
+
+
+def table_creation_includes(conn: duckdb.DuckDBPyConnection, what: str) -> bool:
+    """Whether a table's creation also creates its ``constraints`` or ``indexes``.
+
+    Raises:
+        DatabaseError: When ``what`` is neither.
+    """
+    if what not in _CREATION_INCLUDES:
+        raise DatabaseError(
+            f"whether a duckdb table's creation includes its {what} is not stated")
+    return _CREATION_INCLUDES[what]
+
+
+def commits_table_ddl(conn: duckdb.DuckDBPyConnection) -> bool:
+    """Whether a table's DDL commits as it runs: DuckDB's is transactional, so it does not."""
+    return False
+
+
+def widen_column_statement(
+    conn: duckdb.DuckDBPyConnection, table: str, column: str, new_type: str,
+) -> str:
+    """The statement that changes one column of ``table`` to a wider type, in DuckDB's form."""
+    return f"ALTER TABLE {table} ALTER COLUMN {quote_identifier(column)} TYPE {new_type}"
+
+
+def create_table_statement(conn: duckdb.DuckDBPyConnection, table: str, listed: str) -> str:
+    """The statement that creates ``table`` from its column lines, one tab-indented each."""
+    return f"CREATE TABLE {table} (\n\t{listed}\n)"
+
+
+def drop_table_statement(conn: duckdb.DuckDBPyConnection, table: str) -> str:
+    """The statement that drops ``table`` itself, with no CASCADE."""
+    return f"DROP TABLE {table}"
+
+
+def delete_rows_statement(conn: duckdb.DuckDBPyConnection, table: str) -> str:
+    """The statement that removes every row of ``table``."""
+    return f"DELETE FROM {table}"
+
+
+def open_statement(conn: duckdb.DuckDBPyConnection, relation: str, columns: list[str]) -> str:
+    """The statement that opens a relation: on every column, or on those named, one a line."""
+    if not columns:
+        return f"SELECT * FROM {relation};"
+    listed = ",\n    ".join(columns)
+    return f"SELECT\n    {listed}\nFROM {relation};"
+
+
+def replace_table_plan(
+    conn: duckdb.DuckDBPyConnection, *, table: str, source: str, name: str, retired: str,
+    local_source: str, staging_catalog: str, new_name: str,
+) -> tuple[str, list[str], list[str]]:
+    """The statements that put ``source`` in the place of ``table``, as DuckDB does it."""
+    return "each", [f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM {source}"], []
+
+
 def view_native_definition(conn: duckdb.DuckDBPyConnection, schema: str, view: str) -> str:
     """The CREATE VIEW statement DuckDB's catalog holds (duckdb_views()).
 
@@ -1068,6 +1141,30 @@ def view_native_definition(conn: duckdb.DuckDBPyConnection, schema: str, view: s
         {"schema": schema, "view": view},
     )
     return str(rows[0]["sql"]) if rows else ""
+
+
+def column_states_null(conn: duckdb.DuckDBPyConnection) -> bool:
+    """Whether a nullable column's definition says NULL: DuckDB's is written without one."""
+    return False
+
+
+def view_definition(conn: duckdb.DuckDBPyConnection, schema: str, view: str) -> str:
+    """One view's own DDL: the whole statement DuckDB's catalog holds, which already ends."""
+    return view_native_definition(conn, schema, view).rstrip()
+
+
+def replace_rows_plan(
+    conn: duckdb.DuckDBPyConnection, table: str, source: str, listed: str,
+) -> tuple[str, list[str], list[str]]:
+    """The statements that replace ``table``'s rows with ``source``'s, as DuckDB does it.
+
+    ``table`` and ``source`` are quoted references and ``listed`` the quoted column list.
+    Returns ``(mode, statements, undo)``. One call that holds its own transaction; when it
+    fails the transaction is left open, and the caller runs ``undo`` to close it.
+    """
+    removal = delete_rows_statement(conn, table)
+    copy = f"INSERT INTO {table} ({listed}) SELECT {listed} FROM {source}"
+    return "atomic", [f"BEGIN TRANSACTION; {removal}; {copy}; COMMIT"], ["ROLLBACK"]
 
 
 def sequence_native_definition(
@@ -1085,6 +1182,17 @@ def sequence_native_definition(
         {"schema": schema, "name": name},
     )
     return str(rows[0]["sql"]) if rows else ""
+
+
+def sequence_definition(conn: duckdb.DuckDBPyConnection, schema: str, name: str) -> str:
+    """One sequence's definition: the statement DuckDB's server holds, ended with a semicolon.
+
+    Empty when the catalog holds no such sequence.
+    """
+    definition = sequence_native_definition(conn, schema, name).rstrip()
+    if not definition:
+        return ""
+    return definition if definition.endswith(";") else definition + ";"
 
 
 def file_source_expression(file_path: Path | str) -> str:
@@ -1275,11 +1383,41 @@ def get_current_database(conn: duckdb.DuckDBPyConnection) -> str:
     return str(row[0]) if row and row[0] else "main"
 
 
+def object_capabilities(conn: Any) -> dict[str, frozenset[str]]:
+    """What DuckDB does with each kind of object: the one statement of it (#3040).
+
+    ``inventory`` is the kinds its inventory emits, in the canonical vocabulary: a kind that is
+    not there is one it does not list, and is unsupported where it would otherwise read as an
+    object that is not there. ``definition`` is the kinds a definition is given for, and
+    ``create`` and ``drop`` the kinds a database object creates and drops by its statement.
+    A provider's own statement, not the object model's: coverage is not widened by it.
+    """
+    listed = frozenset({"schemas", "tables", "views", "sequences"})
+    by_operation = {
+        "inventory": listed,
+        "definition": listed,
+        "create": frozenset({"tables"}),
+        "drop": frozenset({"tables"}),
+    }
+    return {
+        kind: frozenset(operation for operation, kinds in by_operation.items() if kind in kinds)
+        for kind in listed
+    }
+
+
+#: The kinds whose DDL names no other object: a schema, and a sequence (a name and numbers).
+_DEPENDENCY_FREE = frozenset({"schema", "sequence"})
+
+
 def list_database_objects(
     conn: duckdb.DuckDBPyConnection,
     database: str | None = None,
+    kinds: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Return exportable DuckDB objects with discoverable dependencies.
+
+    ``kinds`` is the filter the adapter passes for a targeted lookup (#3040); this provider
+    answers every kind, and each database object type claims its own entries.
 
     One catalog only -- ``database`` where given, else the connection's current
     one (backlog 700). A DuckDB connection always sees several catalogs
@@ -1322,60 +1460,19 @@ def list_database_objects(
         {"catalog": db_name},
     ).fetchall()
 
-    deps = _duckdb_dependencies(conn)
-
-    result: list[dict[str, Any]] = []
-    for object_type, schema_name, object_name in rows:
-        key = f"{object_type}:{schema_name}.{object_name}"
-        result.append(
-            {
-                "database": db_name,
-                "object_type": str(object_type),
-                "schema": str(schema_name),
-                "name": str(object_name),
-                "dependencies": deps.get(key, []),
-            }
-        )
-    return result
-
-
-def _duckdb_dependencies(conn: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, str]]]:
-    """Return discoverable DuckDB dependencies keyed by exporter key."""
-    result: dict[str, list[dict[str, str]]] = {}
-
-    # DuckDB exposes view dependencies in duckdb_dependencies() on recent versions.
-    try:
-        rows = conn.execute(
-            """
-            SELECT
-                object_schema,
-                object_name,
-                referenced_schema,
-                referenced_object_name,
-                referenced_object_type
-            FROM duckdb_dependencies()
-            WHERE object_schema NOT IN ('information_schema', 'pg_catalog')
-            """
-        ).fetchall()
-    except Exception:  # noqa: BLE001 - older DuckDB versions may not expose this table function.
-        return result
-
-    for row in rows:
-        object_schema, object_name, ref_schema, ref_name, ref_type = row
-        src_type = "view"
-        ref_type_norm = str(ref_type or "table").lower().rstrip("s")
-        key = f"{src_type}:{object_schema}.{object_name}"
-        dep = {
-            "object_type": ref_type_norm,
-            "schema": str(ref_schema),
-            "name": str(ref_name),
+    return [
+        {
+            "database": db_name,
+            "object_type": str(object_type),
+            "schema": str(schema_name),
+            "name": str(object_name),
+            # Known empty only for what names no other object; a table's and a view's
+            # dependencies are not read -- DuckDB records none for a view -- so they are
+            # not available, which is not ``[]`` (#3040).
+            "dependencies": [] if object_type in _DEPENDENCY_FREE else None,
         }
-        result.setdefault(key, []).append(dep)
-
-    for key, deps in result.items():
-        uniq = {(d["object_type"], d["schema"], d["name"]): d for d in deps}
-        result[key] = [uniq[k] for k in sorted(uniq)]
-    return result
+        for object_type, schema_name, object_name in rows
+    ]
 
 
 # ---------------------------------------------------------------------------

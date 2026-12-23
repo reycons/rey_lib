@@ -562,6 +562,52 @@ def inspect_primary_key(conn: Any, schema: str, table: str) -> list[str]:
     return [str(name) for name in constraint.get("constrained_columns") or []]
 
 
+def row_replacement_statements(table: str, source: str, listed: str) -> tuple[str, str]:
+    """The two statements that replace a table's rows: its removal and the copy of a source.
+
+    ``table``, ``source`` and ``listed`` (the column list) are already written as the
+    provider quotes them, so they are emitted verbatim. Returns ``(removal, copy)``.
+    """
+    from sqlalchemy import column, delete, insert, select
+    from sqlalchemy import table as table_construct
+    from sqlalchemy.sql import quoted_name
+
+    columns = quoted_name(listed, False)
+    target = table_construct(quoted_name(table, False), column(columns))
+    origin = table_construct(quoted_name(source, False))
+    removal = str(delete(target).compile())
+    chosen = select(column(columns)).select_from(origin)
+    copy = str(insert(target).from_select([columns], chosen).compile())
+    return removal, copy.replace(" \nFROM ", " FROM ")
+
+
+def table_statement_head(qualified: str) -> str:
+    """The opening of a table's creation statement, up to its column list (#3040).
+
+    Written by SQLAlchemy's own table-creation construct, as the providers' row statements
+    are, so a provider module holds the statement as a construct and not as text. The name
+    is the provider's own, already quoted and qualified, and is emitted as given.
+    """
+    from sqlalchemy import MetaData, Table  # noqa: PLC0415
+    from sqlalchemy.schema import CreateTable  # noqa: PLC0415
+    from sqlalchemy.sql import quoted_name  # noqa: PLC0415
+
+    construct = CreateTable(Table(quoted_name(qualified, False), MetaData()))
+    return str(construct.compile()).strip().rsplit(" (", 1)[0]
+
+
+def delete_statement(table: str) -> str:
+    """The statement that removes every row of a table, written by SQLAlchemy's own construct.
+
+    ``table`` is the provider's own reference, already quoted and qualified, emitted as given.
+    """
+    from sqlalchemy import delete  # noqa: PLC0415
+    from sqlalchemy import table as table_construct  # noqa: PLC0415
+    from sqlalchemy.sql import quoted_name  # noqa: PLC0415
+
+    return str(delete(table_construct(quoted_name(table, False))).compile())
+
+
 def _inspector(conn: Any) -> tuple[Any, Any]:
     try:
         from sqlalchemy import inspect  # noqa: PLC0415

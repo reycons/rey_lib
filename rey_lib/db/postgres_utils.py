@@ -37,6 +37,7 @@ import math
 import re
 from dataclasses import replace
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from rey_lib.db.routine_call import InvocationShape, RoutineCall
@@ -982,25 +983,379 @@ def get_current_database(conn: Any) -> str:
     return str(value) if value else "postgres"
 
 
-def list_database_objects(conn: Any, database: str | None = None) -> list[dict[str, Any]]:
+#: The kinds the primary-objects statement lists, and the kinds the tables statement and its
+#: per-table statements list: by the word a row states for its kind (#3040).
+_PRIMARY_KINDS = frozenset(
+    {"schemas", "types", "sequences", "views", "functions", "procedures", "triggers"})
+_TABLE_KINDS = frozenset({"tables", "indexes", "constraints"})
+
+#: The kinds that hang on a relation, one statement for the shape, in listing order.
+_ATTACHED_KINDS = ("rules", "policies", "extended_statistics")
+
+#: The kinds a schema holds that are no relation, one statement for the shape (#3040).
+_SCHEMA_KINDS = (
+    "collations", "conversions", "text_search_configurations", "text_search_dictionaries",
+    "text_search_parsers", "text_search_templates", "aggregates",
+    "languages", "access_methods", "event_triggers",
+)
+
+def _asks(wanted: frozenset[str] | None, kinds: Iterable[str]) -> bool:
+    """Whether an inventory asked for these kinds wants any of them; every kind if it asked
+    for none in particular."""
+    return wanted is None or any(kind in wanted for kind in kinds)
+
+
+def list_database_objects(
+    conn: Any, database: str | None = None, kinds: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
     """Return PostgreSQL objects and dependencies for DDL export.
 
     Tables are enumerated from the catalog (``pg_class``). Their supporting
-    objects — indexes and constraints — are then discovered from the catalog
+    objects -- indexes and constraints -- are then discovered from the catalog
     for each listed table, so a supporting object can only ever depend on a
     table that was itself listed. Other primary objects (schemas, types,
     sequences, views, functions, procedures, triggers) are listed separately;
-    those requiring an oid for DDL generation are read from the catalog.
+    those requiring an oid for DDL generation are read from the catalog. The kinds of
+    #3040 follow, one statement for each shape the catalog holds them in: a relation of its
+    own (materialized views), an object attached to a relation (rules, policies, extended
+    statistics), and an object of the database (extensions).
+
+    ``kinds`` asks only for those kinds, by the word a row states, and runs only the
+    statements they need: the one shared way to a targeted lookup. None asks for every kind.
     """
     db_name = database or get_current_database(conn)
-    objects: list[dict[str, Any]] = _list_primary_objects(conn, db_name)
-    tables = _list_tables(conn, db_name)
-    objects.extend(tables)
-    for table in tables:
-        schema = str(table["schema"])
-        name = str(table["name"])
-        objects.extend(_list_table_indexes(conn, db_name, schema, name))
-        objects.extend(_list_table_constraints(conn, db_name, schema, name))
+    wanted = None if kinds is None else frozenset(str(kind) for kind in kinds)
+    objects: list[dict[str, Any]] = []
+    if _asks(wanted, _PRIMARY_KINDS):
+        objects.extend(_list_primary_objects(conn, db_name))
+    if _asks(wanted, _TABLE_KINDS):
+        tables = _list_tables(conn, db_name)
+        objects.extend(tables)
+        for table in tables:
+            schema = str(table["schema"])
+            name = str(table["name"])
+            if _asks(wanted, ("indexes",)):
+                objects.extend(_list_table_indexes(conn, db_name, schema, name))
+            if _asks(wanted, ("constraints",)):
+                objects.extend(_list_table_constraints(conn, db_name, schema, name))
+    if _asks(wanted, ("materialized_views",)):
+        objects.extend(_list_materialized_views(conn, db_name))
+    attached = [kind for kind in _ATTACHED_KINDS if _asks(wanted, (kind,))]
+    if attached:
+        objects.extend(_list_attached_objects(conn, db_name, attached))
+    if _asks(wanted, ("extensions",)):
+        objects.extend(_list_extensions(conn, db_name))
+    scoped = [kind for kind in _SCHEMA_KINDS if _asks(wanted, (kind,))]
+    if scoped:
+        objects.extend(_list_schema_objects(conn, db_name, scoped))
+    if wanted is None:
+        return objects
+    return [one for one in objects if one["object_type"] in wanted]
+
+
+#: The kinds PostgreSQL gives a definition for that their database object composes from what the
+#: catalogue states of it (a table from its columns, a sequence from its bounds), besides the
+#: kinds the catalogue gives a definition for itself (``_NATIVE_DEFINITIONS``).
+_COMPOSED_DEFINITIONS: frozenset[str] = frozenset({
+    "schemas", "tables", "views", "sequences", "types", "triggers", "indexes",
+    "primary_keys", "foreign_keys", "constraints", "procedures", "functions",
+})
+
+
+def object_capabilities(conn: Any) -> dict[str, frozenset[str]]:
+    """What PostgreSQL does with each kind of object: the one statement of it (#3040).
+
+    ``inventory`` is the kinds of the statements its inventory runs, by the word a row states, so
+    a kind that is not there is one it does not list, and is unsupported where it would
+    otherwise read as an object that is not there. ``definition`` is the kinds a definition is
+    given for, composed or stated by the catalogue. ``create`` and ``drop`` are the kinds a
+    database object creates and drops by this provider's own statement. The connection is not
+    consulted: what a provider states does not depend on the database.
+    """
+    by_operation = {
+        "inventory": frozenset({
+            *_PRIMARY_KINDS, *_TABLE_KINDS, "materialized_views", *_ATTACHED_KINDS,
+            "extensions", *_SCHEMA_KINDS,
+            # the keys are the constraints a table states them as, claimed by their own partition
+            "primary_keys", "foreign_keys",
+        }),
+        "definition": _COMPOSED_DEFINITIONS | frozenset(_NATIVE_DEFINITIONS),
+        "create": frozenset({"tables"}),
+        "drop": frozenset({"tables"}),
+    }
+    return {
+        kind: frozenset(operation for operation, kinds in by_operation.items() if kind in kinds)
+        for kind in frozenset().union(*by_operation.values())
+    }
+
+
+def _list_materialized_views(conn: Any, db_name: str) -> list[dict[str, Any]]:
+    """Return the materialized views from the catalog: each a relation of its own.
+
+    Not in ``information_schema.views``, which lists no materialized view; each depends on
+    the relations its rewrite rule reads, as a view does.
+    """
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT n.nspname, c.relname, c.oid
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind = 'm'
+                AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                AND n.nspname NOT LIKE 'pg_toast%'
+                AND n.nspname NOT LIKE 'pg_temp%'
+            ORDER BY n.nspname, c.relname
+            """
+        )
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+
+    return [
+        {
+            "database": db_name,
+            "object_type": "materialized_views",
+            "schema": str(schema_name),
+            "name": str(view_name),
+            "object_oid": int(view_oid),
+            "dependencies": _postgres_dependencies(
+                conn, object_type="materialized_views", schema=str(schema_name),
+                name=str(view_name), object_oid=int(view_oid),
+            ),
+        }
+        for schema_name, view_name, view_oid in rows
+    ]
+
+
+def _list_attached_objects(
+    conn: Any, db_name: str, kinds: list[str],
+) -> list[dict[str, Any]]:
+    """Return the objects that hang on a relation, for the kinds asked: one statement.
+
+    A rule and a policy are named within their relation; extended statistics are named in a
+    schema of their own, which need not be the relation's. Each depends on the relation it
+    hangs on, by what that relation is listed as. A view's own rule, the one that makes it a
+    view, is not a rule of its own, and nothing hangs on a partition: its parent states it.
+    """
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            WITH attached AS (
+                SELECT 'rules'::text AS object_type, tn.nspname AS schema_name,
+                       r.rulename::text AS object_name, tn.nspname AS table_schema,
+                       c.relname AS table_name
+                FROM pg_rewrite r
+                JOIN pg_class c ON c.oid = r.ev_class
+                JOIN pg_namespace tn ON tn.oid = c.relnamespace
+                WHERE r.rulename <> '_RETURN'
+                    AND c.relkind IN ('r', 'p', 'v')
+                    AND NOT c.relispartition
+                    AND tn.nspname !~ '^(pg_catalog|information_schema|pg_toast|pg_temp)'
+                UNION ALL
+                SELECT 'policies'::text, tn.nspname, p.polname::text, tn.nspname,
+                       c.relname
+                FROM pg_policy p
+                JOIN pg_class c ON c.oid = p.polrelid
+                JOIN pg_namespace tn ON tn.oid = c.relnamespace
+                WHERE c.relkind = ANY (ARRAY['r', 'p'])
+                    AND NOT c.relispartition
+                    AND tn.nspname !~ '^(pg_catalog|information_schema|pg_toast|pg_temp)'
+                UNION ALL
+                SELECT 'extended_statistics'::text, sn.nspname, s.stxname::text, tn.nspname,
+                       c.relname
+                FROM pg_statistic_ext s
+                JOIN pg_namespace sn ON sn.oid = s.stxnamespace
+                JOIN pg_class c ON c.oid = s.stxrelid
+                JOIN pg_namespace tn ON tn.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p', 'm')
+                    AND NOT c.relispartition
+                    AND tn.nspname !~ '^(pg_catalog|information_schema|pg_toast|pg_temp)'
+                    AND sn.nspname !~ '^(pg_catalog|information_schema|pg_toast|pg_temp)'
+            )
+            SELECT object_type, schema_name, object_name, table_schema, table_name
+            FROM attached
+            WHERE object_type = ANY(%s)
+            ORDER BY object_type, schema_name, table_name, object_name
+            """,
+            [list(kinds)],
+        )
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+
+    objects: list[dict[str, Any]] = []
+    for object_type, schema_name, object_name, table_schema, table_name in rows:
+        objects.append(
+            {
+                "database": db_name,
+                "object_type": str(object_type),
+                "schema": str(schema_name),
+                "name": str(object_name),
+                # A rule or policy is named within its relation (its identity); a statistics
+                # object is not, and depends on the relation without being named in it.
+                **({"table": str(table_name)} if object_type != "extended_statistics" else {}),
+                "object_oid": None,
+                "dependencies": _postgres_dependencies(
+                    conn, object_type=str(object_type), schema=str(schema_name),
+                    name=str(object_name), object_oid=None, table=str(table_name),
+                ),
+            }
+        )
+    return objects
+
+
+def _list_extensions(conn: Any, db_name: str) -> list[dict[str, Any]]:
+    """Return the extensions the database has installed: objects of the database.
+
+    An extension is named within its database, not in a schema, so its row states the parts
+    of its identity. What it depends on is what the catalogue records for it: the schema it is
+    installed in, where that schema is one that is exported (the system's own is not).
+    """
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT e.extname
+            FROM pg_extension e
+            ORDER BY e.extname
+            """
+        )
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+
+    return [
+        {
+            "database": db_name,
+            "object_type": "extensions",
+            "name": str(extension),
+            "identity": {"scope": "catalog", "catalog": db_name, "name": str(extension)},
+            "object_oid": None,
+            "dependencies": _postgres_dependencies(
+                conn, object_type="extensions", schema="", name=str(extension),
+                object_oid=None,
+            ),
+        }
+        for (extension,) in rows
+    ]
+
+
+def _list_schema_objects(
+    conn: Any, db_name: str, kinds: Iterable[str],
+) -> list[dict[str, Any]]:
+    """Return the objects a schema holds that are no relation, and the database's own.
+
+    Collations, conversions, text search objects and aggregates a schema holds, and the
+    languages, access methods and event triggers the database holds. One statement for the
+    shape: each is named by its schema and its name (an aggregate, as a function, by its
+    identity arguments as well; an object of the database by its name alone, so its row
+    states the parts of its identity). What each depends on is what the catalogue records for
+    it, asked of one object at a time. What an extension owns is the extension's to create, so
+    it is not listed.
+    """
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            WITH shape AS (
+                SELECT 'collations'::text AS object_type, 'pg_collation'::regclass AS class_oid,
+                       c.oid AS object_oid, n.nspname::text AS schema_name,
+                       c.collname::text AS object_name, NULL::text AS signature,
+                       NULL::text AS scope
+                FROM pg_collation c
+                JOIN pg_namespace n ON n.oid = c.collnamespace
+                UNION ALL
+                SELECT 'conversions', 'pg_conversion'::regclass, c.oid, n.nspname, c.conname, NULL, NULL
+                FROM pg_conversion c
+                JOIN pg_namespace n ON n.oid = c.connamespace
+                UNION ALL
+                SELECT 'text_search_configurations', 'pg_ts_config'::regclass, c.oid,
+                       n.nspname, c.cfgname, NULL, NULL
+                FROM pg_ts_config c
+                JOIN pg_namespace n ON n.oid = c.cfgnamespace
+                UNION ALL
+                SELECT 'text_search_dictionaries', 'pg_ts_dict'::regclass, c.oid,
+                       n.nspname, c.dictname, NULL, NULL
+                FROM pg_ts_dict c
+                JOIN pg_namespace n ON n.oid = c.dictnamespace
+                UNION ALL
+                SELECT 'text_search_parsers', 'pg_ts_parser'::regclass, c.oid,
+                       n.nspname, c.prsname, NULL, NULL
+                FROM pg_ts_parser c
+                JOIN pg_namespace n ON n.oid = c.prsnamespace
+                UNION ALL
+                SELECT 'text_search_templates', 'pg_ts_template'::regclass, c.oid,
+                       n.nspname, c.tmplname, NULL, NULL
+                FROM pg_ts_template c
+                JOIN pg_namespace n ON n.oid = c.tmplnamespace
+                UNION ALL
+                SELECT 'aggregates', 'pg_proc'::regclass, p.oid, n.nspname, p.proname,
+                       pg_get_function_identity_arguments(p.oid), NULL
+                FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE p.prokind = 'a'
+                UNION ALL
+                -- What the server defines is numbered below the first oid a user's object
+                -- can have; the rest are the database's.
+                SELECT 'languages', 'pg_language'::regclass, l.oid, NULL, l.lanname::text,
+                       NULL, NULL
+                FROM pg_language l
+                WHERE l.oid >= 16384
+                UNION ALL
+                SELECT 'access_methods', 'pg_am'::regclass, a.oid, NULL, a.amname::text,
+                       NULL, NULL
+                FROM pg_am a
+                WHERE a.oid >= 16384
+                UNION ALL
+                SELECT 'event_triggers', 'pg_event_trigger'::regclass, t.oid, NULL,
+                       t.evtname::text, NULL, 'catalog'
+                FROM pg_event_trigger t
+            )
+            SELECT s.object_type, s.schema_name, s.object_name, s.signature, s.scope
+            FROM shape s
+            WHERE s.object_type = ANY(%s)
+                AND (s.schema_name IS NULL
+                     OR s.schema_name !~ '^(pg_catalog|information_schema|pg_toast|pg_temp)')
+                AND NOT EXISTS (
+                    SELECT e.objid
+                    FROM pg_depend e
+                    WHERE e.classid = s.class_oid AND e.objid = s.object_oid
+                        AND e.deptype = 'e'
+                )
+            ORDER BY s.object_type, s.schema_name, s.object_name
+            """,
+            [list(kinds)],
+        )
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+
+    objects: list[dict[str, Any]] = []
+    for object_type, schema_name, object_name, signature, scope in rows:
+        objects.append(
+            {
+                "database": db_name,
+                "object_type": str(object_type),
+                # An object of a schema is named within it; an object of the database states
+                # the parts of its identity, as an extension does.
+                **({"schema": str(schema_name)} if schema_name is not None else {"identity": {
+                    "catalog": db_name, "name": str(object_name),
+                    **({"scope": str(scope)} if scope else {})}}),
+                "name": str(object_name),
+                # A routine's identity arguments, with its schema and name, are its identity.
+                **({"signature": str(signature)} if signature is not None else {}),
+                "object_oid": None,
+                "dependencies": _postgres_dependencies(
+                    conn, object_type=str(object_type),
+                    schema=str(schema_name) if schema_name is not None else "",
+                    name=str(object_name), object_oid=None,
+                    signature=str(signature) if signature is not None else "",
+                ),
+            }
+        )
     return objects
 
 
@@ -1038,7 +1393,10 @@ def _list_tables(conn: Any, db_name: str) -> list[dict[str, Any]]:
             "schema": str(schema_name),
             "name": str(table_name),
             "object_oid": None,
-            "dependencies": [],
+            "dependencies": _postgres_dependencies(
+                conn, object_type="tables", schema=str(schema_name),
+                name=str(table_name), object_oid=None,
+            ),
         }
         for schema_name, table_name in rows
     ]
@@ -1047,8 +1405,7 @@ def _list_tables(conn: Any, db_name: str) -> list[dict[str, Any]]:
 def _list_table_indexes(
     conn: Any, db_name: str, schema: str, table: str
 ) -> list[dict[str, Any]]:
-    """Return one table's indexes from the catalog, each depending on the table."""
-    dependency = {"object_type": "tables", "schema": schema, "name": table}
+    """Return one table's indexes from the catalog, each with the dependencies it records."""
     cursor = conn.cursor()
     try:
         cursor.execute(
@@ -1081,7 +1438,10 @@ def _list_table_indexes(
             "name": str(index_name),
             "table": str(table),
             "object_oid": int(index_oid) if index_oid is not None else None,
-            "dependencies": [dict(dependency)],
+            "dependencies": _postgres_dependencies(
+                conn, object_type="indexes", schema=str(schema_name), name=str(index_name),
+                object_oid=None,
+            ),
         }
         for schema_name, index_name, index_oid in rows
     ]
@@ -1090,8 +1450,7 @@ def _list_table_indexes(
 def _list_table_constraints(
     conn: Any, db_name: str, schema: str, table: str
 ) -> list[dict[str, Any]]:
-    """Return one table's constraints from the catalog, each depending on the table."""
-    dependency = {"object_type": "tables", "schema": schema, "name": table}
+    """Return one table's constraints from the catalog, each with the dependencies it records."""
     cursor = conn.cursor()
     try:
         cursor.execute(
@@ -1118,7 +1477,10 @@ def _list_table_constraints(
             "table": str(table),
             "kind": _CONSTRAINT_KIND.get(str(contype), str(contype)),
             "object_oid": None,
-            "dependencies": [dict(dependency)],
+            "dependencies": _postgres_dependencies(
+                conn, object_type="constraints", schema=str(schema_name),
+                name=str(constraint_name), object_oid=None, table=str(table),
+            ),
         }
         for schema_name, constraint_name, contype in rows
     ]
@@ -2955,6 +3317,261 @@ def _reference_rows(conn: Any, sql: str, params: list[Any]) -> list[tuple]:
         cursor.close()
 
 
+#: How each kind the catalogue is consulted for is found (#3040): the class its row is of, the
+#: statement that finds it from the identity the inventory states, and the rows of other classes
+#: whose dependencies are its own -- a table's column defaults, a view's rewrite rule, a
+#: domain's constraints. A kind that is not here is one the provider has no source for.
+_DEPENDENCY_ROOTS: dict[str, tuple[str, str, str]] = {
+    **{
+        kind: (
+            "pg_class",
+            f"""
+            SELECT c.oid FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %(schema)s AND c.relname = %(name)s AND c.relkind IN ({relkinds})
+            """,
+            extra,
+        )
+        for kind, relkinds, extra in (
+            ("tables", "'r', 'p'", """
+                UNION ALL
+                SELECT 'pg_attrdef'::regclass, ad.oid FROM pg_attrdef ad
+                JOIN root ON root.oid = ad.adrelid
+            """),
+            ("sequences", "'S'", ""),
+            ("indexes", "'i', 'I'", ""),
+            ("views", "'v'", """
+                UNION ALL
+                SELECT 'pg_rewrite'::regclass, rw.oid FROM pg_rewrite rw
+                JOIN root ON root.oid = rw.ev_class
+            """),
+            ("materialized_views", "'m'", """
+                UNION ALL
+                SELECT 'pg_rewrite'::regclass, rw.oid FROM pg_rewrite rw
+                JOIN root ON root.oid = rw.ev_class
+            """),
+        )
+    },
+    "types": (
+        "pg_type",
+        """
+        SELECT t.oid FROM pg_type t
+        JOIN pg_namespace n ON n.oid = t.typnamespace
+        WHERE n.nspname = %(schema)s AND t.typname = %(name)s AND t.typtype IN ('e', 'd')
+        """,
+        """
+        UNION ALL
+        SELECT 'pg_constraint'::regclass, con.oid FROM pg_constraint con
+        JOIN root ON root.oid = con.contypid
+        """,
+    ),
+    "functions": ("pg_proc", "SELECT p.oid FROM pg_proc p WHERE p.oid = %(oid)s::oid", ""),
+    "procedures": ("pg_proc", "SELECT p.oid FROM pg_proc p WHERE p.oid = %(oid)s::oid", ""),
+    "triggers": (
+        "pg_trigger", "SELECT tr.oid FROM pg_trigger tr WHERE tr.oid = %(oid)s::oid", "",
+    ),
+    "constraints": (
+        "pg_constraint",
+        """
+        SELECT con.oid FROM pg_constraint con
+        JOIN pg_class c ON c.oid = con.conrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = %(schema)s AND c.relname = %(table)s AND con.conname = %(name)s
+        """,
+        "",
+    ),
+    "schemas": (
+        "pg_namespace", "SELECT n.oid FROM pg_namespace n WHERE n.nspname = %(name)s", "",
+    ),
+    # what hangs on a relation: found by the relation it hangs on, and its own name
+    "rules": (
+        "pg_rewrite",
+        """
+        SELECT r.oid FROM pg_rewrite r
+        JOIN pg_class c ON c.oid = r.ev_class
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = %(schema)s AND c.relname = %(table)s AND r.rulename = %(name)s
+        """,
+        "",
+    ),
+    "policies": (
+        "pg_policy",
+        """
+        SELECT p.oid FROM pg_policy p
+        JOIN pg_class c ON c.oid = p.polrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = %(schema)s AND c.relname = %(table)s AND p.polname = %(name)s
+        """,
+        "",
+    ),
+    "extended_statistics": (
+        "pg_statistic_ext",
+        """
+        SELECT s.oid FROM pg_statistic_ext s
+        JOIN pg_namespace n ON n.oid = s.stxnamespace
+        WHERE n.nspname = %(schema)s AND s.stxname = %(name)s
+        """,
+        "",
+    ),
+    # the objects of a schema that are no relation, by schema and name
+    **{
+        kind: (
+            catalog,
+            f"""
+            SELECT x.oid FROM {catalog} x
+            JOIN pg_namespace n ON n.oid = x.{namespace}
+            WHERE n.nspname = %(schema)s AND x.{name} = %(name)s
+            """,
+            "",
+        )
+        for kind, catalog, namespace, name in (
+            ("collations", "pg_collation", "collnamespace", "collname"),
+            ("conversions", "pg_conversion", "connamespace", "conname"),
+            ("text_search_configurations", "pg_ts_config", "cfgnamespace", "cfgname"),
+            ("text_search_dictionaries", "pg_ts_dict", "dictnamespace", "dictname"),
+            ("text_search_parsers", "pg_ts_parser", "prsnamespace", "prsname"),
+            ("text_search_templates", "pg_ts_template", "tmplnamespace", "tmplname"),
+        )
+    },
+    "aggregates": (
+        "pg_proc",
+        """
+        SELECT p.oid FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = %(schema)s AND p.proname = %(name)s AND p.prokind = 'a'
+            AND pg_get_function_identity_arguments(p.oid) = %(signature)s
+        """,
+        "",
+    ),
+    # the objects of the database, by name alone
+    "extensions": (
+        "pg_extension", "SELECT e.oid FROM pg_extension e WHERE e.extname = %(name)s", "",
+    ),
+    "languages": (
+        "pg_language", "SELECT l.oid FROM pg_language l WHERE l.lanname = %(name)s", "",
+    ),
+    "access_methods": ("pg_am", "SELECT a.oid FROM pg_am a WHERE a.amname = %(name)s", ""),
+    "event_triggers": (
+        "pg_event_trigger", "SELECT t.oid FROM pg_event_trigger t WHERE t.evtname = %(name)s",
+        "",
+    ),
+}
+
+#: Every dependency the catalogue records for an object and for the rows that are its own,
+#: each stated by the kind it is listed as. An array is its element and a row type its
+#: relation; the system's own objects (those the server was built with) are not dependencies.
+#: A dependency the inventory cannot state as an object it lists is returned as unresolved: the
+#: answer is then incomplete, and its dependencies are not available.
+_DEPENDENCIES_STATEMENT = """
+    WITH root AS ({root}),
+    owner AS (
+        SELECT '{root_class}'::regclass AS classid, root.oid AS objid FROM root
+        {extra}
+    ),
+    recorded AS (
+        SELECT d.refclassid AS cls, d.refobjid AS oid
+        FROM owner o
+        JOIN pg_depend d ON d.classid = o.classid AND d.objid = o.objid
+        WHERE (d.refobjid >= 16384 OR d.refclassid = 'pg_namespace'::regclass)
+            AND NOT (%(skip_owner)s AND d.deptype IN ('a', 'i')
+                     AND d.refclassid = 'pg_class'::regclass)
+    ),
+    element AS (
+        SELECT r.cls,
+               CASE WHEN r.cls = 'pg_type'::regclass AND t.typcategory = 'A' AND t.typelem <> 0
+                    THEN t.typelem ELSE r.oid END AS oid
+        FROM recorded r
+        LEFT JOIN pg_type t ON r.cls = 'pg_type'::regclass AND t.oid = r.oid
+    ),
+    relation AS (
+        SELECT CASE WHEN e.cls = 'pg_type'::regclass AND t.typtype = 'c' AND t.typrelid <> 0
+                    THEN 'pg_class'::regclass ELSE e.cls END AS cls,
+               CASE WHEN e.cls = 'pg_type'::regclass AND t.typtype = 'c' AND t.typrelid <> 0
+                    THEN t.typrelid ELSE e.oid END AS oid
+        FROM element e
+        LEFT JOIN pg_type t ON e.cls = 'pg_type'::regclass AND t.oid = e.oid
+    ),
+    others AS (
+        SELECT DISTINCT r.cls, r.oid
+        FROM relation r
+        LEFT JOIN owner x ON x.classid = r.cls AND x.objid = r.oid
+        WHERE x.objid IS NULL AND (r.oid >= 16384 OR r.cls = 'pg_namespace'::regclass)
+    ),
+    routines AS (
+        SELECT p.pronamespace, p.proname, count(*) AS overloads
+        FROM pg_proc p GROUP BY p.pronamespace, p.proname
+    ),
+    classified AS (
+        SELECT k.cls, k.oid,
+            CASE
+                WHEN k.cls = 'pg_namespace'::regclass THEN 'schemas'
+                WHEN k.cls = 'pg_class'::regclass THEN
+                    CASE WHEN c.relkind IN ('r', 'p') THEN 'tables'
+                         WHEN c.relkind = 'v' THEN 'views'
+                         WHEN c.relkind = 'm' THEN 'materialized_views'
+                         WHEN c.relkind = 'S' THEN 'sequences' END
+                WHEN k.cls = 'pg_type'::regclass THEN
+                    CASE WHEN t.typtype IN ('e', 'd') THEN 'types' END
+                WHEN k.cls = 'pg_proc'::regclass AND r.overloads = 1 THEN
+                    CASE p.prokind WHEN 'f' THEN 'functions' WHEN 'p' THEN 'procedures'
+                                   WHEN 'a' THEN 'aggregates' END
+                WHEN k.cls = 'pg_collation'::regclass THEN 'collations'
+                WHEN k.cls = 'pg_ts_config'::regclass THEN 'text_search_configurations'
+                WHEN k.cls = 'pg_ts_dict'::regclass THEN 'text_search_dictionaries'
+                WHEN k.cls = 'pg_ts_parser'::regclass THEN 'text_search_parsers'
+                WHEN k.cls = 'pg_ts_template'::regclass THEN 'text_search_templates'
+            END AS kind,
+            COALESCE(c.relnamespace, t.typnamespace, p.pronamespace, co.collnamespace,
+                     tc.cfgnamespace, td.dictnamespace, tp.prsnamespace, tt.tmplnamespace,
+                     CASE WHEN k.cls = 'pg_namespace'::regclass THEN k.oid END) AS ns_oid,
+            COALESCE(c.relname, t.typname, p.proname, co.collname, tc.cfgname, td.dictname,
+                     tp.prsname, tt.tmplname, sn.nspname) AS object_name,
+            backing.oid IS NOT NULL AS backs_a_constraint
+        FROM others k
+        LEFT JOIN pg_class c ON k.cls = 'pg_class'::regclass AND c.oid = k.oid
+        LEFT JOIN pg_type t ON k.cls = 'pg_type'::regclass AND t.oid = k.oid
+        LEFT JOIN pg_proc p ON k.cls = 'pg_proc'::regclass AND p.oid = k.oid
+        LEFT JOIN routines r ON r.pronamespace = p.pronamespace AND r.proname = p.proname
+        LEFT JOIN pg_collation co ON k.cls = 'pg_collation'::regclass AND co.oid = k.oid
+        LEFT JOIN pg_ts_config tc ON k.cls = 'pg_ts_config'::regclass AND tc.oid = k.oid
+        LEFT JOIN pg_ts_dict td ON k.cls = 'pg_ts_dict'::regclass AND td.oid = k.oid
+        LEFT JOIN pg_ts_parser tp ON k.cls = 'pg_ts_parser'::regclass AND tp.oid = k.oid
+        LEFT JOIN pg_ts_template tt ON k.cls = 'pg_ts_template'::regclass AND tt.oid = k.oid
+        LEFT JOIN pg_namespace sn ON k.cls = 'pg_namespace'::regclass AND sn.oid = k.oid
+        LEFT JOIN pg_constraint backing ON c.relkind IN ('i', 'I') AND backing.conindid = k.oid
+    )
+    SELECT 'owner'::text AS status, NULL::text AS kind, NULL::text AS schema_name,
+           NULL::text AS object_name
+    FROM root
+    UNION ALL
+    SELECT DISTINCT CASE WHEN z.kind IS NULL THEN 'unresolved' ELSE 'resolved' END,
+           z.kind, ns.nspname::text, z.object_name::text
+    FROM classified z
+    LEFT JOIN pg_namespace ns ON ns.oid = z.ns_oid
+    WHERE NOT z.backs_a_constraint
+        AND (ns.nspname IS NULL OR (ns.nspname NOT IN ('pg_catalog', 'information_schema')
+                                    AND ns.nspname NOT LIKE 'pg_toast%%'
+                                    AND ns.nspname NOT LIKE 'pg_temp%%'))
+    {untracked}
+"""
+
+#: What the catalogue does not record, by kind: the dependencies of what a routine's text body
+#: names. The catalogue records those of its signature and of a SQL-standard body (prosqlbody),
+#: and nothing of a PL/pgSQL body or of SQL written as a string, so no answer for such a routine
+#: is the whole of it. A routine of the server's own languages has no body to name anything.
+_UNTRACKED_BODY = """
+    UNION ALL
+    SELECT 'unresolved', NULL, NULL, NULL
+    FROM pg_proc p
+    JOIN root ON root.oid = p.oid
+    JOIN pg_language l ON l.oid = p.prolang
+    WHERE p.prosqlbody IS NULL AND l.lanname NOT IN ('internal', 'c')
+"""
+_DEPENDENCIES_UNTRACKED: dict[str, str] = {
+    "functions": _UNTRACKED_BODY, "procedures": _UNTRACKED_BODY,
+}
+
+
 def _postgres_dependencies(
     conn: Any,
     *,
@@ -2962,123 +3579,46 @@ def _postgres_dependencies(
     schema: str,
     name: str,
     object_oid: int | None,
-) -> list[dict[str, str]]:
-    """Return discoverable dependencies for one PostgreSQL object."""
-    deps: list[dict[str, str]] = []
+    table: str = "",
+    signature: str = "",
+) -> list[dict[str, str]] | None:
+    """Return what one PostgreSQL object depends on, or None where that is not available.
+
+    ``[]`` is known empty: the catalogue was consulted for the object and for the rows that are
+    its own, and held no dependency on an object the inventory lists. None is not empty: it is
+    returned for a kind the provider has no source for, for an object the catalogue does not
+    find, and for an object the catalogue records a dependency of that the inventory cannot
+    state as an object it lists (an extension's member, an overloaded routine, a standalone
+    index) -- a partial answer is never given as the whole of it. A sequence's own ownership by
+    a column is not one: the sequence's DDL states no owner, and the column's default is what
+    names the sequence.
+    """
+    source = _DEPENDENCY_ROOTS.get(object_type)
+    if source is None:
+        return None
+    root_class, root, extra = source
+    statement = _DEPENDENCIES_STATEMENT.format(
+        root=root, root_class=root_class, extra=extra,
+        untracked=_DEPENDENCIES_UNTRACKED.get(object_type, ""),
+    )
     cursor = conn.cursor()
     try:
-        if object_type == "views":
-            cursor.execute(
-                """
-                -- Each target by what it is, as the routines branch states it;
-                -- and never the view itself, which its own rewrite rule
-                -- depends on (backlog 761).
-                SELECT DISTINCT
-                    CASE WHEN sc.relkind = 'r' THEN 'tables' ELSE 'views' END,
-                    sn.nspname, sc.relname
-                FROM pg_class vc
-                JOIN pg_namespace vn ON vn.oid = vc.relnamespace
-                JOIN pg_rewrite rw ON rw.ev_class = vc.oid
-                JOIN pg_depend dep ON dep.objid = rw.oid
-                JOIN pg_class sc ON sc.oid = dep.refobjid
-                JOIN pg_namespace sn ON sn.oid = sc.relnamespace
-                WHERE vn.nspname = %s AND vc.relname = %s
-                    AND sc.relkind IN ('r', 'v', 'm')
-                    AND sc.oid <> vc.oid
-                    AND sn.nspname NOT IN ('pg_catalog', 'information_schema')
-                """,
-                [schema, name],
-            )
-            deps.extend(
-                {"object_type": str(r[0]), "schema": str(r[1]), "name": str(r[2])}
-                for r in cursor.fetchall()
-            )
-
-        elif object_type == "triggers":
-            cursor.execute(
-                """
-                SELECT DISTINCT 'tables'::text, ns.nspname, cls.relname
-                FROM pg_trigger tr
-                JOIN pg_class cls ON cls.oid = tr.tgrelid
-                JOIN pg_namespace ns ON ns.oid = cls.relnamespace
-                WHERE tr.tgname = %s AND ns.nspname = %s
-                """,
-                [name, schema],
-            )
-            deps.extend(
-                {"object_type": str(r[0]), "schema": str(r[1]), "name": str(r[2])}
-                for r in cursor.fetchall()
-            )
-
-        elif object_type == "indexes":
-            cursor.execute(
-                """
-                SELECT DISTINCT 'tables'::text, ns.nspname, tbl.relname
-                FROM pg_class idx
-                JOIN pg_index i ON i.indexrelid = idx.oid
-                JOIN pg_class tbl ON tbl.oid = i.indrelid
-                JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-                WHERE idx.relname = %s AND ns.nspname = %s
-                """,
-                [name, schema],
-            )
-            deps.extend(
-                {"object_type": str(r[0]), "schema": str(r[1]), "name": str(r[2])}
-                for r in cursor.fetchall()
-            )
-
-        elif object_type == "constraints":
-            cursor.execute(
-                """
-                SELECT DISTINCT 'tables'::text, ns.nspname, cls.relname
-                FROM information_schema.table_constraints tc
-                JOIN pg_constraint c ON c.conname = tc.constraint_name
-                JOIN pg_class cls ON cls.oid = c.conrelid
-                JOIN pg_namespace ns ON ns.oid = cls.relnamespace
-                WHERE tc.constraint_schema = %s AND tc.constraint_name = %s
-                """,
-                [schema, name],
-            )
-            deps.extend(
-                {"object_type": str(r[0]), "schema": str(r[1]), "name": str(r[2])}
-                for r in cursor.fetchall()
-            )
-
-        elif object_type in ("functions", "procedures") and object_oid is not None:
-            cursor.execute(
-                """
-                SELECT DISTINCT
-                    CASE
-                        WHEN ref_cls.relkind = 'r' THEN 'tables'
-                        WHEN ref_cls.relkind IN ('v', 'm') THEN 'views'
-                        ELSE 'functions'
-                    END,
-                    ref_ns.nspname,
-                    COALESCE(ref_cls.relname, ref_proc.proname)
-                FROM pg_depend dep
-                LEFT JOIN pg_class ref_cls ON ref_cls.oid = dep.refobjid
-                LEFT JOIN pg_proc ref_proc ON ref_proc.oid = dep.refobjid
-                LEFT JOIN pg_namespace ref_ns ON ref_ns.oid = COALESCE(ref_cls.relnamespace, ref_proc.pronamespace)
-                WHERE dep.objid = %s::oid
-                    AND ref_ns.nspname IS NOT NULL
-                    AND ref_ns.nspname NOT IN ('pg_catalog', 'information_schema')
-                """,
-                [object_oid],
-            )
-            deps.extend(
-                {"object_type": str(r[0]), "schema": str(r[1]), "name": str(r[2])}
-                for r in cursor.fetchall()
-                if r[2]
-            )
-
-        unique = {
-            (d["object_type"], d["schema"], d["name"]): d
-            for d in deps
-            if d.get("name")
-        }
-        return [unique[k] for k in sorted(unique)]
+        cursor.execute(statement, {
+            "schema": schema, "name": name, "table": table, "oid": object_oid,
+            "signature": signature, "skip_owner": object_type == "sequences",
+        })
+        rows = cursor.fetchall()
     finally:
         cursor.close()
+    if not any(row[0] == "owner" for row in rows):
+        return None
+    if any(row[0] == "unresolved" for row in rows):
+        return None
+    found = {(str(row[1]), str(row[2]), str(row[3])) for row in rows if row[0] == "resolved"}
+    return [
+        {"object_type": kind, "schema": schema_name, "name": object_name}
+        for kind, schema_name, object_name in sorted(found)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -3121,6 +3661,401 @@ _FILTER_OPERATORS: dict[str, str] = {
     "lt": "{column} < %s",
     "lte": "{column} <= %s",
 }
+
+
+#: The statement that supplies each kind's definition, and the parts of its identity it is
+#: bound with, in order (#3040). One entry for each catalog shape's kinds, answered by one
+#: reader: the statements compose from the catalog and every name is a parameter.
+_NATIVE_DEFINITIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "materialized_views": (
+        r"""
+        SELECT 'CREATE MATERIALIZED VIEW ' || quote_ident(n.nspname) || '.'
+                   || quote_ident(c.relname)
+               || CASE WHEN am.amname <> 'heap' THEN ' USING ' || quote_ident(am.amname)
+                       ELSE '' END
+               || CASE WHEN c.reloptions IS NOT NULL
+                       THEN ' WITH (' || array_to_string(c.reloptions, ', ') || ')'
+                       ELSE '' END
+               || CASE WHEN c.reltablespace <> 0
+                       THEN ' TABLESPACE ' || quote_ident(t.spcname) ELSE '' END
+               || ' AS' || chr(10) || regexp_replace(pg_get_viewdef(c.oid, true), ';\s*$', '')
+               || chr(10) || CASE WHEN c.relispopulated THEN 'WITH DATA' ELSE 'WITH NO DATA' END
+               || ';'
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_am am ON am.oid = c.relam
+        LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+        WHERE c.relkind = 'm' AND n.nspname = %s AND c.relname = %s
+        """,
+        ("schema", "name"),
+    ),
+    "rules": (
+        """
+        SELECT pg_get_ruledef(r.oid, true)
+        FROM pg_rewrite r
+        JOIN pg_class c ON c.oid = r.ev_class
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = %s AND c.relname = %s AND r.rulename = %s
+        """,
+        ("schema", "table", "name"),
+    ),
+    "policies": (
+        """
+        WITH grantees AS (
+            SELECT p.oid AS policy_oid,
+                   string_agg(
+                       CASE WHEN g.role_oid = 0 THEN 'PUBLIC' ELSE quote_ident(r.rolname) END,
+                       ', ' ORDER BY g.position
+                   ) AS names
+            FROM pg_policy p
+            CROSS JOIN LATERAL unnest(p.polroles) WITH ORDINALITY AS g(role_oid, position)
+            LEFT JOIN pg_roles r ON r.oid = g.role_oid
+            GROUP BY p.oid
+        )
+        SELECT 'CREATE POLICY ' || quote_ident(p.polname) || ' ON ' || quote_ident(n.nspname)
+                   || '.' || quote_ident(c.relname)
+               || ' AS ' || CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END
+               || ' FOR ' || CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT'
+                                           WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE'
+                                           ELSE 'ALL' END
+               || ' TO ' || COALESCE(g.names, 'PUBLIC')
+               || COALESCE(chr(10) || '    USING (' || pg_get_expr(p.polqual, p.polrelid)
+                           || ')', '')
+               || COALESCE(chr(10) || '    WITH CHECK (' || pg_get_expr(p.polwithcheck,
+                                                                        p.polrelid) || ')', '')
+               || ';'
+        FROM pg_policy p
+        JOIN pg_class c ON c.oid = p.polrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN grantees g ON g.policy_oid = p.oid
+        WHERE n.nspname = %s AND c.relname = %s AND p.polname = %s
+        """,
+        ("schema", "table", "name"),
+    ),
+    "extended_statistics": (
+        """
+        SELECT pg_get_statisticsobjdef(s.oid) || ';'
+        FROM pg_statistic_ext s
+        JOIN pg_namespace n ON n.oid = s.stxnamespace
+        WHERE n.nspname = %s AND s.stxname = %s
+        """,
+        ("schema", "name"),
+    ),
+    "extensions": (
+        """
+        SELECT 'CREATE EXTENSION IF NOT EXISTS ' || quote_ident(e.extname)
+               || ' WITH SCHEMA ' || quote_ident(n.nspname)
+               || ' VERSION ' || quote_literal(e.extversion) || ';'
+        FROM pg_extension e
+        JOIN pg_namespace n ON n.oid = e.extnamespace
+        WHERE e.extname = %s
+        """,
+        ("name",),
+    ),
+    "collations": (
+        """
+        SELECT 'CREATE COLLATION ' || quote_ident(n.nspname) || '.' || quote_ident(c.collname)
+               || ' (provider = '
+               || CASE c.collprovider WHEN 'i' THEN 'icu' WHEN 'b' THEN 'builtin' ELSE 'libc' END
+               || CASE WHEN c.collprovider IN ('i', 'b')
+                       THEN ', locale = ' || quote_literal(c.colllocale)
+                       WHEN c.collcollate = c.collctype
+                       THEN ', locale = ' || quote_literal(c.collcollate)
+                       ELSE ', lc_collate = ' || quote_literal(c.collcollate)
+                            || ', lc_ctype = ' || quote_literal(c.collctype) END
+               || CASE WHEN c.collisdeterministic THEN '' ELSE ', deterministic = false' END
+               || CASE WHEN c.collicurules IS NULL THEN ''
+                       ELSE ', rules = ' || quote_literal(c.collicurules) END
+               || ');'
+        FROM pg_collation c
+        JOIN pg_namespace n ON n.oid = c.collnamespace
+        WHERE n.nspname = %s AND c.collname = %s
+        """,
+        ("schema", "name"),
+    ),
+    "conversions": (
+        """
+        SELECT 'CREATE ' || CASE WHEN c.condefault THEN 'DEFAULT ' ELSE '' END
+               || 'CONVERSION ' || quote_ident(n.nspname) || '.' || quote_ident(c.conname)
+               || ' FOR ' || quote_literal(pg_encoding_to_char(c.conforencoding))
+               || ' TO ' || quote_literal(pg_encoding_to_char(c.contoencoding))
+               || ' FROM ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = c.conproc::oid) || ';'
+        FROM pg_conversion c
+        JOIN pg_namespace n ON n.oid = c.connamespace
+        WHERE n.nspname = %s AND c.conname = %s
+        """,
+        ("schema", "name"),
+    ),
+    "aggregates": (
+        """
+        SELECT 'CREATE AGGREGATE ' || quote_ident(n.nspname) || '.' || quote_ident(p.proname)
+               || ' (' || pg_get_function_arguments(p.oid) || ') ('
+               || chr(10) || '    SFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggtransfn::oid)
+               || ',' || chr(10) || '    STYPE = ' || format_type(a.aggtranstype, NULL)
+               || CASE WHEN a.aggtransspace = 0 THEN ''
+                       ELSE ',' || chr(10) || '    SSPACE = ' || a.aggtransspace END
+               || CASE WHEN a.aggfinalfn::oid = 0 THEN ''
+                       ELSE ',' || chr(10) || '    FINALFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggfinalfn::oid) END
+               || CASE WHEN a.aggfinalextra THEN ',' || chr(10) || '    FINALFUNC_EXTRA'
+                       ELSE '' END
+               || CASE WHEN a.aggfinalfn::oid <> 0
+                            AND a.aggfinalmodify <> CASE WHEN a.aggkind = 'n' THEN 'r' ELSE 'w' END
+                       THEN ',' || chr(10) || '    FINALFUNC_MODIFY = '
+                            || CASE a.aggfinalmodify WHEN 'r' THEN 'READ_ONLY'
+                                                     WHEN 's' THEN 'SHAREABLE'
+                                                     ELSE 'READ_WRITE' END
+                       ELSE '' END
+               || CASE WHEN a.aggcombinefn::oid = 0 THEN ''
+                       ELSE ',' || chr(10) || '    COMBINEFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggcombinefn::oid) END
+               || CASE WHEN a.aggserialfn::oid = 0 THEN ''
+                       ELSE ',' || chr(10) || '    SERIALFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggserialfn::oid) END
+               || CASE WHEN a.aggdeserialfn::oid = 0 THEN ''
+                       ELSE ',' || chr(10) || '    DESERIALFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggdeserialfn::oid) END
+               || CASE WHEN a.agginitval IS NULL THEN ''
+                       ELSE ',' || chr(10) || '    INITCOND = ' || quote_literal(a.agginitval) END
+               || CASE WHEN a.aggmtransfn::oid = 0 THEN ''
+                       ELSE ',' || chr(10) || '    MSFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggmtransfn::oid) END
+               || CASE WHEN a.aggminvtransfn::oid = 0 THEN ''
+                       ELSE ',' || chr(10) || '    MINVFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggminvtransfn::oid) END
+               || CASE WHEN a.aggmtranstype = 0 THEN ''
+                       ELSE ',' || chr(10) || '    MSTYPE = ' || format_type(a.aggmtranstype, NULL)
+                  END
+               || CASE WHEN a.aggmtransspace = 0 THEN ''
+                       ELSE ',' || chr(10) || '    MSSPACE = ' || a.aggmtransspace END
+               || CASE WHEN a.aggmfinalfn::oid = 0 THEN ''
+                       ELSE ',' || chr(10) || '    MFINALFUNC = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.aggmfinalfn::oid) END
+               || CASE WHEN a.aggmfinalextra THEN ',' || chr(10) || '    MFINALFUNC_EXTRA'
+                       ELSE '' END
+               || CASE WHEN a.aggmfinalfn::oid <> 0 AND a.aggmfinalmodify <> 'r'
+                       THEN ',' || chr(10) || '    MFINALFUNC_MODIFY = '
+                            || CASE a.aggmfinalmodify WHEN 's' THEN 'SHAREABLE'
+                                                      ELSE 'READ_WRITE' END
+                       ELSE '' END
+               || CASE WHEN a.aggminitval IS NULL THEN ''
+                       ELSE ',' || chr(10) || '    MINITCOND = ' || quote_literal(a.aggminitval)
+                  END
+               || CASE WHEN a.aggsortop = 0 THEN ''
+                       ELSE ',' || chr(10) || '    SORTOP = '
+                            || (SELECT 'OPERATOR(' || quote_ident(opn.nspname) || '.'
+                                       || o.oprname || ')'
+                                FROM pg_operator o
+                                JOIN pg_namespace opn ON opn.oid = o.oprnamespace
+                                WHERE o.oid = a.aggsortop) END
+               || CASE p.proparallel WHEN 's' THEN ',' || chr(10) || '    PARALLEL = SAFE'
+                                     WHEN 'r' THEN ',' || chr(10) || '    PARALLEL = RESTRICTED'
+                                     ELSE '' END
+               || CASE WHEN a.aggkind = 'h' THEN ',' || chr(10) || '    HYPOTHETICAL'
+                       ELSE '' END
+               || chr(10) || ');'
+        FROM pg_aggregate a
+        JOIN pg_proc p ON p.oid = a.aggfnoid
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = %s AND p.proname = %s
+            AND pg_get_function_identity_arguments(p.oid) = %s
+        """,
+        ("schema", "name", "signature"),
+    ),
+    "languages": (
+        """
+        SELECT 'CREATE ' || CASE WHEN l.lanpltrusted THEN 'TRUSTED ' ELSE '' END
+               || 'LANGUAGE ' || quote_ident(l.lanname)
+               || CASE WHEN l.lanplcallfoid = 0 THEN ''
+                       ELSE ' HANDLER ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = l.lanplcallfoid) END
+               || CASE WHEN l.laninline = 0 THEN ''
+                       ELSE ' INLINE ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = l.laninline) END
+               || CASE WHEN l.lanvalidator = 0 THEN ''
+                       ELSE ' VALIDATOR ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = l.lanvalidator) END
+               || ';'
+        FROM pg_language l
+        WHERE l.lanname = %s
+        """,
+        ("name",),
+    ),
+    "access_methods": (
+        """
+        SELECT 'CREATE ACCESS METHOD ' || quote_ident(a.amname) || ' TYPE '
+               || CASE a.amtype WHEN 't' THEN 'TABLE' ELSE 'INDEX' END
+               || ' HANDLER ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = a.amhandler::oid) || ';'
+        FROM pg_am a
+        WHERE a.amname = %s
+        """,
+        ("name",),
+    ),
+    "event_triggers": (
+        """
+        SELECT 'CREATE EVENT TRIGGER ' || quote_ident(t.evtname) || ' ON ' || t.evtevent
+               || CASE WHEN t.evttags IS NULL THEN ''
+                       ELSE ' WHEN TAG IN ('
+                            || (SELECT string_agg(quote_literal(u.tag), ', ' ORDER BY u.ord)
+                                FROM unnest(t.evttags) WITH ORDINALITY AS u(tag, ord)) || ')' END
+               || ' EXECUTE FUNCTION ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = t.evtfoid) || '();'
+               || CASE t.evtenabled
+                       WHEN 'D' THEN chr(10) || 'ALTER EVENT TRIGGER ' || quote_ident(t.evtname)
+                                     || ' DISABLE;'
+                       WHEN 'R' THEN chr(10) || 'ALTER EVENT TRIGGER ' || quote_ident(t.evtname)
+                                     || ' ENABLE REPLICA;'
+                       WHEN 'A' THEN chr(10) || 'ALTER EVENT TRIGGER ' || quote_ident(t.evtname)
+                                     || ' ENABLE ALWAYS;'
+                       ELSE '' END
+        FROM pg_event_trigger t
+        WHERE t.evtname = %s
+        """,
+        ("name",),
+    ),
+    "text_search_dictionaries": (
+        """
+        SELECT 'CREATE TEXT SEARCH DICTIONARY ' || quote_ident(n.nspname) || '.'
+               || quote_ident(d.dictname) || ' (TEMPLATE = '
+               || (SELECT quote_ident(tn.nspname) || '.' || quote_ident(t.tmplname)
+                   FROM pg_ts_template t
+                   JOIN pg_namespace tn ON tn.oid = t.tmplnamespace
+                   WHERE t.oid = d.dicttemplate)
+               || CASE WHEN d.dictinitoption IS NULL THEN '' ELSE ', ' || d.dictinitoption END
+               || ');'
+        FROM pg_ts_dict d
+        JOIN pg_namespace n ON n.oid = d.dictnamespace
+        WHERE n.nspname = %s AND d.dictname = %s
+        """,
+        ("schema", "name"),
+    ),
+    "text_search_parsers": (
+        """
+        SELECT 'CREATE TEXT SEARCH PARSER ' || quote_ident(n.nspname) || '.'
+               || quote_ident(p.prsname)
+               || ' (START = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = p.prsstart::oid)
+               || ', GETTOKEN = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = p.prstoken::oid)
+               || ', END = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = p.prsend::oid)
+               || ', LEXTYPES = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = p.prslextype::oid)
+               || CASE WHEN p.prsheadline::oid = 0 THEN ''
+                       ELSE ', HEADLINE = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = p.prsheadline::oid) END
+               || ');'
+        FROM pg_ts_parser p
+        JOIN pg_namespace n ON n.oid = p.prsnamespace
+        WHERE n.nspname = %s AND p.prsname = %s
+        """,
+        ("schema", "name"),
+    ),
+    "text_search_templates": (
+        """
+        SELECT 'CREATE TEXT SEARCH TEMPLATE ' || quote_ident(n.nspname) || '.'
+               || quote_ident(t.tmplname) || ' ('
+               || CASE WHEN t.tmplinit::oid = 0 THEN ''
+                       ELSE 'INIT = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = t.tmplinit::oid) || ', ' END
+               || 'LEXIZE = ' || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(pr.proname)
+            FROM pg_proc pr JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            WHERE pr.oid = t.tmpllexize::oid) || ');'
+        FROM pg_ts_template t
+        JOIN pg_namespace n ON n.oid = t.tmplnamespace
+        WHERE n.nspname = %s AND t.tmplname = %s
+        """,
+        ("schema", "name"),
+    ),
+    "text_search_configurations": (
+        """
+        WITH cfg AS (
+            SELECT c.oid AS cfg_oid, c.cfgparser, n.nspname, c.cfgname
+            FROM pg_ts_config c
+            JOIN pg_namespace n ON n.oid = c.cfgnamespace
+            WHERE n.nspname = %s AND c.cfgname = %s
+        ), per_token AS (
+            SELECT m.maptokentype,
+                   string_agg(quote_ident(dn.nspname) || '.' || quote_ident(d.dictname), ', '
+                              ORDER BY m.mapseqno) AS dictionaries
+            FROM pg_ts_config_map m
+            JOIN pg_ts_dict d ON d.oid = m.mapdict
+            JOIN pg_namespace dn ON dn.oid = d.dictnamespace
+            JOIN cfg ON cfg.cfg_oid = m.mapcfg
+            GROUP BY m.maptokentype
+        ), per_dictionaries AS (
+            SELECT t.dictionaries, string_agg(tt.alias, ', ' ORDER BY tt.alias) AS tokens
+            FROM per_token t
+            JOIN cfg ON true
+            JOIN LATERAL ts_token_type(cfg.cfgparser) tt ON tt.tokid = t.maptokentype
+            GROUP BY t.dictionaries
+        )
+        SELECT 'CREATE TEXT SEARCH CONFIGURATION ' || quote_ident(cfg.nspname) || '.'
+               || quote_ident(cfg.cfgname) || ' (PARSER = '
+               || (SELECT quote_ident(pn.nspname) || '.' || quote_ident(p.prsname)
+                   FROM pg_ts_parser p
+                   JOIN pg_namespace pn ON pn.oid = p.prsnamespace
+                   WHERE p.oid = cfg.cfgparser) || ');'
+               || COALESCE((SELECT string_agg(
+                                chr(10) || 'ALTER TEXT SEARCH CONFIGURATION '
+                                || quote_ident(cfg.nspname) || '.' || quote_ident(cfg.cfgname)
+                                || ' ADD MAPPING FOR ' || per_dictionaries.tokens
+                                || ' WITH ' || per_dictionaries.dictionaries
+                                || ';', '' ORDER BY per_dictionaries.tokens)
+                            FROM per_dictionaries), '')
+        FROM cfg
+        """,
+        ("schema", "name"),
+    ),
+}
+
+
+def object_native_definition(conn: Any, kind: str, parts: dict[str, str]) -> str:
+    """What PostgreSQL's catalog says of one object of this kind, by its identity's parts.
+
+    The statement the catalog supplies, retrieved and not generated here beyond what the
+    catalog composes (the server's own quoting of every name). Empty when the catalog holds no
+    such object; the database object that asked turns that into its own refusal.
+
+    Raises:
+        UnsupportedDatabaseCapabilityError: When PostgreSQL has no definition stated for the
+            kind: nothing is guessed for what it cannot say.
+    """
+    stated = _NATIVE_DEFINITIONS.get(kind)
+    if stated is None:
+        raise UnsupportedDatabaseCapabilityError(
+            f"postgres: no native definition is stated for a '{kind}'.")
+    statement, names = stated
+    cursor = conn.cursor()
+    try:
+        cursor.execute(statement, [str(parts.get(name) or "") for name in names])
+        row = cursor.fetchone()
+    finally:
+        cursor.close()
+    return str(row[0]) if row and row[0] is not None else ""
 
 
 def quote_identifier(name: str) -> str:
@@ -3202,7 +4137,7 @@ def view_native_definition(conn: Any, schema: str, view: str) -> str:
 
 def table_column_catalog(
     conn: Any, schema: str, table: str, *, database_name: str = "",
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """One table's columns as PostgreSQL's catalog states them, in ordinal order.
 
     ``database_name`` is accepted and not used: a PostgreSQL connection reads only its own database
@@ -3211,7 +4146,10 @@ def table_column_catalog(
     A metadata primitive: what the server says, not DDL. Read from
     ``pg_attribute`` rather than ``information_schema.columns``, which is
     filtered by the connecting role's privileges; ``format_type`` gives each
-    column's exact type with its modifiers. Empty when there is no such table.
+    column's exact type with its modifiers. ``None`` when the catalog returns no
+    column: the relation is absent, or has none -- PostgreSQL allows a table with no
+    column, and this read does not tell that from an absent one, so the columns are
+    not available, which is not the same as there being none (#3040).
 
     An identity column has no default: what it is generated by is
     ``attidentity`` (backlog 911). ``identity`` is ``always``, ``by_default``
@@ -3247,6 +4185,8 @@ def table_column_catalog(
         "ORDER BY a.attnum",
         {"schema": schema, "table": table},
     )
+    if not rows:
+        return None
     return [
         {"name": str(row["name"]), "type": str(row["type"]),
          "default": row["default_value"], "nullable": bool(row["nullable"]),
@@ -3397,6 +4337,214 @@ def sequence_catalog(conn: Any, schema: str, name: str) -> dict[str, Any]:
     }
 
 
+def sequence_definition(conn: Any, schema: str, name: str) -> str:
+    """One sequence's definition, composed from what PostgreSQL's catalog states of it.
+
+    Made where it is not already there. Empty when the catalog holds no such sequence.
+    """
+    catalog = sequence_catalog(conn, schema, name)
+    if not catalog:
+        return ""
+    qualified = f"{quote_identifier(schema)}.{quote_identifier(name)}"
+    return (
+        f"CREATE SEQUENCE IF NOT EXISTS {qualified} START WITH {catalog['start']} "
+        f"INCREMENT BY {catalog['increment']} "
+        f"MINVALUE {catalog['minimum']} MAXVALUE {catalog['maximum']} "
+        f"{'CYCLE' if catalog['cycle'] else 'NO CYCLE'};"
+    )
+
+
+def user_type_definition(conn: Any, schema: str, name: str, catalog: dict[str, Any]) -> str:
+    """One enum's or domain's definition, composed from what ``user_type_catalog`` states.
+
+    Raises:
+        DatabaseError: When the type is of a kind PostgreSQL's types are not stated as here.
+    """
+    qualified = f"{quote_identifier(schema)}.{quote_identifier(name)}"
+    kind = str(catalog["kind"])
+    if kind == "enum":
+        labels = ", ".join(
+            "'" + str(label).replace("'", "''") + "'" for label in catalog["labels"]
+        )
+        return f"CREATE TYPE {qualified} AS ENUM ({labels});"
+    if kind == "domain":
+        default = f" DEFAULT {catalog['default']}" if catalog["default"] is not None else ""
+        not_null = " NOT NULL" if catalog["not_null"] else ""
+        return f"CREATE DOMAIN {qualified} AS {catalog['base_type']}{default}{not_null};"
+    raise DatabaseError(f"type {schema}.{name} is a {kind}, which is not stated for PostgreSQL")
+
+
+def replace_table_plan(
+    conn: Any, *, table: str, source: str, name: str, retired: str, local_source: str,
+    staging_catalog: str, new_name: str,
+) -> tuple[str, list[str], list[str]]:
+    """The statements that put ``source`` in the place of ``table``, as PostgreSQL does it.
+
+    Returns ``(mode, statements, follow_ups)``; ``mode`` ``"each"`` runs the statements one
+    by one. PostgreSQL drops and renames inside one block, so the swap is atomic.
+    """
+    swap = f"DO $rey$ BEGIN DROP TABLE {table}; ALTER TABLE {source} RENAME TO {name}; END $rey$"
+    return "each", [swap], []
+
+
+def schema_definition(conn: Any, schema: str) -> str:
+    """One schema's own definition: made where it is not already there."""
+    return f"CREATE SCHEMA IF NOT EXISTS {quote_identifier(schema)};"
+
+
+def stored_source_definition(conn: Any, definition: str) -> str:
+    """A routine's or trigger's stored source, ended with a semicolon as PostgreSQL's script is."""
+    return definition if definition.endswith(";") else definition + ";"
+
+
+# What a table's creation statement creates besides the table, as PostgreSQL states it.
+_CREATION_INCLUDES: dict[str, bool] = {"constraints": False, "indexes": False}
+
+
+def table_creation_includes(conn: Any, what: str) -> bool:
+    """Whether a table's creation also creates its ``constraints`` or ``indexes``.
+
+    Raises:
+        DatabaseError: When ``what`` is neither.
+    """
+    if what not in _CREATION_INCLUDES:
+        raise DatabaseError(
+            f"whether a postgres table's creation includes its {what} is not stated")
+    return _CREATION_INCLUDES[what]
+
+
+def commits_table_ddl(conn: Any) -> bool:
+    """Whether a table's DDL commits as it runs: PostgreSQL's is transactional, so it does not."""
+    return False
+
+
+def widen_column_statement(conn: Any, table: str, column: str, new_type: str) -> str:
+    """The statement that changes one column of ``table`` to a wider type, in PostgreSQL's form."""
+    return f"ALTER TABLE {table} ALTER COLUMN {quote_identifier(column)} TYPE {new_type}"
+
+
+def create_table_statement(conn: Any, table: str, listed: str) -> str:
+    """The statement that creates ``table`` from its column lines, one tab-indented each.
+
+    The head is written by SQLAlchemy's table-creation construct, as every provider that rule
+    147 does not exempt states it.
+    """
+    from rey_lib.db._sqlalchemy import table_statement_head  # noqa: PLC0415
+
+    return f"{table_statement_head(table)} (\n\t{listed}\n)"
+
+
+def drop_table_statement(conn: Any, table: str) -> str:
+    """The statement that drops ``table`` itself, with no CASCADE."""
+    return f"DROP TABLE {table}"
+
+
+def delete_rows_statement(conn: Any, table: str) -> str:
+    """The statement that removes every row of ``table``, written by SQLAlchemy's construct."""
+    from rey_lib.db._sqlalchemy import delete_statement  # noqa: PLC0415
+
+    return delete_statement(table)
+
+
+def open_statement(conn: Any, relation: str, columns: list[str]) -> str:
+    """The statement that opens a relation: on every column, or on those named, one a line."""
+    if not columns:
+        return f"SELECT * FROM {relation};"
+    listed = ",\n    ".join(columns)
+    return f"SELECT\n    {listed}\nFROM {relation};"
+
+
+#: The SQL file, beside this module, holding the head of a view's creation statement.
+VIEW_HEAD_FILE: Path = Path(__file__).with_name("postgres_view_head.sql")
+
+
+def column_states_null(conn: Any) -> bool:
+    """Whether a nullable column's definition says NULL: PostgreSQL's does."""
+    return True
+
+
+#: The clause that states each identity a column carries, in PostgreSQL's own syntax.
+_IDENTITY_CLAUSES: dict[str, str] = {
+    "always": "GENERATED ALWAYS AS IDENTITY",
+    "by_default": "GENERATED BY DEFAULT AS IDENTITY",
+}
+
+
+def identity_clause(conn: Any, identity: str) -> str:
+    """The clause that states how an identity column is generated: ``always`` or ``by_default``.
+
+    The column keeps which identity it has; the grammar that states it is this provider's.
+
+    Raises:
+        DatabaseError: For an identity this provider has no clause for.
+    """
+    if identity not in _IDENTITY_CLAUSES:
+        raise DatabaseError(f"postgres_utils: no GENERATED clause for identity '{identity}'")
+    return _IDENTITY_CLAUSES[identity]
+
+
+def view_definition(conn: Any, schema: str, view: str) -> str:
+    """One view's own DDL: its creation around the body the server reports.
+
+    The server states only the body. The head is SQL, which rule 147 keeps out of this module:
+    it is the text of ``VIEW_HEAD_FILE``, filled with the quoted name. SQLAlchemy 2.0, the
+    lower bound of the declared range, has no construct for a view's creation.
+
+    Raises:
+        DatabaseError: When the head's file cannot be read.
+    """
+    qualified = f"{quote_identifier(schema)}.{quote_identifier(view)}"
+    try:
+        head = VIEW_HEAD_FILE.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise DatabaseError(f"postgres view DDL: cannot read {VIEW_HEAD_FILE}: {exc}") from exc
+    body = view_native_definition(conn, schema, view)
+    return f"{head.format(qualified=qualified)}\n{body};"
+
+
+def table_definition(conn: Any, schema: str, table: str, column_definitions: list[str]) -> str:
+    """One table's creation composed from its columns' definitions, as PostgreSQL writes it."""
+    from rey_lib.db._sqlalchemy import table_statement_head  # noqa: PLC0415
+
+    qualified = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    listed = ",\n".join("    " + one for one in column_definitions)
+    return f"{table_statement_head(qualified)} (\n{listed}\n);"
+
+
+def replace_rows_plan(
+    conn: Any, table: str, source: str, listed: str,
+) -> tuple[str, list[str], list[str]]:
+    """The statements that replace ``table``'s rows with ``source``'s, as PostgreSQL does it.
+
+    ``table`` and ``source`` are quoted references and ``listed`` the quoted column list.
+    Returns ``(mode, statements, undo)``. One statement -- the removal as a data-modifying CTE
+    ahead of the copy -- which an autocommit connection runs as a single transaction, so there
+    is nothing to undo.
+    """
+    from rey_lib.db._sqlalchemy import row_replacement_statements  # noqa: PLC0415
+
+    removal, copy = row_replacement_statements(table, source, listed)
+    return "each", [f"WITH removed AS ({removal}) {copy}"], []
+
+
+def constraint_definition(
+    conn: Any, schema: str, table: str, name: str, catalog: dict[str, Any],
+) -> str:
+    """One key's or constraint's standalone definition: added to its table afterwards.
+
+    The clause is the one PostgreSQL itself reports; ``catalog`` is what ``constraint_catalog``
+    stated of it and is not needed here. Empty when the server reports none.
+    """
+    clause = constraint_native_definition(conn, schema, table, name).strip()
+    if not clause:
+        return ""
+    head = (
+        f"ALTER TABLE {quote_identifier(schema)}.{quote_identifier(table)} "
+        f"ADD CONSTRAINT {quote_identifier(name)}"
+    )
+    return f"{head} {clause};"
+
+
 def trigger_native_definition(conn: Any, schema: str, table: str, name: str) -> str:
     """One trigger's CREATE TRIGGER statement as PostgreSQL itself reports it.
 
@@ -3493,6 +4641,20 @@ def index_native_definition(conn: Any, schema: str, table: str, index: str) -> s
         {"schema": schema, "table": table, "index": index},
     )
     return str((rows[0] if rows else {}).get("definition") or "")
+
+
+def index_definition(
+    conn: Any, schema: str, table: str, index: str, catalog: dict[str, Any],
+) -> str:
+    """One index's definition: the statement PostgreSQL itself reports, ended with a semicolon.
+
+    ``catalog`` is what ``index_column_catalog`` stated of it, and is not needed here: the
+    server supplies the whole statement. Empty when it reports none.
+    """
+    definition = index_native_definition(conn, schema, table, index).rstrip()
+    if not definition:
+        return ""
+    return definition if definition.endswith(";") else definition + ";"
 
 
 def _validated_page(offset: int, limit: int) -> tuple[int, int]:

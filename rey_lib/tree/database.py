@@ -47,6 +47,7 @@ from rey_lib.db.database_objects import (
     DatabaseProcedure,
     DatabaseCatalog,
     DatabaseSchema,
+    DatabaseSchemaIdentity,
     DatabaseTable,
     DatabaseView,
 )
@@ -1225,7 +1226,8 @@ def load_database_schema(
         raise DatabaseError(str(exc)) from exc
 
     try:
-        read = DatabaseSchema.read(handle, named, catalog, schema)
+        read = DatabaseSchema.read(
+            handle, DatabaseSchemaIdentity(connection=named, catalog=catalog, schema=schema))
     except Exception as exc:  # noqa: BLE001 -- the database-read boundary (#1057)
         raise DatabaseError(str(exc)) from exc
     # The connection is not closed: it is shared and outlives this read.

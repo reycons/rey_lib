@@ -13,7 +13,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import mysql.connector
 from mysql.connector import Error as MySQLError
 
 from rey_lib.errors.error_utils import AppError, DatabaseError
@@ -392,6 +391,43 @@ def table_native_definition(conn: Any, schema: str, table: str) -> str:
 	return str((rows[0] if rows else {}).get("Create Table") or "")
 
 
+def constraint_definition(
+	conn: Any, schema: str, table: str, name: str, catalog: dict[str, Any],
+) -> str:
+	"""One key's or constraint's standalone definition, composed from MySQL's catalog.
+
+	Added to its table afterwards. ``catalog`` is what ``constraint_catalog`` stated of it.
+
+	Raises:
+		DatabaseError: When the constraint is of a kind that has no standalone form here.
+	"""
+	def listed(names: Any) -> str:
+		return ", ".join(quote_identifier(column) for column in names)
+
+	kind = str(catalog["kind"])
+	if kind == "primary_key":
+		clause = f"PRIMARY KEY ({listed(catalog['columns'])})"
+	elif kind == "unique":
+		clause = f"UNIQUE ({listed(catalog['columns'])})"
+	elif kind == "foreign_key":
+		clause = (
+			f"FOREIGN KEY ({listed(catalog['columns'])}) REFERENCES "
+			f"{quote_identifier(catalog['referenced_schema'])}."
+			f"{quote_identifier(catalog['referenced_table'])} "
+			f"({listed(catalog['referenced_columns'])})"
+		)
+	elif kind == "check" and catalog.get("check"):
+		clause = f"CHECK ({catalog['check']})"
+	else:
+		raise DatabaseError(
+			f"constraint {schema}.{table}.{name}: no standalone mysql form for a {kind}")
+	head = (
+		f"ALTER TABLE {quote_identifier(schema)}.{quote_identifier(table)} "
+		f"ADD CONSTRAINT {quote_identifier(name)}"
+	)
+	return f"{head} {clause};"
+
+
 def trigger_native_definition(conn: Any, schema: str, table: str, name: str) -> str:
 	"""One trigger's CREATE TRIGGER statement as MySQL itself reports it.
 
@@ -509,6 +545,22 @@ def index_column_catalog(
 	}
 
 
+def index_definition(
+	conn: Any, schema: str, table: str, index: str, catalog: dict[str, Any],
+) -> str:
+	"""One index's definition, composed from the key columns MySQL's catalog states.
+
+	``catalog`` is what ``index_column_catalog`` stated of it: whether it is unique and its
+	key columns in order. MySQL supplies no statement of its own for one.
+	"""
+	columns = ", ".join(quote_identifier(column) for column in catalog["columns"])
+	unique = "UNIQUE " if catalog["unique"] else ""
+	return (
+		f"CREATE {unique}INDEX {quote_identifier(index)} "
+		f"ON {quote_identifier(schema)}.{quote_identifier(table)} ({columns});"
+	)
+
+
 def schema_metadata(
 	conn: Any, schema: str, *, database_name: str = "",
 ) -> dict[str, Any]:
@@ -528,7 +580,7 @@ def schema_metadata(
 
 def table_column_catalog(
 	conn: Any, schema: str, table: str, *, database_name: str = "",
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
 	"""One table's or view's columns as MySQL's catalog states them, in column order.
 
 	``database_name`` is accepted and not used: a MySQL database is the schema
@@ -538,11 +590,13 @@ def table_column_catalog(
 	is the declared COLUMN_TYPE (``varchar(12)``, ``int unsigned``). MySQL
 	reports a literal default unquoted, so it is returned as SQL text -- a
 	literal quoted, an expression default (DEFAULT_GENERATED, CURRENT_TIMESTAMP)
-	as it is -- so a column definition written from it is valid. Empty when
-	there is no such table.
+	as it is -- so a column definition written from it is valid. ``None`` when
+	the catalog returns no column: a table or view has at least one, so none
+	means it is absent or not shown to this connection -- the columns are not
+	available, which is not the same as there being none (#3040).
 
 	Returns:
-		``{"name", "type", "default", "nullable"}`` per column.
+		``{"name", "type", "default", "nullable"}`` per column, or ``None``.
 	"""
 	rows = fetch_rows(
 		conn,
@@ -553,6 +607,8 @@ def table_column_catalog(
 		"ORDER BY ordinal_position",
 		{"schema": schema, "table": table},
 	)
+	if not rows:
+		return None
 	return [
 		{
 			"name": str(row["name"]),
@@ -588,6 +644,86 @@ def table_exists(conn: Any, catalog: str, schema: str, table: str) -> bool:
 	))
 
 
+def schema_definition(conn: Any, schema: str) -> str:
+	"""One schema's own definition: made where it is not already there."""
+	return f"CREATE SCHEMA IF NOT EXISTS {quote_identifier(schema)};"
+
+
+def stored_source_definition(conn: Any, definition: str) -> str:
+	"""A stored source, ended with a semicolon as MySQL's script is."""
+	return definition if definition.endswith(";") else definition + ";"
+
+
+# What a table's creation statement creates besides the table, as MySQL states it.
+_CREATION_INCLUDES: dict[str, bool] = {"constraints": True, "indexes": True}
+
+
+def table_creation_includes(conn: Any, what: str) -> bool:
+	"""Whether a table's creation also creates its ``constraints`` or ``indexes``.
+
+	Raises:
+		DatabaseError: When ``what`` is neither.
+	"""
+	if what not in _CREATION_INCLUDES:
+		raise DatabaseError(
+			f"whether a mysql table's creation includes its {what} is not stated")
+	return _CREATION_INCLUDES[what]
+
+
+def commits_table_ddl(conn: Any) -> bool:
+	"""Whether a table's DDL commits as it runs: MySQL's does, implicitly."""
+	return True
+
+
+def widen_column_statement(conn: Any, table: str, column: str, new_type: str) -> str:
+	"""The statement that changes one column of ``table`` to a wider type, in MySQL's form."""
+	return f"ALTER TABLE {table} MODIFY COLUMN {quote_identifier(column)} {new_type} NULL"
+
+
+def create_table_statement(conn: Any, table: str, listed: str) -> str:
+	"""The statement that creates ``table`` from its column lines, one tab-indented each.
+
+	The head is written by SQLAlchemy's table-creation construct, as every provider that rule
+	147 does not exempt states it.
+	"""
+	from rey_lib.db._sqlalchemy import table_statement_head
+
+	return f"{table_statement_head(table)} (\n\t{listed}\n)"
+
+
+def drop_table_statement(conn: Any, table: str) -> str:
+	"""The statement that drops ``table`` itself, with no CASCADE."""
+	return f"DROP TABLE {table}"
+
+
+def delete_rows_statement(conn: Any, table: str) -> str:
+	"""The statement that removes every row of ``table``, written by SQLAlchemy's construct."""
+	from rey_lib.db._sqlalchemy import delete_statement
+
+	return delete_statement(table)
+
+
+def open_statement(conn: Any, relation: str, columns: list[str]) -> str:
+	"""The statement that opens a relation: on every column, or on those named, one a line."""
+	if not columns:
+		return f"SELECT * FROM {relation};"
+	listed = ",\n    ".join(columns)
+	return f"SELECT\n    {listed}\nFROM {relation};"
+
+
+def replace_table_plan(
+	conn: Any, *, table: str, source: str, name: str, retired: str, local_source: str,
+	staging_catalog: str, new_name: str,
+) -> tuple[str, list[str], list[str]]:
+	"""The statements that put ``source`` in the place of ``table``, as MySQL does it.
+
+	MySQL swaps both names in one rename; the retired table is dropped afterwards, as a
+	follow-up whose failure is reported apart from the swap.
+	"""
+	swap = f"RENAME TABLE {table} TO {retired}, {source} TO {table}"
+	return "each", [swap], [f"DROP TABLE {retired}"]
+
+
 def view_native_definition(conn: Any, schema: str, view: str) -> str:
 	"""The CREATE VIEW statement MySQL itself reports (SHOW CREATE VIEW).
 
@@ -598,6 +734,32 @@ def view_native_definition(conn: Any, schema: str, view: str) -> str:
 		conn, f"SHOW CREATE VIEW {quote_identifier(schema)}.{quote_identifier(view)}", {},
 	)
 	return str((rows[0] if rows else {}).get("Create View") or "")
+
+
+def column_states_null(conn: Any) -> bool:
+	"""Whether a nullable column's definition says NULL: MySQL's does."""
+	return True
+
+
+def view_definition(conn: Any, schema: str, view: str) -> str:
+	"""One view's own DDL: the whole statement MySQL reports, ended with a semicolon."""
+	return view_native_definition(conn, schema, view).rstrip() + ";"
+
+
+def replace_rows_plan(
+	conn: Any, table: str, source: str, listed: str,
+) -> tuple[str, list[str], list[str]]:
+	"""The statements that replace ``table``'s rows with ``source``'s, as MySQL does it.
+
+	``table`` and ``source`` are quoted references and ``listed`` the quoted column list.
+	Returns ``(mode, statements, undo)``. The connection is transactional, so the removal and
+	the copy are run in turn and committed together, or rolled back together by the
+	connection: there is no statement to undo with.
+	"""
+	from rey_lib.db._sqlalchemy import row_replacement_statements
+
+	removal, copy = row_replacement_statements(table, source, listed)
+	return "committed", [removal, copy], []
 
 
 def load_sql(name: str) -> str:
@@ -730,11 +892,42 @@ def get_current_database(conn: Any) -> str:
 	return str(value) if value else ""
 
 
+def object_capabilities(conn: Any) -> dict[str, frozenset[str]]:
+	"""What MySQL does with each kind of object: the one statement of it (#3040).
+
+	``inventory`` is the kinds its inventory emits, in the canonical vocabulary: a kind that
+	is not there is one it does not list, and is unsupported where it would otherwise read as
+	an object that is not there. ``definition`` is the kinds a definition is given for, and
+	``create`` and ``drop`` the kinds a database object creates and drops by its statement.
+	A provider's own statement, not the object model's: coverage is not widened by it.
+	"""
+	listed = frozenset({
+		"schemas", "tables", "indexes", "constraints", "primary_keys", "foreign_keys",
+		"views", "procedures", "functions", "triggers",
+	})
+	by_operation = {
+		"inventory": listed,
+		"definition": listed,
+		"create": frozenset({"tables"}),
+		"drop": frozenset({"tables"}),
+	}
+	return {
+		kind: frozenset(operation for operation, kinds in by_operation.items() if kind in kinds)
+		for kind in listed
+	}
+
+
 def list_database_objects(
 	conn: Any,
 	database: str | None = None,
+	kinds: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
-	"""Return exportable MySQL objects and discoverable dependencies."""
+	"""Return exportable MySQL objects and discoverable dependencies.
+
+	``kinds`` is the filter the adapter passes for a targeted lookup (#3040); this provider
+	answers every kind, and each database object type claims its own entries.
+	"""
+	del kinds
 	db_name = database or get_current_database(conn)
 	from rey_lib.db._sqlalchemy import inspect_schema
 
@@ -745,6 +938,7 @@ def list_database_objects(
 			"object_type": "schema",
 			"schema": db_name,
 			"name": db_name,
+			# A schema's DDL names no object: known empty (#3040).
 			"dependencies": [],
 		}
 	]
@@ -761,7 +955,9 @@ def list_database_objects(
 				"object_type": "table",
 				"schema": db_name,
 				"name": table_name,
-				"dependencies": [],
+				# What a table's definition names is not read here: not available, and not
+				# known to be none (#3040).
+				"dependencies": None,
 			}
 		)
 		for index in table_metadata["indexes"]:
@@ -783,6 +979,15 @@ def list_database_objects(
 		for kind, constraint in constraints:
 			name = str(constraint.get("name") or "")
 			if name:
+				# A key is defined on its table, and a foreign key refers to another: both
+				# are stated by what the inspector reports of the key (#3040).
+				stated = [dict(dependency)]
+				if kind == "foreign_key" and constraint.get("referred_table"):
+					stated.append({
+						"object_type": "table",
+						"schema": str(constraint.get("referred_schema") or db_name),
+						"name": str(constraint["referred_table"]),
+					})
 				objects.append(
 					{
 						"database": db_name,
@@ -791,17 +996,21 @@ def list_database_objects(
 						"name": name,
 						"table": table_name,
 						"kind": kind,
-						"dependencies": [dict(dependency)],
+						"dependencies": sorted(stated, key=lambda one: (one["schema"], one["name"])),
 					}
 				)
 	for view in metadata["views"]:
+		view_name = str(view["name"])
 		objects.append(
 			{
 				"database": db_name,
 				"object_type": "view",
 				"schema": db_name,
-				"name": str(view["name"]),
-				"dependencies": [],
+				"name": view_name,
+				# MySQL's usage tables list only what the caller holds some privilege on, so a
+				# query that succeeds does not show what a view reads: not available, and not
+				# known to be none (#3040).
+				"dependencies": None,
 			}
 		)
 
@@ -828,17 +1037,14 @@ def list_database_objects(
 					"name": str(row["object_name"]),
 					# A trigger's table: with schema and name, its identity (695).
 					**({"table": str(row["table_name"])} if row["table_name"] is not None else {}),
-					"dependencies": [],
+					# MySQL records the table a trigger is on and nothing of what its body, or
+					# a routine's, names: what is recorded is not the whole of it (#3040).
+					"dependencies": None,
 				}
 			)
 	finally:
 		cursor.close()
 
-	fallback_dependencies = _mysql_dependencies(conn, db_name)
-	for obj in objects:
-		key = f"{obj['object_type']}:{obj['schema']}.{obj['name']}"
-		if key in fallback_dependencies:
-			obj["dependencies"] = fallback_dependencies[key]
 	unique = {
 		(str(obj["object_type"]), str(obj["schema"]), str(obj["name"])): obj
 		for obj in objects
@@ -954,88 +1160,3 @@ def get_routine_definition(
 			f"mysql_utils: {kind} not found: {target_schema}.{name}"
 		)
 	return str(definition).rstrip() + ";"
-
-
-def _mysql_dependencies(
-	conn: mysql.connector.MySQLConnection,
-	database: str,
-) -> dict[str, list[dict[str, str]]]:
-	"""Return discoverable dependencies keyed by exporter object key."""
-	result: dict[str, list[dict[str, str]]] = {}
-	cursor = conn.cursor(dictionary=True)
-	try:
-		cursor.execute(
-			"""
-			SELECT view_schema, view_name, table_schema, table_name
-			FROM information_schema.view_table_usage
-			WHERE view_schema = %s
-			""",
-			[database],
-		)
-		for row in cursor.fetchall():
-			key = f"view:{row['view_schema']}.{row['view_name']}"
-			dep = {
-				"object_type": "table",
-				"schema": str(row["table_schema"]),
-				"name": str(row["table_name"]),
-			}
-			result.setdefault(key, []).append(dep)
-
-		cursor.execute(
-			"""
-			SELECT trigger_schema, trigger_name, event_object_schema, event_object_table
-			FROM information_schema.triggers
-			WHERE trigger_schema = %s
-			""",
-			[database],
-		)
-		for row in cursor.fetchall():
-			key = f"trigger:{row['trigger_schema']}.{row['trigger_name']}"
-			dep = {
-				"object_type": "table",
-				"schema": str(row["event_object_schema"]),
-				"name": str(row["event_object_table"]),
-			}
-			result.setdefault(key, []).append(dep)
-
-		cursor.execute(
-			"""
-			SELECT constraint_schema, constraint_name, table_name
-			FROM information_schema.table_constraints
-			WHERE constraint_schema = %s
-			""",
-			[database],
-		)
-		for row in cursor.fetchall():
-			key = f"constraint:{row['constraint_schema']}.{row['constraint_name']}"
-			dep = {
-				"object_type": "table",
-				"schema": str(row["constraint_schema"]),
-				"name": str(row["table_name"]),
-			}
-			result.setdefault(key, []).append(dep)
-
-		cursor.execute(
-			"""
-			SELECT table_schema, index_name, table_name
-			FROM information_schema.statistics
-			WHERE table_schema = %s
-			GROUP BY table_schema, index_name, table_name
-			""",
-			[database],
-		)
-		for row in cursor.fetchall():
-			key = f"index:{row['table_schema']}.{row['index_name']}"
-			dep = {
-				"object_type": "table",
-				"schema": str(row["table_schema"]),
-				"name": str(row["table_name"]),
-			}
-			result.setdefault(key, []).append(dep)
-	finally:
-		cursor.close()
-
-	for key, deps in result.items():
-		uniq = {(d["object_type"], d["schema"], d["name"]): d for d in deps}
-		result[key] = [uniq[k] for k in sorted(uniq)]
-	return result

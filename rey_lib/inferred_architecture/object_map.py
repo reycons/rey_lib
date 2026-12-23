@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from typing import Any, Final
 
-from rey_lib.db.database_objects import DatabaseSchema
+from rey_lib.db.database_objects import DatabaseSchema, DatabaseSchemaIdentity
 from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.inferred_architecture.architecture_objects import (
     ArchitectureArea, ArchitectureObject,
@@ -401,7 +401,9 @@ class ObjectMap:
         # or view's columns (#1678), a routine's parameters (#1696): each held once, by
         # its own map identity.
         members = getattr(mapped, "MEMBERS", None)
-        for member in (getattr(mapped, members, None) or ()) if members else ():
+        held_members = getattr(mapped, members, None) if members else None
+        # members that are not available (None) are not an empty set: none is held for them
+        for member in held_members if held_members is not None else ():
             if isinstance(member, BaseMapObject):
                 self._objects.setdefault(member.map_identity, member)
         return mapped
@@ -453,8 +455,10 @@ class ObjectMap:
         if schema not in self._listings:
             if self._connection is None:
                 raise AppError(f"This map has no live connection to list schema {schema!r}.")
-            self._hold_schema(DatabaseSchema.read(self._connection.handle(), self._connection.name,
-                                                  self.subject["catalog"], schema))
+            self._hold_schema(DatabaseSchema.read(
+                self._connection.handle(),
+                DatabaseSchemaIdentity(connection=self._connection.name,
+                                       catalog=self.subject["catalog"], schema=schema)))
         return self._listings[schema]
 
     def hold_node(self, node: dict[str, Any], *also: str) -> None:
@@ -648,7 +652,9 @@ class ObjectMap:
             catalog: The schema's catalog, as the subject names it.
             schema: The schema.
         """
-        read = DatabaseSchema.read(connection.handle(), connection.name, catalog, schema)
+        read = DatabaseSchema.read(
+            connection.handle(),
+            DatabaseSchemaIdentity(connection=connection.name, catalog=catalog, schema=schema))
         held = cls({"kind": "database_schema", "connection": connection.name,
                     "catalog": catalog, "schema": schema}, SCHEMA_PROJECTION, read,
                    control=control, index_installation=installation,

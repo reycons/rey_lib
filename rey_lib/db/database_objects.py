@@ -26,7 +26,7 @@ one, so the same value is what the Console's tree draws.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields as dataclass_fields, replace
+from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from hashlib import sha1
 from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Iterable, Mapping
@@ -75,6 +75,48 @@ __all__ = [
 ]
 
 
+def _identity_addressed(
+    cls: type, kind: str, given: tuple[Any, ...],
+) -> tuple[Any, Any]:
+    """The identity an object is addressed by and the adapter that may follow it (#3040).
+
+    An identity addresses its object as ``read_identified`` does: by itself, and perhaps an
+    adapter after it. An identity that is addressed by more states its own ``from_address``.
+
+    Raises:
+        TypeError: When it is not addressed by its identity, and perhaps an adapter.
+    """
+    if not 1 <= len(given) <= 2 or not isinstance(given[0], cls):
+        raise TypeError(
+            f"A '{kind}' is addressed by its {cls.__name__}, and perhaps an adapter; "
+            f"{', '.join(type(one).__name__ for one in given) or 'nothing'} was given.")
+    return given[0], given[1] if len(given) > 1 else None
+
+
+def _held_as_identity(self: Any, cls: type, **state: Any) -> Any:
+    """The object of ``cls`` that holds this identity in its ``identity`` field (#3040).
+
+    ``state`` is what else the object holds, by name, as its own fields take it.
+    """
+    return cls(identity=self, **state)
+
+
+def _require_schema(kind: str, row: Mapping[str, Any]) -> None:
+    """Refuse an inventory row that does not state its schema (#3040).
+
+    A schema is part of what names an object that is in one: a row without it names none, and
+    is not given one it was never listed in. The identities that existed before #3040 are built
+    by builders that default it, as the listed types always were; an identity that builds
+    itself from a row asks for it first.
+
+    Raises:
+        DatabaseError: When the row states no schema.
+    """
+    if not str(row.get("schema") or "").strip():
+        raise DatabaseError(
+            f"A '{kind}' row states its schema, and none is given to it; this one does not.")
+
+
 @dataclass(frozen=True)
 class DatabaseObjectIdentity:
     """Which object, said in the vocabulary a connection answered in.
@@ -88,6 +130,24 @@ class DatabaseObjectIdentity:
     catalog: str
     schema: str
     name: str
+
+    #: How an object of this identity is addressed, and holds it (#3040).
+    from_address = classmethod(_identity_addressed)
+    held_by = _held_as_identity
+
+    @classmethod
+    def from_row(
+        cls, kind: str, row: Mapping[str, Any], connection: str, catalog: str,
+    ) -> "DatabaseObjectIdentity":
+        """The identity a flat inventory row states, in the connection and catalog it was
+        listed from (#3040): built as every listed type builds it, from a row that states
+        its schema.
+
+        Raises:
+            DatabaseError: When the row states no schema.
+        """
+        _require_schema(kind, row)
+        return _row_identity(dict(row), connection, catalog)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,6 +212,24 @@ class DatabaseRoutineIdentity:
     name: str
     signature: str
 
+    #: How an object of this identity is addressed, and holds it (#3040).
+    from_address = classmethod(_identity_addressed)
+    held_by = _held_as_identity
+
+    @classmethod
+    def from_row(
+        cls, kind: str, row: Mapping[str, Any], connection: str, catalog: str,
+    ) -> "DatabaseRoutineIdentity":
+        """The identity a flat routine row states, in the connection and catalog it was
+        listed from (#3040): built as every listed routine is, from a row that states its
+        schema.
+
+        Raises:
+            DatabaseError: When the row states no schema.
+        """
+        _require_schema(kind, row)
+        return _row_routine_identity(dict(row), connection, catalog)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "connection": self.connection,
@@ -189,6 +267,40 @@ class DatabaseChildIdentity:
     table: DatabaseObjectIdentity
     name: str
 
+    @classmethod
+    def from_row(
+        cls, kind: str, row: Mapping[str, Any], connection: str, catalog: str,
+    ) -> "DatabaseChildIdentity":
+        """The identity a flat child row states: its table's, in the connection and catalog it
+        was listed from, and its own name (#3040). The row states the table's schema.
+
+        Raises:
+            DatabaseError: When the row states no schema.
+        """
+        _require_schema(kind, row)
+        return cls(table=_row_table(dict(row), connection, catalog), name=_row_name(dict(row)))
+
+    @classmethod
+    def from_address(
+        cls, kind: str, given: tuple[Any, ...],
+    ) -> tuple["DatabaseChildIdentity", Any]:
+        """The identity a child is addressed by -- its table and its name -- and the adapter
+        that may follow them (#3040).
+
+        Raises:
+            TypeError: When it is not addressed by its table and name, and perhaps an adapter.
+        """
+        if not 2 <= len(given) <= 3:
+            raise TypeError(
+                f"A '{kind}' is addressed by its table and name, and perhaps an adapter; "
+                f"{len(given)} were given.")
+        return cls(table=given[0], name=given[1]), given[2] if len(given) > 2 else None
+
+    def held_by(self, cls: type, **state: Any) -> Any:
+        """The object of ``cls`` that holds this identity: a child holds its table and name,
+        and has the identity they make (#3040)."""
+        return cls(name=self.name, table=self.table, **state)
+
     def to_dict(self) -> dict[str, Any]:
         """Its named parts, exactly as :meth:`from_parts` takes them (#2149): its table's
         connection, catalog and schema, the table's name, and its own name."""
@@ -225,6 +337,9 @@ class DatabaseSchemaIdentity:
     catalog: str
     schema: str
 
+    #: How a schema is addressed (#3040): by its identity, as every object is.
+    from_address = classmethod(_identity_addressed)
+
     @classmethod
     def from_parts(cls, of: str, **parts: Any) -> "DatabaseSchemaIdentity":
         """The identity of a ``of`` from its named parts: connection, catalog, schema.
@@ -238,6 +353,23 @@ class DatabaseSchemaIdentity:
             raise ConfigError(f"A '{of}' is identified by its connection and schema.")
         return cls(**given)
 
+    @classmethod
+    def from_row(
+        cls, kind: str, row: Mapping[str, Any], connection: str, catalog: str,
+    ) -> "DatabaseSchemaIdentity":
+        """The identity a schema's inventory row states, in the connection and catalog it was
+        listed from: the schema is the one the row names.
+
+        Raises:
+            DatabaseError: When the row states no schema.
+        """
+        _require_schema(kind, row)
+        return cls(connection=connection, catalog=catalog, schema=_row_schema(dict(row)))
+
+    def held_by(self, cls: type, **state: Any) -> Any:
+        """The schema of ``cls`` that this identity names: it holds its parts as fields."""
+        return cls(connection=self.connection, catalog=self.catalog, schema=self.schema, **state)
+
     def to_dict(self) -> dict[str, Any]:
         """Its named parts, exactly as :meth:`from_parts` takes them (#2149)."""
         return {"connection": self.connection, "catalog": self.catalog, "schema": self.schema}
@@ -249,6 +381,9 @@ class DatabaseCatalogIdentity:
 
     connection: str
     catalog: str
+
+    #: How a catalog is addressed (#3040): by its identity.
+    from_address = classmethod(_identity_addressed)
 
     @classmethod
     def from_parts(cls, of: str, **parts: Any) -> "DatabaseCatalogIdentity":
@@ -306,8 +441,6 @@ def _read_identified(cls: type, conn: Any, identity: Any, adapter: Any = None) -
         )
     if cls.IDENTITY is DatabaseChildIdentity:
         return cls.read(conn, identity.table, identity.name, adapter)
-    if cls.IDENTITY is DatabaseSchemaIdentity:
-        return cls.read(conn, identity.connection, identity.catalog, identity.schema, adapter)
     return cls.read(conn, identity, adapter)
 
 
@@ -384,6 +517,17 @@ class DatabaseObjectReference:
         if len(set(names)) != len(names):
             raise ConfigError("A reference names each of its parts once; one is named twice.")
         object.__setattr__(self, "parts", tuple(sorted(held)))
+
+    def to_dict(self) -> dict[str, Any]:
+        """The reference as it is written (#3040): every part it has, its parts as pairs."""
+        return {
+            "kind": self.kind,
+            "schema": self.schema,
+            "name": self.name,
+            "table": self.table,
+            "signature": self.signature,
+            "parts": [[name, value] for name, value in self.parts],
+        }
 
 
 # -- the identities of the objects that are not in a schema (#3040) -------------------
@@ -505,6 +649,35 @@ class _WholeIdentity:
             raise ConfigError(
                 f"A '{type(self).__name__}' states each part as text, empty for none; "
                 f"hosts are in lower case; this one does not.")
+
+    #: How an object of this identity is addressed, and holds it (#3040).
+    from_address = classmethod(_identity_addressed)
+    held_by = _held_as_identity
+
+    @classmethod
+    def from_row(
+        cls, kind: str, row: Mapping[str, Any], connection: str, catalog: str,
+    ) -> Any:
+        """The identity a row states, in the connection it was listed from (#3040).
+
+        The row states the parts of its identity, by name, as its ``to_dict`` writes them,
+        under ``identity``, and not the connection, which is the listing's. The catalog the
+        listing resolved is not used: an identity that is in a catalog states its own, and
+        the identity refuses what it does not take, whatever it is refused for.
+
+        Raises:
+            DatabaseError: When the row states no identity, or a connection of its own.
+            ConfigError: When the identity refuses the parts the row states.
+        """
+        stated = row.get("identity")
+        if not isinstance(stated, Mapping) or not all(isinstance(part, str) for part in stated):
+            raise DatabaseError(
+                f"A '{kind}' row states the parts of its identity, by name, under "
+                f"'identity'; this one does not.")
+        if "connection" in stated:
+            raise DatabaseError(
+                f"A '{kind}' row does not state its connection: that is the listing's.")
+        return cls.from_parts(kind, connection=connection, **stated)
 
     @classmethod
     def _given(cls, of: str, parts: Mapping[str, Any]) -> dict[str, Any]:
@@ -1561,8 +1734,6 @@ class _ReadDdl:
 
 def _address(obj: Any) -> tuple[Any, ...]:
     """How an object addresses its own DDL: what its ``read_ddl`` is asked with."""
-    if isinstance(obj, DatabaseSchema):
-        return (obj.schema,)
     if type(obj).IDENTITY is DatabaseChildIdentity:
         return (obj.table, obj.name)
     return (obj.identity,)
@@ -1730,6 +1901,22 @@ def _reference(obj: Any) -> DatabaseObjectReference:
     return _reference_of(kind, obj.identity)
 
 
+#: What a field declares, in its metadata, to be written by ``DatabaseObject.to_dict``
+#: (#3040). The fields are the registry: a field that does not declare it is not written.
+_WRITTEN: Mapping[str, bool] = {"serialize": True}
+
+
+def _written(value: Any) -> Any:
+    """A held value as it is written: a sequence as a list, an object by its own writing.
+
+    None stays None, so what is not available is never written as what is empty.
+    """
+    if isinstance(value, (tuple, list)):
+        return [_written(one) for one in value]
+    own = getattr(value, "to_dict", None)
+    return value if own is None else own()
+
+
 @dataclass(frozen=True)
 class DatabaseObject:
     """What every database object with an identity shares (#1439), and nothing else.
@@ -1753,6 +1940,15 @@ class DatabaseObject:
     identify = classmethod(_identify)
     read_identified = classmethod(_read_identified)
     reference = property(_reference)
+    #: What it depends on (#3040): None where that is not available -- not established, or not
+    #: established completely -- and an empty tuple where the dependency set is known to be
+    #: empty. Never one for the other. Declared here, once, for every database object, and by
+    #: name only: no type takes it positionally, so no argument is ever taken for it.
+    depends_on: tuple[DatabaseObjectReference, ...] | None = field(
+        default=None, kw_only=True, metadata=_WRITTEN)
+    #: Whether it is written as its identity (#3040). Every type is, except where its own
+    #: fields state what its identity is made of.
+    WRITES_IDENTITY: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         """Refuse an identity that is not this type's kind of identity (#3040).
@@ -1764,7 +1960,17 @@ class DatabaseObject:
         Raises:
             ConfigError: When the identity it holds is not an instance of its ``IDENTITY``, or
                 a table child is owned by anything but a ``DatabaseObjectIdentity``.
+            TypeError: When the dependencies it holds are neither None nor a tuple of
+                references.
         """
+        held_dependencies = self.depends_on
+        if held_dependencies is not None and not (
+            isinstance(held_dependencies, tuple)
+            and all(isinstance(one, DatabaseObjectReference) for one in held_dependencies)
+        ):
+            raise TypeError(
+                f"{type(self).__name__}: depends_on is None (not available) or a tuple of "
+                f"DatabaseObjectReference, not {held_dependencies!r}.")
         held = self.__dict__.get("identity")
         if "identity" in self.__dict__ and not isinstance(held, type(self).IDENTITY):
             raise ConfigError(
@@ -1784,8 +1990,17 @@ class DatabaseObject:
     def list(
         cls, conn: Any, connection: str, database: str | None = None, adapter: Any = None,
     ) -> tuple[Any, ...]:
-        """Every object of this type the database holds, unread, from its inventory (backlog 723)."""
-        return _listed(cls, conn, connection, database, adapter)
+        """Every object of this type the database holds, unread (backlog 723): the one listing
+        of every type, whose members each type states (``_listing``)."""
+        return cls._listing(conn, connection, database, adapter)
+
+    @classmethod
+    def _listing(
+        cls, conn: Any, connection: str, database: str | None, adapter: Any,
+    ) -> tuple[Any, ...]:
+        """Where this type's members come from: its provider's inventory, asked for this kind
+        only. A type that is enumerated from elsewhere (a schema, a catalog) states it."""
+        return _listed(cls, conn, connection, database, adapter, kinds=cls._inventory_kinds())
 
     def subject_reference(self) -> dict[str, Any] | None:
         """This object as a subject: its kind and its identity alone (#1955).
@@ -1798,6 +2013,270 @@ class DatabaseObject:
         if identity is None:
             return None
         return {"kind": self.KIND, **identity.to_dict()}
+
+    # -- what an object that states nothing of its own inherits (#3040) ----------------------
+    #
+    # An object that holds its identity and what it depends on, and nothing else, is built from
+    # an inventory row, serialized and read back here. What differs between the ways an object
+    # is named is its identity's -- how a row states it, how it is addressed, how the object
+    # holds it -- and is asked of the identity; nothing here asks which identity it is. A type
+    # that states any of it states it itself, and these are never reached for it.
+
+    @classmethod
+    def _inventory_kinds(cls) -> tuple[str, ...]:
+        """The kinds the provider's inventory is asked for to list this type: its own, or, for
+        a type that is a partition of another's entries (a key is a constraint), the word the
+        provider states them by. The one use of the inventory's ``kinds`` filter, for a
+        listing and for a read."""
+        return ("constraints",) if hasattr(cls, "_owns_constraint") else (cls.KIND,)
+
+    @classmethod
+    def _require_operation(cls, conn: Any, adapter: Any, operation: str) -> None:
+        """Refuse an operation the provider does not state for this kind (#3040).
+
+        The one place a database object asks what its provider supports: the provider's one
+        declaration, by kind and operation, before the operation is attempted. A kind or an
+        operation a provider never supports is not an object that is not there: asking for it
+        is unsupported, and answering "not found" would say the database lacks what the
+        provider cannot see or do. A provider that does not say is refused by name, and is not
+        taken to support everything.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: When the provider does not state the operation
+                for the kind, or does not say what it supports, naming the type, provider,
+                kind and operation.
+        """
+        try:
+            adapter.require_object_operation(conn, cls.KIND, operation)
+        except UnsupportedDatabaseCapabilityError as refused:
+            raise UnsupportedDatabaseCapabilityError(
+                f"{cls.__name__}: '{operation}' of '{cls.KIND}' is not supported: "
+                f"{refused}") from refused
+
+    @classmethod
+    def _require_identity(cls, operation: str, identity: Any) -> None:
+        """Refuse an identity that is not this type's kind of identity (#3040).
+
+        Raises:
+            ConfigError: When ``identity`` is not an instance of this type's ``IDENTITY``.
+        """
+        if not isinstance(identity, cls.IDENTITY):
+            raise ConfigError(
+                f"{cls.__name__}.{operation}: a '{cls.KIND}' is named by a "
+                f"{cls.IDENTITY.__name__}, not a {type(identity).__name__}.")
+
+    @classmethod
+    def drop(cls, conn: Any, identity: Any, adapter: Any = None) -> None:
+        """Destroy this object (#3040): the one structural drop, for every database object.
+
+        The provider's declaration is asked first, by this type's kind: an object the provider
+        does not state a drop for is refused, naming the provider, the kind and the operation,
+        before anything is run. How it is dropped is the type's (``_drop``); its syntax is the
+        provider's.
+
+        Raises:
+            ConfigError: When ``identity`` is not this type's kind of identity.
+            UnsupportedDatabaseCapabilityError: When the provider does not state a drop of this
+                kind, or no statement is composed for it.
+            DatabaseError: Naming the object, if the drop fails.
+        """
+        cls._require_identity("drop", identity)
+        adapter = adapter or _adapter()
+        cls._require_operation(conn, adapter, "drop")
+        cls._drop(conn, identity, adapter)
+
+    @classmethod
+    def _drop(cls, conn: Any, identity: Any, adapter: Any) -> None:
+        """How this type is dropped: refused where no statement is composed for it (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: Always, naming the type, provider and kind.
+        """
+        raise UnsupportedDatabaseCapabilityError(
+            f"{cls.__name__}: 'drop' of '{cls.KIND}' on provider '{adapter.provider(conn)}' "
+            "has no statement composed for it.")
+
+    @classmethod
+    def create(
+        cls, conn: Any, identity: Any, columns: list[tuple[str, LogicalType]],
+        adapter: Any = None,
+    ) -> "DatabaseObject":
+        """Create this object (#3040): the one structural create, for every database object.
+
+        Asked of the provider first, as ``drop`` is. ``columns`` is what the object is made of,
+        as Rey logical types; how it is made is the type's (``_create``).
+
+        Raises:
+            ConfigError: When ``identity`` is not this type's kind of identity.
+            UnsupportedDatabaseCapabilityError: When the provider does not state a create of
+                this kind, or no statement is composed for it.
+            DatabaseError: When it is not given what it is made of, or the create fails.
+        """
+        cls._require_identity("create", identity)
+        adapter = adapter or _adapter()
+        cls._require_operation(conn, adapter, "create")
+        return cls._create(conn, identity, columns, adapter)
+
+    @classmethod
+    def _create(
+        cls, conn: Any, identity: Any, columns: list[tuple[str, LogicalType]], adapter: Any,
+    ) -> "DatabaseObject":
+        """How this type is created: refused where no statement is composed for it (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: Always, naming the type, provider and kind.
+        """
+        raise UnsupportedDatabaseCapabilityError(
+            f"{cls.__name__}: 'create' of '{cls.KIND}' on provider '{adapter.provider(conn)}' "
+            "has no statement composed for it.")
+
+    @classmethod
+    def _row_state(cls, row: dict[str, Any]) -> dict[str, Any]:
+        """What else a type holds that its inventory row states, by the name of its field:
+        nothing, for a type that holds only its identity and what it depends on."""
+        return {}
+
+    @classmethod
+    def _from_inventory(
+        cls, row: dict[str, Any], connection: str, catalog: str,
+    ) -> "DatabaseObject":
+        """One object of this type from the inventory row it claimed, as ``list`` builds it.
+
+        Its identity builds itself from the row, and refuses a row that does not state what
+        names the object; the dependencies the row lists are the object's, and a row that
+        states none leaves them not available.
+
+        Raises:
+            DatabaseError: When the row states no identity, or no schema where one is needed.
+            ConfigError: When the identity refuses the parts the row states.
+        """
+        identity = cls.IDENTITY.from_row(cls.KIND, row, connection, catalog)
+        return identity.held_by(
+            cls, depends_on=_stated_dependencies(row), **cls._row_state(row))
+
+    @classmethod
+    def read(cls, conn: Any, *given: Any) -> "DatabaseObject":
+        """The object an identity names (#3040): the one read of every type.
+
+        It is addressed as ``read_identified`` addresses it, by its identity's own address,
+        and read as its type reads it (``_read_one``).
+
+        Raises:
+            TypeError: When it is not addressed as its identity is.
+            DatabaseError: When there is no such object, or more than one.
+        """
+        identity, adapter = cls.IDENTITY.from_address(cls.KIND, given)
+        return cls._read_one(conn, identity, adapter or _adapter())
+
+    @classmethod
+    def _read_one(cls, conn: Any, identity: Any, adapter: Any) -> "DatabaseObject":
+        """The object an identity names, as the inventory holds it.
+
+        Found among the objects of this type that ``list`` builds, by the claim and the build
+        the listing uses: never a statement of its own, and so never an object the inventory
+        does not list. A type whose object is read more fully than its listing builds it states
+        its own.
+
+        Raises:
+            DatabaseError: When the inventory holds no such object, or holds it more than once.
+        """
+        return cls._exactly_one(identity, cls._candidates(conn, identity, adapter))
+
+    @classmethod
+    def _candidates(cls, conn: Any, identity: Any, adapter: Any) -> tuple[Any, ...]:
+        """The objects ``read`` looks among: this type's own listing, in the connection and
+        catalog the identity states, from the inventory asked for this kind only."""
+        stated = identity.to_dict()
+        return _listed(cls, conn, stated["connection"], stated.get("catalog") or None, adapter,
+                       kinds=cls._inventory_kinds())
+
+    @classmethod
+    def _named_by(cls, identity: Any) -> str:
+        """The parts of an identity that are stated, as a refusal names the object."""
+        return ", ".join(f"{part}={value}" for part, value in identity.to_dict().items()
+                         if value)
+
+    @classmethod
+    def _exactly_one(cls, identity: Any, candidates: Iterable[Any]) -> "DatabaseObject":
+        """The one candidate that has this identity.
+
+        Raises:
+            DatabaseError: When there is none, or more than one.
+        """
+        found = [one for one in candidates if one.identity == identity]
+        named = cls._named_by(identity)
+        if not found:
+            raise DatabaseError(f"{cls.KIND} not found: {named}")
+        if len(found) > 1:
+            raise DatabaseError(
+                f"{cls.KIND} {named} is listed more than once; exactly one is required.")
+        return found[0]
+
+    @_ReadDdl
+    def read_ddl(cls, conn: Any, *given: Any, **options: Any) -> str:
+        """The DDL of the object an identity names (#3040): the one of every type.
+
+        Addressed as ``read`` is, and answered as its type's definition is (``_definition``);
+        asked of an object, the object is the address.
+
+        Raises:
+            TypeError: When it is not addressed as its identity is.
+            UnsupportedDatabaseCapabilityError: When the provider supplies no definition for
+                this kind, naming the type's kind and the provider.
+            DatabaseError: When the provider holds no such object.
+        """
+        identity, adapter = cls.IDENTITY.from_address(cls.KIND, given)
+        adapter = adapter or _adapter()
+        cls._require_operation(conn, adapter, "definition")
+        return cls._definition(conn, identity, adapter, **options)
+
+    @classmethod
+    def _definition(cls, conn: Any, identity: Any, adapter: Any, **options: Any) -> str:
+        """The definition its provider supplies for this kind of object, as its catalog states it.
+
+        What an object's DDL is, is what its provider's catalog says of that kind of object:
+        nothing here knows it, so it is asked of the provider's one native-definition
+        primitive, by the kind and the identity's parts, and what it answers is stated. A
+        provider that supplies none is refused, never answered with guessed DDL. A type that
+        states its definition itself states it here.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: When the provider supplies no definition for
+                this kind, naming the type's kind and the provider.
+            DatabaseError: When the provider holds no such object.
+        """
+        try:
+            definition = str(adapter.object_native_definition(
+                conn, cls.KIND, identity.to_dict()))
+        except UnsupportedDatabaseCapabilityError as refused:
+            raise UnsupportedDatabaseCapabilityError(
+                f"{cls.__name__}.read_ddl: no DDL is stated for a '{cls.KIND}' on provider "
+                f"'{adapter.provider(conn)}'.") from refused
+        if not definition.strip():
+            raise DatabaseError(f"{cls.KIND} not found: {cls._named_by(identity)}")
+        return definition
+
+    def _derived(self) -> dict[str, Any]:
+        """What it writes that no field holds: a value it works out (#3040). None by default."""
+        return {}
+
+    def to_dict(self) -> dict[str, Any]:
+        """The object as it is written (#3040): the one serialization of every database object.
+
+        Its identity, unless its own fields state it; what the type works out (``_derived``);
+        and each field that declares, in its metadata, that it is written. A field that
+        declares nothing is not written. What it depends on is written as it is held: null
+        where it is not available, an empty list where it is known to be none, and the
+        references where there are some -- never one for another.
+        """
+        written: dict[str, Any] = {}
+        if type(self).WRITES_IDENTITY:
+            written["identity"] = self.identity.to_dict()
+        written.update(self._derived())
+        for item in dataclass_fields(self):
+            if item.metadata.get("serialize"):
+                written[item.name] = _written(getattr(self, item.name))
+        return written
 
 
 @dataclass(frozen=True)
@@ -1839,26 +2318,29 @@ class DatabaseColumn:
 
         ``type`` is the physical type the destination reported, or the one
         DatabaseType resolved for it. The name is quoted by the provider's own
-        rule; a provider that takes no explicit NULL gets none. An identity
-        column states GENERATED ALWAYS or BY DEFAULT AS IDENTITY, which creates
-        its sequence -- so that sequence is not exported on its own (911).
+        rule; a provider that takes no explicit NULL (``column_states_null``) gets none. An identity
+        column keeps which identity it has (``always`` or ``by_default``); the provider
+        states it in its own syntax, and it creates its sequence -- so that sequence is
+        not exported on its own (911).
 
         Raises:
             DatabaseError: For an identity kind this column cannot state.
+            UnsupportedDatabaseCapabilityError: When the provider states no identity syntax.
         """
         adapter = adapter or _adapter()
         parts = [adapter.quote_identifier(conn, self.name), self.type]
         if self.identity is not None:
-            if self.identity not in _IDENTITY_CLAUSES:
-                raise DatabaseError(
-                    f"column {self.name}: no GENERATED clause for identity '{self.identity}'"
-                )
-            parts.append(_IDENTITY_CLAUSES[self.identity])
+            try:
+                parts.append(adapter.identity_clause(conn, self.identity))
+            except UnsupportedDatabaseCapabilityError:
+                raise
+            except DatabaseError as error:
+                raise DatabaseError(f"column {self.name}: {error}") from error
         if self.default is not None:
             parts.append(f"DEFAULT {self.default}")
         if not self.nullable:
             parts.append("NOT NULL")
-        elif adapter.provider(conn) not in _NO_EXPLICIT_NULL:
+        elif adapter.column_states_null(conn):
             parts.append("NULL")
         return " ".join(parts)
 
@@ -1993,13 +2475,15 @@ class DatabaseParameter:
 class DatabasePrimaryKey(DatabaseObject):
     """A relation's primary key. Its columns are ordered and that order means something."""
 
-    name: str
+    name: str = field(metadata=_WRITTEN)
     #: The table it belongs to: half of its identity, always present (#1141).
     table: DatabaseObjectIdentity
-    columns: tuple[str, ...] = ()
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    columns: tuple[str, ...] = field(default=(), metadata=_WRITTEN)
+    ddl: str = field(default="", metadata=_WRITTEN)
 
+    #: Whether it is written as its identity (#3040): not where its own fields
+    #: state it, as a table child's name and a schema's parts do.
+    WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlogs 723, 1102): its own, not
     #: the provider's shared word for every constraint.
     KIND: ClassVar[str] = "primary_keys"
@@ -2014,8 +2498,8 @@ class DatabasePrimaryKey(DatabaseObject):
         return kind == "primary_key"
 
     @classmethod
-    def read(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any,
     ) -> "DatabasePrimaryKey":
         """This one primary key, as its table's read builds it (backlog 1102).
 
@@ -2023,40 +2507,25 @@ class DatabasePrimaryKey(DatabaseObject):
             DatabaseError: When the table, or its primary key of that name, is absent.
         """
         return _table_child(
-            cls, conn, table, name, adapter,
+            cls, conn, identity.table, identity.name, adapter,
             lambda read: (read.primary_key,) if read.primary_key else (),
         )
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabasePrimaryKey":
-        """One primary key this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(name=_row_name(row), table=_row_table(row, connection, catalog),
-                   depends_on=_depends_on(row))
-
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
-        *, database_name: str = "",
+    def _definition(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any, *, database_name: str = "",
     ) -> str:
-        """This primary key's own standalone DDL (backlog 695).
-
-        Addressed by the table it belongs to and its own name -- never by a
-        provider handle. Standalone: ALTER TABLE ... ADD CONSTRAINT. Where the
-        table's own CREATE TABLE already creates it, that is the table's.
+        """This primary key's own standalone DDL (backlog 695): added to its table afterwards.
+        Where the table's own definition already creates it, that is the table's.
 
         Raises:
             DatabaseError: If there is no such constraint, or it is not a primary key.
             UnsupportedDatabaseCapabilityError: If the provider answers neither.
         """
         return _constraint_ddl(
-            cls.__name__, cls._owns_constraint, conn, table, name, adapter,
+            cls.__name__, cls._owns_constraint, conn, identity.table, identity.name, adapter,
             database_name=database_name,
         )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "columns": list(self.columns), "ddl": self.ddl}
 
 
 @dataclass(frozen=True)
@@ -2068,16 +2537,18 @@ class DatabaseForeignKey(DatabaseObject):
     relation this one does not own.
     """
 
-    name: str
+    name: str = field(metadata=_WRITTEN)
     #: The table it belongs to: half of its identity, always present (#1141).
     table: DatabaseObjectIdentity
-    columns: tuple[str, ...] = ()
-    referenced_schema: str = ""
-    referenced_table: str = ""
-    referenced_columns: tuple[str, ...] = ()
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    columns: tuple[str, ...] = field(default=(), metadata=_WRITTEN)
+    referenced_schema: str = field(default="", metadata=_WRITTEN)
+    referenced_table: str = field(default="", metadata=_WRITTEN)
+    referenced_columns: tuple[str, ...] = field(default=(), metadata=_WRITTEN)
+    ddl: str = field(default="", metadata=_WRITTEN)
 
+    #: Whether it is written as its identity (#3040): not where its own fields
+    #: state it, as a table child's name and a schema's parts do.
+    WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlogs 723, 1102): its own, not
     #: the provider's shared word for every constraint.
     KIND: ClassVar[str] = "foreign_keys"
@@ -2092,67 +2563,48 @@ class DatabaseForeignKey(DatabaseObject):
         return kind == "foreign_key"
 
     @classmethod
-    def read(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any,
     ) -> "DatabaseForeignKey":
         """This one foreign key, as its table's read builds it (backlog 1102).
 
         Raises:
             DatabaseError: When the table, or its foreign key of that name, is absent.
         """
-        return _table_child(cls, conn, table, name, adapter, lambda read: read.foreign_keys)
+        return _table_child(
+            cls, conn, identity.table, identity.name, adapter, lambda read: read.foreign_keys)
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseForeignKey":
-        """One foreign key this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(name=_row_name(row), table=_row_table(row, connection, catalog),
-                   depends_on=_depends_on(row))
-
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
-        *, database_name: str = "",
+    def _definition(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any, *, database_name: str = "",
     ) -> str:
-        """This foreign key's own standalone DDL (backlog 695).
-
-        Addressed by the table it belongs to and its own name -- never by a
-        provider handle. Standalone: ALTER TABLE ... ADD CONSTRAINT. Where the
-        table's own CREATE TABLE already creates it, that is the table's.
+        """This foreign key's own standalone DDL (backlog 695): added to its table afterwards.
+        Where the table's own definition already creates it, that is the table's.
 
         Raises:
             DatabaseError: If there is no such constraint, or it is not a foreign key.
             UnsupportedDatabaseCapabilityError: If the provider answers neither.
         """
         return _constraint_ddl(
-            cls.__name__, cls._owns_constraint, conn, table, name, adapter,
+            cls.__name__, cls._owns_constraint, conn, identity.table, identity.name, adapter,
             database_name=database_name,
         )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "columns": list(self.columns),
-            "referenced_schema": self.referenced_schema,
-            "referenced_table": self.referenced_table,
-            "referenced_columns": list(self.referenced_columns),
-            "ddl": self.ddl,
-        }
 
 
 @dataclass(frozen=True)
 class DatabaseIndex(DatabaseObject):
     """One index, and whether it enforces uniqueness."""
 
-    name: str
+    name: str = field(metadata=_WRITTEN)
     #: The table it belongs to: half of its identity, always present (#1141).
     table: DatabaseObjectIdentity
-    columns: tuple[str, ...] = ()
-    unique: bool = False
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    columns: tuple[str, ...] = field(default=(), metadata=_WRITTEN)
+    unique: bool = field(default=False, metadata=_WRITTEN)
+    ddl: str = field(default="", metadata=_WRITTEN)
 
+    #: Whether it is written as its identity (#3040): not where its own fields
+    #: state it, as a table child's name and a schema's parts do.
+    WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "indexes"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
@@ -2161,43 +2613,33 @@ class DatabaseIndex(DatabaseObject):
     identity = property(_child_identity)
 
     @classmethod
-    def read(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any,
     ) -> "DatabaseIndex":
         """This one index, as its table's read builds it (backlog 1102).
 
         Raises:
             DatabaseError: When the table, or its index of that name, is absent.
         """
-        return _table_child(cls, conn, table, name, adapter, lambda read: read.indexes)
+        return _table_child(
+            cls, conn, identity.table, identity.name, adapter, lambda read: read.indexes)
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseIndex":
-        """One index this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(name=_row_name(row), table=_row_table(row, connection, catalog),
-                   depends_on=_depends_on(row))
-
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
-        *, database_name: str = "",
+    def _definition(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any, *, database_name: str = "",
     ) -> str:
         """This index's own DDL (backlog 695).
 
-        An index is addressed by the table it belongs to and its own name --
-        never by a provider handle. Where the database supplies its own
-        definition (PostgreSQL) that definition IS the DDL; elsewhere the index
-        composes CREATE [UNIQUE] INDEX from the key columns its catalog states.
-        Ordinary and unique indexes only: a primary key's backing index is the
-        primary key, whose DDL is DatabasePrimaryKey's, and is refused here.
+        What the statement is, and how it is spelled, is its provider's (``index_definition``):
+        the one its server supplies, or one composed from the key columns the catalog states.
+        Ordinary and unique indexes only: a primary key's backing index is the primary key,
+        whose DDL is DatabasePrimaryKey's, and is refused here.
 
         Raises:
             DatabaseError: If there is no such index, or it backs the primary key.
             UnsupportedDatabaseCapabilityError: If the provider answers neither.
         """
-        adapter = adapter or _adapter()
+        table, name = identity.table, identity.name
         where = f"{table.schema}.{table.name}.{name}"
         catalog = adapter.index_column_catalog(
             conn, table.schema, table.name, name, database_name=database_name,
@@ -2208,30 +2650,10 @@ class DatabaseIndex(DatabaseObject):
             raise DatabaseError(
                 f"index {where} backs the primary key; its DDL is DatabasePrimaryKey's"
             )
-        provider = adapter.provider(conn)
-        if provider in _NATIVE_INDEX_DEFINITION:
-            definition = adapter.index_native_definition(
-                conn, table.schema, table.name, name,
-            ).rstrip()
-            if not definition:
-                raise DatabaseError(f"index not found: {where}")
-            return definition if definition.endswith(";") else definition + ";"
-        quote = adapter.quote_identifier
-        columns = ", ".join(quote(conn, column) for column in catalog["columns"])
-        unique = "UNIQUE " if catalog["unique"] else ""
-        return (
-            f"CREATE {unique}INDEX {quote(conn, name)} "
-            f"ON {quote(conn, table.schema)}.{quote(conn, table.name)} ({columns});"
-            + _BATCH_END.get(provider, "")
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "columns": list(self.columns),
-            "unique": self.unique,
-            "ddl": self.ddl,
-        }
+        definition = adapter.index_definition(conn, table.schema, table.name, name, catalog)
+        if not definition.strip():
+            raise DatabaseError(f"index not found: {where}")
+        return definition
 
 
 @dataclass(frozen=True)
@@ -2242,19 +2664,39 @@ class DatabaseFullTextIndex(DatabaseIndex):
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "full_text_indexes"
 
+    # An index is read from its table's indexes and its DDL composed from the key columns the
+    # catalog states, neither of which is a full-text index's: it is found in the inventory of
+    # its own kind and defined as its provider defines that kind (#3040).
+
+    @classmethod
+    def _read_one(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any,
+    ) -> "DatabaseFullTextIndex":
+        """The full-text index the inventory holds, as every listed object is read."""
+        return super(DatabaseIndex, cls)._read_one(conn, identity, adapter)
+
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any, **options: Any,
+    ) -> str:
+        """The definition its provider's catalog states for a full-text index."""
+        return super(DatabaseIndex, cls)._definition(conn, identity, adapter, **options)
+
 
 @dataclass(frozen=True)
 class DatabaseConstraint(DatabaseObject):
     """One constraint, in the provider's own word for what kind it is."""
 
-    name: str
+    name: str = field(metadata=_WRITTEN)
     #: The table it belongs to: half of its identity, always present (#1141).
     table: DatabaseObjectIdentity
-    columns: tuple[str, ...] = ()
-    kind: str = ""
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    columns: tuple[str, ...] = field(default=(), metadata=_WRITTEN)
+    kind: str = field(default="", metadata=_WRITTEN)
+    ddl: str = field(default="", metadata=_WRITTEN)
 
+    #: Whether it is written as its identity (#3040): not where its own fields
+    #: state it, as a table child's name and a schema's parts do.
+    WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "constraints"
     #: The kind a unique constraint carries (#1426: the map marks its columns).
@@ -2270,36 +2712,29 @@ class DatabaseConstraint(DatabaseObject):
         return kind not in ("primary_key", "foreign_key")
 
     @classmethod
-    def read(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any,
     ) -> "DatabaseConstraint":
         """This one unique or check constraint, as its table's read builds it (backlog 1102).
 
         Raises:
             DatabaseError: When the table, or its constraint of that name, is absent.
         """
-        return _table_child(cls, conn, table, name, adapter, lambda read: read.constraints)
+        return _table_child(
+            cls, conn, identity.table, identity.name, adapter, lambda read: read.constraints)
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseConstraint":
-        """One constraint this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(
-            name=_row_name(row), kind=str(row.get("kind") or ""),
-            table=_row_table(row, connection, catalog), depends_on=_depends_on(row),
-        )
+    def _row_state(cls, row: dict[str, Any]) -> dict[str, Any]:
+        """The kind of constraint its row states, which no other type holds."""
+        return {"kind": str(row.get("kind") or "")}
 
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
-        *, database_name: str = "",
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any, *, database_name: str = "",
     ) -> str:
-        """This unique or check constraint's own standalone DDL (backlog 695).
-
-        Addressed by the table it belongs to and its own name -- never by a
-        provider handle. Standalone: ALTER TABLE ... ADD CONSTRAINT. Where the
-        table's own CREATE TABLE already creates it, that is the table's.
+        """This unique or check constraint's own standalone DDL (backlog 695): added to its
+        table afterwards. Where the table's own definition already creates it, that is the
+        table's.
 
         Raises:
             DatabaseError: If there is no such constraint, or it is a primary or foreign key.
@@ -2307,16 +2742,8 @@ class DatabaseConstraint(DatabaseObject):
         """
         return _constraint_ddl(
             cls.__name__, cls._owns_constraint,
-            conn, table, name, adapter, database_name=database_name,
+            conn, identity.table, identity.name, adapter, database_name=database_name,
         )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "columns": list(self.columns),
-            "kind": self.kind,
-            "ddl": self.ddl,
-        }
 
 
 @dataclass(frozen=True)
@@ -2328,8 +2755,7 @@ class DatabaseSequence(DatabaseObject):
     """
 
     identity: DatabaseObjectIdentity
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    ddl: str = field(default="", metadata=_WRITTEN)
 
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "sequences"
@@ -2337,8 +2763,8 @@ class DatabaseSequence(DatabaseObject):
     IDENTITY: ClassVar[type] = DatabaseObjectIdentity
 
     @classmethod
-    def read(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
     ) -> "DatabaseSequence":
         """This one sequence, with its own DDL (backlog 1102).
 
@@ -2348,56 +2774,23 @@ class DatabaseSequence(DatabaseObject):
         return cls(identity=identity, ddl=cls.read_ddl(conn, identity, adapter))
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseSequence":
-        """One sequence this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(identity=_row_identity(row, connection, catalog), depends_on=_depends_on(row))
-
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
+    def _definition(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
     ) -> str:
         """This sequence's own DDL.
 
-        Where the database supplies its own definition (DuckDB) that
-        definition IS the DDL; elsewhere the sequence composes CREATE SEQUENCE
-        from the start, increment, bounds and cycling its catalog states.
+        What the statement is, and how it is spelled, is its provider's
+        (``sequence_definition``): the one its server holds, or one composed from the
+        start, increment, bounds and cycling its catalog states.
 
         Raises:
             DatabaseError: When there is no such sequence.
             UnsupportedDatabaseCapabilityError: If the provider has no sequences.
         """
-        adapter = adapter or _adapter()
-        where = f"{identity.schema}.{identity.name}"
-        provider = adapter.provider(conn)
-        if provider in _NATIVE_SEQUENCE_DEFINITION:
-            definition = adapter.sequence_native_definition(
-                conn, identity.schema, identity.name,
-            ).rstrip()
-            if not definition:
-                raise DatabaseError(f"sequence not found: {where}")
-            return definition if definition.endswith(";") else definition + ";"
-        catalog = adapter.sequence_catalog(conn, identity.schema, identity.name)
-        if not catalog:
-            raise DatabaseError(f"sequence not found: {where}")
-        qualified = ".".join(
-            adapter.quote_identifier(conn, part) for part in (identity.schema, identity.name)
-        )
-        create = (
-            "CREATE SEQUENCE IF NOT EXISTS"
-            if provider in _SEQUENCE_IF_NOT_EXISTS else "CREATE SEQUENCE"
-        )
-        return (
-            f"{create} {qualified} START WITH {catalog['start']} "
-            f"INCREMENT BY {catalog['increment']} "
-            f"MINVALUE {catalog['minimum']} MAXVALUE {catalog['maximum']} "
-            f"{'CYCLE' if catalog['cycle'] else 'NO CYCLE'};"
-            + _BATCH_END.get(provider, "")
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"identity": self.identity.to_dict(), "ddl": self.ddl}
+        definition = adapter.sequence_definition(conn, identity.schema, identity.name)
+        if not definition.strip():
+            raise DatabaseError(f"sequence not found: {identity.schema}.{identity.name}")
+        return definition
 
 
 @dataclass(frozen=True)
@@ -2410,9 +2803,8 @@ class DatabaseUserDefinedType(DatabaseObject):
     """
 
     identity: DatabaseObjectIdentity
-    kind: str = ""
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    kind: str = field(default="", metadata=_WRITTEN)
+    ddl: str = field(default="", metadata=_WRITTEN)
 
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "types"
@@ -2420,8 +2812,8 @@ class DatabaseUserDefinedType(DatabaseObject):
     IDENTITY: ClassVar[type] = DatabaseObjectIdentity
 
     @classmethod
-    def read(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
     ) -> "DatabaseUserDefinedType":
         """This one user-defined type: its variant, as its catalog states it, and its DDL (1102).
 
@@ -2429,21 +2821,13 @@ class DatabaseUserDefinedType(DatabaseObject):
             DatabaseError: When there is no such type, or its kind is one this
                 object does not represent.
         """
-        adapter = adapter or _adapter()
         ddl = cls.read_ddl(conn, identity, adapter)
         catalog = adapter.user_type_catalog(conn, identity.schema, identity.name)
         return cls(identity=identity, kind=str(catalog["kind"]), ddl=ddl)
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseUserDefinedType":
-        """One user-defined type this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(identity=_row_identity(row, connection, catalog), depends_on=_depends_on(row))
-
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
+    def _definition(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
     ) -> str:
         """This type's own DDL, composed from what its catalog states.
 
@@ -2452,35 +2836,16 @@ class DatabaseUserDefinedType(DatabaseObject):
                 object does not represent.
             UnsupportedDatabaseCapabilityError: If the provider has no such types.
         """
-        adapter = adapter or _adapter()
         where = f"{identity.schema}.{identity.name}"
         catalog = adapter.user_type_catalog(conn, identity.schema, identity.name)
         if not catalog:
             raise DatabaseError(f"type not found: {where}")
-        provider = adapter.provider(conn)
-        qualified = ".".join(
-            adapter.quote_identifier(conn, part) for part in (identity.schema, identity.name)
-        )
         kind = str(catalog["kind"])
-        if kind == "enum":
-            labels = ", ".join(
-                "'" + str(label).replace("'", "''") + "'" for label in catalog["labels"]
-            )
-            statement = f"CREATE TYPE {qualified} AS ENUM ({labels});"
-        elif kind == "domain":
-            default = f" DEFAULT {catalog['default']}" if catalog["default"] is not None else ""
-            not_null = " NOT NULL" if catalog["not_null"] else ""
-            statement = f"CREATE DOMAIN {qualified} AS {catalog['base_type']}{default}{not_null};"
-        elif kind == "alias":
-            statement = f"CREATE TYPE {qualified} FROM {catalog['base_type']};"
-        else:
+        if kind not in ("enum", "domain", "alias"):
             raise DatabaseError(
                 f"type {where} is a {kind}, which DatabaseUserDefinedType does not represent"
             )
-        return statement + _BATCH_END.get(provider, "")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"identity": self.identity.to_dict(), "kind": self.kind, "ddl": self.ddl}
+        return adapter.user_type_definition(conn, identity.schema, identity.name, catalog)
 
 
 @dataclass(frozen=True)
@@ -2492,12 +2857,14 @@ class DatabaseTrigger(DatabaseObject):
     SQL Server's object_id.
     """
 
-    name: str
+    name: str = field(metadata=_WRITTEN)
     #: The table it belongs to: half of its identity, always present (#1141).
     table: DatabaseObjectIdentity
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    ddl: str = field(default="", metadata=_WRITTEN)
 
+    #: Whether it is written as its identity (#3040): not where its own fields
+    #: state it, as a table child's name and a schema's parts do.
+    WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "triggers"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
@@ -2506,27 +2873,19 @@ class DatabaseTrigger(DatabaseObject):
     identity = property(_child_identity)
 
     @classmethod
-    def read(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any,
     ) -> "DatabaseTrigger":
-        """This one trigger of ``table``, with its own DDL (backlog 1102).
+        """This one trigger of its table, with its own DDL (backlog 1102).
 
         Raises:
             DatabaseError: When the table has no such trigger.
         """
-        return cls(name=name, table=table, ddl=cls.read_ddl(conn, table, name, adapter))
+        return identity.held_by(cls, ddl=cls.read_ddl(conn, identity.table, identity.name, adapter))
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseTrigger":
-        """One trigger this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(name=_row_name(row), table=_row_table(row, connection, catalog),
-                   depends_on=_depends_on(row))
-
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, table: DatabaseObjectIdentity, name: str, adapter: Any = None,
+    def _definition(
+        cls, conn: Any, identity: DatabaseChildIdentity, adapter: Any,
     ) -> str:
         """This trigger's own DDL.
 
@@ -2538,16 +2897,13 @@ class DatabaseTrigger(DatabaseObject):
             DatabaseError: When the table has no such trigger.
             UnsupportedDatabaseCapabilityError: If the provider has no triggers.
         """
-        adapter = adapter or _adapter()
+        table, name = identity.table, identity.name
         definition = adapter.trigger_native_definition(
             conn, table.schema, table.name, name,
         ).rstrip()
         if not definition:
             raise DatabaseError(f"trigger not found: {table.schema}.{table.name}.{name}")
-        return _routine_terminated(adapter.provider(conn), definition)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "ddl": self.ddl}
+        return adapter.stored_source_definition(conn, definition)
 
 
 @dataclass(frozen=True)
@@ -2560,14 +2916,13 @@ class DatabaseTable(DatabaseObject):
     """
 
     identity: DatabaseObjectIdentity
-    columns: tuple[DatabaseColumn, ...] = ()
-    primary_key: DatabasePrimaryKey | None = None
-    foreign_keys: tuple[DatabaseForeignKey, ...] = ()
-    indexes: tuple[DatabaseIndex, ...] = ()
-    constraints: tuple[DatabaseConstraint, ...] = ()
-    ddl: str = ""
-    initial_select: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    columns: tuple[DatabaseColumn, ...] | None = field(default=None, metadata=_WRITTEN)
+    primary_key: DatabasePrimaryKey | None = field(default=None, metadata=_WRITTEN)
+    foreign_keys: tuple[DatabaseForeignKey, ...] = field(default=(), metadata=_WRITTEN)
+    indexes: tuple[DatabaseIndex, ...] = field(default=(), metadata=_WRITTEN)
+    constraints: tuple[DatabaseConstraint, ...] = field(default=(), metadata=_WRITTEN)
+    ddl: str = field(default="", metadata=_WRITTEN)
+    initial_select: str = field(default="", metadata=_WRITTEN)
 
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "tables"
@@ -2575,13 +2930,6 @@ class DatabaseTable(DatabaseObject):
     IDENTITY: ClassVar[type] = DatabaseObjectIdentity
     #: It contains its columns (#1440).
     MEMBERS: ClassVar[str | None] = "columns"
-
-    @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseTable":
-        """One table this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(identity=_row_identity(row, connection, catalog), depends_on=_depends_on(row))
 
     @classmethod
     def exists(
@@ -2600,8 +2948,8 @@ class DatabaseTable(DatabaseObject):
         return adapter.table_exists(conn, identity.catalog, identity.schema, identity.name)
 
     @classmethod
-    def read(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
     ) -> "DatabaseTable":
         """This one table, read back as a schema read would build it (backlog 727).
 
@@ -2614,7 +2962,6 @@ class DatabaseTable(DatabaseObject):
         Raises:
             DatabaseError: When the schema holds no such table.
         """
-        adapter = adapter or _adapter()
         read = adapter.get_schema_metadata(
             conn, identity.schema, database_name=identity.catalog,
         )
@@ -2627,14 +2974,16 @@ class DatabaseTable(DatabaseObject):
         raise DatabaseError(f"table not found: {_named(identity)}")
 
     @classmethod
-    def create(
+    def _create(
         cls,
         conn: Any,
         identity: DatabaseObjectIdentity,
         columns: list[tuple[str, LogicalType]],
-        adapter: Any = None,
+        adapter: Any,
     ) -> "DatabaseTable":
         """Create this table from a Rey logical schema, where it is not already there.
+
+        How a table is made: ``create`` is the base's, which asks the provider first.
 
         Every column is nullable, typed by ``DatabaseType`` for the
         connection's provider, in the order given. An existing table is left
@@ -2653,7 +3002,6 @@ class DatabaseTable(DatabaseObject):
             DatabaseError: If no columns are given, the DDL fails, or the
                 table cannot be read back.
         """
-        adapter = adapter or _adapter()
         if not columns:
             raise DatabaseError(
                 f"DatabaseTable.create: no columns given for {_named(identity)}."
@@ -2672,8 +3020,8 @@ class DatabaseTable(DatabaseObject):
             for position, (name, logical) in enumerate(columns, start=1)
         )
         table = _qualified(adapter, conn, identity)
-        _run(adapter, conn, identity, f"CREATE TABLE {table} (\n\t{listed}\n)")
-        if provider in _COMMITS_TABLE_DDL:
+        _run(adapter, conn, identity, adapter.create_table_statement(conn, table, listed))
+        if adapter.commits_table_ddl(conn):
             conn.commit()
         return cls.read(conn, identity, adapter)
 
@@ -2690,24 +3038,13 @@ class DatabaseTable(DatabaseObject):
             DatabaseError: If the provider has no ALTER here, or it fails.
         """
         adapter = adapter or _adapter()
-        provider = adapter.provider(conn)
-        quoted = adapter.quote_identifier(conn, column)
-        new_type = DatabaseType(provider).column_type(logical)
-        change = {
-            "postgres": f"ALTER COLUMN {quoted} TYPE {new_type}",
-            "mysql": f"MODIFY COLUMN {quoted} {new_type} NULL",
-            "sqlserver": f"ALTER COLUMN {quoted} {new_type} NULL",
-            "duckdb": f"ALTER COLUMN {quoted} TYPE {new_type}",
-        }.get(provider)
-        if change is None:
-            raise DatabaseError(
-                f"DatabaseTable.widen_column: provider '{provider}' cannot alter a column."
-            )
+        new_type = DatabaseType(adapter.provider(conn)).column_type(logical)
         table = _qualified(adapter, conn, self.identity)
-        _run(adapter, conn, self.identity, f"ALTER TABLE {table} {change}")
+        _run(adapter, conn, self.identity,
+             adapter.widen_column_statement(conn, table, column, new_type))
 
     @classmethod
-    def drop(cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None) -> None:
+    def _drop(cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any) -> None:
         """Destroy this table itself, not merely its contents (backlog 722).
 
         **NAMED FOR WHAT IT DOES.** It is not called `recreate`: a load mode
@@ -2733,7 +3070,7 @@ class DatabaseTable(DatabaseObject):
         """
         adapter = adapter or _adapter()
         table = _qualified(adapter, conn, identity)
-        _run(adapter, conn, identity, f"DROP TABLE {table}")
+        _run(adapter, conn, identity, adapter.drop_table_statement(conn, table))
 
     @classmethod
     def delete_all_rows(
@@ -2774,7 +3111,7 @@ class DatabaseTable(DatabaseObject):
         table = _qualified(adapter, conn, identity)
         # The provider's own count, carried: coercing it here would be having
         # an opinion about an answer this did not produce.
-        return _run(adapter, conn, identity, f"DELETE FROM {table}")
+        return _run(adapter, conn, identity, adapter.delete_rows_statement(conn, table))
 
     @classmethod
     def bulk_insert(
@@ -2963,13 +3300,11 @@ class DatabaseTable(DatabaseObject):
         and triggers -- is kept, which is what replacing contents means.
 
         The staging table is read, never changed; removing it is the caller's.
-        How the unit is made is each provider's smallest sufficient answer:
-
-        - PostgreSQL: one statement, a data-modifying CTE, which an autocommit
-          handle runs as a single transaction;
-        - DuckDB: one call holding its own transaction, rolled back on failure;
-        - SQL Server, MySQL: their connections are transactional, so the two
-          statements commit together or roll back together, here.
+        How the unit is made is each provider's smallest sufficient answer, which
+        the provider states with the statements themselves (``replace_rows_plan``)
+        and this runs by the plan's mode: one statement at a time, one call holding
+        its own transaction (rolled back on failure), or the connection's
+        transaction, committed together or rolled back together.
 
         Raises:
             DatabaseError: Naming the table, if the replacement fails.
@@ -2977,11 +3312,10 @@ class DatabaseTable(DatabaseObject):
                 answer -- refused rather than run without the guarantee.
         """
         adapter = adapter or _adapter()
-        provider = adapter.provider(conn)
-        if provider not in ("postgres", "duckdb") and provider not in _COMMITS_TABLE_DDL:
+        if not adapter.supports_provider_capability(conn, "replace_rows_plan"):
             raise UnsupportedDatabaseCapabilityError(
-                f"DatabaseTable.replace_rows: provider '{provider}' has no atomic "
-                f"replacement for {_named(identity)}."
+                f"DatabaseTable.replace_rows: provider '{adapter.provider(conn)}' has no "
+                f"atomic replacement for {_named(identity)}."
             )
         table = _qualified(adapter, conn, identity)
         source = _qualified(adapter, conn, staging)
@@ -2989,18 +3323,15 @@ class DatabaseTable(DatabaseObject):
             adapter.quote_identifier(conn, name)
             for name in cls.column_names(conn, staging, adapter)
         )
-        copy = f"INSERT INTO {table} ({listed}) SELECT {listed} FROM {source}"
-        if provider == "postgres":
-            _run(adapter, conn, identity, f"WITH removed AS (DELETE FROM {table}) {copy}")
-        elif provider == "duckdb":
-            _atomic_call(
-                adapter, conn, identity,
-                f"BEGIN TRANSACTION; DELETE FROM {table}; {copy}; COMMIT",
-            )
+        mode, statements, undo = adapter.replace_rows_plan(conn, table, source, listed)
+        if mode == "atomic":
+            for statement in statements:
+                _atomic_call(adapter, conn, identity, statement, undo)
+        elif mode == "committed":
+            _committed_together(adapter, conn, identity, statements)
         else:
-            _committed_together(
-                adapter, conn, identity, [f"DELETE FROM {table}", copy],
-            )
+            for statement in statements:
+                _run(adapter, conn, identity, statement)
 
     @classmethod
     def replace_table(
@@ -3019,17 +3350,12 @@ class DatabaseTable(DatabaseObject):
         this puts it in the old one's place under the old one's name.
 
         **ATOMIC, OR THE TABLE IS UNCHANGED.** A failure leaves the old table
-        exactly as it was. Per provider:
-
-        - PostgreSQL: one ``DO`` block, dropping the old and renaming the
-          staging table, which an autocommit handle runs as one transaction;
-        - DuckDB: one ``CREATE OR REPLACE TABLE ... AS SELECT`` from staging;
-          the staging table remains, for the caller to remove;
-        - MySQL: one ``RENAME TABLE`` swapping both names, which MySQL makes
-          atomic even though its DROP and CREATE are not; the old table is
-          dropped afterwards, the target already replaced;
-        - SQL Server: drop and ``sp_rename`` in the connection's transaction,
-          committed together or rolled back together, here.
+        exactly as it was. What the statements are is each provider's
+        (``replace_table_plan``), which says how they run: one by one, each atomic
+        of itself (PostgreSQL's one block, DuckDB's one replacing statement, MySQL's one
+        swap of both names), or in the connection's transaction, committed together or
+        rolled back together, here (SQL Server). Statements the plan gives as follow-ups
+        run after the swap; the staging table remains, for the caller to remove.
 
         Raises:
             DatabaseError: Naming the table, if the replacement fails -- or, on
@@ -3039,51 +3365,35 @@ class DatabaseTable(DatabaseObject):
                 answer -- refused rather than run without the guarantee.
         """
         adapter = adapter or _adapter()
-        provider = adapter.provider(conn)
-        table = _qualified(adapter, conn, identity)
-        source = _qualified(adapter, conn, staging)
-        name = adapter.quote_identifier(conn, identity.name)
-        if provider == "postgres":
-            _run(
-                adapter, conn, identity,
-                f"DO $rey$ BEGIN DROP TABLE {table}; "
-                f"ALTER TABLE {source} RENAME TO {name}; END $rey$",
-            )
-        elif provider == "duckdb":
-            _run(
-                adapter, conn, identity,
-                f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM {source}",
-            )
-        elif provider == "mysql":
-            old = replace(identity, name=_beside(identity.name, "old"))
-            retired = _qualified(adapter, conn, old)
-            _run(
-                adapter, conn, identity,
-                f"RENAME TABLE {table} TO {retired}, {source} TO {table}",
-            )
-            try:
-                _run(adapter, conn, identity, f"DROP TABLE {retired}")
-            except DatabaseError as exc:
-                raise DatabaseError(
-                    f"{_named(identity)} was replaced, but its previous table "
-                    f"{_named(old)} could not be removed: {exc}"
-                ) from exc
-        elif provider == "sqlserver":
-            # sp_rename works in the database it is called in, so a table in
-            # another catalog is renamed by that catalog's own procedure.
-            procedure = "sp_rename" if not staging.catalog else (
-                f"{adapter.quote_identifier(conn, staging.catalog)}.sys.sp_rename"
-            )
-            local = _qualified(adapter, conn, replace(staging, catalog=""))
-            _committed_together(adapter, conn, identity, [
-                f"DROP TABLE {table}",
-                f"EXEC {procedure} N{_sql_text(local)}, N{_sql_text(identity.name)}",
-            ])
-        else:
+        if not adapter.supports_provider_capability(conn, "replace_table_plan"):
             raise UnsupportedDatabaseCapabilityError(
-                f"DatabaseTable.replace_table: provider '{provider}' has no atomic "
-                f"replacement for {_named(identity)}."
+                f"DatabaseTable.replace_table: provider '{adapter.provider(conn)}' has no "
+                f"atomic replacement for {_named(identity)}."
             )
+        old = replace(identity, name=_beside(identity.name, "old"))
+        mode, statements, follow_ups = adapter.replace_table_plan(
+            conn,
+            table=_qualified(adapter, conn, identity),
+            source=_qualified(adapter, conn, staging),
+            name=adapter.quote_identifier(conn, identity.name),
+            retired=_qualified(adapter, conn, old),
+            local_source=_qualified(adapter, conn, replace(staging, catalog="")),
+            staging_catalog=staging.catalog,
+            new_name=identity.name,
+        )
+        if mode == "committed":
+            _committed_together(adapter, conn, identity, statements)
+        else:
+            for statement in statements:
+                _run(adapter, conn, identity, statement)
+        try:
+            for statement in follow_ups:
+                _run(adapter, conn, identity, statement)
+        except DatabaseError as exc:
+            raise DatabaseError(
+                f"{_named(identity)} was replaced, but its previous table "
+                f"{_named(old)} could not be removed: {exc}"
+            ) from exc
 
     @classmethod
     def column_names(
@@ -3114,7 +3424,7 @@ class DatabaseTable(DatabaseObject):
         Raises:
             DatabaseError: For a provider it is not stated for.
         """
-        return _creation_fact(_CREATE_INCLUDES_CONSTRAINTS, "constraints", conn, adapter)
+        return (adapter or _adapter()).table_creation_includes(conn, "constraints")
 
     @classmethod
     def create_includes_indexes(cls, conn: Any, adapter: Any = None) -> bool:
@@ -3127,30 +3437,25 @@ class DatabaseTable(DatabaseObject):
         Raises:
             DatabaseError: For a provider it is not stated for.
         """
-        return _creation_fact(_CREATE_INCLUDES_INDEXES, "indexes", conn, adapter)
+        return (adapter or _adapter()).table_creation_includes(conn, "indexes")
 
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
-        *, database_name: str = "",
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any, *, database_name: str = "",
     ) -> str:
         """This table's own DDL (backlog 695).
 
-        Reading a table's DDL is the table's operation; how a provider's
-        catalog is asked is the connector's. Where the database supplies its
-        own complete definition (MySQL, DuckDB) that definition IS the DDL,
-        ENGINE and character set included, and nothing is reconstructed. Where
-        it does not (PostgreSQL, SQL Server) the table composes CREATE TABLE
-        from the columns its catalog states. The DDL export asks this for a
+        Where the database supplies its own complete definition (MySQL, DuckDB) that
+        definition IS the DDL, ENGINE and character set included, and nothing is
+        reconstructed. Where it does not (PostgreSQL, SQL Server) the table composes its
+        creation from the columns its catalog states. The DDL export asks this for a
         table; reading a schema does too.
 
         Raises:
             DatabaseError: If the table is not there, or the read fails.
             UnsupportedDatabaseCapabilityError: If the provider answers neither.
         """
-        adapter = adapter or _adapter()
-        provider = adapter.provider(conn)
-        if provider in _NATIVE_TABLE_DEFINITION:
+        if adapter.supports_provider_capability(conn, "table_native_definition"):
             definition = adapter.table_native_definition(
                 conn, identity.schema, identity.name,
             ).rstrip()
@@ -3160,7 +3465,7 @@ class DatabaseTable(DatabaseObject):
             conn, identity.schema, identity.name, database_name=database_name,
         )
         _found(columns, identity)
-        # Options a bare GENERATED ... AS IDENTITY would not recreate are
+        # Options a bare identity clause would not recreate are
         # refused, never dropped: the table is their only owner (backlog 911).
         refused = _custom_identity_columns(columns)
         if refused:
@@ -3169,22 +3474,17 @@ class DatabaseTable(DatabaseObject):
                 f"{', '.join(refused)} have non-default sequence options, which "
                 f"this DDL cannot state yet"
             )
-        # schema.table, as table DDL has always been written: the catalog a
-        # read carries is the connection's own database, not the statement's.
-        qualified = ".".join(
-            adapter.quote_identifier(conn, part) for part in (identity.schema, identity.name)
-        )
         # The catalog's facts become columns, and each writes its own
-        # definition (backlog 721).
-        listed = ",\n".join(
-            "    " + DatabaseColumn(
+        # definition (backlog 721); the provider composes the table from them.
+        fragments = [
+            DatabaseColumn(
                 name=column["name"], type=column["type"], nullable=column["nullable"],
                 default=column["default"], ordinal=position,
                 identity=column.get("identity"),
             ).definition(conn, adapter)
             for position, column in enumerate(columns, start=1)
-        )
-        return f"CREATE TABLE {qualified} (\n{listed}\n);" + _BATCH_END.get(provider, "")
+        ]
+        return adapter.table_definition(conn, identity.schema, identity.name, fragments)
 
     def column_keys(self) -> dict[str, frozenset[str]]:
         """Which of its columns are a primary key, a foreign key and unique (#1440).
@@ -3202,20 +3502,13 @@ class DatabaseTable(DatabaseObject):
         }
 
     def column(self, name: str) -> DatabaseColumn | None:
-        """Its column of that name (#1545); None where it has none."""
-        return next((one for one in self.columns if one.name == name), None)
+        """Its column of that name (#1545); None where it has none.
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "identity": self.identity.to_dict(),
-            "columns": [column.to_dict() for column in self.columns],
-            "primary_key": None if self.primary_key is None else self.primary_key.to_dict(),
-            "foreign_keys": [key.to_dict() for key in self.foreign_keys],
-            "indexes": [index.to_dict() for index in self.indexes],
-            "constraints": [constraint.to_dict() for constraint in self.constraints],
-            "ddl": self.ddl,
-            "initial_select": self.initial_select,
-        }
+        Raises:
+            DatabaseError: Where its columns are not available (#3040): then it cannot be
+                said that it has none of that name.
+        """
+        return _column_named(self, name)
 
 
 @dataclass(frozen=True)
@@ -3227,6 +3520,24 @@ class DatabaseTemporaryTable(DatabaseTable):
     #: Its kind in the canonical vocabulary: its own, as the index states it.
     KIND: ClassVar[str] = "temps"
 
+    # A schema's tables list none, and its DDL is not an ordinary table's composed from
+    # catalog columns: it is found in the inventory of its own kind and defined as its
+    # provider defines that kind (#3040).
+
+    @classmethod
+    def _read_one(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
+    ) -> "DatabaseTemporaryTable":
+        """The temporary table the inventory holds, as every listed object is read."""
+        return super(DatabaseTable, cls)._read_one(conn, identity, adapter)
+
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any, **options: Any,
+    ) -> str:
+        """The definition its provider's catalog states for a temporary table."""
+        return super(DatabaseTable, cls)._definition(conn, identity, adapter, **options)
+
 
 @dataclass(frozen=True)
 class DatabaseForeignTable(DatabaseTable):
@@ -3235,6 +3546,69 @@ class DatabaseForeignTable(DatabaseTable):
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "foreign_tables"
+
+    # A table is read from a schema's tables and its DDL composed from the columns its catalog
+    # states, neither of which is a foreign table's: it is found in the inventory of its own
+    # kind and defined as its provider defines that kind, as every kind is (#3040).
+
+    @classmethod
+    def _read_one(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
+    ) -> "DatabaseForeignTable":
+        """The foreign table the inventory holds, as every listed object is read."""
+        return super(DatabaseTable, cls)._read_one(conn, identity, adapter)
+
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any, **options: Any,
+    ) -> str:
+        """The definition its provider's catalog states for a foreign table."""
+        return super(DatabaseTable, cls)._definition(conn, identity, adapter, **options)
+
+    @classmethod
+    def replace_table(
+        cls,
+        conn: Any,
+        identity: DatabaseObjectIdentity,
+        staging: DatabaseObjectIdentity,
+        adapter: Any = None,
+    ) -> None:
+        """Refused: replacing a table drops it as a table, and a foreign table never is.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: Always, naming the type, provider, kind and
+                operation.
+        """
+        adapter = adapter or _adapter()
+        raise UnsupportedDatabaseCapabilityError(
+            f"{cls.__name__}: 'replace_table' of '{cls.KIND}' on provider "
+            f"'{adapter.provider(conn)}' has no statement of its own, and a foreign table "
+            "is never dropped as a table.")
+
+    @classmethod
+    def _drop(cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any) -> None:
+        """Refused: a foreign table is not a table to drop, and no other statement is stated.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: Always, naming the type, provider and kind.
+        """
+        raise UnsupportedDatabaseCapabilityError(
+            f"{cls.__name__}: 'drop' of '{cls.KIND}' on provider '{adapter.provider(conn)}' "
+            "has no statement of its own, and a foreign table is never dropped as a table.")
+
+    @classmethod
+    def _create(
+        cls, conn: Any, identity: DatabaseObjectIdentity,
+        columns: list[tuple[str, LogicalType]], adapter: Any,
+    ) -> "DatabaseForeignTable":
+        """Refused: a foreign table is made from the server it reads, not from columns alone.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: Always, naming the type, provider and kind.
+        """
+        raise UnsupportedDatabaseCapabilityError(
+            f"{cls.__name__}: 'create' of '{cls.KIND}' on provider '{adapter.provider(conn)}' "
+            "has no statement of its own, and a foreign table is never made as a table.")
 
 
 @dataclass(frozen=True)
@@ -3246,10 +3620,9 @@ class DatabaseView(DatabaseObject):
     """
 
     identity: DatabaseObjectIdentity
-    columns: tuple[DatabaseColumn, ...] = ()
-    ddl: str = ""
-    initial_select: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    columns: tuple[DatabaseColumn, ...] | None = field(default=None, metadata=_WRITTEN)
+    ddl: str = field(default="", metadata=_WRITTEN)
+    initial_select: str = field(default="", metadata=_WRITTEN)
 
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "views"
@@ -3259,22 +3632,26 @@ class DatabaseView(DatabaseObject):
     MEMBERS: ClassVar[str | None] = "columns"
 
     def column(self, name: str) -> DatabaseColumn | None:
-        """Its column of that name (#1494); None where it has none."""
-        return next((one for one in self.columns if one.name == name), None)
+        """Its column of that name (#1494); None where it has none.
+
+        Raises:
+            DatabaseError: Where its columns are not available (#3040): then it cannot be
+                said that it has none of that name.
+        """
+        return _column_named(self, name)
 
     @classmethod
-    def read(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
     ) -> "DatabaseView":
         """This one view, read back as a schema read would build it (backlog 1102).
 
-        Addressed as DatabaseTable.read addresses a table, and built by the same
-        ``_view`` as a schema read -- there is one way a view is constructed.
+        Addressed as a table is, and built by the same ``_view`` as a schema read -- there is
+        one way a view is constructed.
 
         Raises:
             DatabaseError: When the schema holds no such view.
         """
-        adapter = adapter or _adapter()
         read = adapter.get_schema_metadata(
             conn, identity.schema, database_name=identity.catalog,
         )
@@ -3287,53 +3664,23 @@ class DatabaseView(DatabaseObject):
         raise DatabaseError(f"view not found: {_named(identity)}")
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseView":
-        """One view this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(identity=_row_identity(row, connection, catalog), depends_on=_depends_on(row))
-
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any = None,
+    def _definition(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
     ) -> str:
         """This view's own DDL, as its provider writes it (backlog 695).
 
-        View DDL is the view's: each provider's way of producing it lives here,
-        reaching the database only through the connector's primitives. The DDL
-        export asks this for a view; reading a schema does too.
+        The view's DDL is its provider's to write: the provider states how a view is
+        created and ended (``view_definition``), reaching the database only through its own
+        primitives, and this asks it. The DDL export asks this for a view; reading a schema
+        does too.
 
         Raises:
             DatabaseError: If the provider has no view DDL here, or the read fails.
         """
-        adapter = adapter or _adapter()
-        provider = adapter.provider(conn)
-        # schema.view, as view DDL has always been written: the catalog a read
-        # carries is the connection's own database, not part of the statement.
-        qualified = ".".join(
-            adapter.quote_identifier(conn, part) for part in (identity.schema, identity.name)
-        )
-        if provider not in ("postgres", "mysql", "sqlserver", "duckdb"):
-            raise DatabaseError(f"DatabaseView.read_ddl: provider '{provider}' has no view DDL.")
-        # The server's definition is a retrieved fact (backlog 698); the DDL is
-        # the view's.
-        definition = adapter.view_native_definition(conn, identity.schema, identity.name)
-        if provider in _VIEW_DEFINITION_IS_BODY:
-            return f"CREATE OR REPLACE VIEW {qualified} AS\n{definition};"
-        if provider == "mysql":
-            return definition.rstrip() + ";"
-        if provider == "sqlserver":
-            return definition.rstrip() + "\nGO" if definition else ""
-        # DuckDB's catalog statement already ends.
-        return definition.rstrip()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "identity": self.identity.to_dict(),
-            "columns": [column.to_dict() for column in self.columns],
-            "ddl": self.ddl,
-            "initial_select": self.initial_select,
-        }
+        if not adapter.supports_provider_capability(conn, "view_definition"):
+            raise DatabaseError(
+                f"DatabaseView.read_ddl: provider '{adapter.provider(conn)}' has no view DDL.")
+        return adapter.view_definition(conn, identity.schema, identity.name)
 
 
 @dataclass(frozen=True)
@@ -3343,6 +3690,25 @@ class DatabaseMaterializedView(DatabaseView):
 
     #: Its kind in the canonical vocabulary.
     KIND: ClassVar[str] = "materialized_views"
+
+    # A view is read from a schema's views and its DDL replaces a view; neither is a
+    # materialized view's, which a schema's views do not list and which is never replaced. Its
+    # read and its definition are the base's: the inventory of its kind, and what its
+    # provider's catalog says of it, reached past the view's own hooks (#3040).
+
+    @classmethod
+    def _read_one(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any,
+    ) -> "DatabaseMaterializedView":
+        """The materialized view the inventory holds, as every listed object is read."""
+        return super(DatabaseView, cls)._read_one(conn, identity, adapter)
+
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any, **options: Any,
+    ) -> str:
+        """The definition its provider's catalog states, as every object's is asked."""
+        return super(DatabaseView, cls)._definition(conn, identity, adapter, **options)
 
 
 class DatabaseRoutine(DatabaseObject):
@@ -3395,30 +3761,27 @@ class DatabaseProcedure(DatabaseRoutine):
     """
 
     identity: DatabaseRoutineIdentity
-    ddl: str = ""
-    invocation: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    ddl: str = field(default="", metadata=_WRITTEN)
+    invocation: str = field(default="", metadata=_WRITTEN)
     #: Its parameters in call order (backlog 747): None where no source
-    #: reported them, empty where the provider reported that there are none.
-    parameters: tuple[DatabaseParameter, ...] | None = None
+    #: reported them, empty where the provider reported that there are none. By name only,
+    #: as the dependencies are, so no argument that followed them is taken for them.
+    parameters: tuple[DatabaseParameter, ...] | None = field(
+        default=None, kw_only=True, metadata=_WRITTEN)
 
     @property
     def label(self) -> str:
         """The procedure's displayed name; its signature remains identity."""
         return self.identity.name
 
+    def _derived(self) -> dict[str, Any]:
+        """Its label, which no field holds (#3040)."""
+        return {"label": self.label}
+
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "procedures"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseRoutineIdentity
-
-    @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseProcedure":
-        """One procedure this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(identity=_row_routine_identity(row, connection, catalog),
-                   depends_on=_depends_on(row))
 
     @classmethod
     def resolve(
@@ -3432,8 +3795,8 @@ class DatabaseProcedure(DatabaseRoutine):
         return _resolved_routine(cls, conn, routine, adapter or _adapter(), logged=logged)
 
     @classmethod
-    def read(
-        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any,
     ) -> "DatabaseProcedure":
         """This one procedure, its signature included, as a schema read builds it (1102).
 
@@ -3470,14 +3833,13 @@ class DatabaseProcedure(DatabaseRoutine):
         """
         _check_arguments(self, names)
 
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any = None,
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any,
     ) -> str:
         """This procedure's own DDL (backlog 695).
 
-        Reading a procedure's DDL is the procedure's operation; the server's
-        stored definition is a retrieved fact
+        The server's stored definition is a retrieved fact
         (``DBAdapter.routine_native_definition``), addressed by Rey's routine
         identity -- schema, name and signature, never a provider handle. The
         procedure ends the statement as its provider's script needs: a
@@ -3487,23 +3849,10 @@ class DatabaseProcedure(DatabaseRoutine):
             DatabaseError: When there is no such procedure.
             UnsupportedDatabaseCapabilityError: If the provider has no procedures.
         """
-        adapter = adapter or _adapter()
         definition = adapter.routine_native_definition(
             conn, identity.schema, identity.name, identity.signature, "procedure",
         ).rstrip()
-        return _routine_terminated(adapter.provider(conn), definition)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "identity": self.identity.to_dict(),
-            "label": self.label,
-            "ddl": self.ddl,
-            "invocation": self.invocation,
-            "parameters": (
-                None if self.parameters is None
-                else [parameter.to_dict() for parameter in self.parameters]
-            ),
-        }
+        return adapter.stored_source_definition(conn, definition)
 
 
 @dataclass(frozen=True)
@@ -3515,34 +3864,31 @@ class DatabaseFunction(DatabaseRoutine):
     """
 
     identity: DatabaseRoutineIdentity
-    ddl: str = ""
-    invocation: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    ddl: str = field(default="", metadata=_WRITTEN)
+    invocation: str = field(default="", metadata=_WRITTEN)
     #: Its parameters in call order (backlog 747): None where no source
-    #: reported them, empty where the provider reported that there are none.
-    parameters: tuple[DatabaseParameter, ...] | None = None
+    #: reported them, empty where the provider reported that there are none. By name only,
+    #: as the dependencies are, so no argument that followed them is taken for them.
+    parameters: tuple[DatabaseParameter, ...] | None = field(
+        default=None, kw_only=True, metadata=_WRITTEN)
     #: Whether a call answers with rows rather than one value (backlog 822):
     #: the function's own return characteristic, which decides how it is
     #: invoked. None where no source reported it.
-    returns_rows: bool | None = None
+    returns_rows: bool | None = field(default=None, kw_only=True, metadata=_WRITTEN)
 
     @property
     def label(self) -> str:
         """The function's displayed name; its signature remains identity."""
         return self.identity.name
 
+    def _derived(self) -> dict[str, Any]:
+        """Its label, which no field holds (#3040)."""
+        return {"label": self.label}
+
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "functions"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
     IDENTITY: ClassVar[type] = DatabaseRoutineIdentity
-
-    @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseFunction":
-        """One function this type claimed, addressed as its ``read_ddl`` addresses it."""
-        return cls(identity=_row_routine_identity(row, connection, catalog),
-                   depends_on=_depends_on(row))
 
     @classmethod
     def resolve(
@@ -3558,8 +3904,8 @@ class DatabaseFunction(DatabaseRoutine):
         return _resolved_routine(cls, conn, routine, adapter or _adapter(), logged=logged)
 
     @classmethod
-    def read(
-        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any,
     ) -> "DatabaseFunction":
         """This one function, its signature included, as a schema read builds it (1102).
 
@@ -3597,14 +3943,13 @@ class DatabaseFunction(DatabaseRoutine):
         """
         _check_arguments(self, names)
 
-    @_ReadDdl
-    def read_ddl(
-        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any = None,
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseRoutineIdentity, adapter: Any,
     ) -> str:
         """This function's own DDL (backlog 695).
 
-        Reading a function's DDL is the function's operation; the server's
-        stored definition is a retrieved fact
+        The server's stored definition is a retrieved fact
         (``DBAdapter.routine_native_definition``), addressed by Rey's routine
         identity -- schema, name and signature, never a provider handle. The
         function ends the statement as its provider's script needs.
@@ -3613,24 +3958,10 @@ class DatabaseFunction(DatabaseRoutine):
             DatabaseError: When there is no such function.
             UnsupportedDatabaseCapabilityError: If the provider has no functions.
         """
-        adapter = adapter or _adapter()
         definition = adapter.routine_native_definition(
             conn, identity.schema, identity.name, identity.signature, "function",
         ).rstrip()
-        return _routine_terminated(adapter.provider(conn), definition)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "identity": self.identity.to_dict(),
-            "label": self.label,
-            "ddl": self.ddl,
-            "invocation": self.invocation,
-            "parameters": (
-                None if self.parameters is None
-                else [parameter.to_dict() for parameter in self.parameters]
-            ),
-            "returns_rows": self.returns_rows,
-        }
+        return adapter.stored_source_definition(conn, definition)
 
 
 @dataclass(frozen=True)
@@ -3656,17 +3987,19 @@ class DatabaseSchema(DatabaseObject):
     it arrives together.
     """
 
-    connection: str
-    catalog: str
-    schema: str
-    tables: tuple[DatabaseTable, ...] = ()
-    views: tuple[DatabaseView, ...] = ()
-    procedures: tuple[DatabaseProcedure, ...] = ()
-    functions: tuple[DatabaseFunction, ...] = ()
+    connection: str = field(metadata=_WRITTEN)
+    catalog: str = field(metadata=_WRITTEN)
+    schema: str = field(metadata=_WRITTEN)
+    tables: tuple[DatabaseTable, ...] = field(default=(), metadata=_WRITTEN)
+    views: tuple[DatabaseView, ...] = field(default=(), metadata=_WRITTEN)
+    procedures: tuple[DatabaseProcedure, ...] = field(default=(), metadata=_WRITTEN)
+    functions: tuple[DatabaseFunction, ...] = field(default=(), metadata=_WRITTEN)
     #: Its own CREATE SCHEMA, carried as every other object carries its DDL (1102).
-    ddl: str = ""
-    depends_on: tuple[DatabaseObjectReference, ...] = ()
+    ddl: str = field(default="", metadata=_WRITTEN)
 
+    #: Whether it is written as its identity (#3040): not where its own fields
+    #: state it, as a table child's name and a schema's parts do.
+    WRITES_IDENTITY: ClassVar[bool] = False
     #: Its kind in the canonical vocabulary (backlog 723).
     KIND: ClassVar[str] = "schemas"
     #: Which identity it has (#1141): what identify builds and read_identified takes.
@@ -3680,24 +4013,15 @@ class DatabaseSchema(DatabaseObject):
                                       schema=self.schema)
 
     @classmethod
-    def _from_inventory(
-        cls, row: dict[str, Any], connection: str, catalog: str,
-    ) -> "DatabaseSchema":
-        """One schema this type claimed, unread, addressed by its name."""
-        return cls(
-            connection=connection, catalog=catalog, schema=_row_schema(row),
-            depends_on=_depends_on(row),
-        )
-
-    @classmethod
-    def list(
-        cls, conn: Any, connection: str, adapter: Any = None,
+    def _listing(
+        cls, conn: Any, connection: str, database: str | None, adapter: Any,
     ) -> tuple["DatabaseSchema", ...]:
         """Every schema the connection holds, each unread (backlog 720).
 
         Schema enumeration is the schema's: one ``DatabaseSchema`` per schema,
         carrying its connection, catalog and name and nothing it holds --
-        what a schema contains is ``read``'s answer. Ordered by name.
+        what a schema contains is ``read``'s answer. It is the connection's schemas the
+        provider enumerates, not an inventory of a database, so ``database`` is not asked.
 
         Raises:
             UnsupportedDatabaseCapabilityError: Naming the provider, where it
@@ -3712,55 +4036,39 @@ class DatabaseSchema(DatabaseObject):
             if str(entry.get("name") or "")
         )
 
-    @_ReadDdl
-    def read_ddl(cls, conn: Any, schema: str, adapter: Any = None) -> str:
-        """This schema's own CREATE SCHEMA (backlog 695).
+    @classmethod
+    def _definition(
+        cls, conn: Any, identity: DatabaseSchemaIdentity, adapter: Any,
+    ) -> str:
+        """This schema's own CREATE SCHEMA (backlog 695): its native definition, not the DDL
+        of what it holds.
 
-        Composed from the schema's name alone -- creating a schema needs no
-        other fact. The name is quoted by the provider's own rule; SQL Server's
-        guarded form also carries it as a string literal and inside EXEC's
-        string, each escaped, so any schema name is written correctly.
+        Written by the provider (``schema_definition``) from the schema's name alone --
+        creating a schema needs no other fact. How the name is quoted and how the creation is
+        guarded is its syntax, not the schema's.
 
         Raises:
-            DatabaseError: For a provider with no CREATE SCHEMA stated here.
+            UnsupportedDatabaseCapabilityError: For a provider that states no schema creation.
         """
-        adapter = adapter or _adapter()
-        provider = adapter.provider(conn)
-        if provider != "sqlserver" and provider not in _CREATE_SCHEMA_IF_NOT_EXISTS:
-            raise DatabaseError(f"no CREATE SCHEMA is stated for {provider}")
-        quoted = adapter.quote_identifier(conn, schema)
-        if provider == "sqlserver":
-            literal = schema.replace("'", "''")
-            create = f"CREATE SCHEMA {quoted}".replace("'", "''")
-            return f"IF SCHEMA_ID(N'{literal}') IS NULL EXEC('{create}');"
-        return f"CREATE SCHEMA IF NOT EXISTS {quoted};"
+        return adapter.schema_definition(conn, identity.schema)
 
     @classmethod
-    def read(
-        cls,
-        conn: Any,
-        connection: str,
-        catalog: str,
-        schema: str,
-        adapter: Any = None,
+    def _read_one(
+        cls, conn: Any, identity: DatabaseSchemaIdentity, adapter: Any,
     ) -> "DatabaseSchema":
-        """Read one schema as the objects it holds (backlog 684).
+        """Read one schema as the objects it holds (backlog 684): its members are discovered
+        and assembled here.
 
         Tables with their columns, keys, indexes and constraints, views with
         their columns, procedures and functions -- each carrying its own DDL
-        and the statement that opens it, relations listed by name.
-
-        Args:
-            conn: Open connection to read on; not closed here.
-            connection: The configured connection's name, carried in each identity.
-            catalog: Which catalog the schema sits in, as the caller knows it.
-            schema: The schema to read.
+        and the statement that opens it, relations listed by name. The identity carries the
+        configured connection's name, the catalog the schema sits in, and the schema.
 
         Raises:
             DatabaseError: When the schema cannot be read. A failed read raises
                 rather than returning a half-built schema.
         """
-        adapter = adapter or _adapter()
+        connection, catalog, schema = identity.connection, identity.catalog, identity.schema
         try:
             read = adapter.get_schema_metadata(conn, schema)
         except Exception as exc:
@@ -3789,24 +4097,12 @@ class DatabaseSchema(DatabaseObject):
             functions=tuple(_routines(
                 adapter, conn, connection, catalog, schema, "functions", DatabaseFunction,
             )),
-            ddl=_schema_ddl(adapter, conn, schema),
+            ddl=_schema_ddl(adapter, conn, identity),
         )
 
     def table(self, name: str) -> "DatabaseTable | None":
         """Its table of that name (#1440); None when it holds none by that name."""
         return next((table for table in self.tables if table.identity.name == name), None)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "connection": self.connection,
-            "catalog": self.catalog,
-            "schema": self.schema,
-            "ddl": self.ddl,
-            "tables": [table.to_dict() for table in self.tables],
-            "views": [view.to_dict() for view in self.views],
-            "procedures": [procedure.to_dict() for procedure in self.procedures],
-            "functions": [function.to_dict() for function in self.functions],
-        }
 
 
 @dataclass(frozen=True)
@@ -3828,8 +4124,8 @@ class DatabaseCatalog(DatabaseObject):
         return DatabaseCatalogIdentity(connection=self.connection, catalog=self.catalog)
 
     @classmethod
-    def list(  # type: ignore[override]
-        cls, conn: Any, connection: str, adapter: Any = None,
+    def _listing(
+        cls, conn: Any, connection: str, database: str | None, adapter: Any,
     ) -> tuple["DatabaseCatalog", ...]:
         """Every catalog the connection's schemas sit in, in the order first listed --
         from the schema enumeration (``DatabaseSchema.list``), as a schema's catalog
@@ -3838,7 +4134,14 @@ class DatabaseCatalog(DatabaseObject):
         Raises:
             UnsupportedDatabaseCapabilityError: As ``DatabaseSchema.list`` does.
         """
-        return cls.of_schemas(DatabaseSchema.list(conn, connection, adapter))
+        return cls.of_schemas(DatabaseSchema.list(conn, connection, database, adapter))
+
+    @classmethod
+    def _candidates(cls, conn: Any, identity: Any, adapter: Any) -> tuple[Any, ...]:
+        """The catalogs ``read`` looks among: those ``list`` states, from the connection's
+        schemas. A catalog has no inventory entry, and a ``list`` of its own that takes no
+        database; nothing else of ``read`` is restated."""
+        return cls.list(conn, identity.connection, None, adapter)
 
     @classmethod
     def of_schemas(cls, schemas: Iterable["DatabaseSchema"]) -> tuple["DatabaseCatalog", ...]:
@@ -4857,26 +5160,6 @@ class DatabaseBiEngineReservation(DatabaseObject):
     IDENTITY: ClassVar[type] = DatabaseLocatedObjectIdentity
 
 
-#: Providers whose server supplies a view's SELECT body rather than a statement;
-#: DatabaseView writes the CREATE around it (backlog 698).
-_VIEW_DEFINITION_IS_BODY: frozenset[str] = frozenset({"postgres"})
-
-#: Providers whose column definition takes no explicit NULL: a nullable column
-#: is written without one. Column-definition semantics, so DatabaseColumn's.
-_NO_EXPLICIT_NULL: frozenset[str] = frozenset({"duckdb"})
-
-#: The clause an identity column's definition states for each identity kind
-#: (backlog 911). Column-definition semantics, so DatabaseColumn's.
-_IDENTITY_CLAUSES: dict[str, str] = {
-    "always": "GENERATED ALWAYS AS IDENTITY",
-    "by_default": "GENERATED BY DEFAULT AS IDENTITY",
-}
-
-#: Providers whose table DDL is not part of the surrounding transaction, so a
-#: created table is committed as it always has been there.
-_COMMITS_TABLE_DDL: frozenset[str] = frozenset({"sqlserver", "mysql"})
-
-
 @dataclass(frozen=True)
 class DatabaseObjectListing:
     """One database's objects, each claimed by exactly one canonical type (backlog 723).
@@ -4973,6 +5256,21 @@ _LISTED: tuple[type, ...] = (
     DatabaseFunction,
     DatabaseProcedure,
     DatabaseTrigger,
+    DatabaseMaterializedView,
+    DatabaseRule,
+    DatabasePolicy,
+    DatabaseExtendedStatistics,
+    DatabaseExtension,
+    DatabaseCollation,
+    DatabaseConversion,
+    DatabaseTextSearchConfiguration,
+    DatabaseTextSearchDictionary,
+    DatabaseTextSearchParser,
+    DatabaseTextSearchTemplate,
+    DatabaseAggregate,
+    DatabaseLanguage,
+    DatabaseAccessMethod,
+    DatabaseEventTrigger,
 )
 
 
@@ -4987,9 +5285,18 @@ def supported_object_kinds() -> list[str]:
 
 def _inventory(
     adapter: Any, conn: Any, database: str | None, provider: str = "",
+    kinds: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """The provider's inventory, refused where it is not one entry per named object."""
-    rows = adapter.list_database_objects(conn, database)
+    """The provider's inventory, refused where it is not one entry per named object.
+
+    ``kinds`` asks only for the entries of those kinds, so a provider need not enumerate what
+    the caller cannot use (#3040); a provider that answers more is still read exactly, as the
+    claim of each type leaves only its own entries. None asks for every entry.
+    """
+    if kinds is None:
+        rows = adapter.list_database_objects(conn, database)
+    else:
+        rows = adapter.list_database_objects(conn, database, kinds=tuple(kinds))
     provider = provider or adapter.provider(conn)
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise DatabaseError(
@@ -5027,14 +5334,17 @@ def _claims(owner: type, row: dict[str, Any]) -> bool:
 
 def _listed(
     owner: type, conn: Any, connection: str, database: str | None, adapter: Any,
+    kinds: Iterable[str] | None = None,
 ) -> tuple[Any, ...]:
     """One type's objects, by the same claim and build the listing uses.
 
     ``connection`` is the governed name of the connection ``conn`` is a handle
-    of, as its caller holds it; the catalog is the one the listing resolves.
+    of, as its caller holds it; the catalog is the one the listing resolves. ``kinds`` is
+    what the inventory is asked for (see ``_inventory``).
     """
     adapter = adapter or _adapter()
-    rows = _inventory(adapter, conn, database)
+    owner._require_operation(conn, adapter, "inventory")
+    rows = _inventory(adapter, conn, database, kinds=kinds)
     catalog = _listed_catalog(rows, database, conn)
     return tuple(
         owner._from_inventory(row, connection, catalog)
@@ -5076,9 +5386,15 @@ def _row_table(row: dict[str, Any], connection: str, catalog: str) -> DatabaseOb
     )
 
 
-def _depends_on(row: dict[str, Any]) -> tuple[DatabaseObjectReference, ...]:
-    """What the entry depends on, as canonical references."""
-    return tuple(_dependency(dep) for dep in (row.get("dependencies") or []))
+def _stated_dependencies(row: dict[str, Any]) -> tuple[DatabaseObjectReference, ...] | None:
+    """What the entry says it depends on: None where it says nothing, else what it lists.
+
+    An entry that lists none states that it has none; one that lists nothing at all states
+    nothing, and its dependencies are not available. The two are not the same answer.
+    """
+    if row.get("dependencies") is None:
+        return None
+    return tuple(_dependency(dep) for dep in row["dependencies"])
 
 
 def _dependency(dep: Any) -> DatabaseObjectReference:
@@ -5162,20 +5478,22 @@ def _qualified(adapter: Any, conn: Any, identity: DatabaseObjectIdentity) -> str
 
 def _atomic_call(
     adapter: Any, conn: Any, identity: DatabaseObjectIdentity, statements: str,
+    undo: list[str],
 ) -> None:
     """Run one call that opens and commits its own transaction, or undo it (backlog 516).
 
-    A failure inside leaves that transaction open and aborted; it is rolled
-    back here so the table is as it was and the connection usable. The
+    A failure inside leaves that transaction open and aborted; the provider's own ``undo``
+    statements close it here so the table is as it was and the connection usable. The
     original failure is what is raised.
     """
     try:
         _run(adapter, conn, identity, statements)
     except DatabaseError:
-        try:
-            DatabaseQuery("ROLLBACK").run(conn, result_mode="no_return", adapter=adapter)
-        except DatabaseError as rollback_exc:
-            _logger.debug("Nothing to roll back for %s: %s", _named(identity), rollback_exc)
+        for statement in undo:
+            try:
+                DatabaseQuery(statement).run(conn, result_mode="no_return", adapter=adapter)
+            except DatabaseError as undo_exc:
+                _logger.debug("Nothing to undo for %s: %s", _named(identity), undo_exc)
         raise
 
 
@@ -5184,8 +5502,8 @@ def _committed_together(
 ) -> None:
     """Run statements in the connection's transaction: all committed, or all undone.
 
-    For a provider whose connection is transactional (``_COMMITS_TABLE_DDL``),
-    where ``create`` already commits its own DDL the same way.
+    For a provider whose connection is transactional (the provider's own
+    ``commits_table_ddl``), where ``create`` already commits its own DDL the same way.
     """
     try:
         for statement in statements:
@@ -5624,16 +5942,18 @@ def _parameters(listed: Any) -> tuple[DatabaseParameter, ...] | None:
 def _described(
     adapter: Any,
     handle: Any,
-    columns: tuple[DatabaseColumn, ...],
+    columns: tuple[DatabaseColumn, ...] | None,
     refused: set[str] | None = None,
-) -> tuple[DatabaseColumn, ...]:
+) -> tuple[DatabaseColumn, ...] | None:
     """The columns, each carrying its own definition (backlog 721).
 
     The column writes it from its own facts. Where it cannot be produced it
     stays empty, the same answer every other object gives -- including a
     column in ``refused``, whose identity options its definition cannot
-    state yet (backlog 911).
+    state yet (backlog 911). Columns that are not available stay so (#3040).
     """
+    if columns is None:
+        return None
     described: list[DatabaseColumn] = []
     for column in columns:
         try:
@@ -5650,13 +5970,30 @@ def _described(
     return tuple(described)
 
 
-def _columns(read: Any) -> tuple[DatabaseColumn, ...]:
+def _column_named(owner: Any, name: str) -> DatabaseColumn | None:
+    """One column of a table or view by name; refused where its columns are not available.
+
+    Raises:
+        DatabaseError: When ``owner`` holds no column list (None), which says nothing of
+            whether it has a column of that name.
+    """
+    if owner.columns is None:
+        raise DatabaseError(
+            f"{_named(owner.identity)}: its columns are not available, so none can be "
+            f"looked up as {name!r}.")
+    return next((one for one in owner.columns if one.name == name), None)
+
+
+def _columns(read: Any) -> tuple[DatabaseColumn, ...] | None:
     """The columns, in the order the provider reported them.
 
     That order is ordinal order and means something, so position is taken from
     it rather than from any field: the two readers this accepts do not agree on
-    whether they report one.
+    whether they report one. None where the provider stated no column list at all
+    (#3040): not available is not "has no columns".
     """
+    if read is None:
+        return None
     return tuple(
         DatabaseColumn(
             name=str(entry.get("name") or ""),
@@ -5810,20 +6147,19 @@ def _names(value: Any) -> tuple[str, ...]:
 
 def _initial_select(
     adapter: Any, handle: Any, catalog: str, schema: str, name: str,
-    columns: tuple[DatabaseColumn, ...],
+    columns: tuple[DatabaseColumn, ...] | None,
 ) -> str:
     """The statement that opens this object.
+
+    With no column to name -- none, or none available -- it opens on every column.
 
     Written from the columns read in the same pass, so opening it asks nothing
     further. Names are written as they were read -- except the relation itself,
     where its provider writes its own reference (backlog 1365).
     """
     qualified = _relation_reference(adapter, handle, catalog, schema, name)
-    projection = [column.name for column in columns if column.name]
-    if not projection:
-        return f"SELECT * FROM {qualified};"
-    listed = ",\n    ".join(projection)
-    return f"SELECT\n    {listed}\nFROM {qualified};"
+    projection = [column.name for column in columns or () if column.name]
+    return adapter.open_statement(handle, qualified, projection)
 
 
 def _relation_reference(
@@ -5858,62 +6194,15 @@ def _view_ddl(
         return ""
 
 
-def _schema_ddl(adapter: Any, handle: Any, schema: str) -> str:
+def _schema_ddl(adapter: Any, handle: Any, identity: DatabaseSchemaIdentity) -> str:
     """One schema's own CREATE SCHEMA, or nothing where its provider states none (1102).
 
     A schema whose DDL cannot be produced is still a schema, as a view is.
     """
     try:
-        return DatabaseSchema.read_ddl(handle, schema, adapter)
+        return DatabaseSchema.read_ddl(handle, identity, adapter)
     except DatabaseError:
         return ""
-
-
-#: Providers whose server supplies a table's complete definition itself.
-_NATIVE_TABLE_DEFINITION: frozenset[str] = frozenset({"mysql", "duckdb"})
-
-# What a provider's CREATE TABLE, as DatabaseTable.read_ddl writes it, creates
-# besides the table. Stated, not derived from _NATIVE_TABLE_DEFINITION:
-#   mysql     -- SHOW CREATE TABLE carries every key, constraint and index.
-#   duckdb    -- the stored CREATE TABLE carries its keys and constraints, which
-#                DuckDB cannot add any other way; its indexes are separate
-#                CREATE INDEX statements.
-#   postgres, sqlserver -- composed from the columns alone.
-_CREATE_INCLUDES_CONSTRAINTS: dict[str, bool] = {
-    "mysql": True,
-    "duckdb": True,
-    "postgres": False,
-    "sqlserver": False,
-}
-_CREATE_INCLUDES_INDEXES: dict[str, bool] = {
-    "mysql": True,
-    "duckdb": False,
-    "postgres": False,
-    "sqlserver": False,
-}
-
-# The providers whose CREATE SCHEMA takes IF NOT EXISTS. SQL Server has no such
-# clause; DatabaseSchema writes its guarded form instead.
-_CREATE_SCHEMA_IF_NOT_EXISTS: frozenset[str] = frozenset({"postgres", "mysql", "duckdb"})
-
-# The providers whose server supplies a sequence's own definition (DuckDB's
-# duckdb_sequences().sql); elsewhere the sequence composes it from its catalog.
-_NATIVE_SEQUENCE_DEFINITION: frozenset[str] = frozenset({"duckdb"})
-
-# The providers whose CREATE SEQUENCE accepts IF NOT EXISTS, as their sequence
-# DDL has always been written.
-_SEQUENCE_IF_NOT_EXISTS: frozenset[str] = frozenset({"postgres"})
-
-# The providers whose server supplies a constraint's own definition; elsewhere
-# the owning object composes it from its catalog.
-_NATIVE_CONSTRAINT_DEFINITION: frozenset[str] = frozenset({"postgres"})
-
-# The providers whose server supplies an index's own definition; elsewhere the
-# index composes it from its catalog.
-_NATIVE_INDEX_DEFINITION: frozenset[str] = frozenset({"postgres"})
-
-#: How a provider's script ends one statement's batch, after its semicolon.
-_BATCH_END: dict[str, str] = {"sqlserver": "\nGO"}
 
 
 def _found(read: Any, identity: DatabaseObjectIdentity) -> None:
@@ -5934,13 +6223,6 @@ def _table_ddl(
         return DatabaseTable.read_ddl(handle, identity, adapter, database_name=database_name)
     except Exception:
         return ""
-
-
-def _routine_terminated(provider: str, definition: str) -> str:
-    """A routine's or trigger's stored source, ended as its provider's script needs it."""
-    if provider in _BATCH_END:
-        return definition + _BATCH_END[provider]
-    return definition if definition.endswith(";") else definition + ";"
 
 
 def _routine_object_ddl(
@@ -5965,9 +6247,9 @@ def _constraint_ddl(
 ) -> str:
     """One key's or constraint's standalone DDL, written by ``owner``.
 
-    ALTER TABLE <table> ADD CONSTRAINT <name>, then the server's own clause
-    where it supplies one, or the clause composed from the catalog. A
-    constraint of a kind ``owner`` does not own is refused, naming both.
+    What the statement is, and how it is spelled, is its provider's
+    (``constraint_definition``): the clause its server supplies, or one composed from the
+    catalog. A constraint of a kind ``owner`` does not own is refused, naming both.
     """
     adapter = adapter or _adapter()
     where = f"{table.schema}.{table.name}.{name}"
@@ -5979,44 +6261,7 @@ def _constraint_ddl(
     kind = str(catalog["kind"])
     if not owns(kind):
         raise DatabaseError(f"constraint {where} is a {kind}; its DDL is not {owner}'s")
-    provider = adapter.provider(conn)
-
-    def quote(part: str) -> str:
-        return adapter.quote_identifier(conn, part)
-
-    def listed(names: Iterable[str]) -> str:
-        return ", ".join(quote(column) for column in names)
-
-    head = f"ALTER TABLE {quote(table.schema)}.{quote(table.name)} ADD CONSTRAINT {quote(name)}"
-    if provider in _NATIVE_CONSTRAINT_DEFINITION:
-        definition = adapter.constraint_native_definition(
-            conn, table.schema, table.name, name,
-        ).strip()
-        if not definition:
-            raise DatabaseError(f"constraint not found: {where}")
-        return f"{head} {definition};"
-    if kind == "primary_key":
-        clause = f"PRIMARY KEY ({listed(catalog['columns'])})"
-    elif kind == "unique":
-        clause = f"UNIQUE ({listed(catalog['columns'])})"
-    elif kind == "foreign_key":
-        clause = (
-            f"FOREIGN KEY ({listed(catalog['columns'])}) REFERENCES "
-            f"{quote(catalog['referenced_schema'])}.{quote(catalog['referenced_table'])} "
-            f"({listed(catalog['referenced_columns'])})"
-        )
-    elif kind == "check" and catalog.get("check"):
-        clause = f"CHECK ({catalog['check']})"
-    else:
-        raise DatabaseError(f"constraint {where}: no standalone {provider} form for a {kind}")
-    return f"{head} {clause};" + _BATCH_END.get(provider, "")
-
-
-def _creation_fact(stated: dict[str, bool], what: str, conn: Any, adapter: Any) -> bool:
-    """One stated fact about a provider's CREATE TABLE, refused where it is not stated."""
-    provider = (adapter or _adapter()).provider(conn)
-    if provider not in stated:
-        raise DatabaseError(
-            f"whether a {provider} table's creation includes its {what} is not stated"
-        )
-    return stated[provider]
+    definition = adapter.constraint_definition(conn, table.schema, table.name, name, catalog)
+    if not definition.strip():
+        raise DatabaseError(f"constraint not found: {where}")
+    return definition

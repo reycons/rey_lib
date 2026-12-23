@@ -84,6 +84,11 @@ _MODULE_PREFIXES: dict[str, str] = {
 	"rey_lib.db.bigquery_utils": "bigquery",
 }
 
+# The operations a database object has, which a provider states per kind (#3040): the
+# vocabulary of its ``object_capabilities`` and nothing else -- what each provider supports is
+# the provider's own statement, not listed here.
+_OBJECT_OPERATIONS = frozenset({"inventory", "definition", "create", "drop"})
+
 _METADATA_CAPABILITIES = frozenset(
     {
         "catalogs",
@@ -181,6 +186,28 @@ _PROVIDER_CONTRACT_CAPABILITIES = frozenset(
         # composes; or the definition the server itself supplies.
         "index_column_catalog",
         "index_native_definition",
+        "index_definition",
+        "constraint_definition",
+        "sequence_definition",
+        "user_type_definition",
+        # The statements and facts of a schema, a stored source, a table's creation and
+        # replacement that differ by provider (#3040): written by the provider, run by the
+        # database objects. A provider without one is refused by name.
+        "schema_definition",
+        "stored_source_definition",
+        "table_creation_includes",
+        "commits_table_ddl",
+        "widen_column_statement",
+        "create_table_statement",
+        "drop_table_statement",
+        "delete_rows_statement",
+        "open_statement",
+        "replace_table_plan",
+        "column_states_null",
+        "identity_clause",
+        "view_definition",
+        "table_definition",
+        "replace_rows_plan",
         # What a catalog says about one constraint on one table (backlog 695):
         # its kind, columns, references and check, for a provider whose
         # constraint DDL the owning object composes; or the definition the
@@ -203,6 +230,19 @@ _PROVIDER_CONTRACT_CAPABILITIES = frozenset(
         # inventory the database objects claim their own entries from
         # (DatabaseObjectListing, backlog 723).
         "list_database_objects",
+        # What a provider's catalog says of one object of a kind it supports (#3040): the
+        # definition, by kind and the identity's parts. One primitive for every kind a
+        # provider discovers by the same catalog shape, so a kind is not a capability; the
+        # database objects that state nothing of their own read their DDL from it.
+        "object_native_definition",
+        # What a provider does with each kind of object (#3040): for every kind it supports,
+        # which operations -- it lists the kind (what its ``kinds`` filter understands), gives
+        # its definition, creates it, drops it. The one authoritative declaration: the kinds
+        # its inventory states are derived from it, and the common contract of a database
+        # object asks it before it operates. A provider that does not say refuses by name,
+        # so a kind or an operation it never supports is unsupported, where it would
+        # otherwise read as an object that was not found.
+        "object_capabilities",
         # One-row and targeted table DML (backlog database.table_dml_surface):
         # what DatabaseTable.insert / update / delete need from a provider --
         # the statement, its binding, and how the provider returns the inserted
@@ -972,11 +1012,13 @@ class DBAdapter:
 
     def table_column_catalog(
         self, conn: Any, schema: str, table: str, *, database_name: str = "",
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
         """One table's columns as the provider's catalog states them.
 
         Name, type, default and nullability per column. A metadata primitive,
-        not DDL. Empty when there is no such table.
+        not DDL. ``None`` when the catalog states no column -- the table is absent or
+        not shown, and its columns are not available (#3040); an empty list only where
+        the provider's source establishes that the relation has none.
 
         ``database_name`` names the database the table sits in, where the
         provider can read one other than the connected database (backlog 727).
@@ -988,7 +1030,7 @@ class DBAdapter:
         return read(conn, schema, table, database_name=database_name)
 
     def list_database_objects(
-        self, conn: Any, database: str | None = None,
+        self, conn: Any, database: str | None = None, kinds: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         """Which objects the database holds, with what each depends on.
 
@@ -997,11 +1039,88 @@ class DBAdapter:
         type claims its own entries (DatabaseObjectListing), and an entry no
         type claims is refused there.
 
+        ``kinds`` asks only for the entries of those kinds (#3040): the one shared way to a
+        targeted lookup, so a provider need not enumerate what the caller cannot use. It is
+        passed on only when given, so a call without it is the call it always was.
+
         Raises:
             UnsupportedDatabaseCapabilityError: If the provider does not answer this.
         """
         read = self._require_provider_capability(conn, "list_database_objects")
-        return read(conn, database=database)
+        if kinds is None:
+            return read(conn, database=database)
+        return read(conn, database=database, kinds=kinds)
+
+    def object_capabilities(self, conn: Any) -> dict[str, frozenset[str]]:
+        """What the provider does with each kind of object, as the provider states it (#3040).
+
+        A fact about the provider and nothing else, and the only place it is stated: the
+        operations of each kind it supports, drawn from the operations a database object has.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not say -- which is not to
+                say it supports nothing.
+            ConfigError: If it names an operation no database object has, which is a mistake in
+                its declaration and not an absence.
+        """
+        read = self._require_provider_capability(conn, "object_capabilities")
+        declared: dict[str, frozenset[str]] = {}
+        for kind, operations in read(conn).items():
+            stated = frozenset(str(operation) for operation in operations)
+            unknown = sorted(stated - _OBJECT_OPERATIONS)
+            if unknown:
+                raise ConfigError(
+                    f"DBAdapter: provider '{self._provider_for_conn(conn)}' states "
+                    f"operation(s) {unknown} for '{kind}', which no database object has. "
+                    f"Known operations: {sorted(_OBJECT_OPERATIONS)}.")
+            declared[str(kind)] = stated
+        return declared
+
+    def object_kinds(self, conn: Any) -> frozenset[str]:
+        """The kinds this provider's inventory states, as a set (#3040): the kinds it states
+        the ``inventory`` operation for, derived from its one declaration.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: As ``object_capabilities`` does.
+        """
+        return frozenset(
+            kind for kind, operations in self.object_capabilities(conn).items()
+            if "inventory" in operations)
+
+    def require_object_operation(self, conn: Any, kind: str, operation: str) -> None:
+        """Refuse an operation the provider does not state for a kind, naming all three (#3040).
+
+        Asked before the operation is attempted, so a provider that cannot do it is refused
+        explicitly and its catalogue is not asked: never answered as an object that is absent.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: When the provider does not state the operation
+                for the kind, or does not say what it supports.
+            ConfigError: When the operation is not one a database object has.
+        """
+        if operation not in _OBJECT_OPERATIONS:
+            raise ConfigError(
+                f"DBAdapter: '{operation}' is not an operation of a database object. "
+                f"Known operations: {sorted(_OBJECT_OPERATIONS)}.")
+        if operation not in self.object_capabilities(conn).get(kind, frozenset()):
+            raise UnsupportedDatabaseCapabilityError(
+                f"DBAdapter: provider '{self._provider_for_conn(conn)}' does not support "
+                f"'{operation}' of '{kind}'.")
+
+    def object_native_definition(self, conn: Any, kind: str, parts: dict[str, str]) -> str:
+        """One object's definition as the destination database itself supplies it (#3040).
+
+        Retrieved, never generated here: what the provider's catalog says of an object of
+        this ``kind``, addressed by the parts of its identity. Empty when the catalog holds
+        no such object. What the definition is for -- a database object's DDL -- is the
+        database object's.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this, or has
+                no definition for this kind.
+        """
+        read = self._require_provider_capability(conn, "object_native_definition")
+        return str(read(conn, kind, parts))
 
     def table_exists(self, conn: Any, catalog: str, schema: str, table: str) -> bool:
         """Whether the provider's catalog holds a table of this schema and name.
@@ -1068,6 +1187,228 @@ class DBAdapter:
         """
         read = self._require_provider_capability(conn, "index_native_definition")
         return read(conn, schema, table, index)
+
+    def index_definition(
+        self, conn: Any, schema: str, table: str, index: str, catalog: dict[str, Any],
+    ) -> str:
+        """One index's definition, written in the provider's own syntax (#3040).
+
+        ``catalog`` is what ``index_column_catalog`` stated of it. The provider supplies the
+        statement its server reports or composes it from the catalog; the object model composes
+        nothing. Empty when the provider has none.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "index_definition")
+        return str(write(conn, schema, table, index, catalog))
+
+    def constraint_definition(
+        self, conn: Any, schema: str, table: str, name: str, catalog: dict[str, Any],
+    ) -> str:
+        """One key's or constraint's standalone definition, in the provider's own syntax (#3040).
+
+        ``catalog`` is what ``constraint_catalog`` stated of it. The provider supplies the
+        clause its server reports or composes it from the catalog; the object model composes
+        nothing. Empty when the provider has none.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+            DatabaseError: If the constraint is of a kind with no standalone form there.
+        """
+        write = self._require_provider_capability(conn, "constraint_definition")
+        return str(write(conn, schema, table, name, catalog))
+
+    def sequence_definition(self, conn: Any, schema: str, name: str) -> str:
+        """One sequence's definition, written in the provider's own syntax (#3040).
+
+        The provider supplies the statement its server holds or composes it from what its
+        catalog states; the object model composes nothing. Empty when there is no such sequence.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "sequence_definition")
+        return str(write(conn, schema, name))
+
+    def user_type_definition(
+        self, conn: Any, schema: str, name: str, catalog: dict[str, Any],
+    ) -> str:
+        """One user-defined type's definition, written in the provider's own syntax (#3040).
+
+        ``catalog`` is what ``user_type_catalog`` stated of it.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+            DatabaseError: If the type is of a kind the provider does not state.
+        """
+        write = self._require_provider_capability(conn, "user_type_definition")
+        return str(write(conn, schema, name, catalog))
+
+    def schema_definition(self, conn: Any, schema: str) -> str:
+        """One schema's own definition, written in the provider's own syntax (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "schema_definition")
+        return str(write(conn, schema))
+
+    def stored_source_definition(self, conn: Any, definition: str) -> str:
+        """A routine's or trigger's stored source, ended as the provider's script ends it.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "stored_source_definition")
+        return str(write(conn, definition))
+
+    def table_creation_includes(self, conn: Any, what: str) -> bool:
+        """Whether a table's creation also creates its ``constraints`` or ``indexes`` (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+            DatabaseError: If the provider does not state it for ``what``.
+        """
+        read = self._require_provider_capability(conn, "table_creation_includes")
+        return bool(read(conn, what))
+
+    def commits_table_ddl(self, conn: Any) -> bool:
+        """Whether the provider commits a table's DDL as it runs (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        read = self._require_provider_capability(conn, "commits_table_ddl")
+        return bool(read(conn))
+
+    def widen_column_statement(self, conn: Any, table: str, column: str, new_type: str) -> str:
+        """The statement that changes one column of ``table`` to a wider type (#3040).
+
+        ``table`` is the quoted reference. Written in the provider's syntax.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "widen_column_statement")
+        return str(write(conn, table, column, new_type))
+
+    def create_table_statement(self, conn: Any, table: str, listed: str) -> str:
+        """The statement that creates ``table`` from its column lines, in the provider's syntax.
+
+        ``table`` is the quoted reference; ``listed`` the column definitions, joined by a
+        comma and a new tab-indented line (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "create_table_statement")
+        return str(write(conn, table, listed))
+
+    def drop_table_statement(self, conn: Any, table: str) -> str:
+        """The statement that drops ``table`` itself, in the provider's syntax (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "drop_table_statement")
+        return str(write(conn, table))
+
+    def delete_rows_statement(self, conn: Any, table: str) -> str:
+        """The statement that removes every row of ``table``, in the provider's syntax (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "delete_rows_statement")
+        return str(write(conn, table))
+
+    def open_statement(self, conn: Any, relation: str, columns: list[str]) -> str:
+        """The statement that opens a relation on every column, or on those named (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        write = self._require_provider_capability(conn, "open_statement")
+        return str(write(conn, relation, columns))
+
+    def replace_table_plan(
+        self, conn: Any, *, table: str, source: str, name: str, retired: str,
+        local_source: str, staging_catalog: str, new_name: str,
+    ) -> tuple[str, list[str], list[str]]:
+        """The statements that put ``source`` in the place of ``table``, in the provider's syntax.
+
+        Returns ``(mode, statements, follow_ups)``: ``mode`` says how the statements run
+        (``"each"`` one by one, ``"committed"`` together and committed); the follow-ups run
+        after the swap, and their failure is reported apart from it. The object model runs
+        them and composes none of them (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider has no replacement of a table.
+        """
+        plan = self._require_provider_capability(conn, "replace_table_plan")
+        return plan(
+            conn, table=table, source=source, name=name, retired=retired,
+            local_source=local_source, staging_catalog=staging_catalog, new_name=new_name)
+
+    def column_states_null(self, conn: Any) -> bool:
+        """Whether a nullable column's definition says NULL on this provider (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not answer this.
+        """
+        read = self._require_provider_capability(conn, "column_states_null")
+        return bool(read(conn))
+
+    def identity_clause(self, conn: Any, identity: str) -> str:
+        """The clause that states how an identity column is generated, in the provider's syntax.
+
+        ``identity`` is the column's semantic contract (``always`` or ``by_default``); the
+        grammar that states it belongs to the provider (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider states no identity syntax.
+            DatabaseError: If the provider cannot state this kind of identity.
+        """
+        write = self._require_provider_capability(conn, "identity_clause")
+        return str(write(conn, identity))
+
+    def view_definition(self, conn: Any, schema: str, view: str) -> str:
+        """One view's own DDL, in the provider's syntax (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider has no view DDL.
+        """
+        write = self._require_provider_capability(conn, "view_definition")
+        return str(write(conn, schema, view))
+
+    def table_definition(
+        self, conn: Any, schema: str, table: str, column_definitions: list[str],
+    ) -> str:
+        """One table's creation composed from its columns' definitions, in the provider's syntax.
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider does not compose a table.
+        """
+        write = self._require_provider_capability(conn, "table_definition")
+        return str(write(conn, schema, table, column_definitions))
+
+    def replace_rows_plan(
+        self, conn: Any, table: str, source: str, listed: str,
+    ) -> tuple[str, list[str], list[str]]:
+        """The statements that replace ``table``'s rows with ``source``'s, in the provider's way.
+
+        ``table`` and ``source`` are quoted references, ``listed`` the quoted column list.
+        Returns ``(mode, statements, undo)``: ``"each"`` runs the statements one by one,
+        ``"atomic"`` is one call holding its own transaction (``undo`` closes it when it
+        fails), ``"committed"`` runs them in the connection's transaction and commits them
+        together. The object model runs them and composes none of it (#3040).
+
+        Raises:
+            UnsupportedDatabaseCapabilityError: If the provider has no atomic replacement.
+        """
+        plan = self._require_provider_capability(conn, "replace_rows_plan")
+        return plan(conn, table, source, listed)
 
     def constraint_catalog(
         self, conn: Any, schema: str, table: str, name: str, *, database_name: str = "",

@@ -627,7 +627,7 @@ def _database_prefix(database_name: str) -> str:
 
 def table_column_catalog(
 	conn: pyodbc.Connection, schema: str, table: str, *, database_name: str = "",
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
 	"""One table's or view's columns as SQL Server's catalog states them, in column order.
 
 	A ``database_name`` names the database whose catalog is read -- the one a
@@ -635,11 +635,13 @@ def table_column_catalog(
 	reads the connected database.
 
 	A metadata primitive: what the server says, not DDL. Each type is the
-	declaration SQL Server uses for it, parameters included. Empty when there
-	is no such table or view (backlog 726).
+	declaration SQL Server uses for it, parameters included. ``None`` when the
+	catalog returns no column: a table or view has at least one, so none means
+	it is absent or not visible to this login -- the columns are not available,
+	which is not the same as there being none (#3040).
 
 	Returns:
-		``{"name", "type", "default", "nullable"}`` per column.
+		``{"name", "type", "default", "nullable"}`` per column, or ``None``.
 	"""
 	db = _database_prefix(database_name)
 	rows = fetch_rows(
@@ -656,6 +658,8 @@ def table_column_catalog(
 		"ORDER BY c.column_id",
 		{"schema": schema, "table": table},
 	)
+	if not rows:
+		return None
 	return [
 		{
 			"name": str(row["name"]),
@@ -813,6 +817,92 @@ def table_exists(conn: pyodbc.Connection, catalog: str, schema: str, table: str)
 	))
 
 
+def schema_definition(conn: pyodbc.Connection, schema: str) -> str:
+	"""One schema's own definition: made where it is not already there.
+
+	SQL Server has no ``IF NOT EXISTS`` for a schema, and a schema must be the only
+	statement of its batch, so it is made inside a guarded dynamic statement.
+	"""
+	literal = schema.replace("'", "''")
+	creation = f"CREATE SCHEMA {quote_identifier(schema)}".replace("'", "''")
+	return f"IF SCHEMA_ID(N'{literal}') IS NULL EXEC('{creation}');"
+
+
+def stored_source_definition(conn: pyodbc.Connection, definition: str) -> str:
+	"""A stored source, ended with the batch separator as SQL Server's script is."""
+	return definition + "\nGO"
+
+
+# What a table's creation statement creates besides the table, as SQL Server states it.
+_CREATION_INCLUDES: dict[str, bool] = {"constraints": False, "indexes": False}
+
+
+def table_creation_includes(conn: pyodbc.Connection, what: str) -> bool:
+	"""Whether a table's creation also creates its ``constraints`` or ``indexes``.
+
+	Raises:
+		DatabaseError: When ``what`` is neither.
+	"""
+	if what not in _CREATION_INCLUDES:
+		raise DatabaseError(
+			f"whether a sqlserver table's creation includes its {what} is not stated")
+	return _CREATION_INCLUDES[what]
+
+
+def commits_table_ddl(conn: pyodbc.Connection) -> bool:
+	"""Whether a table's DDL commits as it runs: SQL Server's is committed as a unit."""
+	return True
+
+
+def widen_column_statement(
+	conn: pyodbc.Connection, table: str, column: str, new_type: str,
+) -> str:
+	"""The statement that changes one column of ``table`` to a wider type, in SQL Server's form."""
+	return f"ALTER TABLE {table} ALTER COLUMN {quote_identifier(column)} {new_type} NULL"
+
+
+def create_table_statement(conn: pyodbc.Connection, table: str, listed: str) -> str:
+	"""The statement that creates ``table`` from its column lines, one tab-indented each."""
+	return f"CREATE TABLE {table} (\n\t{listed}\n)"
+
+
+def drop_table_statement(conn: pyodbc.Connection, table: str) -> str:
+	"""The statement that drops ``table`` itself, with no CASCADE."""
+	return f"DROP TABLE {table}"
+
+
+def delete_rows_statement(conn: pyodbc.Connection, table: str) -> str:
+	"""The statement that removes every row of ``table``."""
+	return f"DELETE FROM {table}"
+
+
+def open_statement(conn: pyodbc.Connection, relation: str, columns: list[str]) -> str:
+	"""The statement that opens a relation: on every column, or on those named, one a line."""
+	if not columns:
+		return f"SELECT * FROM {relation};"
+	listed = ",\n    ".join(columns)
+	return f"SELECT\n    {listed}\nFROM {relation};"
+
+
+def replace_table_plan(
+	conn: pyodbc.Connection, *, table: str, source: str, name: str, retired: str,
+	local_source: str, staging_catalog: str, new_name: str,
+) -> tuple[str, list[str], list[str]]:
+	"""The statements that put ``source`` in the place of ``table``, as SQL Server does it.
+
+	The table is dropped and the staging table renamed; the rename takes the staging
+	table's own name (``local_source``) and names the catalog's procedure when one is given.
+	Its arguments are named, as every call of a procedure in a provider module is.
+	"""
+	procedure = (
+		f"{quote_identifier(staging_catalog)}.sys.sp_rename" if staging_catalog
+		else "sp_rename")
+	local = local_source.replace("'", "''")
+	renamed = new_name.replace("'", "''")
+	rename = f"EXEC {procedure} @objname = N'{local}', @newname = N'{renamed}'"
+	return "committed", [f"DROP TABLE {table}", rename], []
+
+
 def view_native_definition(conn: pyodbc.Connection, schema: str, view: str) -> str:
 	"""The view's CREATE VIEW as SQL Server stores it (OBJECT_DEFINITION).
 
@@ -826,6 +916,44 @@ def view_native_definition(conn: pyodbc.Connection, schema: str, view: str) -> s
 	)
 	definition = rows[0]["definition"] if rows else None
 	return str(definition) if definition else ""
+
+
+def column_states_null(conn: pyodbc.Connection) -> bool:
+	"""Whether a nullable column's definition says NULL: SQL Server's does."""
+	return True
+
+
+def view_definition(conn: pyodbc.Connection, schema: str, view: str) -> str:
+	"""One view's own DDL: the whole statement SQL Server stores, ended as its script is.
+
+	Empty where the server holds no definition, so that no batch end is written alone.
+	"""
+	definition = view_native_definition(conn, schema, view)
+	return definition.rstrip() + "\nGO" if definition else ""
+
+
+def table_definition(
+	conn: pyodbc.Connection, schema: str, table: str, column_definitions: list[str],
+) -> str:
+	"""One table's creation composed from its columns' definitions, as SQL Server writes it."""
+	qualified = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+	listed = ",\n".join("    " + one for one in column_definitions)
+	return f"CREATE TABLE {qualified} (\n{listed}\n);\nGO"
+
+
+def replace_rows_plan(
+	conn: pyodbc.Connection, table: str, source: str, listed: str,
+) -> tuple[str, list[str], list[str]]:
+	"""The statements that replace ``table``'s rows with ``source``'s, as SQL Server does it.
+
+	``table`` and ``source`` are quoted references and ``listed`` the quoted column list.
+	Returns ``(mode, statements, undo)``. The connection is transactional, so the removal and
+	the copy are run in turn and committed together, or rolled back together by the
+	connection: there is no statement to undo with.
+	"""
+	removal = delete_rows_statement(conn, table)
+	copy = f"INSERT INTO {table} ({listed}) SELECT {listed} FROM {source}"
+	return "committed", [removal, copy], []
 
 
 # Each routine kind's listing: the sys.objects types it answers for, fixed.
@@ -1024,6 +1152,78 @@ def sequence_catalog(conn: pyodbc.Connection, schema: str, name: str) -> dict[st
 	}
 
 
+def sequence_definition(conn: pyodbc.Connection, schema: str, name: str) -> str:
+	"""One sequence's definition, composed from what SQL Server's catalog states of it.
+
+	A script ends each statement's batch. Empty when the catalog holds no such sequence.
+	"""
+	catalog = sequence_catalog(conn, schema, name)
+	if not catalog:
+		return ""
+	qualified = f"{quote_identifier(schema)}.{quote_identifier(name)}"
+	return (
+		f"CREATE SEQUENCE {qualified} START WITH {catalog['start']} "
+		f"INCREMENT BY {catalog['increment']} "
+		f"MINVALUE {catalog['minimum']} MAXVALUE {catalog['maximum']} "
+		f"{'CYCLE' if catalog['cycle'] else 'NO CYCLE'};\nGO"
+	)
+
+
+def user_type_definition(
+	conn: pyodbc.Connection, schema: str, name: str, catalog: dict[str, Any],
+) -> str:
+	"""One alias type's definition, composed from what ``user_type_catalog`` states.
+
+	A script ends each statement's batch.
+
+	Raises:
+		DatabaseError: When the type is of a kind SQL Server's types are not stated as here.
+	"""
+	qualified = f"{quote_identifier(schema)}.{quote_identifier(name)}"
+	kind = str(catalog["kind"])
+	if kind == "alias":
+		return f"CREATE TYPE {qualified} FROM {catalog['base_type']};\nGO"
+	raise DatabaseError(f"type {schema}.{name} is a {kind}, which is not stated for SQL Server")
+
+
+def constraint_definition(
+	conn: pyodbc.Connection, schema: str, table: str, name: str, catalog: dict[str, Any],
+) -> str:
+	"""One key's or constraint's standalone definition, composed from SQL Server's catalog.
+
+	Added to its table afterwards; a script ends each statement's batch. ``catalog`` is what
+	``constraint_catalog`` stated of it.
+
+	Raises:
+		DatabaseError: When the constraint is of a kind that has no standalone form here.
+	"""
+	def listed(names: Any) -> str:
+		return ", ".join(quote_identifier(column) for column in names)
+
+	kind = str(catalog["kind"])
+	if kind == "primary_key":
+		clause = f"PRIMARY KEY ({listed(catalog['columns'])})"
+	elif kind == "unique":
+		clause = f"UNIQUE ({listed(catalog['columns'])})"
+	elif kind == "foreign_key":
+		clause = (
+			f"FOREIGN KEY ({listed(catalog['columns'])}) REFERENCES "
+			f"{quote_identifier(catalog['referenced_schema'])}."
+			f"{quote_identifier(catalog['referenced_table'])} "
+			f"({listed(catalog['referenced_columns'])})"
+		)
+	elif kind == "check" and catalog.get("check"):
+		clause = f"CHECK ({catalog['check']})"
+	else:
+		raise DatabaseError(
+			f"constraint {schema}.{table}.{name}: no standalone sqlserver form for a {kind}")
+	head = (
+		f"ALTER TABLE {quote_identifier(schema)}.{quote_identifier(table)} "
+		f"ADD CONSTRAINT {quote_identifier(name)}"
+	)
+	return f"{head} {clause};\nGO"
+
+
 def trigger_native_definition(
 	conn: pyodbc.Connection, schema: str, table: str, name: str,
 ) -> str:
@@ -1162,6 +1362,23 @@ def index_column_catalog(
 		"primary": bool(rows[0]["is_primary"]),
 		"columns": [str(row["column_name"]) for row in rows],
 	}
+
+
+def index_definition(
+	conn: Any, schema: str, table: str, index: str, catalog: dict[str, Any],
+) -> str:
+	"""One index's definition, composed from the key columns SQL Server's catalog states.
+
+	``catalog`` is what ``index_column_catalog`` stated of it: whether it is unique and its
+	key columns in order. SQL Server supplies no statement of its own for one, and a script
+	ends each statement's batch.
+	"""
+	columns = ", ".join(quote_identifier(column) for column in catalog["columns"])
+	unique = "UNIQUE " if catalog["unique"] else ""
+	return (
+		f"CREATE {unique}INDEX {quote_identifier(index)} "
+		f"ON {quote_identifier(schema)}.{quote_identifier(table)} ({columns});\nGO"
+	)
 
 
 def load_sql(name: str) -> str:
@@ -1499,12 +1716,42 @@ def get_current_database(conn: pyodbc.Connection) -> str:
         cursor.close()
 
 
+def object_capabilities(conn: Any) -> dict[str, frozenset[str]]:
+    """What SQL Server does with each kind of object: the one statement of it (#3040).
+
+    ``inventory`` is the kinds its inventory emits, in the canonical vocabulary: a kind that is
+    not there is one it does not list, and is unsupported where it would otherwise read as an
+    object that is not there. ``definition`` is the kinds a definition is given for, and
+    ``create`` and ``drop`` the kinds a database object creates and drops by its statement.
+    A provider's own statement, not the object model's: coverage is not widened by it.
+    """
+    listed = frozenset({
+        "schemas", "tables", "views", "procedures", "functions", "triggers", "sequences",
+        "constraints", "primary_keys", "foreign_keys", "indexes", "types",
+    })
+    by_operation = {
+        "inventory": listed,
+        "definition": listed,
+        "create": frozenset({"tables"}),
+        "drop": frozenset({"tables"}),
+    }
+    return {
+        kind: frozenset(operation for operation, kinds in by_operation.items() if kind in kinds)
+        for kind in listed
+    }
+
+
 def list_database_objects(
     conn: pyodbc.Connection,
     database: str | None = None,
+    kinds: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return exportable SQL Server objects with discoverable dependencies."""
-    del database
+    """Return exportable SQL Server objects with discoverable dependencies.
+
+    ``kinds`` is the filter the adapter passes for a targeted lookup (#3040); this provider
+    answers every kind, and each database object type claims its own entries.
+    """
+    del database, kinds
     cursor = conn.cursor()
     try:
         cursor.execute(
@@ -1589,7 +1836,6 @@ def list_database_objects(
     finally:
         cursor.close()
 
-    deps = _sqlserver_dependencies(conn)
     db_name = get_current_database(conn)
     objects: list[dict[str, Any]] = []
     for row in rows:
@@ -1597,7 +1843,8 @@ def list_database_objects(
         schema_name = str(row[1])
         object_name = str(row[2])
         object_id = int(row[3]) if row[3] is not None else None
-        key = f"{object_type}:{schema_name}.{object_name}"
+        table = str(row[4]) if row[4] is not None else None
+        kind = str(row[5]) if row[5] is not None else None
         objects.append(
             {
                 "database": db_name,
@@ -1605,12 +1852,31 @@ def list_database_objects(
                 "schema": schema_name,
                 "name": object_name,
                 "object_id": object_id,
-                **({"table": str(row[4])} if row[4] is not None else {}),
-                **({"kind": str(row[5])} if row[5] is not None else {}),
-                "dependencies": deps.get(key, []),
+                **({"table": table} if table is not None else {}),
+                **({"kind": kind} if kind is not None else {}),
+                "dependencies": _stated_dependencies(object_type, schema_name, table, kind),
             }
         )
     return objects
+
+
+def _stated_dependencies(
+    object_type: str, schema: str, table: str | None, kind: str | None,
+) -> list[dict[str, str]] | None:
+    """What the definition of an object makes certain it depends on, or None (#3040).
+
+    ``sys.sql_expression_dependencies`` records neither what dynamic SQL names nor a reference
+    it cannot resolve, and it holds no table's keys or foreign key's target; it was read for a
+    key it could never find and stated ``[]`` where it had no row. So only what the object's own
+    definition makes certain is stated: a schema and an alias type (built on a system type) name
+    no object, and an index, a primary key and a unique constraint are defined on their table.
+    Every other kind is not available, which is not ``[]``.
+    """
+    if object_type in ("schema", "type"):
+        return []
+    if table is not None and (object_type == "index" or kind in ("primary_key", "unique")):
+        return [{"object_type": "table", "schema": schema, "name": table}]
+    return None
 
 
 def _sqlserver_column_type(type_name: str, max_len: int, precision: int, scale: int) -> str:
@@ -1628,65 +1894,4 @@ def _sqlserver_column_type(type_name: str, max_len: int, precision: int, scale: 
         return f"{type_name}({int(scale)})"
     return str(type_name)
 
-
-def _sqlserver_dependencies(conn: pyodbc.Connection) -> dict[str, list[dict[str, str]]]:
-    """Return dependency map keyed by exporter object key."""
-    cursor = conn.cursor()
-    result: dict[str, list[dict[str, str]]] = {}
-    try:
-        cursor.execute(
-            """
-            SELECT
-                src_t.object_type,
-                src_s.name,
-                src_o.name,
-                ref_t.object_type,
-                ref_s.name,
-                ref_o.name
-            FROM sys.sql_expression_dependencies d
-            JOIN sys.objects src_o ON src_o.object_id = d.referencing_id
-            JOIN sys.schemas src_s ON src_s.schema_id = src_o.schema_id
-            JOIN sys.objects ref_o ON ref_o.object_id = d.referenced_id
-            JOIN sys.schemas ref_s ON ref_s.schema_id = ref_o.schema_id
-            CROSS APPLY (
-                SELECT CASE src_o.type
-                    WHEN 'U' THEN 'table'
-                    WHEN 'V' THEN 'view'
-                    WHEN 'P' THEN 'procedure'
-                    WHEN 'FN' THEN 'function'
-                    WHEN 'TF' THEN 'function'
-                    WHEN 'IF' THEN 'function'
-                    WHEN 'TR' THEN 'trigger'
-                    ELSE 'table' END AS object_type
-            ) src_t
-            CROSS APPLY (
-                SELECT CASE ref_o.type
-                    WHEN 'U' THEN 'table'
-                    WHEN 'V' THEN 'view'
-                    WHEN 'P' THEN 'procedure'
-                    WHEN 'FN' THEN 'function'
-                    WHEN 'TF' THEN 'function'
-                    WHEN 'IF' THEN 'function'
-                    WHEN 'TR' THEN 'trigger'
-                    ELSE 'table' END AS object_type
-            ) ref_t
-            WHERE src_s.name NOT IN ('sys', 'INFORMATION_SCHEMA')
-              AND ref_s.name NOT IN ('sys', 'INFORMATION_SCHEMA')
-            """
-        )
-        for row in cursor.fetchall():
-            src_key = f"{row[0]}:{row[1]}.{row[2]}"
-            dep = {
-                "object_type": str(row[3]),
-                "schema": str(row[4]),
-                "name": str(row[5]),
-            }
-            result.setdefault(src_key, []).append(dep)
-    finally:
-        cursor.close()
-
-    for key, deps in result.items():
-        uniq = {(d["object_type"], d["schema"], d["name"]): d for d in deps}
-        result[key] = [uniq[k] for k in sorted(uniq)]
-    return result
 

@@ -42,6 +42,15 @@ __all__ = ["DatabaseDdlExport"]
 #: The order kinds are built in where nothing else decides between two objects.
 _BUILD_ORDER: list[str] = [
     "schemas",
+    "extensions",
+    "languages",
+    "access_methods",
+    "collations",
+    "conversions",
+    "text_search_parsers",
+    "text_search_templates",
+    "text_search_dictionaries",
+    "text_search_configurations",
     "types",
     "sequences",
     "tables",
@@ -50,9 +59,15 @@ _BUILD_ORDER: list[str] = [
     "foreign_keys",
     "indexes",
     "views",
+    "materialized_views",
     "functions",
+    "aggregates",
     "procedures",
     "triggers",
+    "rules",
+    "policies",
+    "extended_statistics",
+    "event_triggers",
 ]
 
 
@@ -190,6 +205,7 @@ def _entries(listing: DatabaseObjectListing) -> list[dict[str, Any]]:
     entries = []
     for obj in listing.objects:
         reference = obj.reference
+        stated = obj.depends_on
         entries.append({
             "object": obj,
             "key": _key(reference),
@@ -197,7 +213,9 @@ def _entries(listing: DatabaseObjectListing) -> list[dict[str, Any]]:
             "schema": reference.schema,
             "name": reference.name,
             "file_name": f"{reference.schema}.{_safe_name(reference.name)}.sql",
-            "dependencies": [_key(dependency) for dependency in obj.depends_on],
+            # None is not available, which is not none: it is kept so, and validated
+            "dependencies": (None if stated is None
+                             else [_key(dependency) for dependency in stated]),
         })
     return sorted(
         entries,
@@ -221,6 +239,7 @@ def _validate(entries: list[dict[str, Any]]) -> dict[str, Any]:
     duplicates: list[str] = []
     invalid_references: list[str] = []
     missing_dependencies: list[str] = []
+    unavailable_dependencies: list[str] = []
     errors: list[str] = []
 
     seen: set[str] = set()
@@ -230,6 +249,9 @@ def _validate(entries: list[dict[str, Any]]) -> dict[str, Any]:
         if entry["key"] in seen:
             duplicates.append(entry["key"])
         seen.add(entry["key"])
+        if entry["dependencies"] is None:
+            unavailable_dependencies.append(entry["key"])
+            continue
         for dep_key in entry["dependencies"]:
             if not dep_key:
                 invalid_references.append(f"{entry['key']} -> <invalid dependency>")
@@ -237,6 +259,11 @@ def _validate(entries: list[dict[str, Any]]) -> dict[str, Any]:
             if dep_key not in keys:
                 missing_dependencies.append(f"{entry['key']} -> {dep_key}")
 
+    if unavailable_dependencies:
+        errors.append(
+            "dependencies not available: "
+            f"{', '.join(sorted(set(unavailable_dependencies)))}"
+        )
     if duplicates:
         errors.append(f"duplicate object definitions: {', '.join(sorted(set(duplicates)))}")
     if missing_dependencies:
@@ -251,6 +278,7 @@ def _validate(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "duplicates": sorted(set(duplicates)),
         "missing_dependencies": sorted(set(missing_dependencies)),
         "invalid_references": sorted(set(invalid_references)),
+        "unavailable_dependencies": sorted(set(unavailable_dependencies)),
     }
 
 
