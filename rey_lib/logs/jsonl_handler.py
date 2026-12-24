@@ -22,6 +22,7 @@ classified / sensitive
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 __all__ = ["JsonlHandler", "SENSITIVE_FIELD", "classified", "sensitive"]
@@ -71,20 +72,33 @@ class JsonlHandler(logging.Handler):
         super().__init__()
         self._builder = builder
         self._writer = writer
+        # Whether this thread is inside the writer's persistence: what that
+        # produces is not written, so persistence cannot log itself without end.
+        self._persisting = threading.local()
 
     def emit(self, record: logging.LogRecord) -> None:
         """Build the record once and hand it to the writer.
 
-        The writer's persistence produces no record of its own (#1989), so every
-        record that reaches here is written.
+        A record that persistence itself produces -- one logged on this thread during
+        the writer's write call only, never during formatting -- is dropped, whatever
+        logger it came through: it is not a fact of the run, and writing it would write
+        it again in turn.
+        Every other record that reaches here is written.
         """
+        if getattr(self._persisting, "active", False):
+            return
         try:
             from rey_lib.logs.record_enrichment import bound_run_log
 
             run_log = bound_run_log()
             run = run_log.run_fields() if run_log is not None else None
             built = self._builder.log_record(record, run=run)
-            run_log_id = self._writer.write(built)
+            # Only the writer's own output is suppressed; formatting's is a fact of the run.
+            self._persisting.active = True
+            try:
+                run_log_id = self._writer.write(built)
+            finally:
+                self._persisting.active = False
             if run_log is not None:
                 run_log.recorded(built["nest_level"], run_log_id)
         except Exception:  # noqa: BLE001 — handler must never raise
