@@ -413,7 +413,7 @@ def preview_file_for_display(
     path = _resolve_under_approved_roots(raw_path, approved_roots)
     shown = File(path)
     blocked = shown.display_refusal()
-    stat = path.stat()
+    stat = shown.stat()
     base = {
         "name": path.name,
         "path": str(path),
@@ -688,7 +688,9 @@ def file_reference_metadata(
     if not any(_path_within(path, root) for root in roots):
         from rey_lib.files.file_routing import FileRoutingError  # noqa: PLC0415 -- import cycle
         raise FileRoutingError(f"Path is outside approved roots: {path}")
-    if not path.exists():
+    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
+    entry = FileSystemEntry(path)
+    if not entry.exists():
         return {
             "name": path.name,
             "path": str(path),
@@ -697,7 +699,7 @@ def file_reference_metadata(
             "modified_at": "",
             "actions": ["copy_path"],
         }
-    stat = path.stat()
+    stat = entry.stat()
     return {
         "name": path.name,
         "path": str(path),

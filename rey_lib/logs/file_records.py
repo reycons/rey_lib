@@ -215,13 +215,14 @@ def _file_evidence_metadata(path: str) -> dict[str, Any]:
     """Return direct metadata for a referenced path without reading content."""
     if not path:
         return {}
+    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
     try:
-        file_path = Path(path).expanduser()
-        if not file_path.exists():
+        entry = FileSystemEntry(Path(path).expanduser())
+        if not entry.exists():
             return {"exists": False}
-        if not file_path.is_file():
+        if not entry.is_file():
             return {"exists": True}
-        stat = file_path.stat()
+        stat = entry.stat()
         return {
             "exists": True,
             "size_bytes": stat.st_size,

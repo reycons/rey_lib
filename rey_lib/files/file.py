@@ -20,16 +20,17 @@ decides, and a file neither names is a plain File rather than a pretend
 DataFile.
 
 File is one entry of the file system object model (#3118). FileSystemEntry is
-the instantiable base every entry shares (FS1, #3121): it holds the path
-and the repr of every entry. The other classes are shells: each states whether it
-is abstract or concrete, and no identity, property or behaviour of its own yet.
+the instantiable base every entry shares (FS1, #3121; FS2, #3127): it holds the path
+and the repr of every entry and observes what is at that path. The other classes are
+shells: each states whether it is abstract or concrete, and no identity, property or
+behaviour of its own yet.
 
     FileSystemObject         abstract: anything a file system holds or is
     ├── FileSystemEntry      instantiable base: one entry in a directory tree;
-    │   │                    holds its path and repr
+    │   │                    holds its path and repr, observes what is at the path
     │   ├── File             (above)
-    │   ├── Directory        concrete; inherits path and repr
-    │   └── SymbolicLink     concrete; inherits path and repr
+    │   ├── Directory        concrete; inherits path, repr and observations
+    │   └── SymbolicLink     concrete; inherits path, repr and observations
     ├── FileSystem           concrete
     └── Volume               concrete
 
@@ -43,6 +44,7 @@ from __future__ import annotations
 import base64
 import importlib
 import mimetypes
+import os
 import pkgutil
 import re
 import threading
@@ -198,15 +200,18 @@ class FileSystemObject:
 
 
 class FileSystemEntry(FileSystemObject):
-    """Instantiable base (#3118; FS1, #3121): one entry in a directory tree -- a file, a
-    directory or a link.
+    """Instantiable base (#3118; FS1, #3121; FS2, #3127): one entry in a directory tree --
+    a file, a directory or a link.
 
-    It owns the path and the repr of the entry, and nothing else. The path is the lexical
-    location the entry was constructed with, kept as given: never resolved, authorized
-    or checked here, and not a unique physical identity -- one physical file can be
-    reached through more than one location. It is a plain instance attribute. Making an
-    entry touches no file system. Authorization belongs to the host, through
-    PathResolver; governance and operation recording belong to their own owners.
+    It owns the path and the repr of the entry, and the observation of what is at that
+    path, and nothing else. The path is the lexical location the entry was constructed
+    with, kept as given: never resolved, authorized or checked here, and not a unique
+    physical identity -- one physical file can be reached through more than one location.
+    It is a plain instance attribute. Making an entry touches no file system. Each
+    observation -- exists, is_file and stat -- delegates to pathlib when it is called,
+    follows a symbolic link and is never cached; an observation is not authorization and
+    records nothing. Authorization belongs to the host, through PathResolver; governance
+    and operation recording belong to their own owners.
     """
 
     def __init__(self, path: Path) -> None:
@@ -221,6 +226,32 @@ class FileSystemEntry(FileSystemObject):
     def __repr__(self) -> str:
         """Name the kind of entry and the entry, for a failure that has to be read."""
         return f"{type(self).__name__}({self.path.name!r})"
+
+    def exists(self) -> bool:
+        """Whether something exists at the path.
+
+        Delegates to ``Path.exists`` when called and promises nothing beyond it: a symbolic
+        link is followed, so a dangling link answers False. Never cached.
+        """
+        return self.path.exists()
+
+    def is_file(self) -> bool:
+        """Whether a file is at the path.
+
+        Delegates to ``Path.is_file`` when called and promises nothing beyond it: a symbolic
+        link is followed. Never cached.
+        """
+        return self.path.is_file()
+
+    def stat(self) -> os.stat_result:
+        """The file system's facts about what is at the path.
+
+        Delegates to ``Path.stat`` when called: a symbolic link is followed, nothing is
+        cached, and it raises what ``Path.stat`` raises, such as FileNotFoundError for a
+        path with nothing at it. For a directory, ``st_size`` is what the file system
+        reports for the directory entry, not the size of its contents.
+        """
+        return self.path.stat()
 
 
 class File(FileSystemEntry):
