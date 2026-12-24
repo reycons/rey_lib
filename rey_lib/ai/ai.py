@@ -74,6 +74,20 @@ _CLAUDE_TOOL_SERVER = "rey"
 _HEADLESS_LAUNCHER = Path(__file__).with_name("headless_claude.sh")
 #: How the launcher is told which CLI to exec; it never passes this name on.
 _HEADLESS_CLI_VARIABLE = "REY_HEADLESS_CLAUDE_CLI"
+#: What an engine that is not logged in is told as (#3005): which engine, that it is not
+#: logged in, and how to log in. The headless CLI authenticates only from the login stored
+#: under the application's own HOME -- or under CLAUDE_CONFIG_DIR where the application
+#: sets it, and, on macOS, in that account's Keychain entry for that directory -- so it is
+#: the account that runs the application, with that HOME and CLAUDE_CONFIG_DIR, that logs
+#: in (headless_claude.sh; https://code.claude.com/docs/en/authentication, "Credential
+#: management"). The CLI is the one the Claude Agent SDK bundles, named by its path.
+_NOT_LOGGED_IN = (
+    "The engine '{engine}' for AI task '{key}' is not logged in. Log in the Claude CLI as "
+    "the operating-system account that runs this application, with that application's own "
+    "HOME and, where it is set, CLAUDE_CONFIG_DIR (the login is stored there): start the "
+    "Claude CLI that Rey's AI runs ({cli}), or any Claude CLI started with that same HOME "
+    "and CLAUDE_CONFIG_DIR, and run /login."
+)
 
 #: A CONVERSATION'S ENGINE SESSION (#1725): the session's own system prompt, fixed and
 #: task-neutral -- a resumed Claude session keeps the system prompt it was created
@@ -2294,11 +2308,21 @@ class AI:
                         raise limited
                     # The engine's own reason is its result text; it is the diagnosis.
                     reason = f": {outcome.result}" if outcome.result else ""
-                    refused = AIProviderError(
-                        f"The engine for AI task '{key}' refused or could not be reached "
-                        f"({outcome.subtype}){reason}",
-                        cause=outcome.result,
-                    )
+                    if str(outcome.result or "").lstrip().lower().startswith("not logged in"):
+                        # NOT LOGGED IN IS SAID AS SUCH (#3005): the CLI states it as its
+                        # result text, under a result subtype that says nothing of it.
+                        refused = AIProviderError(
+                            _NOT_LOGGED_IN.format(
+                                engine=task.profile_key or task.model_identifier, key=key,
+                                cli=cli),
+                            cause=outcome.result,
+                        )
+                    else:
+                        refused = AIProviderError(
+                            f"The engine for AI task '{key}' refused or could not be reached "
+                            f"({outcome.subtype}){reason}",
+                            cause=outcome.result,
+                        )
                     refused.usage = used
                     raise refused
                 answer = (
@@ -2493,10 +2517,21 @@ class AI:
             if session is not None:
                 # The CLI's process or its connection is gone: so is the session.
                 session.mark_broken()
-            unreached = AIProviderError(
-                f"The engine for AI task '{key}' refused or could not be reached.",
-                cause=error,
-            )
+            # The SDK raises the engine's explicit login result as a ProcessError that
+            # carries it (ResultError.result): the same diagnostic (#3005). No login is
+            # inferred from an exit code or from stderr.
+            said = getattr(error, "result", None)
+            if isinstance(said, str) and said.lstrip().lower().startswith("not logged in"):
+                unreached = AIProviderError(
+                    _NOT_LOGGED_IN.format(
+                        engine=task.profile_key or task.model_identifier, key=key, cli=cli),
+                    cause=said,
+                )
+            else:
+                unreached = AIProviderError(
+                    f"The engine for AI task '{key}' refused or could not be reached.",
+                    cause=error,
+                )
             # The queries completed before the session failed (#1748 S2).
             unreached.usage = _accumulated(measured)
             raise unreached from error
