@@ -1,4 +1,4 @@
-"""A physical file, and what kind of file it is (#1133).
+"""A physical file, what kind of file it is, and the file system objects beside it (#1133, #3118).
 
 ``File`` is the root of the file domain. Every physical file is a File: it has
 a path and an encoding, carries its governed identity when something governs
@@ -8,6 +8,8 @@ also answered here, once:
 
     File                     any physical file; an unrecognised one is just this
     ├── PythonFile, YamlFile, TextFile      recognised formats with no records
+    ├── ArchiveFile          a file that packages others (shell; not registered)
+    │   └── ZipFile, TarFile
     └── DataFile             a format with record / data semantics
         └── DelimitedHeaderFile, ExcelDataFile, JsonFile, JsonlFile, ...
 
@@ -16,6 +18,22 @@ what belongs to every file. ``File.for_path`` is the one construction and
 type-resolution path: a declared ``file_type`` wins, otherwise the suffix
 decides, and a file neither names is a plain File rather than a pretend
 DataFile.
+
+File is one entry of the file system object model (#3118). Its other classes
+are shells: each states whether it is abstract or concrete, and no identity,
+property or behaviour yet.
+
+    FileSystemObject         abstract: anything a file system holds or is
+    ├── FileSystemEntry      abstract: one entry in a directory tree
+    │   ├── File             (above)
+    │   ├── Directory        concrete
+    │   └── SymbolicLink     concrete
+    ├── FileSystem           concrete
+    └── Volume               concrete
+
+    FileSystemWatcher, FileSystemEvent   concrete; independent of the hierarchy
+
+ArchiveFile, ZipFile and TarFile are defined in ``rey_lib.files.formats``.
 """
 
 from __future__ import annotations
@@ -38,7 +56,11 @@ from rey_lib.files import primitive_file_io
 from rey_lib.files.file_utils import bounded_text_preview
 from rey_lib.viewers.language import classify_text_language
 
-__all__ = ["DEFAULT_ENCODING", "SECRET_NAME_PATTERNS", "File", "file_format"]
+__all__ = [
+    "DEFAULT_ENCODING", "Directory", "File", "FileSystem", "FileSystemEntry",
+    "FileSystemEvent", "FileSystemObject", "FileSystemWatcher", "SECRET_NAME_PATTERNS",
+    "SymbolicLink", "Volume", "file_format",
+]
 
 #: What the loader already defaults to, kept so nothing changes by moving.
 DEFAULT_ENCODING = "utf-8-sig"
@@ -165,7 +187,22 @@ def _discover() -> None:
             importlib.import_module(f"{package.__name__}.{module.name}")
 
 
-class File:
+class FileSystemObject:
+    """Abstract shell (#3118): anything a file system holds or is.
+
+    The root of the file system object model. It states no identity, property or
+    behaviour yet; each belongs to a later, separately authorized increment.
+    """
+
+
+class FileSystemEntry(FileSystemObject):
+    """Abstract shell (#3118): one entry in a directory tree -- a file, a directory or a link.
+
+    It states no identity, property or behaviour yet.
+    """
+
+
+class File(FileSystemEntry):
     """One physical file.
 
     **A GOVERNED FILE CARRIES ITS IDENTITY** -- ``file_manifest_id``, the
@@ -682,3 +719,47 @@ class File:
     def __repr__(self) -> str:
         """Name the kind of file and the file, for a failure that has to be read."""
         return f"{type(self).__name__}({self.path.name!r})"
+
+
+class Directory(FileSystemEntry):
+    """Concrete shell (#3118): a directory, the entry that holds other entries.
+
+    It states no identity, property or behaviour yet.
+    """
+
+
+class SymbolicLink(FileSystemEntry):
+    """Concrete shell (#3118): a symbolic link, the entry that names another location.
+
+    It states no identity, property or behaviour yet.
+    """
+
+
+class FileSystem(FileSystemObject):
+    """Concrete shell (#3118): a file system, the structure that holds entries.
+
+    It states no identity, property or behaviour yet.
+    """
+
+
+class Volume(FileSystemObject):
+    """Concrete shell (#3118): a volume, the storage a file system is mounted from.
+
+    It states no identity, property or behaviour yet.
+    """
+
+
+class FileSystemWatcher:
+    """Concrete shell (#3118): an observer of changes beneath a location.
+
+    Independent of the FileSystemObject hierarchy. It states no identity, property or
+    behaviour yet.
+    """
+
+
+class FileSystemEvent:
+    """Concrete shell (#3118): one observed change to a file system entry.
+
+    Independent of the FileSystemObject hierarchy. It states no identity, property or
+    behaviour yet.
+    """
