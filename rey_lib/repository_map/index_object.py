@@ -37,13 +37,16 @@ does not have none: that is unknown.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
+from rey_lib.errors.error_utils import StateError
+
 __all__ = [
     "CLASS_ATTRIBUTE", "CODE_SYMBOL", "IndexArgument", "IndexAssignment", "IndexCallable",
-    "IndexClass", "IndexClassAttribute", "IndexContainer", "IndexFunction", "IndexIdentity",
+    "IndexClass", "IndexClassAttribute", "IndexContainer", "IndexFreshness", "IndexFunction",
+    "IndexIdentity",
     "IndexLocation",
     "IndexMember", "IndexMethod", "IndexObject", "IndexOwnedSymbol", "IndexParameter",
     "IndexProperty", "IndexRelationship", "IndexReturnSite", "Knowledge",
@@ -63,6 +66,45 @@ class Knowledge(str, Enum):
     ABSENT = "absent"
     #: The index does not publish it.
     UNKNOWN = "unknown"
+
+
+#: The three states an observed freshness may state (A7); nothing else is accepted.
+_FRESHNESS_STATES = ("current", "stale", "unknown")
+
+
+@dataclass(frozen=True)
+class IndexFreshness:
+    """Whether the published index is current for a repository, as the caller OBSERVED it (A7).
+
+    The caller that holds the IndexCodebase asks it for ``freshness()`` and supplies the
+    answer; this reader states it and derives nothing, so there is one owner of freshness.
+    It is labelled ``observed`` and is never the published revision metadata
+    (:class:`IndexLocation`), which is labelled published and is not freshness.
+    """
+
+    state: str
+    reason: str
+    #: Always observed: what the caller saw now, as opposed to what the publication says.
+    #: Not an argument, so no caller can construct a contradictory basis.
+    basis: str = field(default="observed", init=False)
+
+    def __post_init__(self) -> None:
+        """Refuse a state the owner does not state."""
+        if self.state not in _FRESHNESS_STATES:
+            raise StateError(
+                f"observed freshness is current, stale or unknown, not '{self.state}'.")
+
+    @classmethod
+    def from_observation(cls, observation: dict[str, Any] | None) -> IndexFreshness:
+        """The freshness a caller observed (``IndexCodebase.freshness()``); unknown where the
+        caller supplied none -- never inferred from what the publication states."""
+        if observation is None:
+            return _UNOBSERVED
+        return cls(str(observation.get("state")), str(observation.get("reason") or ""))
+
+
+#: What a read states when its caller supplied no observation.
+_UNOBSERVED = IndexFreshness("unknown", "no observed freshness was supplied with this read")
 
 
 @dataclass(frozen=True)
@@ -92,11 +134,16 @@ class IndexContainer:
     symbol_count: int
     resolved_count: int
     unresolved_count: int
+    #: The freshness its caller observed for its repository (A7); unknown where none was.
+    freshness: IndexFreshness = _UNOBSERVED
 
     @classmethod
-    def read(cls, row: dict[str, Any]) -> IndexContainer:
-        """The container one row of the structure read states."""
+    def read(cls, row: dict[str, Any],
+             freshness: dict[str, Any] | None = None) -> IndexContainer:
+        """The container one row of the structure read states, with the freshness the caller
+        observed for its repository (A7)."""
         return cls(
+            freshness=IndexFreshness.from_observation(freshness),
             node_id=str(row["node_id"]), kind=str(row["node_kind"]), label=str(row["label"] or ""),
             repository_key=str(row["repository_key"] or ""),
             relative_path=str(row["relative_path"] or ""),
@@ -370,6 +417,9 @@ class IndexObject:
     #: facts, such as the module docstring, belong to their own object and are not here.
     comments: tuple[IndexComment, ...] = ()
     definition_documentation: tuple[IndexDefinitionDocumentation, ...] = ()
+    #: The freshness its caller observed for its repository (A7), labelled observed; unknown
+    #: where none was supplied. Distinct from ``location.revision``, which is published.
+    freshness: IndexFreshness = _UNOBSERVED
 
     @property
     def data_facts_knowledge(self) -> Knowledge:
@@ -419,22 +469,28 @@ class IndexObject:
         return Knowledge.UNKNOWN
 
     @classmethod
-    def read(cls, control: Any, code_symbol_id: int) -> IndexObject | None:
+    def read(cls, control: Any, code_symbol_id: int,
+             freshness: dict[str, Any] | None = None) -> IndexObject | None:
         """The published symbol with this id, as its concrete type; None where none is.
 
         The type is the index's answer -- its published kind and owner -- never a name's.
+        ``freshness`` is what the caller observed (``IndexCodebase.freshness()``, A7).
         """
         row = control.index_object(code_symbol_id)
         if row is None:
             return None
-        return cls.from_row(row)
+        return cls.from_row(row, freshness)
 
     @classmethod
-    def from_row(cls, row: dict[str, Any]) -> IndexObject:
+    def from_row(cls, row: dict[str, Any],
+                 freshness: dict[str, Any] | None = None) -> IndexObject:
         """The published symbol a governed read states in ``row`` -- code.f_index_object's
         facts by its names, as another read may carry them for its symbols (#1561) -- as
-        its concrete type: the index's answer, its published kind and owner."""
-        return _type_of(row)._from_row(row)
+        its concrete type: the index's answer, its published kind and owner. The freshness
+        is the caller's observation (A7), stated beside the published facts, never derived
+        from them."""
+        built = _type_of(row)._from_row(row)
+        return replace(built, freshness=IndexFreshness.from_observation(freshness))
 
     @classmethod
     def _from_row(cls, row: dict[str, Any]) -> IndexObject:

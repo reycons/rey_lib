@@ -62,7 +62,7 @@ STAGE_SCHEMA = "code_stage"
 #: side without the other is a failure at the insert rather than a silent skip.
 _REPOSITORY_COLUMNS = (
     "repository_key", "revision", "branch", "working_tree_status",
-    "content_hash", "generator_version", "rules_hash",
+    "content_hash", "generator_version", "rules_hash", "source_scope",
 )
 _FILE_COLUMNS = (
     "repository_key", "relative_path", "language", "content_hash",

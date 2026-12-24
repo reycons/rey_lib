@@ -401,6 +401,9 @@ def _indexed(repository: str, repository_map: RepositoryMap) -> IndexedRepositor
             "content_hash": header["content_hash"],
             "generator_version": header["generator_version"],
             "rules_hash": header["rules_hash"],
+            # The source scope the index was made for (A7); None where the map does not
+            # state it -- unrecorded, never the whole repository.
+            "source_scope": header.get("source_scope"),
         },
         files=list(files.values()),
         edges=edges,
