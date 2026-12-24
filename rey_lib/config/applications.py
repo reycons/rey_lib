@@ -760,7 +760,8 @@ class Application:
 
         Args:
             ctx: The runtime holding the installation's Applications and its Control.
-            run_log: The Step's run log; the launched process writes its own output.
+            run_log: The Step's run log; the launched process's output is kept in it as an
+                APP_EXECUTION record naming the launched Run.
             settings: The Step's settings, which are the operation's inputs.
             run: The Step's Run, the parent of the launched Run.
             step: The Step executed; its Application and operation are launched.
@@ -768,15 +769,50 @@ class Application:
         Returns:
             The Step's result, named for the Step.
         """
+        from rey_lib.logs.execution_records import log_app_execution  # noqa: PLC0415
         from rey_lib.run.app_channel import LaunchedApp  # noqa: PLC0415 -- the existing launch
         from rey_lib.workflow.engine import StepResult  # noqa: PLC0415 -- the Step's result
 
         launched = LaunchedApp.launch_operation(
             ctx, step.application.name, step.operation.name, settings, parent=run)
+        logged = 0
+        keeping = threading.Lock()
+
+        def keep(_changed: Any) -> None:
+            """Write what the launched Run has written since it was last written, now.
+
+            An INFO record at the Step's place names the launched Run, so output written
+            before a crash is in the run log whatever happens to the process after it.
+            The observer is told on the writing threads, so what is read and what is
+            written is one step: no output is written twice or out of order.
+            """
+            nonlocal logged
+            with keeping:
+                written = launched.projection()["stdout"]
+                if len(written) > logged:
+                    run_log.append("INFO", run=run, message=written[logged:],
+                                   launched_run_id=launched.run_id)
+                    logged = len(written)
+
+        # The output the launched Run holds and delivers live is written as it arrives:
+        # the Run tells this observer on each write. Its output reader may have written
+        # before this attached, so what it already holds is kept at once.
+        launched.observe(keep)
+        keep(launched)
         try:
             launched.wait()
         finally:
             launched.close()
+            keep(launched)
+            # The outcome is a fact of the settled Run, so the output is kept once more,
+            # whole, as the one APP_EXECUTION record with the status and exit code the
+            # Run ended with, not the RUNNING it was when the output arrived.
+            written = launched.projection()["stdout"]
+            if written:
+                log_app_execution(
+                    run_log, run=run, app=step.application.name, status=launched.status,
+                    exit_code=launched.exit_code, stdout_summary=written,
+                    launched_run_id=launched.run_id)
         if launched.status == launched.SUCCEEDED:
             return StepResult(name=step.id, status="ok")
         return StepResult(name=step.id, status="failed", detail=launched.error or "")
