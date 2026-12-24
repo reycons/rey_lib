@@ -20,6 +20,7 @@ it admits into is the consumer's.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Callable, Mapping
 
 from rey_lib.errors.error_utils import ConfigError
@@ -175,8 +176,9 @@ class TreeTraversal:
             admitted = projection.append(admitted, parent_key)
         return presented(admitted), truncated
 
-    @staticmethod
+    @classmethod
     def _state(
+        cls,
         ctx: Any,
         source: Any,
         record: dict[str, Any],
@@ -190,14 +192,41 @@ class TreeTraversal:
         requests, and one already does. A source that needs nothing held names
         no key and is handed nothing. Fresh skips the held answer, reads the
         source again and holds that read in its place.
+
+        A level may need more than one read (#3117): a source then names a tuple
+        of keys and is handed a tuple of states, in the order it named them. Each
+        key is held exactly as a single one is, so a read that several levels
+        share -- one held under the same key -- is made once for the reader and
+        answers each of them. The source reads one key at a time, as
+        ``state(ctx, record, key)``; a source naming a single key is asked as it
+        always was, ``state(ctx, record)``.
         """
         key = source.state_key(record)
         if key is None:
             return None
+        if isinstance(key, tuple):
+            return tuple(
+                cls._held(projection, one, fresh, partial(source.state, ctx, record, one))
+                for one in key
+            )
+        return cls._held(projection, key, fresh, partial(source.state, ctx, record))
+
+    @staticmethod
+    def _held(
+        projection: Any,
+        key: str,
+        fresh: bool,
+        read: Callable[[], Any],
+    ) -> Any:
+        """One key's state: the one the projection holds, else ``read`` and hold it.
+
+        Without a projection there is nothing to hold it in, so it is read each
+        time.
+        """
         if projection is None:
-            return source.state(ctx, record)
+            return read()
         if not fresh:
             held = projection.source_state(key)
             if held is not None:
                 return held
-        return projection.hold_source_state(key, source.state(ctx, record))
+        return projection.hold_source_state(key, read())

@@ -38,18 +38,21 @@ The readers' broad catches are the database-read boundary, admitted by name.
 
 from __future__ import annotations
 
+import json
 from dataclasses import fields, replace
-from typing import Any
+from typing import Any, Callable
 
 from rey_lib.db.connection import connection_owner, shared_connection
 from rey_lib.db.database_objects import (
     DatabaseFunction,
+    DatabaseObjectListing,
     DatabaseProcedure,
     DatabaseCatalog,
     DatabaseSchema,
     DatabaseSchemaIdentity,
     DatabaseTable,
     DatabaseView,
+    UnsupportedDatabaseCapabilityError,
 )
 from rey_lib.errors.error_utils import ConfigError, DatabaseError
 from rey_lib.logs import AppLogger
@@ -62,8 +65,11 @@ from rey_lib.tree.persisted import TREE_SCHEMA, TREE_VIEW_NAME, TreeDataObject
 from rey_lib.tree.sources import DATABASE_SOURCE
 
 __all__ = [
+    "INVENTORY_NODE_TYPES",
     "DatabaseDataObject",
     "connection_snapshot",
+    "inventory_projection",
+    "load_database_inventory",
     "load_database_schema",
     "schema_projection",
 ]
@@ -85,11 +91,37 @@ _SOURCE_ROOT = "{apps}"
 #: Each collection heading: one per canonical object type (backlog 720). Its key is
 #: its node type, whose icon alias is its icon (#1326). The order is the order the
 #: old Console listed them; whether a kind appears is whether the schema read holds one.
+#:
+#: The first four are the schema read's. The kinds after them are the INVENTORY's (#3117):
+#: the schema's own objects that ``DatabaseObjectListing`` lists and the schema read does
+#: not hold, in the order their headings are drawn, each only where the inventory holds
+#: one. Each key is the ``KIND`` its database object type states.
 _COLLECTIONS = (
     ("tables", "Tables"),
     ("views", "Views"),
     ("procedures", "Procedures"),
     ("functions", "Functions"),
+    ("types", "Types"),
+    ("sequences", "Sequences"),
+    ("temps", "Temporary Tables"),
+    ("materialized_views", "Materialized Views"),
+    ("extended_statistics", "Extended Statistics"),
+    ("collations", "Collations"),
+    ("conversions", "Conversions"),
+    ("text_search_configurations", "Text Search Configurations"),
+    ("text_search_dictionaries", "Text Search Dictionaries"),
+    ("text_search_parsers", "Text Search Parsers"),
+    ("text_search_templates", "Text Search Templates"),
+    ("aggregates", "Aggregates"),
+)
+
+#: The headings a CATALOG offers, after its schemas (#3117): objects named in a catalog and
+#: in no schema. A kind named at the server is in no catalog, so is shown under none.
+_CATALOG_COLLECTIONS = (
+    ("extensions", "Extensions"),
+    ("languages", "Languages"),
+    ("access_methods", "Access Methods"),
+    ("event_triggers", "Event Triggers"),
 )
 
 
@@ -130,7 +162,7 @@ def _allowed_collections(configured: dict[str, Any]) -> set[str] | None:
     if declared is None:
         return None
     named = {str(one) for one in declared}
-    known = {kind for kind, _label in _COLLECTIONS}
+    known = {kind for kind, _label in _COLLECTIONS + _CATALOG_COLLECTIONS}
     unknown = sorted(named - known)
     if unknown:
         raise ConfigError(
@@ -196,7 +228,7 @@ class DatabaseDataObject:
     authenticates is its own definition's -- the Explorer filters on neither.
     """
 
-    def state_key(self, record: dict[str, Any]) -> str | None:
+    def state_key(self, record: dict[str, Any]) -> str | tuple[str, ...] | None:
         """What the source state this record needs is held under.
 
         A connection's snapshot serves every level beneath it, and a schema's
@@ -207,6 +239,12 @@ class DatabaseDataObject:
         same one the object was built from, already held when the object was
         reached by browsing. What it depends on is the index's answer, so a
         dependency level names no state.
+
+        Where a level can show a kind of the INVENTORY (#3117) it names a second
+        key beside that one, the connection's inventory, which the catalog, every
+        schema and every object share: the traversal holds it once for the reader
+        and hands this level both, in the order named here. A level that cannot
+        show one names the single key it always did.
         """
         configured = dict(record.get("tree_configuration") or {})
         connection = str(configured.get("connection") or "")
@@ -216,20 +254,51 @@ class DatabaseDataObject:
         if not connection:
             return None
         if not schema:
-            return f"database:{connection}"
-        catalog = str(configured.get("catalog") or "")
-        return f"database:{connection}:{catalog}:{schema}"
+            key = f"database:{connection}"
+        else:
+            catalog = str(configured.get("catalog") or "")
+            key = f"database:{connection}:{catalog}:{schema}"
+        if not self._shows_inventory(configured):
+            return key
+        return (key, f"{_INVENTORY_KEY}{connection}")
 
-    def state(self, ctx: Any, record: dict[str, Any]) -> Any:
+    def _shows_inventory(self, configured: dict[str, Any]) -> bool:
+        """Whether this level can draw a kind the inventory holds (#3117).
+
+        A root restricted to kinds the schema read holds -- ``allowed_collections``
+        naming none of the inventory's -- draws none, so it is answered as it always
+        was and reads no inventory. Otherwise every level beneath the connection can;
+        the connection itself only where its catalog may not be drawn, which is the
+        Connections tree's (a provider is declared) and not the shape that presents
+        one collection beneath each schema.
+        """
+        allowed = _allowed_collections(configured)
+        if allowed is not None and not allowed & _INVENTORY_COLLECTIONS:
+            return False
+        if any(configured.get(level) for level in ("schema", "catalog", "collection", "object")):
+            return True
+        return bool(configured.get("provider")) and not _objects_under_schema(configured)
+
+    def state(self, ctx: Any, record: dict[str, Any], key: str | None = None) -> Any:
         """Read whatever this record's level is answered from.
 
-        The connection's snapshot, or one schema's objects. Read here because
-        reading is this object's business; held by the projection because
+        The connection's snapshot, or one schema's objects -- or, where the traversal
+        asks for the inventory's key (#3117), the connection's inventory. Read here
+        because reading is this object's business; held by the projection because
         surviving between requests is not.
+
+        An inventory the provider cannot list is read as holding nothing, and held
+        so it is asked once: no heading is drawn over it, and nothing is claimed.
         """
         configured = dict(record.get("tree_configuration") or {})
         connection = str(configured.get("connection") or "")
         schema = str(configured.get("schema") or "")
+        if key is not None and str(key).startswith(_INVENTORY_KEY):
+            inventory = load_database_inventory(ctx, connection)
+            if inventory is None:
+                _logger.debug("Connection %s lists no inventory", connection)
+                return {}
+            return inventory
         if not schema:
             return connection_snapshot(ctx, connection)
         # The schema's objects, and nothing beside them: the kinds are the
@@ -261,6 +330,9 @@ class DatabaseDataObject:
         collection = str(configured.get("collection") or "")
         schema = str(configured.get("schema") or "")
         catalog = str(configured.get("catalog") or "")
+        # A level that can show an inventory kind is handed two states (#3117): the one
+        # it always read, and the connection's inventory. Every other level one.
+        state, inventory = state if isinstance(state, tuple) else (state, None)
 
         # THE CONNECTIONS LEVELS (#1624): a record naming no connection stands above
         # every connection -- the providers of the connections this context may
@@ -277,14 +349,19 @@ class DatabaseDataObject:
         if configured.get("object"):
             structure = str(configured.get("structure") or "")
             if structure:
-                return self._structure(configured, state, structure)
+                return self._structure(configured, state, structure, inventory)
             relationship = str(configured.get("relationship") or "")
             if not relationship:
                 # What the object is made of, then what it depends on and
-                # what uses it -- the latter exactly as before.
+                # what uses it -- the latter exactly as before. A kind only the
+                # inventory holds is in no dependency index, so it is offered none:
+                # a reading of "not indexed" beneath it would claim a child that is
+                # not held (#3117).
+                held_by_index = _COLLECTION_OF.get(
+                    str(configured.get("object_type") or "")) not in _INVENTORY_COLLECTIONS
                 return (
-                    self._structure_headings(configured, state)
-                    + self._relationships(ctx, configured)
+                    self._structure_headings(configured, state, inventory)
+                    + (self._relationships(ctx, configured) if held_by_index else [])
                 )
             results = str(configured.get("results") or "")
             if results == "code":
@@ -293,7 +370,7 @@ class DatabaseDataObject:
                 return self._related(ctx, configured, relationship)
             return self._result_groups(ctx, configured, relationship)
         if collection:
-            return self._objects(configured, state, collection)
+            return self._members(configured, state, inventory, collection)
         # WHICH LEVELS ARE DRAWN, asked once and answered for both branches
         # below. A root presenting the alternate shape skips the two levels
         # that would each hold exactly one thing -- the connection's single
@@ -301,19 +378,24 @@ class DatabaseDataObject:
         beneath_schema = _objects_under_schema(configured)
         if schema:
             if beneath_schema:
-                return self._schema_objects(configured, state, beneath_schema)
-            return self._collections(configured, state)
+                return self._schema_objects(configured, state, beneath_schema, inventory)
+            return self._collections(configured, state, inventory)
         if catalog:
-            return self._schemas(configured, state, catalog)
+            return (self._schemas(configured, state, catalog, inventory)
+                    + self._catalog_collections(configured, inventory, catalog))
         # A connection beneath Connections > provider that reports one catalog
         # (#1624): that level would hold exactly one thing, so it is removed as the
         # alternate shape removes it. Several catalogs are each drawn as before.
-        one_catalog = (bool(configured.get("provider"))
-                       and len((state or {}).get("catalogs") or []) == 1)
+        catalogs = (state or {}).get("catalogs") or []
+        one_catalog = bool(configured.get("provider")) and len(catalogs) == 1
         if beneath_schema or one_catalog:
             # Every schema the connection reported, which is its one catalog's:
-            # the level is removed, not summarized.
-            return self._schemas(configured, state)
+            # the level is removed, not summarized. The catalog's own kinds go with
+            # it, naming that catalog -- except where one collection is presented
+            # beneath each schema, which draws nothing else.
+            elided = [] if beneath_schema else self._catalog_collections(
+                configured, inventory, str(catalogs[0].get("name") or ""))
+            return self._schemas(configured, state, "", inventory) + elided
         return self._catalogs(configured, state)
 
     # -- one level each ---------------------------------------------------------
@@ -381,6 +463,7 @@ class DatabaseDataObject:
         configured: dict[str, Any],
         state: Any,
         catalog: str = "",
+        inventory: Any = None,
     ) -> list[dict[str, Any]]:
         """The schemas recorded under one catalog, or under the connection's.
 
@@ -402,7 +485,11 @@ class DatabaseDataObject:
                 Empty means every schema the connection reported -- which is
                 that one catalog's, since ``DatabaseSchema.list`` answers
                 with the single database a connection is attached to.
+            inventory: The connection's inventory, where one was read (#3117). The
+                schema listing stays the boundary of what is drawn; the inventory's
+                own schemas are compared with it and a disagreement is reported.
         """
+        self._report_schemas(state, inventory, catalog)
         return [
             {
                 **self._branch(
@@ -434,6 +521,7 @@ class DatabaseDataObject:
         configured: dict[str, Any],
         state: Any,
         collection: str,
+        inventory: Any = None,
     ) -> list[dict[str, Any]]:
         """One collection's objects, standing directly beneath their schema.
 
@@ -446,15 +534,132 @@ class DatabaseDataObject:
         yields no heading in ``_collections``: configuration narrows what the
         schema holds and can never add to it, whichever shape is being drawn.
         """
-        return self._objects({**configured, "collection": collection}, state, collection)
+        return self._members(
+            {**configured, "collection": collection}, state, inventory, collection)
 
-    def _collections(self, configured: dict[str, Any], state: Any) -> list[dict[str, Any]]:
+    def _members(
+        self, configured: dict[str, Any], state: Any, inventory: Any, collection: str,
+    ) -> list[dict[str, Any]]:
+        """One collection's members: the schema read's, or the inventory's (#3117).
+
+        Which of the two answers is the kind's: every other kind is the inventory's;
+        the four the schema read holds are the schema read's, then whatever only the
+        inventory states of them, and any disagreement between the two is reported.
+        """
+        if collection in _INVENTORY_COLLECTIONS:
+            return self._inventory_objects(configured, inventory, collection)
+        self._report(
+            state, inventory, collection, str(configured.get("catalog") or ""),
+            str(configured.get("schema") or ""))
+        return self._objects(configured, state, collection, inventory)
+
+    def _held_entries(
+        self, state: Any, inventory: Any, collection: str, catalog: str, schema: str,
+    ) -> list[dict[str, Any]]:
+        """Every object of one kind a schema holds, the two reads reconciled (#3117).
+
+        An inventory-only kind is the inventory's. Of the four the schema read holds,
+        the schema read's objects are kept as they were read -- the richer read -- and
+        the objects only the inventory states are added, each told apart by its complete
+        identity within the catalog and schema it states: its name, and its signature
+        where it has one. An object both reads state is one node, the schema read's.
+        Each read is carried once by typed identity, and the whole collection is then
+        ordered as one: by name ignoring case, the exact name, then the identity. Where no
+        inventory was read, the schema read's order is its own. An object is only ever
+        drawn under a schema the connection listed, and only where its kind is admitted:
+        this answers for one such place.
+        """
+        if collection in _INVENTORY_COLLECTIONS:
+            return self._inventory_entries(
+                inventory, collection, catalog, None if collection in _CATALOG_KINDS else schema)
+        read = _resolved(list((state or {}).get(collection) or []))[0]
+        if not inventory or collection not in _MEMBER_TYPE:
+            return read
+        known = {_typed(one) for one in read}
+        added = [one for one in self._inventory_entries(inventory, collection, catalog, schema)
+                 if _typed(one) not in known]
+        return _by_identity(read + added)
+
+    def _report(
+        self, state: Any, inventory: Any, collection: str, catalog: str, schema: str,
+    ) -> None:
+        """Say where the schema read and the inventory disagree about one kind (#3117).
+
+        Nothing is dropped for it: the objects of both are drawn, and the disagreement
+        is said, so a stale read is seen rather than silently merged. Said only where
+        both reads were made -- an unavailable or empty inventory contradicts nothing
+        -- and, of what the schema read holds that the inventory does not list, only
+        for a schema the inventory states something of.
+        """
+        if not inventory:
+            return
+        _say_repeats(f"Schema read of {catalog}.{schema}", collection,
+                     _resolved(list((state or {}).get(collection) or []))[1])
+        read = {_typed(one) for one in (state or {}).get(collection) or []}
+        stated = {_typed(one) for one in self._inventory_entries(
+            inventory, collection, catalog, schema)}
+        for name, signature in sorted(stated - read):
+            _logger.warning(
+                "Inventory lists %s %s.%s%s that the schema read of %s.%s does not hold; "
+                "it is drawn", collection, schema, name, f"({signature})" if signature else "",
+                catalog, schema)
+        if self._inventory_states(inventory, catalog, schema):
+            for name, signature in sorted(read - stated):
+                _logger.warning(
+                    "Schema read of %s.%s holds %s %s%s that the inventory does not list; "
+                    "it is drawn", catalog, schema, collection, name,
+                    f"({signature})" if signature else "")
+        if collection == "tables":
+            tables = {name for name, _signature in read | stated}
+            views = {_typed(one)[0] for one in self._held_entries(
+                state, inventory, "views", catalog, schema)}
+            for name in sorted(tables & views):
+                _logger.warning(
+                    "%s.%s is stated as both a table and a view; both are drawn", schema, name)
+
+    def _inventory_states(self, inventory: Any, catalog: str, schema: str) -> bool:
+        """Whether the inventory lists any object in this schema: it knows the schema."""
+        return any(
+            str((one.get("identity") or {}).get("catalog") or "") == catalog
+            and str((one.get("identity") or {}).get("schema") or "") == schema
+            for kind, entries in (inventory or {}).items() if kind != "schemas"
+            for one in entries
+        )
+
+    def _report_schemas(self, state: Any, inventory: Any, catalog: str) -> None:
+        """Say where the connection's schema listing and the inventory's schemas differ.
+
+        The listing is the boundary of what is drawn -- the inventory never adds a
+        schema -- so a schema only the inventory states is said and not drawn.
+        """
+        if not (inventory or {}).get("schemas"):
+            return
+        listed = {str(one.get("name") or "") for one in (state or {}).get("schemas") or []
+                  if not catalog or str(one.get("catalog") or "") == catalog}
+        stated = {
+            str((one.get("identity") or {}).get("schema") or one.get("name") or "")
+            for one in inventory["schemas"]
+            if not catalog or str((one.get("identity") or {}).get("catalog") or "") == catalog
+        }
+        for name in sorted(stated - listed):
+            _logger.warning(
+                "Inventory lists schema %s that the connection's schema listing does not "
+                "hold; it is not drawn", name)
+        for name in sorted(listed - stated):
+            _logger.warning(
+                "Connection lists schema %s that the inventory does not; it is drawn", name)
+
+    def _collections(
+        self, configured: dict[str, Any], state: Any, inventory: Any = None,
+    ) -> list[dict[str, Any]]:
         """The collections one schema offers.
 
         The kinds are the canonical object types -- tables, views, procedures,
         functions -- and a kind appears when the schema read holds one
         (backlog 720). No provider capability is asked: what a provider cannot
-        hold, its schema read holds none of.
+        hold, its schema read holds none of. After them come the kinds the
+        INVENTORY holds for this schema (#3117), in their declared order, on
+        the same terms: a kind appears when its read holds one.
 
         ``allowed_collections`` NARROWS that answer where a root declares one.
         It is a restriction and never a grant: a kind the schema holds none of
@@ -470,35 +675,127 @@ class DatabaseDataObject:
                 than rendering a tree quietly missing a level.
         """
         allowed = _allowed_collections(configured)
+        catalog = str(configured.get("catalog") or "")
+        schema = str(configured.get("schema") or "")
         made: list[dict[str, Any]] = []
         for kind, label in _COLLECTIONS:
             if allowed is not None and kind not in allowed:
                 continue
-            # The schema's snapshot is what this heading's children are read
-            # from, so a kind it holds none of would be a folder that opens on
+            # The read a kind is answered from is what this heading's children are
+            # read from, so a kind it holds none of would be a folder that opens on
             # nothing.
-            if not (state or {}).get(kind):
+            if not self._held_entries(state, inventory, kind, catalog, schema):
                 continue
             made.append(self._branch(
                 label, {**configured, "collection": kind}, kind,
             ))
         return made
 
+    def _catalog_collections(
+        self, configured: dict[str, Any], inventory: Any, catalog: str,
+    ) -> list[dict[str, Any]]:
+        """The collections one catalog offers beside its schemas (#3117).
+
+        Objects named in a catalog and in no schema: extensions, languages,
+        access methods and event triggers, each only where the inventory holds
+        one the catalog states. The heading names its catalog, so it is the same
+        whether the catalog level is drawn or removed. A connection with no
+        catalog has none to offer: what is named at the server is the server's
+        and is never drawn beneath a catalog.
+        """
+        if not catalog:
+            return []
+        allowed = _allowed_collections(configured)
+        return [
+            self._branch(label, {**configured, "catalog": catalog, "collection": kind}, kind)
+            for kind, label in _CATALOG_COLLECTIONS
+            if (allowed is None or kind in allowed)
+            and self._inventory_entries(inventory, kind, catalog)
+        ]
+
+    def _inventory_entries(
+        self, inventory: Any, kind: str, catalog: str, schema: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """The inventory's objects of one kind that sit where they are asked for (#3117).
+
+        An object is placed by what its own identity states -- its catalog, and for a
+        schema's objects its schema -- never by where it was reached from, so an object
+        of another catalog or schema is never relabelled as this one's. ``schema`` None
+        asks for the catalog's own.
+        """
+        return [
+            entry for entry in (inventory or {}).get(kind) or []
+            if str((entry.get("identity") or {}).get("catalog") or "") == catalog
+            and (schema is None
+                 or str((entry.get("identity") or {}).get("schema") or "") == schema)
+        ]
+
+    def _inventory_objects(
+        self, configured: dict[str, Any], inventory: Any, collection: str,
+    ) -> list[dict[str, Any]]:
+        """One inventory kind's members, as they are listed (#3117).
+
+        A materialized view is a relation, so it is built as one -- and offers what
+        is attached to it. Every other member is shown and nothing more: no panel,
+        action or selection exists for it, so none is declared (``_leaf``).
+        """
+        catalog = str(configured.get("catalog") or "")
+        schema = None if collection in _CATALOG_KINDS else str(configured.get("schema") or "")
+        entries = _by_identity(self._inventory_entries(inventory, collection, catalog, schema))
+        if collection == "materialized_views":
+            return [self._relation_record(configured, entry, collection, inventory)
+                    for entry in entries]
+        return [
+            self._leaf(self._inventory_label(entry, collection), _INVENTORY_MEMBER_TYPE[collection],
+                       entry.get("subject_reference"))
+            for entry in entries
+        ]
+
+    def _inventory_label(self, entry: dict[str, Any], collection: str) -> str:
+        """What one inventory member reads as: its name, and for an aggregate its signature.
+
+        Two aggregates share a name and differ only in their arguments, which are part
+        of their identity, so the label states them: ``tally(int)``. Every other kind
+        is told by its name.
+        """
+        label = self._object_label(entry)
+        signature = str((entry.get("identity") or {}).get("signature") or "")
+        return f"{label}({signature})" if collection == "aggregates" and signature else label
+
+    def _relation_record(
+        self, configured: dict[str, Any], entry: dict[str, Any], collection: str,
+        inventory: Any,
+    ) -> dict[str, Any]:
+        """A relation only the inventory holds, claiming the children it holds and no more.
+
+        It is built as any object is, but nothing indexes it for what it depends on, so
+        it opens into what is attached to it and into nothing else: whether it has
+        children is whether any are held.
+        """
+        record = self._object_record(configured, entry, collection)
+        record["has_children"] = bool(
+            self._structure_headings(record["tree_configuration"], None, inventory))
+        return record
+
     def _objects(
         self,
         configured: dict[str, Any],
         state: Any,
         collection: str,
+        inventory: Any = None,
     ) -> list[dict[str, Any]]:
         """One collection's objects, as they were constructed.
 
         A relation arrives already declaring what clicking it means and holding
         the authorization for it. Both are carried exactly as they came: this
-        signs nothing and names no action of its own.
+        signs nothing and names no action of its own. After the schema read's come
+        the objects only the inventory states of the kind (#3117).
         """
         return [
             self._object_record(configured, entry, collection)
-            for entry in (state or {}).get(collection) or []
+            for entry in self._held_entries(
+                state, inventory, collection, str(configured.get("catalog") or ""),
+                str(configured.get("schema") or ""))
         ]
 
     def _object_record(
@@ -519,7 +816,7 @@ class DatabaseDataObject:
         return {
             "row_type": "node",
             "source_id": self._addressed(configured, entry, collection),
-            "node_type": _MEMBER_TYPE.get(collection, collection),
+            "node_type": _member_type(collection),
             "label": self._object_label(entry) + suffix,
             # No longer terminal: an object offers what it depends on and what
             # uses it, both answered from the index.
@@ -540,30 +837,199 @@ class DatabaseDataObject:
     # -- what an object is made of ----------------------------------------------
 
     def _structured(
-        self, configured: dict[str, Any], state: Any,
+        self, configured: dict[str, Any], state: Any, inventory: Any = None,
     ) -> dict[str, Any] | None:
         """The object's own entry in its schema's read, or None where it has none.
 
         Found by the identity the object carries, signature included, in the
-        same read the object itself was built from.
+        same read the object itself was built from -- or, for a kind only the
+        inventory holds (a materialized view), in the inventory's. What the
+        inventory attaches to it (#3117) is then added to the entry.
         """
         object_type = str(configured.get("object_type") or "")
         collection = _COLLECTION_OF.get(object_type, object_type)
-        return self._entry_for(
-            state,
-            collection,
-            str(configured.get("object") or ""),
-            str(configured.get("signature") or ""),
-        )
+        name = str(configured.get("object") or "")
+        signature = str(configured.get("signature") or "")
+        catalog = str(configured.get("catalog") or "")
+        schema = str(configured.get("schema") or "")
+        entry = self._entry_for(
+            {collection: self._held_entries(state, inventory, collection, catalog, schema)},
+            collection, name, signature)
+        if entry is None:
+            return None
+        if collection not in _RELATION_KINDS:
+            # A routine is not a relation: what the inventory attaches to a relation of its
+            # name is not attached to it, whatever the two share (#3117 review).
+            return entry
+        if not inventory or self._owner_kind(
+                state, inventory, catalog, schema, name) != collection:
+            # What the inventory attaches belongs to one relation: the kind it states the
+            # relation as. A relation of the same name read as another kind is not it, and
+            # an inventory that is empty or unavailable attaches nothing. What the schema
+            # read itself holds is reconciled all the same: its contradictions are said
+            # and settled whether or not an inventory is there to add to it.
+            return self._with_attached(entry, None, catalog, schema, name)
+        return self._with_attached(entry, inventory, catalog, schema, name)
+
+    def _owner_kind(
+        self, state: Any, inventory: Any, catalog: str, schema: str, name: str,
+    ) -> str | None:
+        """The one kind of relation that owns what the inventory attaches to this name (#3117).
+
+        A child states its table's name and not its kind, so the owner is the kind the
+        inventory itself states the relation as; where the inventory does not list the
+        relation, the kind the schema read holds it as. Where that is more than one kind
+        the owner is ambiguous: it is said, and the child is attached to none of them
+        rather than to every one.
+        """
+        stated = sorted(
+            kind for kind in _RELATION_KINDS
+            if any(_typed(one)[0] == name
+                   for one in self._inventory_entries(inventory, kind, catalog, schema)))
+        kinds = stated or sorted(
+            kind for kind in ("tables", "views")
+            if any(_typed(one)[0] == name for one in (state or {}).get(kind) or []))
+        if len(kinds) == 1:
+            return kinds[0]
+        if kinds:
+            _logger.warning(
+                "%s.%s is stated as %s by %s; the owner of what is attached to it is "
+                "ambiguous, so none is attached", schema, name, " and ".join(kinds),
+                "the inventory" if stated else "the schema read")
+        return None
+
+    def _with_attached(
+        self, entry: dict[str, Any], inventory: Any, catalog: str, schema: str, name: str,
+    ) -> dict[str, Any]:
+        """The object's entry, with what the inventory attaches to it (#3117).
+
+        Its triggers, rules and policies, and the indexes, keys and constraints the
+        inventory lists for it. A child is its table and its name, so the same name is the
+        same child: each read is carried once, a contradiction between repeated definitions
+        is said and settled the same way whatever order they came in, and where the two
+        reads state one child the schema read's -- the richer read -- is kept. A constraint
+        is looked for across the groups it is listed in -- primary key, foreign keys, other
+        constraints -- because a table has one constraint of a name whatever its kind:
+        where the reads state it as two kinds, or state a key's columns or a foreign key's
+        target differently, the disagreement is said and the schema read's is drawn. A
+        constraint of a kind no group names stays out of every group, which is what
+        ``_constraint_groups`` makes of it.
+        """
+        where = f"Schema read of {schema}.{name}"
+
+        def attached(kind: str) -> list[dict[str, Any]]:
+            """The inventory's objects of one kind that belong to this relation."""
+            return _resolved([
+                one for one in self._inventory_entries(inventory, kind, catalog, schema)
+                if (one.get("identity") or {}).get("table") == name
+            ])[0]
+
+        def read(key: str) -> list[dict[str, Any]]:
+            """The object's own list of one kind, each child once."""
+            kept, repeats = _resolved(list(entry.get(key) or []))
+            _say_repeats(where, key, repeats)
+            return kept
+
+        indexes = read("indexes")
+        known_indexes = {_typed(one)[0]: one for one in indexes}
+        for one in _by_identity(attached("indexes")):
+            held = known_indexes.get(_typed(one)[0])
+            if held is None:
+                indexes.append(one)
+            else:
+                self._report_differences("index", schema, name, held, one)
+
+        read_key = entry.get("primary_key")
+        groups: dict[str, list[dict[str, Any]]] = {
+            "primary_key": [read_key] if read_key else [],
+            "foreign_keys": read("foreign_keys"),
+            "constraints": read("constraints"),
+        }
+        owners: dict[str, tuple[str, dict[str, Any]]] = {}
+        for group, held_ones in groups.items():
+            for one in held_ones:
+                kind = _constraint_kind(group, one)
+                known = owners.setdefault(_typed(one)[0], (kind, one))
+                if known[0] != kind:
+                    _logger.warning(
+                        "%s states constraint %s as %s and as %s; both are drawn", where,
+                        _typed(one)[0], known[0], kind)
+        for stated_kind, group in (("primary_keys", "primary_key"),
+                                   ("foreign_keys", "foreign_keys"),
+                                   ("constraints", "constraints")):
+            for one in _by_identity(attached(stated_kind)):
+                self._admit_constraint(groups, owners, group, one, where, (schema, name))
+        return {
+            **entry,
+            "indexes": indexes,
+            "foreign_keys": groups["foreign_keys"],
+            "constraints": groups["constraints"],
+            "primary_key": next(iter(groups["primary_key"]), None),
+            "triggers": attached("triggers"),
+            "rules": attached("rules"),
+            "policies": attached("policies"),
+        }
+
+    def _admit_constraint(
+        self, groups: dict[str, list[dict[str, Any]]],
+        owners: dict[str, tuple[str, dict[str, Any]]], group: str, one: dict[str, Any],
+        where: str, owner: tuple[str, str],
+    ) -> None:
+        """Add one inventory constraint where the table holds none of its name.
+
+        Where it holds one -- the schema read's, or one the inventory stated before this
+        in the order primary key, foreign keys, other constraints -- the held one stays.
+        Said when the two are of different kinds, or state different columns or targets.
+        """
+        name, kind = _typed(one)[0], _constraint_kind(group, one)
+        if group == "primary_key" and groups["primary_key"]:
+            held = groups["primary_key"][0]
+            if _typed(held)[0] != name:
+                _logger.warning(
+                    "%s states primary key %s and the inventory %s; the first is drawn",
+                    where, _typed(held)[0], name)
+            else:
+                self._report_differences("primary key", *owner, held, one)
+            return
+        known = owners.get(name)
+        if known is None:
+            owners[name] = (kind, one)
+            groups[group].append(one)
+        elif known[0] != kind:
+            _logger.warning(
+                "%s states constraint %s as %s and the inventory as %s; the first is drawn",
+                where, name, known[0], kind)
+        else:
+            self._report_differences(kind, *owner, known[1], one)
+
+    def _report_differences(
+        self, kind: str, schema: str, table: str, held: dict[str, Any], stated: dict[str, Any],
+    ) -> None:
+        """Say what two reads state differently of one child, where both state it.
+
+        What only one read states is not a difference: the inventory lists children without
+        their columns, and that is not a disagreement with a read that has them.
+        """
+        differing = [
+            f"{field} {_shown(held[field])} against {_shown(stated[field])}"
+            for field in ("columns", "referenced_schema", "referenced_table",
+                          "referenced_columns")
+            if held.get(field) and stated.get(field) and held[field] != stated[field]
+        ]
+        if differing:
+            _logger.warning(
+                "Schema read of %s.%s and the inventory state %s %s differently (%s); the "
+                "schema read's is drawn", schema, table, kind, _typed(held)[0],
+                "; ".join(differing))
 
     def _structure_headings(
-        self, configured: dict[str, Any], state: Any,
+        self, configured: dict[str, Any], state: Any, inventory: Any = None,
     ) -> list[dict[str, Any]]:
         """The structural collections this object has, each only where non-empty.
 
         A heading over nothing would claim children the object does not have.
         """
-        entry = self._structured(configured, state)
+        entry = self._structured(configured, state, inventory)
         if entry is None:
             return []
         present = {
@@ -571,6 +1037,9 @@ class DatabaseDataObject:
             "parameters": bool(entry.get("parameters")),
             "indexes": bool(entry.get("indexes")),
             "constraints": any(self._constraint_groups(entry).values()),
+            "triggers": bool(entry.get("triggers")),
+            "rules": bool(entry.get("rules")),
+            "policies": bool(entry.get("policies")),
         }
         return [
             self._branch(label, {**configured, "structure": key}, node_type)
@@ -579,7 +1048,7 @@ class DatabaseDataObject:
         ]
 
     def _structure(
-        self, configured: dict[str, Any], state: Any, structure: str,
+        self, configured: dict[str, Any], state: Any, structure: str, inventory: Any = None,
     ) -> list[dict[str, Any]]:
         """One structural level beneath an object.
 
@@ -587,8 +1056,14 @@ class DatabaseDataObject:
         Everything else listed by name is listed ignoring case, with
         the raw name settling a tie.
         """
-        entry = self._structured(configured, state) or {}
+        entry = self._structured(configured, state, inventory) or {}
         groups = self._constraint_groups(entry)
+        if structure in _ATTACHED_MEMBER_TYPE:
+            return [
+                self._leaf(str(one.get("name") or ""), _ATTACHED_MEMBER_TYPE[structure],
+                           one.get("subject_reference"))
+                for one in _by_name(entry.get(structure) or [])
+            ]
         if structure == "parameters":
             parameters = sorted(
                 entry.get("parameters") or [], key=lambda one: int(one.get("ordinal") or 0),
@@ -651,16 +1126,26 @@ class DatabaseDataObject:
         if group == "checks":
             return str(one.get("name") or "")
         if group == "foreign_keys":
-            target = (
-                f"{one.get('referenced_schema') or ''}.{one.get('referenced_table') or ''}"
-                f"({', '.join(one.get('referenced_columns') or [])})"
-            )
+            table = str(one.get("referenced_table") or "")
+            if not table:
+                return self._named_columns(one)
+            schema = str(one.get("referenced_schema") or "")
+            target = f"{schema}.{table}" if schema else table
+            referenced = [str(column) for column in one.get("referenced_columns") or []]
+            if referenced:
+                target = f"{target}({', '.join(referenced)})"
             return f"{self._named_columns(one)} → {target}"
         return self._named_columns(one)
 
     def _named_columns(self, one: dict[str, Any]) -> str:
-        """A name and the columns it covers, as `name (a, b)`."""
-        return f"{one.get('name') or ''} ({', '.join(one.get('columns') or [])})"
+        """A name and the columns it covers, as `name (a, b)`; the name alone where none are held.
+
+        An object the inventory lists states no columns, and a label claiming it covers
+        none -- ``name ()`` -- would say what the read did not (#3117 review).
+        """
+        name = str(one.get("name") or "")
+        columns = [str(column) for column in one.get("columns") or []]
+        return f"{name} ({', '.join(columns)})" if columns else name
 
     def _leaf(self, label: str, node_type: str,
               reference: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -949,13 +1434,19 @@ class DatabaseDataObject:
     def _addressed(
         self, configured: dict[str, Any], entry: dict[str, Any], collection: str,
     ) -> dict[str, Any]:
-        """How one object is addressed once it owns what is beneath it."""
+        """How one object is addressed once it owns what is beneath it.
+
+        A root's restriction is carried on, where it declares one: what the root may draw
+        is as true beneath an object as above it, and an object that forgot it would draw
+        what the root was declared not to (#3117).
+        """
         identity = dict(entry.get("identity") or {})
         return {
-            **{k: v for k, v in configured.items() if k in ("connection", "catalog")},
+            **{k: v for k, v in configured.items()
+               if k in ("connection", "catalog", ALLOWED_COLLECTIONS)},
             "schema": str(configured.get("schema") or ""),
             "object": str(identity.get("name") or entry.get("name") or ""),
-            "object_type": _MEMBER_TYPE.get(collection, collection),
+            "object_type": _member_type(collection),
             "signature": str(identity.get("signature") or ""),
         }
 
@@ -1032,10 +1523,12 @@ _BRIDGE_INSTALLATION_TYPE = "bridge_installation_group"
 _INDEX_STATUS_TYPE = "index_status"
 
 #: Which collection an object type belongs to. The reverse of _MEMBER_TYPE, which
-#: maps the collection to the member.
+#: maps the collection to the member. A materialized view is the one inventory kind
+#: that is itself a relation, so the one that can be reached as an object.
 _COLLECTION_OF = {
     "table": "tables", "view": "views",
     "procedure": "procedures", "function": "functions",
+    "materialized_view": "materialized_views",
 }
 
 #: What each level *is*. The plural names the heading, the singular one of its
@@ -1061,7 +1554,60 @@ _STRUCTURES = (
     ("parameters", "Parameters", "parameter_group"),
     ("indexes", "Indexes", "index_group"),
     ("constraints", "Constraints", "constraint_group"),
+    # What the inventory attaches to a relation (#3117). Rules are named for what they are
+    # -- a rewrite rule -- because the development rules already own the node type `rules`.
+    ("triggers", "Triggers", "triggers"),
+    ("rules", "Rules", "rewrite_rules"),
+    ("policies", "Policies", "policies"),
 )
+
+#: What one member of each INVENTORY kind is (#3117): the singular of its heading, which is
+#: its own node type and so carries its own icon alias. The heading's node type is the kind.
+_INVENTORY_MEMBER_TYPE = {
+    "types": "type",
+    "sequences": "sequence",
+    "temps": "temporary_table",
+    "materialized_views": "materialized_view",
+    "extended_statistics": "extended_statistic",
+    "collations": "collation",
+    "conversions": "conversion",
+    "text_search_configurations": "text_search_configuration",
+    "text_search_dictionaries": "text_search_dictionary",
+    "text_search_parsers": "text_search_parser",
+    "text_search_templates": "text_search_template",
+    "aggregates": "aggregate",
+    "extensions": "extension",
+    "languages": "language",
+    "access_methods": "access_method",
+    "event_triggers": "event_trigger",
+}
+
+#: What one object attached to a relation is, by the structure heading it hangs from.
+_ATTACHED_MEMBER_TYPE = {"triggers": "trigger", "rules": "rewrite_rule", "policies": "policy"}
+
+#: The kinds only the inventory holds: every collection the schema read does not.
+_INVENTORY_COLLECTIONS = frozenset(
+    kind for kind, _label in _COLLECTIONS + _CATALOG_COLLECTIONS if kind not in _MEMBER_TYPE)
+
+#: The kinds that are relations: the only owners of indexes, keys, constraints, triggers,
+#: rules and policies (#3117). A routine of the same name owns none of them.
+_RELATION_KINDS = frozenset({"tables", "views", "materialized_views"})
+
+#: The inventory kinds a catalog holds beside its schemas.
+_CATALOG_KINDS = frozenset(kind for kind, _label in _CATALOG_COLLECTIONS)
+
+#: Every node type this feeder emits for the inventory (#3117): the headings, then what hangs
+#: beneath them. Each is declared in ``tree.node_type`` and aliased in the Console's icons.
+INVENTORY_NODE_TYPES: tuple[str, ...] = (
+    tuple(kind for kind, _label in _COLLECTIONS + _CATALOG_COLLECTIONS
+          if kind in _INVENTORY_COLLECTIONS)
+    + tuple(node_type for _key, _label, node_type in _STRUCTURES[4:])
+    + tuple(_INVENTORY_MEMBER_TYPE.values())
+    + tuple(_ATTACHED_MEMBER_TYPE.values())
+)
+
+#: What the traversal holds the connection's inventory under, beside its other reads.
+_INVENTORY_KEY = "inventory:"
 
 #: The groups beneath Constraints, in their stated order: (key, label, node type).
 _CONSTRAINT_GROUPS = (
@@ -1085,6 +1631,111 @@ def _by_name(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(entries, key=lambda one: (
         str(one.get("name") or "").casefold(), str(one.get("name") or ""),
     ))
+
+
+def _typed(entry: dict[str, Any]) -> tuple[str, str]:
+    """What names one object within its schema: its name, and its signature where it has one.
+
+    The catalog and schema are the place the object is looked for in, so within that place
+    these two are its complete identity; two overloads differ only in the second.
+    """
+    identity = dict(entry.get("identity") or {})
+    return (str(identity.get("name") or entry.get("name") or ""),
+            str(identity.get("signature") or ""))
+
+
+def _by_identity(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Entries by name ignoring case, the raw name settling a tie, then the identity (#3117).
+
+    Two objects may share a name -- two overloads, two aggregates differing in their
+    arguments -- and differ only in what their identity states, which is then what settles
+    their order: its signature first, then the rest of it. Read from the identity, so an
+    object of either read is ordered by the same answer.
+    """
+    def order(one: dict[str, Any]) -> tuple[Any, ...]:
+        name, signature = _typed(one)
+        return (name.casefold(), name, signature, tuple(sorted(
+            (str(part), str(value)) for part, value in (one.get("identity") or {}).items())))
+
+    return sorted(entries, key=order)
+
+
+def _constraint_kind(group: str, one: dict[str, Any]) -> str:
+    """What kind of constraint an entry is, by the group it is listed in and what it states."""
+    if group == "constraints":
+        return str(one.get("kind") or "constraint")
+    return {"primary_key": "primary_key", "foreign_keys": "foreign_key"}[group]
+
+
+def _shown(value: Any) -> str:
+    """One stated value as a message shows it."""
+    if isinstance(value, (list, tuple)):
+        return "(" + ", ".join(str(one) for one in value) + ")"
+    return str(value)
+
+
+def _named(one: dict[str, Any]) -> str:
+    """What one entry is called in a message: its name, and its signature where it has one."""
+    name, signature = _typed(one)
+    return f"{name}({signature})" if signature else name
+
+
+def _detail(one: dict[str, Any]) -> tuple[int, str]:
+    """How one of several conflicting definitions ranks: most stated first, then by content.
+
+    Content is its own canonical serialization, so the same two definitions rank the same
+    whichever order they arrived in.
+    """
+    stated = sum(1 for value in one.values() if value not in (None, "", [], {}, ()))
+    return (-stated, json.dumps(one, sort_keys=True, default=str))
+
+
+def _resolved(
+    entries: list[dict[str, Any]],
+    key: Callable[[dict[str, Any]], Any] = _typed,
+) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], int]]]:
+    """Entries carried once each by identity, and what was repeated (#3117).
+
+    An identity stated again with the same definition is a repeat. An identity stated with
+    different definitions is a contradiction: the definition with the most detail is carried,
+    then the least by content, so the choice does not depend on the order the entries came
+    in. Both are returned for the caller to say.
+
+    Returns:
+        The kept entries, in the order their identities first appeared; and, for each
+        identity stated more than once, its first entry and how many distinct definitions it
+        was stated with (one for a repeat, more for a contradiction).
+    """
+    groups: dict[Any, list[dict[str, Any]]] = {}
+    for one in entries:
+        groups.setdefault(key(one), []).append(one)
+    kept: list[dict[str, Any]] = []
+    repeats: list[tuple[dict[str, Any], int]] = []
+    for group in groups.values():
+        distinct = [one for index, one in enumerate(group) if one not in group[:index]]
+        if len(group) > 1:
+            repeats.append((group[0], len(distinct)))
+        kept.append(distinct[0] if len(distinct) == 1 else min(distinct, key=_detail))
+    return kept, repeats
+
+
+def _say_repeats(
+    where: str, kind: str, repeats: list[tuple[dict[str, Any], int]],
+    label: Callable[[dict[str, Any]], str] = _named,
+) -> None:
+    """Say what was stated more than once: a repeat, or a contradiction between definitions."""
+    for first, definitions in repeats:
+        if definitions == 1:
+            _logger.warning("%s lists %s %s twice; one node is drawn", where, kind, label(first))
+        else:
+            _logger.warning(
+                "%s lists %s %s with %d conflicting definitions; the one with the most detail "
+                "is drawn", where, kind, label(first), definitions)
+
+
+def _member_type(collection: str) -> str:
+    """What one member of a collection is: the schema read's four, else the inventory's (#3117)."""
+    return _MEMBER_TYPE.get(collection) or _INVENTORY_MEMBER_TYPE.get(collection, collection)
 
 
 def _index_control(ctx: Any) -> Any:
@@ -1235,6 +1886,100 @@ def load_database_schema(
     if schema != TREE_SCHEMA:
         return read
     return replace(read, views=tuple(_as_tree_view(view) for view in read.views))
+
+
+def load_database_inventory(ctx: Any, connection: str) -> dict[str, list[dict[str, Any]]] | None:
+    """Return what one connection's database holds beyond a schema's read (#3117).
+
+    The listing is the canonical inventory read: ``DatabaseObjectListing.read`` on the
+    connection the Explorer reads through, once, for the connection's own catalog. It is
+    never asked for another catalog, so no object is ever relabelled as another database's;
+    each object states the catalog it is in, and is placed by that.
+
+    Args:
+        ctx: Finalized installation context.
+        connection: The configured connection, by name.
+
+    Returns:
+        The objects by kind (``inventory_projection``), or None where the provider cannot
+        list its objects -- unavailable, which is not the same answer as none.
+
+    Raises:
+        ConfigError: When no connection is named.
+        DatabaseError: When the connection cannot be opened or the inventory cannot be
+            read. A failed read raises rather than returning a half-built listing.
+    """
+    named = str(connection or "").strip()
+    if not named:
+        raise ConfigError("An inventory is read on a named connection.")
+    _logger.debug("Reading inventory on connection %s", named)
+    try:
+        handle = _explorer_connection(ctx, named).handle()
+    except Exception as exc:  # noqa: BLE001 -- the database-read boundary (#1057)
+        raise DatabaseError(str(exc)) from exc
+    try:
+        listing = DatabaseObjectListing.read(handle, named)
+    except UnsupportedDatabaseCapabilityError:
+        return None
+    except Exception as exc:  # noqa: BLE001 -- the database-read boundary (#1057)
+        raise DatabaseError(str(exc)) from exc
+    # The connection is not closed: it is shared and outlives this read.
+    return inventory_projection(listing)
+
+
+def inventory_projection(listing: DatabaseObjectListing) -> dict[str, list[dict[str, Any]]]:
+    """Return one listing's objects as the projection that crosses (#3117).
+
+    Args:
+        listing: The canonical objects the inventory listed.
+
+    Returns:
+        The objects by their kind, each with the identity it states, its name, and the
+        reference it states as a subject. Nothing is parsed or built here: every value is
+        the object's own answer. A table, view or routine is stated exactly as the schema
+        read states it (``schema_projection``), so the one node built from either read is
+        built the same way; a schema is stated as what it is and no more -- the connection's
+        schema listing is what places schemas. An object listed twice under one typed
+        identity is carried once: a repeat is said as a repeat, and two different
+        definitions of one identity are said as a contradiction and settled the same way
+        whatever order they were listed in (``_resolved``).
+    """
+    listed: dict[str, list[dict[str, Any]]] = {}
+    for held in listing.objects:
+        kind = type(held).KIND
+        identity = held.identity.to_dict()
+        listed.setdefault(kind, []).append({
+            **_inventory_entry(held, kind),
+            "identity": identity,
+            "name": identity.get("name") or identity.get("schema") or "",
+            "subject_reference": held.subject_reference(),
+        })
+    projection: dict[str, list[dict[str, Any]]] = {}
+    for kind, entries in listed.items():
+        projection[kind], repeats = _resolved(entries, key=_whole_identity)
+        _say_repeats("Inventory", kind, repeats, _whole_label)
+    return projection
+
+
+def _whole_identity(one: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Everything an inventory entry's identity states: what tells one listed object apart."""
+    return tuple(sorted((str(part), str(value)) for part, value in one["identity"].items()))
+
+
+def _whole_label(one: dict[str, Any]) -> str:
+    """An inventory entry as a message names it: its identity, most general first."""
+    return ".".join(str(value) for value in one["identity"].values() if value)
+
+
+def _inventory_entry(held: Any, kind: str) -> dict[str, Any]:
+    """One listed object's own serialization, shaped as the schema read shapes its kind."""
+    if kind in ("tables", "views"):
+        return _referenced(held, _opens(held))
+    if kind in ("procedures", "functions"):
+        return _referenced(held, _addresses(held))
+    if kind == "schemas":
+        return {}
+    return held.to_dict()
 
 
 def _as_tree_view(view: DatabaseView) -> DatabaseView:
