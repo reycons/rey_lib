@@ -19,15 +19,17 @@ type-resolution path: a declared ``file_type`` wins, otherwise the suffix
 decides, and a file neither names is a plain File rather than a pretend
 DataFile.
 
-File is one entry of the file system object model (#3118). Its other classes
-are shells: each states whether it is abstract or concrete, and no identity,
-property or behaviour yet.
+File is one entry of the file system object model (#3118). FileSystemEntry is
+the instantiable base every entry shares (FS1, #3121): it holds the path
+and the repr of every entry. The other classes are shells: each states whether it
+is abstract or concrete, and no identity, property or behaviour of its own yet.
 
     FileSystemObject         abstract: anything a file system holds or is
-    ├── FileSystemEntry      abstract: one entry in a directory tree
+    ├── FileSystemEntry      instantiable base: one entry in a directory tree;
+    │   │                    holds its path and repr
     │   ├── File             (above)
-    │   ├── Directory        concrete
-    │   └── SymbolicLink     concrete
+    │   ├── Directory        concrete; inherits path and repr
+    │   └── SymbolicLink     concrete; inherits path and repr
     ├── FileSystem           concrete
     └── Volume               concrete
 
@@ -196,10 +198,29 @@ class FileSystemObject:
 
 
 class FileSystemEntry(FileSystemObject):
-    """Abstract shell (#3118): one entry in a directory tree -- a file, a directory or a link.
+    """Instantiable base (#3118; FS1, #3121): one entry in a directory tree -- a file, a
+    directory or a link.
 
-    It states no identity, property or behaviour yet.
+    It owns the path and the repr of the entry, and nothing else. The path is the lexical
+    location the entry was constructed with, kept as given: never resolved, authorized
+    or checked here, and not a unique physical identity -- one physical file can be
+    reached through more than one location. It is a plain instance attribute. Making an
+    entry touches no file system. Authorization belongs to the host, through
+    PathResolver; governance and operation recording belong to their own owners.
     """
+
+    def __init__(self, path: Path) -> None:
+        """Hold the path of the entry: ``path`` as given, converted to a ``Path``.
+
+        Args:
+            path: The location of the entry. Never resolved, authorized or checked.
+        """
+        # The location as given: no resolution, authorization or existence check.
+        self.path = Path(path)
+
+    def __repr__(self) -> str:
+        """Name the kind of entry and the entry, for a failure that has to be read."""
+        return f"{type(self).__name__}({self.path.name!r})"
 
 
 class File(FileSystemEntry):
@@ -259,7 +280,8 @@ class File(FileSystemEntry):
                 sheet, field widths. Held rather than interpreted here, so a
                 file rebuilt at a new path keeps them.
         """
-        self.path = Path(path)
+        # FileSystemEntry holds the path (FS1, #3121).
+        super().__init__(path)
         self.encoding = encoding
         self.file_manifest_id = file_manifest_id
         self.file_mutation_id = file_mutation_id
@@ -716,22 +738,20 @@ class File(FileSystemEntry):
             return "Binary file preview is not supported."
         return ""
 
-    def __repr__(self) -> str:
-        """Name the kind of file and the file, for a failure that has to be read."""
-        return f"{type(self).__name__}({self.path.name!r})"
-
 
 class Directory(FileSystemEntry):
     """Concrete shell (#3118): a directory, the entry that holds other entries.
 
-    It states no identity, property or behaviour yet.
+    It inherits its path and repr from FileSystemEntry (FS1, #3121) and states nothing of
+    its own yet.
     """
 
 
 class SymbolicLink(FileSystemEntry):
     """Concrete shell (#3118): a symbolic link, the entry that names another location.
 
-    It states no identity, property or behaviour yet.
+    It inherits its path and repr from FileSystemEntry (FS1, #3121) and states nothing of
+    its own yet.
     """
 
 
