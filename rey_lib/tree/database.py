@@ -736,8 +736,8 @@ class DatabaseDataObject:
         """One inventory kind's members, as they are listed (#3117).
 
         A materialized view is a relation, so it is built as one -- and offers what
-        is attached to it. Every other member is shown and nothing more: no panel,
-        action or selection exists for it, so none is declared (``_leaf``).
+        is attached to it. The other members are leaves. Their declared clicks
+        read the same address fields as a relation's.
         """
         catalog = str(configured.get("catalog") or "")
         schema = None if collection in _CATALOG_KINDS else str(configured.get("schema") or "")
@@ -773,6 +773,7 @@ class DatabaseDataObject:
         children is whether any are held.
         """
         record = self._object_record(configured, entry, collection)
+        record.update(self._identity(entry["subject_reference"]))
         record["has_children"] = bool(
             self._structure_headings(record["tree_configuration"], None, inventory))
         return record
@@ -1149,14 +1150,10 @@ class DatabaseDataObject:
 
     def _leaf(self, label: str, node_type: str,
               reference: dict[str, Any] | None = None) -> dict[str, Any]:
-        """One structural entry: shown, and nothing more.
-
-        It opens into nothing, cannot be selected and offers no action. Its icon is its
-        node type's (#1326). ``reference`` is the reference the part it shows states --
-        a column's, a parameter's, an index's, a key's or a constraint's (#2181).
-        """
+        """A non-expandable member. Its declared actions read its own address (#3128)."""
         return {
             "subject_reference": reference,
+            **(self._identity(reference) if reference is not None else {}),
             "row_type": "node",
             "node_type": node_type,
             "label": label,
@@ -1489,22 +1486,26 @@ class DatabaseDataObject:
         return str(entry.get("label") or identity.get("name") or "")
 
     def _identity(self, entry: dict[str, Any]) -> dict[str, Any]:
-        """What this relation is addressed by.
+        """What this object is addressed by.
 
-        The fields the schema read already holds, carried onto the record under
-        their own names. Which of them build a reference, and for which action,
-        is ``tree.node_type_action``'s answer -- this names neither.
+        The schema read and inventory supply the record fields. A subject's
+        schema is the record's schema_name, as for tables and routines.
+        The declaration in ``tree.node_type_action`` selects the fields it needs.
 
         ``ddl`` is among them because the object already has it: the schema
         reader asks the adapter for it once, when the object is built. Dropping
         it here would mean an action had to go and fetch a value the row was
         holding a moment earlier.
         """
-        return {
+        fields = {
             field: entry[field]
-            for field in ("connection", "schema_name", "name", "signature", "statement", "ddl")
+            for field in ("connection", "catalog", "schema_name", "table", "name", "signature",
+                          "scope", "statement", "ddl")
             if field in entry
         }
+        if "schema" in entry:
+            fields["schema_name"] = entry["schema"]
+        return fields
 
 
 #: The headings beneath a database object: a dependency reading (and the code
