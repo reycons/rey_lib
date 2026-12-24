@@ -566,8 +566,10 @@ def _read_documents(
     defined: set[str] = set()
     # What the producer says each defined symbol is documented as: the
     # SymbolInformation entries, kept in the producer's own order and unsplit
-    # (#3047). Never interpreted, only carried beside the definition.
-    documentation: dict[tuple[str, str], tuple[str, ...]] = {}
+    # (#3047). Never interpreted, only carried beside the definition. A document
+    # may state a symbol more than once; each statement is kept in the order it
+    # was made (#3097), and one repeated byte for byte states nothing new.
+    statements: dict[tuple[str, str], list[tuple[str, ...]]] = {}
     # Each SymbolInformation that states relationships, with its document's
     # path: the document is where the producer states them (A2).
     stated: list[tuple[str, Any]] = []
@@ -581,7 +583,10 @@ def _read_documents(
             continue
         for information in document.symbols:
             if information.documentation:
-                documentation[(path, information.symbol)] = tuple(information.documentation)
+                stated_before = statements.setdefault((path, information.symbol), [])
+                statement = tuple(information.documentation)
+                if statement not in stated_before:
+                    stated_before.append(statement)
             if information.relationships:
                 stated.append((path, information))
         declared = scip_pb2.PositionEncoding.Name(document.position_encoding)
@@ -612,6 +617,13 @@ def _read_documents(
             if occurrence.symbol_roles & _DEFINITION_ROLE:
                 defined.add(occurrence.symbol)
         read.append((path, converted, defined_locals))
+
+    # Every entry of every distinct statement, in the order stated: an entry is
+    # never joined to another, and none is dropped for being stated after one.
+    documentation: dict[tuple[str, str], tuple[str, ...]] = {
+        key: tuple(entry for statement in held for entry in statement)
+        for key, held in statements.items()
+    }
 
     evidence = SemanticEvidence()
     occurrences = 0
