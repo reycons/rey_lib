@@ -33,17 +33,11 @@ __all__ = [
     "blocked_display_reason",
     "bounded_text_preview",
     "capture_path_variables",
-    "discover_inbox_files",
-    "folder_children",
     "input_files",
     "input_tree_files",
     "is_hidden_path",
     "matched_tree_files",
     "matches_file_pattern",
-    "move_to_failed",
-    "move_to_processing",
-    "move_to_stage",
-    "move_to_success",
     "pattern_to_glob",
     "preview_file_for_display",
     "run_artifact_path",
@@ -321,44 +315,6 @@ def visible_children(folder: Path, *, order_by: str = "name") -> list[Path]:
     return children
 
 
-def folder_children(path: Path, root_path: Path | None = None) -> list[dict[str, Any]]:
-    """Return a recursive non-hidden folder tree for display or inspection."""
-    root = Path(root_path) if root_path is not None else Path(path)
-    children: list[dict[str, Any]] = []
-
-    children_iter = sorted(
-        Path(path).iterdir(),
-        key=lambda item: (item.is_file(), item.name.lower()),
-    )
-    for child in children_iter:
-        if child.name.startswith("."):
-            continue
-
-        relative_path = child.relative_to(root).as_posix()
-        if child.is_dir():
-            children.append(
-                {
-                    "type": "directory",
-                    "name": child.name,
-                    "path": str(child),
-                    "relative_path": relative_path,
-                    "file_count": len(visible_files(child)),
-                    "children": folder_children(child, root),
-                }
-            )
-        elif child.is_file():
-            children.append(
-                {
-                    "type": "file",
-                    "name": child.name,
-                    "path": str(child),
-                    "relative_path": relative_path,
-                }
-            )
-
-    return children
-
-
 def bounded_text_preview(
     path: Path | str,
     max_bytes: int,
@@ -467,71 +423,6 @@ def matches_file_pattern(
         if any(fnmatch(name, glob_pattern) for name in names):
             return True
     return False
-
-
-def discover_inbox_files(source_cfg: Any) -> list[Path]:
-    """Return files in ``source_cfg.paths.inbox_path`` matching ``file_pattern``."""
-    inbox = Path(source_cfg.paths.inbox_path).expanduser().resolve()
-    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-    Directory(inbox).create()
-    pattern = getattr(source_cfg, "file_pattern", "*")
-    return input_files(inbox, pattern)
-
-
-def move_to_processing(
-    file_path: Path,
-    source_cfg: Any,
-    *,
-    state_ctx: Any = None,
-    run_log: Any = None,
-    app: str = "",
-    pipeline: "str | None" = None,
-) -> Path:
-    """Move ``file_path`` to ``source_cfg.paths.processing_path``."""
-    return move_to_stage(file_path, source_cfg, "processing", state_ctx=state_ctx, run_log=run_log, app=app, pipeline=pipeline)
-
-
-def move_to_success(
-    file_path: Path,
-    source_cfg: Any,
-    *,
-    state_ctx: Any = None,
-    run_log: Any = None,
-    app: str = "",
-    pipeline: "str | None" = None,
-) -> Path:
-    """Move ``file_path`` to ``source_cfg.paths.success_path``."""
-    return move_to_stage(file_path, source_cfg, "success", state_ctx=state_ctx, run_log=run_log, app=app, pipeline=pipeline)
-
-
-def move_to_failed(
-    file_path: Path,
-    source_cfg: Any,
-    *,
-    state_ctx: Any = None,
-    run_log: Any = None,
-    app: str = "",
-    pipeline: "str | None" = None,
-) -> Path:
-    """Move ``file_path`` to ``source_cfg.paths.failed_path``."""
-    return move_to_stage(file_path, source_cfg, "failed", state_ctx=state_ctx, run_log=run_log, app=app, pipeline=pipeline)
-
-
-def move_to_stage(
-    file_path: Path,
-    source_cfg: Any,
-    stage: str,
-    *,
-    state_ctx: Any = None,
-    run_log: Any = None,
-    app: str = "",
-    pipeline: "str | None" = None,
-) -> Path:
-    """Move ``file_path`` to a configured stage path on ``source_cfg.paths``."""
-    dest_dir = Path(getattr(source_cfg.paths, f"{stage}_path")).expanduser().resolve()
-    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-    Directory(dest_dir).create()
-    return move_file(file_path, dest_dir, state_ctx=state_ctx, run_log=run_log, app=app, pipeline=pipeline, reason=stage)
 
 
 def _coerce_glob_patterns(pattern: str | Iterable[str]) -> list[str]:

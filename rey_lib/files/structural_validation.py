@@ -18,6 +18,7 @@ from typing import Any, Callable
 from rey_lib.encryption import sha256_text
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.files.csv import CsvReadError, parse_delimited_line
+from rey_lib.files.file import Directory
 from rey_lib.files.file_utils import read_text_file
 from rey_lib.files.primitive_file_io import atomic_write_text
 from rey_lib.profiling import normalized_header
@@ -100,7 +101,7 @@ def validate_structural_normalization_candidates(
     if control_total_scope not in {"complete", "matching"}:
         raise ConfigError("control_total_scope must be 'complete' or 'matching'.")
     validation_dir = Path(validation_dir).expanduser().resolve()
-    validation_dir.mkdir(parents=True, exist_ok=True)
+    Directory(validation_dir).create()
     candidate_tuple = tuple(candidates)
     expected = tuple(sorted(Path(name).name for name in expected_source_files))
     context = _ValidationContext(

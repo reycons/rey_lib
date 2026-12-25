@@ -14,6 +14,7 @@ This module never invokes an LLM or activates a generated rule set.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import fnmatch
 import json
@@ -29,6 +30,7 @@ from rey_lib.encryption import sha256_file
 from rey_lib.config.applications import allowed_values
 from rey_lib.config.config_utils import parse_yaml
 from rey_lib.files.data_file import DataFile
+from rey_lib.files.file import Directory, FileSystemEntry
 from rey_lib.files.csv import CsvReadError
 from rey_lib.data.errors import DataStructureError
 from rey_lib.files.json import write_json_file
@@ -418,7 +420,8 @@ def prepare_rule_set_inputs(ctx: Any, run_log, inline_config: Mapping[str, Any])
                 # inbox never carries an input with no prepared entry. Artifacts
                 # staged by other groups are theirs and are left untouched.
                 if staged_path is not None:
-                    staged_path.unlink(missing_ok=True)
+                    with contextlib.suppress(FileNotFoundError):
+                        FileSystemEntry(staged_path).delete()
                 failed_count += 1
                 _record_preparation_failure(ctx, run_log, config.name, group.value, exc)
                 continue
@@ -659,7 +662,7 @@ def _classify_group(
     group: _Group,
     output_dir: Path,
 ) -> _ClassificationResult:
-    output_dir.mkdir(parents=True, exist_ok=True)
+    Directory(output_dir).create()
     args = SimpleNamespace(
         layout="delimited",
         output_dir=str(output_dir),
@@ -1313,7 +1316,8 @@ def _materialize_revision(
         comparable["name"] = existing.name
         comparable["version"] = existing.version
         if canonical_rule_sha256(comparable) == existing.rule_sha256:
-            generated.yaml_path.unlink(missing_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                FileSystemEntry(generated.yaml_path).delete()
             return _PublishedRevision(path=path, rule_set=existing, reused=True)
 
     destination = config.output_root / generated.yaml_path.name

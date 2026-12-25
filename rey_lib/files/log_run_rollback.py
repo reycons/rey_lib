@@ -530,7 +530,10 @@ def _execute_create(record: Mapping[str, Any]) -> dict[str, Any]:
         # The point of reversing a create is that the file is gone. It is.
         return {"deleted_path": str(created), "outcome": "already_absent"}
     _logger.debug("attempting delete of created file path=%s", created)
-    created.unlink()
+    # Imported here because rey_lib.files.file reaches this module while it loads.
+    from rey_lib.files.file import FileSystemEntry
+
+    FileSystemEntry(created).delete()
     return {"deleted_path": str(created), "outcome": "deleted"}
 
 
@@ -555,7 +558,10 @@ def _move_exact(source: Path, destination: Path) -> str:
         raise FileNotFoundError(f"Recovery source is missing: {source}")
     _logger.debug("attempting restore move source=%s destination=%s",
                   source, destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Imported here because rey_lib.files.file reaches this module while it loads.
+    from rey_lib.files.file import Directory
+
+    Directory(destination.parent).create()
     shutil.move(str(source), str(destination))
     return "restored"
 
