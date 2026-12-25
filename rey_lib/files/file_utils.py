@@ -18,7 +18,6 @@ from __future__ import annotations
 from fnmatch import fnmatch
 import json
 import re
-import shutil
 import uuid
 from datetime import datetime
 from datetime import timezone
@@ -713,12 +712,14 @@ def file_reference_metadata(
 def delete_file(path: Path | str) -> bool:
     """Delete one file if it exists and return whether anything was removed."""
     file_path = Path(path).expanduser()
-    if not file_path.exists():
+    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
+    entry = FileSystemEntry(file_path)
+    if not entry.exists():
         return False
-    if not file_path.is_file():
+    if not entry.is_file():
         from rey_lib.files.file_routing import FileRoutingError  # noqa: PLC0415 -- import cycle
         raise FileRoutingError(f"Path is not a file: {file_path}")
-    file_path.unlink()
+    entry.delete()
     record_file_operation("delete", source_path=str(file_path))
     return True
 
@@ -820,13 +821,15 @@ def move_file(
     """
     src      = Path(src)
     dest_dir = Path(dest_dir)
+    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
+    entry = FileSystemEntry(src)
 
-    if not src.exists():
+    if not entry.exists():
         raise FileNotFoundError(f"Source file not found: {src}")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / (dest_name if dest_name else src.name)
-    src.replace(dest)
+    entry.move_to(dest)
     _logger.debug("Moved: %s → %s", src, dest)
     if run_log is not None:
         try:
@@ -900,13 +903,15 @@ def copy_file(
     """
     src      = Path(src)
     dest_dir = Path(dest_dir)
+    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
+    entry = FileSystemEntry(src)
 
-    if not src.exists():
+    if not entry.exists():
         raise FileNotFoundError(f"Source file not found: {src}")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / (dest_name if dest_name else src.name)
-    shutil.copyfile(src, dest)
+    entry.copy_to(dest)
     _logger.debug("Copied: %s → %s", src, dest)
     if run_log is not None:
         try:

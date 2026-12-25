@@ -20,17 +20,19 @@ decides, and a file neither names is a plain File rather than a pretend
 DataFile.
 
 File is one entry of the file system object model (#3118). FileSystemEntry is
-the instantiable base every entry shares (FS1, #3121; FS2, #3127): it holds the path
-and the repr of every entry and observes what is at that path. The other classes are
-shells: each states whether it is abstract or concrete, and no identity, property or
+the instantiable base every entry shares (FS1, #3121; FS2, #3127; FS3, #3129): it holds
+the path and the repr of every entry, observes what is at that path, and moves, copies
+and deletes what is at it; directory copy and deletion are deferred. The other classes
+are shells: each states whether it is abstract or concrete, and no identity, property or
 behaviour of its own yet.
 
     FileSystemObject         abstract: anything a file system holds or is
     ├── FileSystemEntry      instantiable base: one entry in a directory tree;
-    │   │                    holds its path and repr, observes what is at the path
+    │   │                    holds its path and repr; observes, moves, copies and
+    │   │                    deletes what is at the path
     │   ├── File             (above)
-    │   ├── Directory        concrete; inherits path, repr and observations
-    │   └── SymbolicLink     concrete; inherits path, repr and observations
+    │   ├── Directory        concrete; inherits path, repr, observations and mutations
+    │   └── SymbolicLink     concrete; inherits path, repr, observations and mutations
     ├── FileSystem           concrete
     └── Volume               concrete
 
@@ -47,6 +49,7 @@ import mimetypes
 import os
 import pkgutil
 import re
+import shutil
 import threading
 
 from fnmatch import fnmatch
@@ -200,18 +203,23 @@ class FileSystemObject:
 
 
 class FileSystemEntry(FileSystemObject):
-    """Instantiable base (#3118; FS1, #3121; FS2, #3127): one entry in a directory tree --
-    a file, a directory or a link.
+    """Instantiable base (#3118; FS1, #3121; FS2, #3127; FS3, #3129): one entry in a
+    directory tree -- a file, a directory or a link.
 
-    It owns the path and the repr of the entry, and the observation of what is at that
-    path, and nothing else. The path is the lexical location the entry was constructed
-    with, kept as given: never resolved, authorized or checked here, and not a unique
-    physical identity -- one physical file can be reached through more than one location.
-    It is a plain instance attribute. Making an entry touches no file system. Each
-    observation -- exists, is_file and stat -- delegates to pathlib when it is called,
-    follows a symbolic link and is never cached; an observation is not authorization and
-    records nothing. Authorization belongs to the host, through PathResolver; governance
-    and operation recording belong to their own owners.
+    It owns the path and the repr of the entry, the observation of what is at that
+    path, and the move, copy and delete of what is at it, and nothing else. The path is
+    the lexical location the entry was constructed with, kept as given: never resolved,
+    authorized or checked here, and not a unique physical identity -- one physical file
+    can be reached through more than one location. It is a plain instance attribute.
+    Making an entry touches no file system. Each observation -- exists, is_file and
+    stat -- delegates to pathlib when it is called, follows a symbolic link and is never
+    cached; an observation is not authorization and records nothing. Each mutation --
+    move_to, copy_to and delete -- acts on the file system when it is called, delegates to
+    pathlib or shutil, creates no directory, and authorizes, governs and records nothing;
+    copy_to returns a plain FileSystemEntry at the destination. Directory copy and
+    directory deletion are deferred: on a directory, copy_to and delete raise what
+    shutil.copyfile and Path.unlink raise. Authorization belongs to the host, through
+    PathResolver; governance and operation recording belong to their own owners.
     """
 
     def __init__(self, path: Path) -> None:
@@ -252,6 +260,51 @@ class FileSystemEntry(FileSystemObject):
         reports for the directory entry, not the size of its contents.
         """
         return self.path.stat()
+
+    def move_to(self, destination: Path) -> FileSystemEntry:
+        """Move what is at the path to the destination, and answer this entry there.
+
+        Delegates to ``Path.replace`` when called and promises nothing beyond it: a file at
+        the destination is overwritten, a symbolic link is moved itself rather than its
+        target, and no directory is created. On success the path becomes the destination
+        and this entry is answered; when it raises, such as FileNotFoundError for a missing
+        source or destination parent, the path is unchanged.
+
+        Args:
+            destination: The complete path the entry moves to, not a directory to move into.
+        """
+        # The destination as a Path: replace and the new location both take it as given.
+        destination = Path(destination)
+        self.path.replace(destination)
+        self.path = destination
+        return self
+
+    def copy_to(self, destination: Path) -> FileSystemEntry:
+        """Copy what is at the path to the destination, and answer a new entry there.
+
+        Delegates to ``shutil.copyfile`` when called and promises nothing beyond it: a
+        symbolic link is followed, a file at the destination is overwritten, no directory
+        is created, and it raises what ``shutil.copyfile`` raises. This entry and its path
+        are unchanged. The answer is a plain FileSystemEntry at the destination, never an
+        instance of this entry's own class.
+
+        Args:
+            destination: The complete path of the copy, not a directory to copy into.
+        """
+        # The destination as a Path: copyfile and the new entry both take it as given.
+        destination = Path(destination)
+        shutil.copyfile(self.path, destination)
+        return FileSystemEntry(destination)
+
+    def delete(self) -> None:
+        """Delete what is at the path, and keep the path.
+
+        Delegates to ``Path.unlink`` when called and promises nothing beyond it: a symbolic
+        link is removed, not its target, and it raises what ``Path.unlink`` raises, such as
+        FileNotFoundError for a path with nothing at it. The path is retained whether it
+        succeeds or raises.
+        """
+        self.path.unlink()
 
 
 class File(FileSystemEntry):
