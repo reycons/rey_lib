@@ -107,13 +107,10 @@ def input_files(
         _logger.debug("input_files: folder does not exist: %s", folder)
         return []
 
-    matches: dict[str, Path] = {}
-    for glob_pattern in _coerce_glob_patterns(pattern):
-        iterator = folder.rglob(glob_pattern) if recursive else folder.glob(glob_pattern)
-        for file_path in iterator:
-            if file_path.is_file():
-                matches[str(file_path)] = file_path
-    return sorted(matches.values())
+    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+    return Directory(folder).files(
+        _coerce_glob_patterns(pattern), recursive=recursive, include_hidden=True,
+    )
 
 
 def visible_files(
@@ -128,11 +125,8 @@ def visible_files(
         _logger.debug("visible_files: folder does not exist: %s", root)
         return []
 
-    return [
-        path
-        for path in input_files(root, pattern, recursive=recursive)
-        if not is_hidden_path(path, root)
-    ]
+    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+    return Directory(root).files(_coerce_glob_patterns(pattern), recursive=recursive)
 
 
 def input_tree_files(
@@ -146,12 +140,11 @@ def input_tree_files(
         _logger.debug("input_tree_files: folder does not exist: %s", root)
         return []
     suffixes = {suffix.lower() for suffix in skip_suffixes}
-    return sorted(
-        path for path in root.rglob("*")
-        if path.is_file()
-        and not is_hidden_path(path, root)
-        and path.suffix.lower() not in suffixes
-    )
+    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+    return [
+        path for path in Directory(root).files(recursive=True)
+        if path.suffix.lower() not in suffixes
+    ]
 
 
 def matched_tree_files(
@@ -176,11 +169,8 @@ def find_named_files(folder: Path, filename: str) -> list[Path]:
     if not root.exists():
         _logger.debug("find_named_files: folder does not exist: %s", root)
         return []
-    return [
-        path
-        for path in sorted(root.rglob(filename))
-        if path.is_file() and not is_hidden_path(path, root)
-    ]
+    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+    return Directory(root).files(filename, recursive=True)
 
 
 def read_text_file(
@@ -190,14 +180,16 @@ def read_text_file(
     errors: str = "strict",
 ) -> str:
     """Read a text file through the shared file utility boundary."""
-    text = Path(path).read_text(encoding=encoding, errors=errors)
+    from rey_lib.files.file import File  # noqa: PLC0415 -- import cycle
+    text = File(Path(path), encoding=encoding).read_text(errors=errors)
     record_file_operation("read", source_path=str(path))
     return text
 
 
 def read_bytes_file(path: Path | str) -> bytes:
     """Read raw file bytes through the shared file utility boundary."""
-    data = Path(path).read_bytes()
+    from rey_lib.files.file import File  # noqa: PLC0415 -- import cycle
+    data = File(Path(path)).read_bytes()
     record_file_operation("read", source_path=str(path))
     return data
 
@@ -212,7 +204,8 @@ def open_text_file(
     """Open a text file through the shared file utility boundary."""
     file_path = Path(path).expanduser()
     if any(flag in mode for flag in ("a", "w", "x", "+")):
-        file_path.parent.mkdir(parents=True, exist_ok=True)
+        from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+        Directory(file_path.parent).create()
     if errors is None:
         return file_path.open(mode, encoding=encoding)
     return file_path.open(mode, encoding=encoding, errors=errors)
@@ -320,19 +313,12 @@ def visible_children(folder: Path, *, order_by: str = "name") -> list[Path]:
         When an existing directory cannot be read. Callers own the presentation
         of that failure.
     """
-    if order_by not in ("name", "modified_desc"):
-        raise ValueError("Folder order must be name or modified_desc.")
-    directory = Path(folder)
-    if not directory.is_dir():
-        _logger.debug("visible_children: not a directory: %s", directory)
-        return []
-
-    return sorted(
-        (item for item in directory.iterdir() if not is_hidden_path(item, directory)),
-        key=(lambda item: (item.is_file(), -item.stat().st_mtime_ns,
-                           item.name.lower(), item.name)) if order_by == "modified_desc"
-        else (lambda item: (item.is_file(), item.name.lower())),
-    )
+    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+    directory = Directory(folder)
+    children = directory.children(order_by=order_by)
+    if not children and not directory.is_dir():
+        _logger.debug("visible_children: not a directory: %s", directory.path)
+    return children
 
 
 def folder_children(path: Path, root_path: Path | None = None) -> list[dict[str, Any]]:
@@ -486,7 +472,8 @@ def matches_file_pattern(
 def discover_inbox_files(source_cfg: Any) -> list[Path]:
     """Return files in ``source_cfg.paths.inbox_path`` matching ``file_pattern``."""
     inbox = Path(source_cfg.paths.inbox_path).expanduser().resolve()
-    inbox.mkdir(parents=True, exist_ok=True)
+    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+    Directory(inbox).create()
     pattern = getattr(source_cfg, "file_pattern", "*")
     return input_files(inbox, pattern)
 
@@ -542,7 +529,8 @@ def move_to_stage(
 ) -> Path:
     """Move ``file_path`` to a configured stage path on ``source_cfg.paths``."""
     dest_dir = Path(getattr(source_cfg.paths, f"{stage}_path")).expanduser().resolve()
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
+    Directory(dest_dir).create()
     return move_file(file_path, dest_dir, state_ctx=state_ctx, run_log=run_log, app=app, pipeline=pipeline, reason=stage)
 
 
@@ -821,13 +809,13 @@ def move_file(
     """
     src      = Path(src)
     dest_dir = Path(dest_dir)
-    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
+    from rey_lib.files.file import Directory, FileSystemEntry  # noqa: PLC0415 -- import cycle
     entry = FileSystemEntry(src)
 
     if not entry.exists():
         raise FileNotFoundError(f"Source file not found: {src}")
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    Directory(dest_dir).create()
     dest = dest_dir / (dest_name if dest_name else src.name)
     entry.move_to(dest)
     _logger.debug("Moved: %s → %s", src, dest)
@@ -903,13 +891,13 @@ def copy_file(
     """
     src      = Path(src)
     dest_dir = Path(dest_dir)
-    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
+    from rey_lib.files.file import Directory, FileSystemEntry  # noqa: PLC0415 -- import cycle
     entry = FileSystemEntry(src)
 
     if not entry.exists():
         raise FileNotFoundError(f"Source file not found: {src}")
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    Directory(dest_dir).create()
     dest = dest_dir / (dest_name if dest_name else src.name)
     entry.copy_to(dest)
     _logger.debug("Copied: %s → %s", src, dest)

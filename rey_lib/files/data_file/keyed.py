@@ -422,7 +422,7 @@ class JsonFile(KeyedFile):
             return None                 # this object is not retained
 
         try:
-            text = self.path.read_text(encoding=self.encoding)
+            text = self.read_text()
             top = json.loads(text, object_pairs_hook=_note)
         except OSError as exc:
             raise JsonReadError(

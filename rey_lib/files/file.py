@@ -22,16 +22,18 @@ DataFile.
 File is one entry of the file system object model (#3118). FileSystemEntry is
 the instantiable base every entry shares (FS1, #3121; FS2, #3127; FS3, #3129): it holds
 the path and the repr of every entry, observes what is at that path, and moves, copies
-and deletes what is at it; directory copy and deletion are deferred. The other classes
-are shells: each states whether it is abstract or concrete, and no identity, property or
-behaviour of its own yet.
+and deletes what is at it; directory copy and deletion are deferred. Directory creates
+itself (FS4, #3135) and lists its children and matching files (FS5, #3136). The other
+classes are shells: each states whether it is abstract or concrete, and no identity,
+property or behaviour of its own yet.
 
     FileSystemObject         abstract: anything a file system holds or is
     ├── FileSystemEntry      instantiable base: one entry in a directory tree;
     │   │                    holds its path and repr; observes, moves, copies and
     │   │                    deletes what is at the path
     │   ├── File             (above)
-    │   ├── Directory        concrete; inherits path, repr, observations and mutations
+    │   ├── Directory        concrete; inherits path, repr, observations and mutations;
+    │   │                    creates the directory at the path and lists what it holds
     │   └── SymbolicLink     concrete; inherits path, repr, observations and mutations
     ├── FileSystem           concrete
     └── Volume               concrete
@@ -54,13 +56,13 @@ import threading
 
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Callable, Final, Mapping
+from typing import Any, Callable, Final, Iterable, Mapping
 from urllib.parse import unquote, urlsplit
 
 from rey_lib.errors.error_utils import AppError
 from rey_lib.content import Content
 from rey_lib.files import primitive_file_io
-from rey_lib.files.file_utils import bounded_text_preview
+from rey_lib.files.file_utils import bounded_text_preview, is_hidden_path
 from rey_lib.viewers.language import classify_text_language
 
 __all__ = [
@@ -211,7 +213,7 @@ class FileSystemEntry(FileSystemObject):
     the lexical location the entry was constructed with, kept as given: never resolved,
     authorized or checked here, and not a unique physical identity -- one physical file
     can be reached through more than one location. It is a plain instance attribute.
-    Making an entry touches no file system. Each observation -- exists, is_file and
+    Making an entry touches no file system. Each observation -- exists, is_file, is_dir and
     stat -- delegates to pathlib when it is called, follows a symbolic link and is never
     cached; an observation is not authorization and records nothing. Each mutation --
     move_to, copy_to and delete -- acts on the file system when it is called, delegates to
@@ -250,6 +252,14 @@ class FileSystemEntry(FileSystemObject):
         link is followed. Never cached.
         """
         return self.path.is_file()
+
+    def is_dir(self) -> bool:
+        """Whether a directory is at the path.
+
+        Delegates to ``Path.is_dir`` when called and promises nothing beyond it: a symbolic
+        link is followed. Never cached.
+        """
+        return self.path.is_dir()
 
     def stat(self) -> os.stat_result:
         """The file system's facts about what is at the path.
@@ -315,6 +325,8 @@ class File(FileSystemEntry):
     ``base_path`` -- as ``ManifestSource.data_file()`` supplies them. All four
     are None for a file nothing governs. They are facts handed in, never
     looked up: which state a file is opened at is the caller's selection.
+
+    A File reads its own text and bytes (FS8, #3139), as it writes its text.
     """
 
     def __init__(
@@ -709,7 +721,7 @@ class File(FileSystemEntry):
                 if not self.editing_projection(max_bytes)["actions"]:
                     raise AppError("This file is not available for complete text editing.")
                 if self._working_text is None:
-                    original = self.path.read_bytes()
+                    original = self.read_bytes()
                     if len(original) > max_bytes or self.display_refusal(original):
                         raise AppError("This file is not available for complete text editing.")
                     self._working_text = original.decode(self.encoding)
@@ -762,13 +774,13 @@ class File(FileSystemEntry):
                 raise AppError("This file is not available for text saving.")
             if len(self._working_text.encode(self.encoding)) > self._editing_limit:
                 raise AppError("The edited text exceeds the safe text editing bound.")
-            if self.path.read_bytes() != self._original_bytes:
+            if self.read_bytes() != self._original_bytes:
                 raise AppError("The file changed outside this editor; reopen it before saving.")
             encoding = self.encoding
             if encoding.lower().replace("_", "-") == "utf-8-sig" and not self._original_bytes.startswith(b"\xef\xbb\xbf"):
                 encoding = "utf-8"
             primitive_file_io.write_bytes(self.path, self._working_text.encode(encoding))
-            self._original_bytes = self.path.read_bytes()
+            self._original_bytes = self.read_bytes()
             self._working_text = self._original_bytes.decode(self.encoding)
 
     def language(self, content: str | None = None) -> str:
@@ -783,6 +795,34 @@ class File(FileSystemEntry):
             content: The text already read, where the name alone may not say.
         """
         return classify_text_language(self.path, content=content)
+
+    def read_text(self, *, errors: str = "strict") -> str:
+        """Read this file's content as text, in this File's encoding.
+
+        Delegates to ``Path.read_text`` when called: a symbolic link is followed, newlines
+        are translated, nothing is cached, and what ``Path.read_text`` raises is raised. It
+        authorizes, bounds and records nothing; whether the text may be shown, and recording
+        the read as a run operation, are the caller's.
+
+        Args:
+            errors: How bytes that do not decode are handled, as ``Path.read_text`` takes it.
+
+        Returns:
+            The whole text.
+        """
+        return self.path.read_text(encoding=self.encoding, errors=errors)
+
+    def read_bytes(self) -> bytes:
+        """Read this file's exact bytes.
+
+        Delegates to ``Path.read_bytes`` when called: a symbolic link is followed, nothing
+        is cached, and what ``Path.read_bytes`` raises is raised. It authorizes, bounds and
+        records nothing; those stay with the caller.
+
+        Returns:
+            The whole content.
+        """
+        return self.path.read_bytes()
 
     def write_text(self, text: str) -> Path:
         """Replace this file's content with ``text`` (#1133).
@@ -824,11 +864,83 @@ class File(FileSystemEntry):
 
 
 class Directory(FileSystemEntry):
-    """Concrete shell (#3118): a directory, the entry that holds other entries.
+    """Concrete class (#3118; FS4, #3135): a directory, the entry that holds other entries.
 
-    It inherits its path and repr from FileSystemEntry (FS1, #3121) and states nothing of
-    its own yet.
+    It inherits its path and repr from FileSystemEntry (FS1, #3121) and owns creating the
+    directory at its path and listing what that directory holds (FS5, #3136).
     """
+
+    def create(self) -> None:
+        """Make the directory at the path, with its missing parents.
+
+        Delegates to ``Path.mkdir`` when called: a symbolic link to a directory is followed,
+        a directory already there is accepted and left as it is, and what ``Path.mkdir``
+        raises is raised, such as FileExistsError where the path is a file. It authorizes and
+        records nothing: when to create, and whether the caller may, stay with the caller.
+        """
+        self.path.mkdir(parents=True, exist_ok=True)
+
+    def children(self, *, order_by: str = "name") -> list[Path]:
+        """List the immediate non-hidden entries of the directory, ordered.
+
+        One level only; no child is traversed. Directories come before files. ``name``
+        orders by case-insensitive name; ``modified_desc`` orders newest modification time
+        first, with names breaking ties. Hidden entries are those ``is_hidden_path`` names.
+        It authorizes and records nothing; presenting a failure stays with the caller.
+
+        Args:
+            order_by: ``name`` or ``modified_desc``.
+
+        Returns:
+            The paths. Empty when the path does not exist or is not a directory.
+
+        Raises:
+            ValueError: ``order_by`` is neither order, whatever is at the path.
+            OSError: An existing directory cannot be read.
+        """
+        if order_by not in ("name", "modified_desc"):
+            raise ValueError("Folder order must be name or modified_desc.")
+        if not self.is_dir():
+            return []
+
+        return sorted(
+            (item for item in self.path.iterdir() if not is_hidden_path(item, self.path)),
+            key=(lambda item: (item.is_file(), -item.stat().st_mtime_ns,
+                               item.name.lower(), item.name)) if order_by == "modified_desc"
+            else (lambda item: (item.is_file(), item.name.lower())),
+        )
+
+    def files(
+        self,
+        patterns: str | Iterable[str] = "*",
+        *,
+        recursive: bool = False,
+        include_hidden: bool = False,
+    ) -> list[Path]:
+        """List the files beneath the directory that match any of the glob patterns.
+
+        Each pattern is used as given: no ``{token}`` is expanded. Only files are listed, a
+        link to a file among them, each path once however many patterns match it. A file
+        that ``is_hidden_path`` names, relative to this directory, is left out unless asked
+        for. It authorizes and records nothing; a missing folder to report stays with the
+        caller.
+
+        Args:
+            patterns: One glob pattern, or several.
+            recursive: Match beneath every level rather than this one.
+            include_hidden: Keep hidden files and files under hidden directories.
+
+        Returns:
+            The matching paths, sorted. Empty when nothing matches.
+        """
+        wanted = [patterns] if isinstance(patterns, str) else patterns
+        matches: dict[str, Path] = {}
+        for pattern in wanted:
+            iterator = self.path.rglob(pattern) if recursive else self.path.glob(pattern)
+            for found in iterator:
+                if found.is_file() and (include_hidden or not is_hidden_path(found, self.path)):
+                    matches[str(found)] = found
+        return sorted(matches.values())
 
 
 class SymbolicLink(FileSystemEntry):
