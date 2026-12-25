@@ -14,15 +14,23 @@ is why this is first-class here rather than added later.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Mapping, Sequence
+
+import anyio
 
 from rey_lib.ai.errors import AIConfigurationError, AIToolError
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs.app_logger import AppLogger
 
 logger = AppLogger(__name__)
+
+# Set on a thread while it carries a tool call out: what a task asked to run there is told from
+# one run by the application (#3142).
+_CARRYING = threading.local()
 
 __all__ = ["AITool", "AIToolCall", "AIToolResult", "AIToolSet"]
 
@@ -155,7 +163,8 @@ class AIToolSet:
     """
 
     def __init__(self, tools: Sequence[AITool], operations: Mapping[str, Operation],
-                 contextual: Collection[str] = ()) -> None:
+                 contextual: Collection[str] = (), *, held: Any = None,
+                 cancelled: Callable[[], bool] | None = None) -> None:
         self._tools: dict[str, AITool] = {}
         self._operations: dict[str, Operation] = {}
         names: set[str] = set()
@@ -179,6 +188,165 @@ class AIToolSet:
         # The last non-replay-safe call this execution ran, and its result: the
         # only call a duplicate can be of.
         self._carried: dict[str, Any] = {}
+        # The session this execution holds, and the sessions the executions calling it hold:
+        # a nested execution may not continue any of them (#3142). Inherited from the thread
+        # that builds this set -- the one carrying a tool call out, when it is nested.
+        self._chain = AIToolSet.holding() + ((held,) if held is not None else ())
+        # Whether this execution was withdrawn (AI.cancel_task): a served call that has not
+        # begun is then not carried out, whatever the SDK does with its handler (#3142).
+        self._cancelled = cancelled if cancelled is not None else (lambda: False)
+        # Calls served to the Claude Agent SDK take their turn on the event loop, one at a
+        # time, so a queued call holds no thread; the engine's end waits for every one
+        # admitted -- running or queued -- to finish (#3142).
+        self._turn: asyncio.Lock | None = None
+        self._admitted = 0
+        self._ended = False
+        self._idle = threading.Condition()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+
+    @staticmethod
+    def holding() -> tuple[Any, ...]:
+        """The engine sessions the executions that carry the calling thread's call hold (#3142)."""
+        return getattr(_CARRYING, "held", ())
+
+    def _called(self, name: str, arguments: Mapping[str, Any]) -> Any:
+        """:meth:`invoke`, on a thread that knows which sessions its callers hold."""
+        before = AIToolSet.holding()
+        _CARRYING.held = self._chain
+        try:
+            return self.invoke(name, arguments)
+        finally:
+            _CARRYING.held = before
+
+    def _withdrawn(self) -> None:
+        """Refuse a call that reaches its turn after its execution was cancelled.
+
+        Raises:
+            AIToolError: when :meth:`AI.cancel_task` withdrew the execution.
+        """
+        if self._cancelled():
+            logger.debug("a served AI tool call was not run: its execution was cancelled")
+            raise AIToolError("The execution was cancelled; the call was not run.")
+
+    def _carried_out(self, name: str, arguments: Mapping[str, Any],
+                     withdrawn: threading.Event) -> Any:
+        """:meth:`_called`, unless the call or its execution was cancelled before the thread
+        began. A call already begun is never interrupted."""
+        if withdrawn.is_set():
+            logger.debug("a served AI tool call was not run: its handler was cancelled")
+            raise AIToolError("The call was cancelled; it was not run.")
+        self._withdrawn()
+        return self._called(name, arguments)
+
+    def _admit(self) -> None:
+        """Record a call about to be served to the SDK, before anything is awaited.
+
+        Raises:
+            AIToolError: when the execution that offered the tool has ended.
+        """
+        with self._idle:
+            if self._ended:
+                logger.debug("a served AI tool call was not run: its execution had ended")
+                raise AIToolError(
+                    "The execution that offered this tool has ended; the call was not run.")
+            self._admitted += 1
+
+    def _release(self) -> None:
+        """Release one admitted call; when it was the last, wake whoever awaits the end."""
+        with self._idle:
+            self._admitted -= 1
+            self._idle.notify_all()
+            ended: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+            if self._admitted == 0:
+                ended, self._waiters = self._waiters, []
+        for loop, waiting in ended:
+            try:
+                loop.call_soon_threadsafe(AIToolSet._resolved, waiting)
+            except RuntimeError:
+                # That loop is closed: nothing awaits there any longer.
+                logger.debug("a settlement waiter's loop was closed")
+
+    @staticmethod
+    def _resolved(waiting: "asyncio.Future[None]") -> None:
+        """Resolve a settlement wait, on its own loop."""
+        if not waiting.done():
+            waiting.set_result(None)
+
+    def settled(self) -> None:
+        """End the admission of calls served to the SDK, and return once all admitted finished.
+
+        Blocks the calling thread: for a synchronous caller, never an event loop's own.
+        """
+        with self._idle:
+            self._ended = True
+            self._idle.wait_for(lambda: self._admitted == 0)
+
+    @staticmethod
+    async def _unshaken(waiting: "asyncio.Future[Any]",
+                        on_cancel: Callable[[], None] | None = None) -> Any:
+        """Await ``waiting`` to its end however often this task is cancelled; then raise the cancel.
+
+        The cancel is the caller's to see, but not before the work it would have abandoned
+        has ended. ``on_cancel`` is told of each cancel at once, so work not yet begun can
+        be withdrawn while work under way is left to finish.
+        """
+        interrupted: asyncio.CancelledError | None = None
+        with anyio.CancelScope(shield=True):
+            while not waiting.done():
+                try:
+                    # Not the future's own outcome: that is read once the wait is over.
+                    await asyncio.wait((waiting,))
+                except asyncio.CancelledError as cancelled:
+                    interrupted = cancelled
+                    if on_cancel is not None:
+                        on_cancel()
+        if interrupted is not None:
+            if not waiting.cancelled():
+                # Its outcome is the cancel's to supersede, not an error nobody read.
+                waiting.exception()
+            raise interrupted
+        return waiting.result()
+
+    async def drained(self) -> None:
+        """:meth:`settled` for an event loop: a wait on the loop, with no thread of its own.
+
+        A call under way finishes before the execution that offered it ends, however
+        often the waiting task is cancelled; the cancel is then raised.
+        """
+        loop = asyncio.get_running_loop()
+        idle: asyncio.Future[None] = loop.create_future()
+        with self._idle:
+            self._ended = True
+            if self._admitted:
+                self._waiters.append((loop, idle))
+            else:
+                idle.set_result(None)
+        await AIToolSet._unshaken(idle)
+
+    async def _served(self, name: str, arguments: Mapping[str, Any]) -> Any:
+        """Carry out one call served to the SDK, alone: no other served call runs with it.
+
+        Admitted first, then it waits for its turn on the loop -- holding no thread -- and is
+        refused when its execution was cancelled by then. Once begun it is carried out on a
+        thread of its own, with no running loop, and awaited to its end whatever happens to
+        the task serving it. Its admission is released exactly once.
+
+        Raises:
+            AIToolError: when the execution that offered the tool ended or was cancelled.
+        """
+        self._admit()
+        try:
+            if self._turn is None:
+                self._turn = asyncio.Lock()
+            async with self._turn:
+                self._withdrawn()
+                withdrawn = threading.Event()
+                return await AIToolSet._unshaken(
+                    asyncio.ensure_future(
+                        asyncio.to_thread(self._carried_out, name, arguments, withdrawn)),
+                    withdrawn.set)
+        finally:
+            self._release()
 
     def tools(self) -> tuple[AITool, ...]:
         """The tools offered, in the order configuration gave them."""
@@ -226,9 +394,11 @@ class AIToolSet:
         from pydantic_ai import ModelRetry, Tool  # noqa: PLC0415 -- AI's dependency only
 
         def carried(name: str) -> Callable[..., Any]:
-            def run(**arguments: Any) -> Any:
+            async def run(**arguments: Any) -> Any:
                 try:
-                    return self.invoke(name, arguments)
+                    # On a thread of its own: a nested execution -- a tool whose operation
+                    # runs another AI task -- is refused inside a synchronous tool (#3142).
+                    return await asyncio.to_thread(self._called, name, arguments)
                 except AIToolError as invalid:
                     raise ModelRetry(str(invalid)) from invalid
                 except AppError as refused:
@@ -253,9 +423,13 @@ class AIToolSet:
     def sdk_tools(self, current: Callable[[], "AIToolSet"] | None = None) -> list[Any]:
         """The tools as the Claude Agent SDK serves them in-process (backlog 1136).
 
-        Each call is carried out here through :meth:`invoke`, synchronously, so
-        calls run one at a time and a tool that is not replay-safe keeps its
-        once-only guarantee. Rey's outcomes in the SDK's terms: the value as
+        Each call is carried out here through :meth:`invoke`, on a thread of its own
+        with no running event loop, so an operation may run a nested AI execution
+        (#3142). Calls run one at a time, each waiting its turn on the loop, so a tool that
+        is not replay-safe keeps its once-only guarantee and a queued call holds no thread;
+        :meth:`drained` (:meth:`settled` for a synchronous caller) returns when none is under
+        way or queued, and a call whose execution was cancelled is not carried out. Rey's
+        outcomes in the SDK's terms: the value as
         text -- JSON when it is not already text -- or an error result whose
         message the model reads, whether its arguments broke the schema
         (``AIToolError``) or the canonical owner refused it.
@@ -271,7 +445,10 @@ class AIToolSet:
         def carried(name: str) -> Callable[[dict[str, Any]], Any]:
             async def run(arguments: dict[str, Any]) -> dict[str, Any]:
                 try:
-                    value = (current() if current is not None else self).invoke(name, arguments)
+                    carrier = current() if current is not None else self
+                    # Admitted, queued on the loop and carried out by the set that serves it;
+                    # a cancel withdraws a call not begun and waits for one that has.
+                    value = await carrier._served(name, arguments)
                 except AppError as refused:
                     return {"content": [{"type": "text", "text": str(refused)}], "is_error": True}
                 text = value if isinstance(value, str) else json.dumps(value, default=str)

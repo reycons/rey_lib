@@ -743,10 +743,9 @@ class AI:
         One engine -- the task's resolved profile -- per session: another engine
         releases the session and begins its own, given Rey's history.
         """
-        if conversation is None and not (retained
-                                         and task.execution_mechanism == "claude_agent_sdk"):
+        key = AI._session_key(task, conversation, retained)
+        if key is None:
             return None
-        key: Any = conversation if conversation is not None else retained
         engine = (task.execution_mechanism, task.profile_key or task.model_identifier,
                   # A Claude session keeps the system prompt it was created with, so other
                   # system-wide instructions need a new session (#1725).
@@ -765,6 +764,39 @@ class AI:
         if stale is not None:
             with stale.lock:
                 self._disconnect(stale)
+        return held
+
+    @staticmethod
+    def _session_key(task: AITask, conversation: AIConversation | None,
+                     retained: str) -> Any:
+        """What an execution's engine session is kept under, or nothing where it has none.
+
+        The conversation, or the retained name on the engine that keeps a session.
+        """
+        if conversation is not None:
+            return conversation
+        if retained and task.execution_mechanism == "claude_agent_sdk":
+            return retained
+        return None
+
+    def _held_by_the_caller(self, task: AITask, conversation: AIConversation | None,
+                            retained: str) -> bool:
+        """Whether the session this execution would continue is one its caller holds (#3142).
+
+        The caller is the execution whose tool call is running this one, and the
+        executions that called it: each holds its session, and waits for the call. The
+        session is the one ``_session`` would use. Another session, or none, is independent.
+        """
+        holding = AIToolSet.holding()
+        key = AI._session_key(task, conversation, retained)
+        if not holding or key is None:
+            return False
+        with self._sessions_lock:
+            session = self._sessions.get(key)
+        held = session is not None and any(session is one for one in holding)
+        if held:
+            logger.debug("AI task %s refused: its session is held by the calling execution",
+                         task.task_key or "(default)")
         return held
 
     @staticmethod
@@ -1332,8 +1364,9 @@ class AI:
         Raises:
             AIRequestError: when the task carries input other than text, or is
                 already running -- refused before anything about it changes.
-            AIExecutionError: when called inside a running event loop, or a
-                usage limit stops the run.
+            AIExecutionError: when called inside a running event loop, when the
+                session it would continue is held by the execution whose tool call
+                runs it (#3142), or a usage limit stops the run.
             AIOutputError: when a structured output never satisfied its contract,
                 or the model declined its artifact. An enveloped task whose answer
                 stays incompatible after its correction completes instead (#1714):
@@ -1361,6 +1394,14 @@ class AI:
             raise AIExecutionError(
                 f"AI task '{task.task_key or '(default)'}' was asked to run inside a "
                 "running event loop; execute it from a thread that has none."
+            )
+        if self._held_by_the_caller(task, conversation, retained):
+            # The execution whose tool call this is holds that session, and waits for the
+            # call: continuing it here would wait for the caller (#3142).
+            raise AIExecutionError(
+                f"AI task '{task.task_key or '(default)'}' was asked to continue a session "
+                "that the execution making this tool call holds; a tool call runs a task of "
+                "its own, on a session of its own or none."
             )
         prompt = self._prompt_of(task)
         # WITH NO STRUCTURED OUTPUT THE MODEL DECLARES WHAT IT PRODUCES (the artifact
@@ -1429,7 +1470,8 @@ class AI:
                     **self._connection_operations.get(task.connection, {}),
                     **(operations or {}),
                 }
-                toolset = AIToolSet(task.tools, bound, contextual)
+                toolset = AIToolSet(task.tools, bound, contextual, held=session,
+                                    cancelled=lambda: token.cancelled)
                 # Streamed only for an observer: without one the run is exactly the
                 # unstreamed request it always was.
                 try:
@@ -2455,6 +2497,8 @@ class AI:
                     return await answered(client)
                 finally:
                     watcher.cancel()
+                    # A tool call under way ends before the execution does (#3142).
+                    await toolset.drained()
 
         # What the held client was connected with, compared as a whole: the governed
         # settings and the tools offered (name, description, schema) as they stand now.
@@ -2496,6 +2540,8 @@ class AI:
                 return await answered(client)
             finally:
                 watcher.cancel()
+                # A tool call under way ends before the execution does (#3142).
+                await toolset.drained()
 
         logger.debug(
             "executing AI task %s on %s through Claude tooling (instruction %s, output %s, "
@@ -2839,7 +2885,7 @@ class AI:
         """
         with self._running_lock:
             token = self._running.get(str(task_id or ""))
-        return token is not None and bool(token())
+        return token is not None and bool(token.cancelled)
 
     def rehydrate_task(
         self, control: Any, task_id: str, changes: Mapping[str, Any],
