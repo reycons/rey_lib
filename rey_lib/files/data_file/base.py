@@ -79,18 +79,20 @@ class DataFile(File, ABC):
 
     @classmethod
     def for_path(cls, path: Path | str, *, file_type: str = "", **facts: Any) -> DataFile:
-        """The DataFile this path is, through ``File.for_path``.
+        """The DataFile this path is, for a caller that knows it holds records.
 
-        Resolves nothing itself: it asks File, and refuses by name a file whose
-        format has no record semantics.
+        Resolves within ``DataFile.formats()`` through ``File.for_path``, never
+        opening the file, and refuses by name a format with no record semantics.
+        Content that is not a table fails when it is read.
 
         Raises:
-            ConfigError: When the file resolves to a File that is not a DataFile.
+            ConfigError: When the format is not one of this hierarchy's.
         """
-        resolved = File.for_path(path, file_type=file_type, **facts)
-        if not isinstance(resolved, DataFile):
-            raise ConfigError(DataFile.refusal_for(resolved, file_type))
-        return resolved
+        token = (file_type or File.type_for_suffix(Path(path).suffix)).strip().upper()
+        if token not in cls.formats():
+            raise ConfigError(DataFile.refusal_for(
+                File.for_path(path, file_type=file_type, **facts), file_type))
+        return super().for_path(path, file_type=file_type, **facts)
 
     @staticmethod
     def refusal_for(file: File, declared_type: str = "") -> str:
@@ -164,7 +166,7 @@ class DataFile(File, ABC):
         Records by default, because that is already this class's contract:
         a DataFile produces ``list[dict]``, so every format that is one holds
         records. Formats whose record representation is CONDITIONAL override
-        this -- ``JsonFile`` is the case, since a JSON file may equally be a
+        this -- ``JsonDataFile`` is the case, since a JSON file may equally be a
         configuration document with no rows in it.
 
         Concrete by design, not abstract: a new format that genuinely is a

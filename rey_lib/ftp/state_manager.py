@@ -26,7 +26,7 @@ from typing import Any
 
 from rey_lib.errors.error_utils import FtpDownloadError, StateError
 from rey_lib.files.json import JsonReadError, read_json_file
-from rey_lib.files.data_file import DataFile
+from rey_lib.files import primitive_file_io
 from rey_lib.logs import record_file_write
 from rey_lib.logs.app_logger import AppLogger
 from rey_lib.errors.error_utils import ConfigError
@@ -159,8 +159,8 @@ def save_state(ctx: Any, conn: Any, state: dict[str, str]) -> None:
     log.enter("save_state")
     state_file: Path = get_state_file_path(ctx, conn)
     try:
-        DataFile.for_path(state_file, file_type="JSON").write(
-            state, sort_keys=True, atomic=False, trailing_newline=False)
+        primitive_file_io.write_text(
+            state_file, json.dumps(state, default=str, indent=2, sort_keys=True))
         record_file_write(state_file)
         log.info("Saved state: %d entry/entries to '%s'", len(state), state_file)
     except OSError as exc:
@@ -470,8 +470,8 @@ def abandon_to_failed_file(
     existing = load_failed_files(failed_file)
     existing.append(entry)
     try:
-        DataFile.for_path(failed_file, file_type="JSON").write(
-            existing, sort_keys=True, atomic=False, trailing_newline=False)
+        primitive_file_io.write_text(
+            failed_file, json.dumps(existing, default=str, indent=2, sort_keys=True))
         record_file_write(failed_file)
     except OSError as exc:
         raise StateError(f"Cannot write failed file '{failed_file}'.") from exc

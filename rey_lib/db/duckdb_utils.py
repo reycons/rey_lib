@@ -1242,7 +1242,7 @@ def default_file_select_sql(
     ``max_depth := 2`` is the depth, not ``recursive := true``: one level
     turns the list into rows and each row's object into columns, and stops.
     Recursing further dissolves a nested object into columns of its own,
-    which silently disagrees with the records ``JsonFile`` produces from the
+    which silently disagrees with the records ``JsonDataFile`` produces from the
     same document.
 
     Parameters

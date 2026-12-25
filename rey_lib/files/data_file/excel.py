@@ -24,11 +24,11 @@ from __future__ import annotations
 from typing import Any
 
 from rey_lib.data.errors import DataStructureError
-from rey_lib.files.file import file_format
+from rey_lib.files.file import File, file_format
 from rey_lib.files.data_file.base import DataFile
 from rey_lib.logs import AppLogger
 
-__all__ = ["ExcelDataFile", "XlsFile", "XlsbFile", "XlsmFile", "XlsxFile"]
+__all__ = ["ExcelDataFile"]
 
 _logger = AppLogger(__name__)
 
@@ -36,12 +36,18 @@ _logger = AppLogger(__name__)
 _FIRST_SHEET = 0
 
 
+@file_format("XLS", "XLSX", "XLSB", "XLSM")
 class ExcelDataFile(DataFile):
     """A workbook whose first worksheet's first row names its columns.
 
-    Everything is shared across the family; a subtype supplies only the token
-    it is registered under.
+    One class serves the whole family; ``file_type`` answers which token a
+    workbook is.
     """
+
+    @property
+    def file_type(self) -> str:
+        """The token ``for_path`` resolved, else the one the suffix names."""
+        return self._file_type or File.type_for_suffix(self.path.suffix)
 
     @property
     def declares_structure(self) -> bool:
@@ -151,43 +157,3 @@ class ExcelDataFile(DataFile):
             {name: "" if value is None else value for name, value in row.items()}
             for row in sheet.to_polars().to_dicts()
         ]
-
-
-@file_format("XLS")
-class XlsFile(ExcelDataFile):
-    """A legacy binary Excel workbook."""
-
-    @property
-    def file_type(self) -> str:
-        """XLS."""
-        return "XLS"
-
-
-@file_format("XLSX")
-class XlsxFile(ExcelDataFile):
-    """An Office Open XML Excel workbook."""
-
-    @property
-    def file_type(self) -> str:
-        """XLSX."""
-        return "XLSX"
-
-
-@file_format("XLSB")
-class XlsbFile(ExcelDataFile):
-    """A binary Excel workbook."""
-
-    @property
-    def file_type(self) -> str:
-        """XLSB."""
-        return "XLSB"
-
-
-@file_format("XLSM")
-class XlsmFile(ExcelDataFile):
-    """A macro-enabled Office Open XML Excel workbook."""
-
-    @property
-    def file_type(self) -> str:
-        """XLSM."""
-        return "XLSM"

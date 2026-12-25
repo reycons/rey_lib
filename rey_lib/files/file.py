@@ -6,18 +6,18 @@ it, is shown as bounded, display-safe Content, and can be moved, kicked out
 and governed whatever its format. What a file IS -- which format it is -- is
 also answered here, once:
 
-    File                     any physical file; an unrecognised one is just this
-    ├── PythonFile, YamlFile, TextFile      recognised formats with no records
-    ├── ArchiveFile          a file that packages others (shell; not registered)
-    │   └── ZipFile, TarFile
+    File                     any physical file; an unrecognised one is just this,
+    │                        and a Python, YAML, text or JSON document is a File
+    │                        that answers its format token
     └── DataFile             a format with record / data semantics
-        └── DelimitedHeaderFile, ExcelDataFile, JsonFile, JsonlFile, ...
+        └── DelimitedHeaderFile, ExcelDataFile, JsonDataFile, JsonlFile, ...
 
 A subclass adds the semantics of its format; it never competes with File for
 what belongs to every file. ``File.for_path`` is the one construction and
 type-resolution path: a declared ``file_type`` wins, otherwise the suffix
 decides, and a file neither names is a plain File rather than a pretend
-DataFile.
+DataFile. Asked of File itself, an existing JSON file is looked at to tell a
+table (a JsonDataFile) from a document (a File).
 
 File is one entry of the file system object model (#3118). FileSystemEntry is
 the instantiable base every entry shares (FS1, #3121; FS2, #3127; FS3, #3129): it holds
@@ -39,8 +39,6 @@ property or behaviour of its own yet.
     └── Volume               concrete
 
     FileSystemWatcher, FileSystemEvent   concrete; independent of the hierarchy
-
-ArchiveFile, ZipFile and TarFile are defined in ``rey_lib.files.formats``.
 """
 
 from __future__ import annotations
@@ -128,7 +126,7 @@ _TOKEN_FORMATS: dict[str, str] = {
     "PYTHON": "py",
 }
 
-#: Format token -> the File subclass that is that format.
+#: Format token -> the class that is that format.
 _FORMATS: dict[str, type["File"]] = {}
 _DISCOVERED = False
 
@@ -158,7 +156,7 @@ _FILE_FACTS: tuple[str, ...] = (
 
 
 def file_format(*file_types: str) -> Callable[[type["File"]], type["File"]]:
-    """Register the decorated File subclass as the format these tokens name.
+    """Register the decorated class -- File or a subclass -- as these tokens' format.
 
     One module per format registers itself, so a new format needs no change to
     any existing module.
@@ -189,11 +187,20 @@ def _discover() -> None:
     if _DISCOVERED:
         return
     _DISCOVERED = True
-    importlib.import_module("rey_lib.files.formats")
     package = importlib.import_module("rey_lib.files.data_file")
     for module in pkgutil.iter_modules(package.__path__):
         if module.name != "base":
             importlib.import_module(f"{package.__name__}.{module.name}")
+
+
+def resolved_as(restated: File, original: File) -> File:
+    """``restated``, holding the type ``original`` was resolved as.
+
+    For restating one file: construction alone answers the suffix's type, which
+    loses a declared one.
+    """
+    restated._file_type = original._file_type
+    return restated
 
 
 class FileSystemObject:
@@ -395,6 +402,8 @@ class File(FileSystemEntry):
         # The format ``for_path`` resolved this file as; None when it was
         # constructed directly, and then ``format`` resolves it the same way.
         self._format: str | None = None
+        # The registered token ``for_path`` resolved this file as; "" otherwise.
+        self._file_type = ""
         self._editing = False
         self._working_text: str | None = None
         self._original_bytes: bytes | None = None
@@ -425,13 +434,19 @@ class File(FileSystemEntry):
 
     @classmethod
     def for_path(cls, path: Path | str, *, file_type: str = "", **facts: Any) -> File:
-        """The File this path is: the registered format's subclass, or a plain File.
+        """The File this path is: the format's subclass within this class, or a plain File.
 
         THE ONE CONSTRUCTION AND TYPE-RESOLUTION PATH. A declared ``file_type``
         wins; where none is declared the suffix decides, because a caller
         naming one file has already said what it is by naming it. A file whose
         type names no registered format is a plain File -- it can still be
         inventoried, moved, kicked out and governed.
+
+        Resolution is scoped by the class asked (FS9, #1152). Asked of File
+        itself this is discovery, and the resolved class has the last word
+        (``_discovered_as``): an existing JSON file is read once to tell a
+        table from a document. Asked of a subclass, the file is never opened.
+        The answer carries the registered token it resolved as its file_type.
 
         Args:
             path: The file.
@@ -442,9 +457,24 @@ class File(FileSystemEntry):
         _discover()
         source = Path(path)
         token = (file_type or File.type_for_suffix(source.suffix)).strip().upper()
-        resolved = _FORMATS.get(token, File)(source, **facts)
+        registry = cls.formats()
+        subtype = registry.get(token, File)
+        if cls is File:
+            subtype = subtype._discovered_as(source, facts.get("encoding", DEFAULT_ENCODING))
+        resolved = subtype(source, **facts)
         resolved._format = File._format_of(token, source.suffix)
+        resolved._file_type = token if token in registry else ""
         return resolved
+
+    @classmethod
+    def _discovered_as(cls, path: Path, encoding: str) -> type[File]:
+        """The class discovery answers for a path that resolved to this one: this one.
+
+        A format whose content decides what the file is overrides it. Asked only
+        by ``File.for_path``, never by a constructor or by a caller that named its
+        hierarchy.
+        """
+        return cls
 
     @classmethod
     def file(cls, rows: Any, **settings: Any) -> File:
@@ -537,8 +567,12 @@ class File(FileSystemEntry):
 
     @property
     def file_type(self) -> str:
-        """This file's format token: empty for a file no format claims."""
-        return ""
+        """The registered token ``for_path`` resolved this file as.
+
+        Empty for an unregistered type and for a File constructed directly. A
+        subclass with semantics of its own answers its own.
+        """
+        return self._file_type
 
     @property
     def format(self) -> str:
@@ -861,6 +895,10 @@ class File(FileSystemEntry):
         if content is not None and b"\x00" in content[:4096]:
             return "Binary file preview is not supported."
         return ""
+
+
+# The recognised formats with no records and no class of their own.
+file_format("PYTHON", "YAML", "TEXT")(File)
 
 
 class Directory(FileSystemEntry):

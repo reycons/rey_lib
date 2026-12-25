@@ -15,6 +15,7 @@ objects, which use it, and is otherwise unread.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -32,8 +33,8 @@ from rey_lib.files import (
     export_db_root,
     export_object_file_path,
     export_relative_posix,
+    primitive_file_io,
 )
-from rey_lib.files.data_file import DataFile
 from rey_lib.files.file import File
 from rey_lib.logs import record_file_write
 
@@ -161,8 +162,9 @@ class DatabaseDdlExport:
         # leaving the manifest, build.sql, and unselected files unchanged.
         removed: list[Any] = []
         if not validate_only and not filtered:
-            DataFile.for_path(build_manifest_path, file_type="JSON").write(
-                build_manifest, sort_keys=False, atomic=False, trailing_newline=False)
+            primitive_file_io.write_text(
+                build_manifest_path,
+                json.dumps(build_manifest, default=str, indent=2, sort_keys=False))
             record_file_write(build_manifest_path)
             File.for_path(build_sql_path).write_text(_build_sql(db_root, ordered_ddls))
             record_file_write(build_sql_path)

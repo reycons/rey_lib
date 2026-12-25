@@ -33,7 +33,7 @@ from rey_lib.config.applications import allowed_values
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.files import FileRoutingError
 from rey_lib.files.data_file import DataFile
-from rey_lib.files.file import File
+from rey_lib.files.file import File, resolved_as
 from rey_lib.files.governed_file import FileId, is_governed_file_id
 from rey_lib.files.file_transform import FileTransform, MoveTransform
 from rey_lib.files.manifest import FileManifest
@@ -707,9 +707,10 @@ def _restated(data_file: File, **identity: Any) -> File:
         "base_path": data_file.base_path,
     }
     held.update(identity)
-    return type(data_file)(
+    restated = type(data_file)(
         data_file.path, encoding=data_file.encoding, **held, **data_file.settings,
     )
+    return resolved_as(restated, data_file)
 
 
 def _store_data_profile_key(ctx: Any, outcome: SourceClassificationOutcome) -> None:

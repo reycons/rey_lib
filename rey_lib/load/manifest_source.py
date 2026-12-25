@@ -591,6 +591,10 @@ class ManifestSource:
         is the same shape, and for the same reason: the estate has already said
         what this file is, so nothing guesses from a name.
 
+        A file with a persisted governing type holds records, so it resolves in
+        the DataFile hierarchy without being looked at; one without is
+        discovered through File.
+
         Args:
             settings: Format-specific settings for the subtype, passed through
                 untouched.
@@ -602,7 +606,11 @@ class ManifestSource:
             DataStructureError: Where the context resolved no path. A file
                 object over an unknown path could only fail later and somewhere
                 less informative.
+            ConfigError: Where a persisted type names a format that holds no
+                records.
         """
+        if self.persisted_file_type_id is not None:
+            return DataFile.file(self._rows, **settings)
         return File.file(self._rows, **settings)
 
     def data_profile(self) -> DataProfile:

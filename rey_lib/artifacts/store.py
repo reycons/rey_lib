@@ -15,11 +15,12 @@ LocalArtifactStore
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
-from rey_lib.files.data_file import DataFile
+from rey_lib.files import primitive_file_io
 from rey_lib.files.file_utils import run_artifact_path
 from rey_lib.logs import log_artifact_reference, record_file_write
 
@@ -128,8 +129,8 @@ class LocalArtifactStore(ArtifactStore):
         """
         safe_stage = stage_id.replace("/", "_").replace("\\", "_")
         path = run_artifact_path(self._base_dir, safe_stage, run_timestamp, "json")
-        DataFile.for_path(path, file_type="JSON").write(
-            data, sort_keys=False, atomic=False, trailing_newline=False)
+        primitive_file_io.write_text(
+            path, json.dumps(data, default=str, indent=2, sort_keys=False))
         record_file_write(path)
 
         # The stage-result JSON is a produced, operator-inspectable output, so record

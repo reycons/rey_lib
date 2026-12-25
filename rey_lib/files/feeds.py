@@ -27,14 +27,15 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.files.file_routing import FileRoutingError
-from rey_lib.files.data_file import DataFile
 from rey_lib.files.file import File
+from rey_lib.files import primitive_file_io
 from rey_lib.files.file_utils import move_file, visible_files
 from rey_lib.logs import AppLogger, log_artifact_reference, log_validation_result, record_file_write
 from rey_lib.profiling import (
@@ -564,8 +565,8 @@ def _write_profile_outputs(
         artifact_type="redacted_file", viewer_type="file", safe_to_preview=True,
     )
     profile_path = output_dir / f"{stem}.profile.json"
-    DataFile.for_path(profile_path, file_type="JSON").write(
-        profile, sort_keys=False, atomic=False, trailing_newline=False)
+    primitive_file_io.write_text(
+        profile_path, json.dumps(profile, default=str, indent=2, sort_keys=False))
     record_file_write(profile_path, **state)
     log_artifact_reference(run_log, str(profile_path), role="profile", producer="redactor",
         artifact_group="profiles", producing_app="data_engine",

@@ -40,7 +40,6 @@ from rey_lib.db.connection import shared_connection
 from rey_lib.db.database_objects import DatabaseTable
 from rey_lib.errors.error_utils import ConfigError, StateError
 from rey_lib.files.data_file import DataFile
-from rey_lib.files.file import File
 from rey_lib.load import load_operation
 from rey_lib.logs import AppLogger
 
@@ -506,16 +505,15 @@ class Target:
             )
         held = self.configuration()
         if self.selected_kind() == "file":
-            destination = File.for_path(str(held["out-file"]))
             # A destination is WRITTEN, so it must be a data format with a
-            # writer. File.for_path represents any physical file (#1133); a
-            # load target refuses one with no record semantics here, before
-            # anything is built or read.
-            if not isinstance(destination, DataFile):
+            # writer. DataFile.for_path refuses one with no record semantics,
+            # before anything is built or read, and never looks at the file.
+            try:
+                return DataFile.for_path(str(held["out-file"]))
+            except ConfigError as exc:
                 raise ConfigError(
                     f"Target (file): '{held['out-file']}' names no writable format."
-                )
-            return destination
+                ) from exc
         policy = self.write_policy()
         # APPEND IS THE DEFAULT, spelled: every flag false, as it has always been.
         return (

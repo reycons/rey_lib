@@ -271,7 +271,7 @@ class MoveTransform(FileTransform):
             facts["original_path"] = str(resulting_path)
             facts["original_mutation_id"] = file_mutation_id
         return (
-            File.for_path(
+            type(data_file).for_path(
                 resulting_path,
                 file_type=data_file.file_type,
                 **facts,
@@ -309,7 +309,8 @@ class MoveTransform(FileTransform):
             pipeline=getattr(self._ctx, "pipeline_name", None),
             reason=self._operation or str(destination),
         )
-        return File.for_path(moved, file_type=data_file.file_type, **data_file.settings)
+        return type(data_file).for_path(
+            moved, file_type=data_file.file_type, **data_file.settings)
 
     def plan(self, data_file: File) -> Path:
         """Where :meth:`apply` would put this file, changing nothing.
