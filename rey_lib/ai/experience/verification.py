@@ -32,9 +32,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping
 
+from rey_lib.errors.error_utils import ConfigError
+
 __all__ = [
     "CANDIDATE", "REJECTED", "VALIDATED", "ClaimCheck", "EvidenceCheck",
-    "ExperienceVerifier", "VerificationSubject", "VerifiedLesson",
+    "ExperienceVerifier", "VerificationSubject", "VerifiedLesson", "configured_database",
+    "equivalent_identities",
 ]
 
 #: The validation states a verification decides, as ai.ai_experience names them.
@@ -128,6 +131,8 @@ class _Indexed:
     objects: int
     in_source: bool
     members: frozenset[str]
+    #: The index's own source key for the one object it holds: what publication records.
+    source_key: str = ""
 
     @property
     def resolves(self) -> bool:
@@ -137,16 +142,17 @@ class _Indexed:
 class ExperienceVerifier:
     """Checks proposed lessons against their evidence, for one subject at a time."""
 
-    def __init__(self, control: Any, index_connection: Any) -> None:
+    def __init__(self, control: Any, connection: Any) -> None:
         """Hold what the host resolved.
 
         Args:
             control: The host's Control: the subject's executions and conversations.
-            index_connection: A shared connection whose login may read the database
-                index views.
+            connection: The subject's own configured Connection, which the index
+                evidence is resolved through (its configured database names the index
+                source it reaches); None for a subject that names no connection.
         """
         self._control = control
-        self._index = index_connection
+        self._connection = connection
 
     def verify(self, subject: VerificationSubject,
                answer: Mapping[str, Any]) -> tuple[VerifiedLesson, ...]:
@@ -177,6 +183,8 @@ class ExperienceVerifier:
         self, subject: VerificationSubject, answer: Mapping[str, Any],
         authorized_message_ids: frozenset[int] | None,
     ) -> tuple[VerifiedLesson, ...]:
+        if self._connection is not None:
+            configured_database(self._connection)
         executions = {
             int(row["run_log_id"]) for row in self._control.sql_executions(
                 subject.installation_id, subject.connection, subject.schema, subject.name)
@@ -255,7 +263,8 @@ class ExperienceVerifier:
                                                   "indexed object in that source")
             if member is not None and member not in held.members:
                 return EvidenceCheck(item, False, "the indexed object has no such column")
-            return EvidenceCheck(item, True, "in the database index")
+            return EvidenceCheck({**item, "source": held.source_key}, True,
+                                 "in the database index")
         return EvidenceCheck(item, False, f"evidence of kind {kind!r} is not one this checks")
 
     def _submission_message(
@@ -290,10 +299,11 @@ class ExperienceVerifier:
         """The conversation's messages by sequence -- only if it is this subject's."""
         if conversation_id not in conversations:
             rows = self._control.ai_conversations(conversation_id=conversation_id)
+            identities = equivalent_identities(subject.subject_identity, self._connection)
             ours = [row for row in rows
                     if int(row.get("installation_id") or 0) == subject.installation_id
                     and int(row.get("application_id") or 0) == subject.application_id
-                    and dict(row.get("subject_identity") or {}) == dict(subject.subject_identity)]
+                    and dict(row.get("subject_identity") or {}) in identities]
             conversations[conversation_id] = (
                 {int(one["sequence"]): int(one["message_id"])
                  for one in self._control.ai_conversation_messages(conversation_id)}
@@ -317,7 +327,7 @@ class ExperienceVerifier:
                                                 "indexed object in that source")
         present = member in held.members
         if (kind == _PRESENT) == present:
-            return ClaimCheck(claim, VERIFIED,
+            return ClaimCheck({**claim, "source": held.source_key}, VERIFIED,
                               "the indexed object has the column" if present
                               else "the indexed object has no such column")
         return ClaimCheck(claim, CONTRADICTED,
@@ -336,14 +346,61 @@ class ExperienceVerifier:
             objects = {int(row["code_db_object_id"]): str(row.get("source_key") or "")
                        for row in rows}
             only = next(iter(objects), None)
+            # The claim names the subject's connection; the index holds the object under
+            # the source of the database that connection is configured to reach (#3146).
+            reached = (configured_database(self._connection)
+                       if self._connection is not None else "")
             indexed[key] = _Indexed(
                 objects=len(objects),
-                in_source=len(objects) == 1 and objects[only] == source == subject.connection,
+                in_source=(len(objects) == 1 and bool(reached) and reached == objects[only]
+                           and source == subject.connection),
                 members=frozenset(str(row["member_name"]) for row in rows
                                   if row.get("member_name") is not None
                                   and int(row["code_db_object_id"]) == only),
+                source_key=objects[only] if only is not None else "",
             )
         return indexed[key]
+
+
+def equivalent_identities(subject_identity: Mapping[str, Any],
+                          connection: Any) -> tuple[dict[str, Any], ...]:
+    """The forms one subject's identity is written in: itself, then its equivalent.
+
+    An empty catalog and the explicit database the subject's configured Connection reaches
+    are one subject, in both directions (#3146). Every other part is exact: the connection
+    is never substituted, a different catalog is another subject, and an identity that
+    carries no catalog (not a database object) has only itself.
+
+    Raises:
+        ConfigError: When the identity carries a catalog but the connection names no
+            database.
+    """
+    identity = dict(subject_identity)
+    if connection is None or "catalog" not in identity:
+        return (identity,)
+    database = configured_database(connection)
+    catalog = str(identity["catalog"] or "")
+    if catalog == "":
+        return (identity, {**identity, "catalog": database})
+    if catalog == database:
+        return (identity, {**identity, "catalog": ""})
+    return (identity,)
+
+
+def configured_database(connection: Any) -> str:
+    """The database a configured Connection is configured to reach.
+
+    Raises:
+        ConfigError: When the connection names no database: what its index source is
+            cannot be resolved, so nothing is verified against it.
+    """
+    config = getattr(connection, "config", None)
+    database = (config.get("database") if isinstance(config, Mapping)
+                else getattr(config, "database", None))
+    if not database:
+        raise ConfigError("The subject's connection names no database, so the index "
+                          "source its evidence is in cannot be resolved.")
+    return str(database)
 
 
 def _parts(identity: str, has_member: bool) -> tuple[str, str | None]:

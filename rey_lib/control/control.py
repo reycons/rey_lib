@@ -2172,15 +2172,36 @@ class Control:
         control.f_ai_experience_get, for reconciliation and recall alike: each
         experience with its ``validation_state``, ``is_superseded``, ``staleness``,
         ``is_authoritative``, ``verified_claims`` and ``evidence``. The routine owns
-        the scope -- this installation, application and subject only.
+        the scope -- this installation, application and subject only -- and matches the
+        identity exactly, so a subject written with an empty catalog and with the
+        database its configured connection reaches (one subject, #3146) is read under
+        both forms. Each row names the form it is filed under (``subject_identity``): a
+        new experience of the subject is filed under that lineage, never a second one.
+        A connection that is not configured, or names no database, has no equivalent
+        form: only the identity as given is read.
         """
-        return [
-            dict(row) for row in (self._call_rows("get_ai_experience", {
+        from rey_lib.ai.experience.verification import equivalent_identities
+        from rey_lib.db.connection import shared_connection
+        from rey_lib.errors.error_utils import ConfigError
+
+        identity = dict(subject_identity)
+        forms: tuple[dict[str, Any], ...] = (identity,)
+        name = str(identity.get("connection") or "")
+        if name and "catalog" in identity:
+            try:
+                forms = equivalent_identities(identity, shared_connection(self._ctx, name))
+            except ConfigError:
+                forms = (identity,)
+        rows: dict[int, dict[str, Any]] = {}
+        for form in forms:
+            for row in (self._call_rows("get_ai_experience", {
                 "installation_id": int(installation_id),
                 "application_id": int(application_id),
-                "subject_identity": dict(subject_identity),
-            }, required=required) or [])
-        ]
+                "subject_identity": dict(form),
+            }, required=required) or []):
+                rows.setdefault(int(row["ai_experience_id"]),
+                                {**dict(row), "subject_identity": dict(form)})
+        return list(rows.values())
 
     def sql_executions(self, installation_id: int, connection_name: str, schema: str,
                        name: str, required: bool = True) -> list[dict[str, Any]]:
