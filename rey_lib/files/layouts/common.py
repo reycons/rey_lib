@@ -22,7 +22,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rey_lib.files.file import File
 from rey_lib.files import primitive_file_io
 from rey_lib.logs import AppLogger, log_artifact_reference, log_row_count, record_file_write
 from rey_lib.redaction.registry import RedactionRegistry
@@ -169,7 +168,7 @@ def write_outputs(
     source_path = str(file_path)
 
     sample_path = output_dir / f"{stem}.redacted.sample{ext}"
-    File.for_path(sample_path).write_text("\n".join(sample_lines))
+    primitive_file_io.write_text(sample_path, "\n".join(sample_lines))
     record_file_write(sample_path, **_state)
     _log.info("wrote sample:  %s", sample_path)
     # The redacted sample is a first-class, safe-to-preview redactor artifact; the

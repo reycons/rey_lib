@@ -17,7 +17,6 @@ from typing import Any, Callable, Sequence, TypeVar
 
 from rey_lib.encryption import sha256_text
 from rey_lib.files.csv import CsvReadError, parse_delimited_line
-from rey_lib.files.file import Directory
 from rey_lib.files.file_utils import read_text_file
 from rey_lib.files.primitive_file_io import atomic_write_text
 from rey_lib.logs import log_artifact_reference
@@ -145,7 +144,7 @@ def execute_structural_normalization(
             f"artifact: '{evidence_path}'."
         )
 
-    Directory(candidate_dir).create()
+    candidate_dir.mkdir(parents=True, exist_ok=True)
     for item in prepared:
         atomic_write_text(item.result.output_path, item.content)
     evidence = _build_evidence(

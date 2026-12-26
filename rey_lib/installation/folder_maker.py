@@ -44,7 +44,6 @@ from pathlib import Path
 
 from rey_lib.config.config_utils import dump_yaml
 from rey_lib.errors.error_utils import AppError
-from rey_lib.files.file import Directory
 from rey_lib.logs import AppLogger
 
 _logger = AppLogger(__name__)
@@ -130,7 +129,7 @@ def _ensure_dir(path: Path, result: FolderMakerResult) -> None:
         result.existed.append(str(path))
     else:
         try:
-            Directory(path).create()
+            path.mkdir(parents=True, exist_ok=True)
             result.created.append(str(path))
             _logger.debug("created dir: %s", path)
         except OSError as exc:

@@ -19,7 +19,7 @@ Immutable facts do not mean an immutable lifecycle. Every field is read-only to
 callers; the transitions below are the only code that writes the lifecycle, so
 AI executes a task and invokes its transitions, and owns none of its state.
 
-It resolves no configuration and executes no AI. Explicit Save delegates text writing to File.
+It resolves no configuration and executes no AI. Explicit Save delegates text writing to primitive_file_io.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from rey_lib.ai.instructions import AIInstructionKind
 from rey_lib.ai.requests import AIOutputKind, AIOutputSpec
 from rey_lib.ai.tools import AITool
 from rey_lib.content import Content
-from rey_lib.files.file import File
+from rey_lib.files import primitive_file_io
 from rey_lib.errors.error_utils import AppError
 from rey_lib.formatting import markdown_to_html
 from rey_lib.logs.app_logger import AppLogger
@@ -946,7 +946,7 @@ class AITask:
         if self.saved_answer_path:
             return Path(self.saved_answer_path)
         try:
-            saved = File.for_path(path).write_text(self.answer.text)
+            saved = primitive_file_io.write_text(path, self.answer.text)
         except OSError as cause:
             raise AppError("The presentation could not be saved.") from cause
         self._become(saved_answer_path=str(saved))

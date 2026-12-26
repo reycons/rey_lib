@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Iterator
 
-from rey_lib.files.file_utils import open_text_file, read_text_file
+from rey_lib.files.file_utils import read_text_file
 from rey_lib.messaging.models import Message, MessageEvent
 
 __all__ = ["FileMessageRepository"]
@@ -20,12 +20,14 @@ class FileMessageRepository:
 
     def save_message(self, message: Message) -> None:
         """Append a message snapshot."""
-        with open_text_file(self.path, "a", encoding="utf-8") as fh:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"kind": "message", **message.to_dict()}, default=str, sort_keys=True) + "\n")
 
     def save_event(self, event: MessageEvent) -> None:
         """Append a lifecycle event."""
-        with open_text_file(self.path, "a", encoding="utf-8") as fh:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"kind": "event", **event.to_dict()}, default=str, sort_keys=True) + "\n")
 
     def records(self) -> Iterator[dict]:

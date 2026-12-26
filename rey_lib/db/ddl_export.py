@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 from rey_lib.db.database_objects import (
@@ -32,10 +33,8 @@ from rey_lib.files import (
     export_build_sql_path,
     export_db_root,
     export_object_file_path,
-    export_relative_posix,
     primitive_file_io,
 )
-from rey_lib.files.file import File
 from rey_lib.logs import record_file_write
 
 __all__ = ["DatabaseDdlExport"]
@@ -148,7 +147,7 @@ class DatabaseDdlExport:
             file_path = export_object_file_path(
                 db_root, entry["schema"], entry["object_type"], entry["file_name"],
             )
-            File.for_path(file_path).write_text(ddl.rstrip() + "\n")
+            primitive_file_io.write_text(file_path, ddl.rstrip() + "\n")
             record_file_write(file_path)
             desired_files.add(str(file_path.resolve()))
             ordered_ddls.append((entry, ddl.rstrip(), str(file_path)))
@@ -166,7 +165,7 @@ class DatabaseDdlExport:
                 build_manifest_path,
                 json.dumps(build_manifest, default=str, indent=2, sort_keys=False))
             record_file_write(build_manifest_path)
-            File.for_path(build_sql_path).write_text(_build_sql(db_root, ordered_ddls))
+            primitive_file_io.write_text(build_sql_path, _build_sql(db_root, ordered_ddls))
             record_file_write(build_sql_path)
             desired_files.add(str(build_manifest_path.resolve()))
             desired_files.add(str(build_sql_path.resolve()))
@@ -362,6 +361,6 @@ def _build_sql(db_root: Any, ordered_ddls: list[tuple[dict[str, Any], str, str]]
     """build.sql: every exported object's DDL, in build order, each naming its file."""
     blocks: list[str] = []
     for entry, ddl, file_path in ordered_ddls:
-        rel = export_relative_posix(file_path, db_root)
+        rel = Path(file_path).relative_to(db_root).as_posix()
         blocks.append("\n".join([f"-- {entry['key']}", f"-- source: {rel}", ddl]))
     return "\n\n".join(blocks).rstrip() + "\n"

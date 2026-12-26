@@ -36,7 +36,6 @@ anywhere in this module.
 
 from __future__ import annotations
 
-import contextlib
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -64,7 +63,6 @@ from rey_lib.errors.error_utils import (
     build_safe_error_payload,
 )
 from rey_lib.files.data_file import DataFile
-from rey_lib.files.file import FileSystemEntry
 from rey_lib.files.file_utils import (
     apply_file_movements,
     input_files,
@@ -1092,8 +1090,7 @@ def execute_movements(
             from_key = getattr(delete, "from", None)
             src_path = resolve_movement_source_path(paths, from_key, file_path)
             try:
-                with contextlib.suppress(FileNotFoundError):
-                    FileSystemEntry(src_path).delete()
+                src_path.unlink(missing_ok=True)
                 _logger.debug("Deleted: %s", src_path.name)
             except OSError as exc:
                 # Handled -- the next movement still runs -- so reported here.

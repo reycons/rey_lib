@@ -29,7 +29,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Generator
 
 from rey_lib.errors.error_utils import FtpConnectionError, FtpDownloadError
-from rey_lib.files.file import Directory, FileSystemEntry
 from rey_lib.logs import AppLogger
 from rey_lib.secrets import SecretResolver
 
@@ -185,7 +184,7 @@ def download_file(
     log.debug("download_file [%s]: %s", session.protocol, filename)
     remote_file = str(PurePosixPath(remote_path) / filename)
     local_file  = local_dir / filename
-    Directory(local_dir).create()
+    local_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         if session.protocol == "sftp":
@@ -196,7 +195,7 @@ def download_file(
         if expected_size >= 0:
             actual_size = local_file.stat().st_size
             if actual_size != expected_size:
-                FileSystemEntry(local_file).delete()
+                local_file.unlink()
                 raise FtpDownloadError(
                     f"Size mismatch for '{remote_file}': "
                     f"expected {expected_size} bytes, got {actual_size} bytes."
@@ -206,7 +205,7 @@ def download_file(
         return local_file
     except Exception as exc:
         if local_file.exists():
-            FileSystemEntry(local_file).delete()
+            local_file.unlink()
         raise FtpDownloadError(
             f"Failed to download '{remote_file}': {exc}"
         ) from exc

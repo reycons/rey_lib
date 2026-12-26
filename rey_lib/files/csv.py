@@ -963,11 +963,8 @@ def write_delimited_rows(
         rows: Rows to write. The first row's keys fix the header and order.
         minimal_quoting: Whether to quote fields that need it.
     """
-    # Imported here because rey_lib.files.file reaches this module while it loads.
-    from rey_lib.files.file import Directory
-
     outfile = Path(outfile)
-    Directory(outfile.parent).create()
+    outfile.parent.mkdir(parents=True, exist_ok=True)
 
     writer_kwargs: dict[str, Any] = {"fieldnames": list(rows[0].keys())}
     if not minimal_quoting:

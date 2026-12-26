@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import Any
 
 from rey_lib.errors.error_utils import AppError
-from rey_lib.files.file import Directory
 from rey_lib.files.file_routing import FileRoutingError
 from rey_lib.files.file_utils import move_file
 from rey_lib.logs import (
@@ -191,7 +190,7 @@ def _move(ctx: Any, run_log: Any, file_path: Path, dest_dir: Path,
         Human-readable label used in log messages (e.g. ``'processed'``).
     """
     try:
-        Directory(dest_dir).create()
+        dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = move_file(
             file_path,
             dest_dir,

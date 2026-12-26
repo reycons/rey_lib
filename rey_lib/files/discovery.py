@@ -32,7 +32,6 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
-from rey_lib.files.file import Directory
 from rey_lib.files.file_utils import (
     capture_path_variables,
     run_artifact_path,
@@ -512,7 +511,7 @@ def _prepare_outbox(config: FileDiscoveryConfig) -> Path:
         "attempting outbox creation discovery=%s outbox=%s", config.name, outbox,
     )
     try:
-        Directory(outbox).create()
+        outbox.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise RedactorError(
             f"File discovery '{config.name}' outbox cannot be created: "

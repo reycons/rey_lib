@@ -18,19 +18,19 @@ from __future__ import annotations
 from fnmatch import fnmatch
 import json
 import re
+import shutil
 import uuid
 from datetime import datetime
 from datetime import timezone
 from io import StringIO
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Iterator, Optional, TextIO
+from typing import Any, Iterable, Iterator, Optional
 
 from rey_lib.encryption import sha256_file
 from rey_lib.logs import AppLogger, log_run_record, record_file_operation
 from rey_lib.errors.error_utils import ConfigError
 
 __all__ = [
-    "blocked_display_reason",
     "bounded_text_preview",
     "capture_path_variables",
     "input_files",
@@ -46,7 +46,6 @@ __all__ = [
     "export_object_file_path",
     "export_build_manifest_path",
     "export_build_sql_path",
-    "export_relative_posix",
     "cleanup_stale_files",
     "move_file",
     "copy_file",
@@ -55,7 +54,6 @@ __all__ = [
     "find_original_relative_path",
     "iter_file_operations",
     "log_file_operation",
-    "open_text_file",
     "apply_file_movements",
     "read_text_file",
     "read_bytes_file",
@@ -101,10 +99,11 @@ def input_files(
         _logger.debug("input_files: folder does not exist: %s", folder)
         return []
 
-    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-    return Directory(folder).files(
-        _coerce_glob_patterns(pattern), recursive=recursive, include_hidden=True,
-    )
+    search = folder.rglob if recursive else folder.glob
+    return sorted({
+        found for one in _coerce_glob_patterns(pattern)
+        for found in search(one) if found.is_file()
+    })
 
 
 def visible_files(
@@ -119,8 +118,12 @@ def visible_files(
         _logger.debug("visible_files: folder does not exist: %s", root)
         return []
 
-    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-    return Directory(root).files(_coerce_glob_patterns(pattern), recursive=recursive)
+    search = root.rglob if recursive else root.glob
+    return sorted({
+        found for one in _coerce_glob_patterns(pattern)
+        for found in search(one)
+        if found.is_file() and not is_hidden_path(found, root)
+    })
 
 
 def input_tree_files(
@@ -134,11 +137,11 @@ def input_tree_files(
         _logger.debug("input_tree_files: folder does not exist: %s", root)
         return []
     suffixes = {suffix.lower() for suffix in skip_suffixes}
-    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-    return [
-        path for path in Directory(root).files(recursive=True)
-        if path.suffix.lower() not in suffixes
-    ]
+    return sorted(
+        path for path in root.rglob("*")
+        if path.is_file() and not is_hidden_path(path, root)
+        and path.suffix.lower() not in suffixes
+    )
 
 
 def matched_tree_files(
@@ -163,8 +166,10 @@ def find_named_files(folder: Path, filename: str) -> list[Path]:
     if not root.exists():
         _logger.debug("find_named_files: folder does not exist: %s", root)
         return []
-    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-    return Directory(root).files(filename, recursive=True)
+    return sorted({
+        found for found in root.rglob(filename)
+        if found.is_file() and not is_hidden_path(found, root)
+    })
 
 
 def read_text_file(
@@ -174,35 +179,16 @@ def read_text_file(
     errors: str = "strict",
 ) -> str:
     """Read a text file through the shared file utility boundary."""
-    from rey_lib.files.file import File  # noqa: PLC0415 -- import cycle
-    text = File(Path(path), encoding=encoding).read_text(errors=errors)
+    text = Path(path).read_text(encoding=encoding, errors=errors)
     record_file_operation("read", source_path=str(path))
     return text
 
 
 def read_bytes_file(path: Path | str) -> bytes:
     """Read raw file bytes through the shared file utility boundary."""
-    from rey_lib.files.file import File  # noqa: PLC0415 -- import cycle
-    data = File(Path(path)).read_bytes()
+    data = Path(path).read_bytes()
     record_file_operation("read", source_path=str(path))
     return data
-
-
-def open_text_file(
-    path: Path | str,
-    mode: str = "r",
-    *,
-    encoding: str = "utf-8",
-    errors: str | None = None,
-) -> TextIO:
-    """Open a text file through the shared file utility boundary."""
-    file_path = Path(path).expanduser()
-    if any(flag in mode for flag in ("a", "w", "x", "+")):
-        from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-        Directory(file_path.parent).create()
-    if errors is None:
-        return file_path.open(mode, encoding=encoding)
-    return file_path.open(mode, encoding=encoding, errors=errors)
 
 
 def is_hidden_path(path: Path, root_path: Path) -> bool:
@@ -307,12 +293,18 @@ def visible_children(folder: Path, *, order_by: str = "name") -> list[Path]:
         When an existing directory cannot be read. Callers own the presentation
         of that failure.
     """
-    from rey_lib.files.file import Directory  # noqa: PLC0415 -- import cycle
-    directory = Directory(folder)
-    children = directory.children(order_by=order_by)
-    if not children and not directory.is_dir():
-        _logger.debug("visible_children: not a directory: %s", directory.path)
-    return children
+    if order_by not in ("name", "modified_desc"):
+        raise ValueError("Folder order must be name or modified_desc.")
+    directory = Path(folder)
+    if not directory.is_dir():
+        _logger.debug("visible_children: not a directory: %s", directory)
+        return []
+    return sorted(
+        (item for item in directory.iterdir() if not is_hidden_path(item, directory)),
+        key=(lambda item: (item.is_file(), -item.stat().st_mtime_ns,
+                           item.name.lower(), item.name)) if order_by == "modified_desc"
+        else (lambda item: (item.is_file(), item.name.lower())),
+    )
 
 
 def bounded_text_preview(
@@ -354,7 +346,7 @@ def preview_file_for_display(
     path = _resolve_under_approved_roots(raw_path, approved_roots)
     shown = File(path)
     blocked = shown.display_refusal()
-    stat = shown.stat()
+    stat = path.stat()
     base = {
         "name": path.name,
         "path": str(path),
@@ -467,17 +459,6 @@ def _resolve_under_approved_roots(
     return path
 
 
-def blocked_display_reason(path: Path | str, data: bytes | None = None) -> str:
-    """Compatibility delegate for Console imports (backlog 1131): ``File.display_refusal``.
-
-    Whether a file may be shown as text is the File's own rule (#1133); this
-    owns none of it.
-    """
-    from rey_lib.files.file import File
-
-    return File(Path(path)).display_refusal(data)
-
-
 def run_artifact_path(
     base_dir: Path | str,
     artifact_name: str,
@@ -526,16 +507,6 @@ def run_artifact_path(
     return collided.resolve()
 
 
-def file_type_for_suffix(suffix: str) -> str:
-    """Compatibility delegate for Console imports (backlog 1131): ``File.type_for_suffix``.
-
-    Which format a suffix names is File's answer (#1133); this owns none of it.
-    """
-    from rey_lib.files.file import File
-
-    return File.type_for_suffix(suffix)
-
-
 def _path_within(path: Path, root: Path) -> bool:
     """Return whether ``path`` is ``root`` or lives beneath it."""
     try:
@@ -566,9 +537,7 @@ def file_reference_metadata(
     if not any(_path_within(path, root) for root in roots):
         from rey_lib.files.file_routing import FileRoutingError  # noqa: PLC0415 -- import cycle
         raise FileRoutingError(f"Path is outside approved roots: {path}")
-    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
-    entry = FileSystemEntry(path)
-    if not entry.exists():
+    if not path.exists():
         return {
             "name": path.name,
             "path": str(path),
@@ -577,7 +546,7 @@ def file_reference_metadata(
             "modified_at": "",
             "actions": ["copy_path"],
         }
-    stat = entry.stat()
+    stat = path.stat()
     return {
         "name": path.name,
         "path": str(path),
@@ -591,14 +560,12 @@ def file_reference_metadata(
 def delete_file(path: Path | str) -> bool:
     """Delete one file if it exists and return whether anything was removed."""
     file_path = Path(path).expanduser()
-    from rey_lib.files.file import FileSystemEntry  # noqa: PLC0415 -- import cycle
-    entry = FileSystemEntry(file_path)
-    if not entry.exists():
+    if not file_path.exists():
         return False
-    if not entry.is_file():
+    if not file_path.is_file():
         from rey_lib.files.file_routing import FileRoutingError  # noqa: PLC0415 -- import cycle
         raise FileRoutingError(f"Path is not a file: {file_path}")
-    entry.delete()
+    file_path.unlink()
     record_file_operation("delete", source_path=str(file_path))
     return True
 
@@ -626,11 +593,6 @@ def export_build_manifest_path(db_root: Path | str) -> Path:
 def export_build_sql_path(db_root: Path | str) -> Path:
     """Return build SQL path under export root."""
     return Path(db_root) / "build" / "build_database.sql"
-
-
-def export_relative_posix(path: Path | str, root: Path | str) -> str:
-    """Return path relative to root in forward-slash format."""
-    return Path(path).relative_to(Path(root)).as_posix()
 
 
 def cleanup_stale_files(
@@ -700,15 +662,13 @@ def move_file(
     """
     src      = Path(src)
     dest_dir = Path(dest_dir)
-    from rey_lib.files.file import Directory, FileSystemEntry  # noqa: PLC0415 -- import cycle
-    entry = FileSystemEntry(src)
 
-    if not entry.exists():
+    if not src.exists():
         raise FileNotFoundError(f"Source file not found: {src}")
 
-    Directory(dest_dir).create()
+    dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / (dest_name if dest_name else src.name)
-    entry.move_to(dest)
+    src.replace(dest)
     _logger.debug("Moved: %s → %s", src, dest)
     if run_log is not None:
         try:
@@ -782,15 +742,13 @@ def copy_file(
     """
     src      = Path(src)
     dest_dir = Path(dest_dir)
-    from rey_lib.files.file import Directory, FileSystemEntry  # noqa: PLC0415 -- import cycle
-    entry = FileSystemEntry(src)
 
-    if not entry.exists():
+    if not src.exists():
         raise FileNotFoundError(f"Source file not found: {src}")
 
-    Directory(dest_dir).create()
+    dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / (dest_name if dest_name else src.name)
-    entry.copy_to(dest)
+    shutil.copyfile(src, dest)
     _logger.debug("Copied: %s → %s", src, dest)
     if run_log is not None:
         try:

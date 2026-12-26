@@ -1,8 +1,8 @@
-"""A physical file, what kind of file it is, and the file system objects beside it (#1133, #3118).
+"""A physical file and what kind of file it is (#1133).
 
 ``File`` is the root of the file domain. Every physical file is a File: it has
 a path and an encoding, carries its governed identity when something governs
-it, is shown as bounded, display-safe Content, and can be moved, kicked out
+it, is shown as bounded, display-safe Content, and can be edited, kicked out
 and governed whatever its format. What a file IS -- which format it is -- is
 also answered here, once:
 
@@ -18,27 +18,6 @@ type-resolution path: a declared ``file_type`` wins, otherwise the suffix
 decides, and a file neither names is a plain File rather than a pretend
 DataFile. Asked of File itself, an existing JSON file is looked at to tell a
 table (a JsonDataFile) from a document (a File).
-
-File is one entry of the file system object model (#3118). FileSystemEntry is
-the instantiable base every entry shares (FS1, #3121; FS2, #3127; FS3, #3129): it holds
-the path and the repr of every entry, observes what is at that path, and moves, copies
-and deletes what is at it; directory copy and deletion are deferred. Directory creates
-itself (FS4, #3135) and lists its children and matching files (FS5, #3136). The other
-classes are shells: each states whether it is abstract or concrete, and no identity,
-property or behaviour of its own yet.
-
-    FileSystemObject         abstract: anything a file system holds or is
-    ├── FileSystemEntry      instantiable base: one entry in a directory tree;
-    │   │                    holds its path and repr; observes, moves, copies and
-    │   │                    deletes what is at the path
-    │   ├── File             (above)
-    │   ├── Directory        concrete; inherits path, repr, observations and mutations;
-    │   │                    creates the directory at the path and lists what it holds
-    │   └── SymbolicLink     concrete; inherits path, repr, observations and mutations
-    ├── FileSystem           concrete
-    └── Volume               concrete
-
-    FileSystemWatcher, FileSystemEvent   concrete; independent of the hierarchy
 """
 
 from __future__ import annotations
@@ -46,27 +25,23 @@ from __future__ import annotations
 import base64
 import importlib
 import mimetypes
-import os
 import pkgutil
 import re
-import shutil
 import threading
 
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Callable, Final, Iterable, Mapping
+from typing import Any, Callable, Final, Mapping
 from urllib.parse import unquote, urlsplit
 
 from rey_lib.errors.error_utils import AppError
 from rey_lib.content import Content
 from rey_lib.files import primitive_file_io
-from rey_lib.files.file_utils import bounded_text_preview, is_hidden_path
+from rey_lib.files.file_utils import bounded_text_preview
 from rey_lib.viewers.language import classify_text_language
 
 __all__ = [
-    "DEFAULT_ENCODING", "Directory", "File", "FileSystem", "FileSystemEntry",
-    "FileSystemEvent", "FileSystemObject", "FileSystemWatcher", "SECRET_NAME_PATTERNS",
-    "SymbolicLink", "Volume", "file_format",
+    "DEFAULT_ENCODING", "File", "SECRET_NAME_PATTERNS", "file_format",
 ]
 
 #: What the loader already defaults to, kept so nothing changes by moving.
@@ -203,128 +178,7 @@ def resolved_as(restated: File, original: File) -> File:
     return restated
 
 
-class FileSystemObject:
-    """Abstract shell (#3118): anything a file system holds or is.
-
-    The root of the file system object model. It states no identity, property or
-    behaviour yet; each belongs to a later, separately authorized increment.
-    """
-
-
-class FileSystemEntry(FileSystemObject):
-    """Instantiable base (#3118; FS1, #3121; FS2, #3127; FS3, #3129): one entry in a
-    directory tree -- a file, a directory or a link.
-
-    It owns the path and the repr of the entry, the observation of what is at that
-    path, and the move, copy and delete of what is at it, and nothing else. The path is
-    the lexical location the entry was constructed with, kept as given: never resolved,
-    authorized or checked here, and not a unique physical identity -- one physical file
-    can be reached through more than one location. It is a plain instance attribute.
-    Making an entry touches no file system. Each observation -- exists, is_file, is_dir and
-    stat -- delegates to pathlib when it is called, follows a symbolic link and is never
-    cached; an observation is not authorization and records nothing. Each mutation --
-    move_to, copy_to and delete -- acts on the file system when it is called, delegates to
-    pathlib or shutil, creates no directory, and authorizes, governs and records nothing;
-    copy_to returns a plain FileSystemEntry at the destination. Directory copy and
-    directory deletion are deferred: on a directory, copy_to and delete raise what
-    shutil.copyfile and Path.unlink raise. Authorization belongs to the host, through
-    PathResolver; governance and operation recording belong to their own owners.
-    """
-
-    def __init__(self, path: Path) -> None:
-        """Hold the path of the entry: ``path`` as given, converted to a ``Path``.
-
-        Args:
-            path: The location of the entry. Never resolved, authorized or checked.
-        """
-        # The location as given: no resolution, authorization or existence check.
-        self.path = Path(path)
-
-    def __repr__(self) -> str:
-        """Name the kind of entry and the entry, for a failure that has to be read."""
-        return f"{type(self).__name__}({self.path.name!r})"
-
-    def exists(self) -> bool:
-        """Whether something exists at the path.
-
-        Delegates to ``Path.exists`` when called and promises nothing beyond it: a symbolic
-        link is followed, so a dangling link answers False. Never cached.
-        """
-        return self.path.exists()
-
-    def is_file(self) -> bool:
-        """Whether a file is at the path.
-
-        Delegates to ``Path.is_file`` when called and promises nothing beyond it: a symbolic
-        link is followed. Never cached.
-        """
-        return self.path.is_file()
-
-    def is_dir(self) -> bool:
-        """Whether a directory is at the path.
-
-        Delegates to ``Path.is_dir`` when called and promises nothing beyond it: a symbolic
-        link is followed. Never cached.
-        """
-        return self.path.is_dir()
-
-    def stat(self) -> os.stat_result:
-        """The file system's facts about what is at the path.
-
-        Delegates to ``Path.stat`` when called: a symbolic link is followed, nothing is
-        cached, and it raises what ``Path.stat`` raises, such as FileNotFoundError for a
-        path with nothing at it. For a directory, ``st_size`` is what the file system
-        reports for the directory entry, not the size of its contents.
-        """
-        return self.path.stat()
-
-    def move_to(self, destination: Path) -> FileSystemEntry:
-        """Move what is at the path to the destination, and answer this entry there.
-
-        Delegates to ``Path.replace`` when called and promises nothing beyond it: a file at
-        the destination is overwritten, a symbolic link is moved itself rather than its
-        target, and no directory is created. On success the path becomes the destination
-        and this entry is answered; when it raises, such as FileNotFoundError for a missing
-        source or destination parent, the path is unchanged.
-
-        Args:
-            destination: The complete path the entry moves to, not a directory to move into.
-        """
-        # The destination as a Path: replace and the new location both take it as given.
-        destination = Path(destination)
-        self.path.replace(destination)
-        self.path = destination
-        return self
-
-    def copy_to(self, destination: Path) -> FileSystemEntry:
-        """Copy what is at the path to the destination, and answer a new entry there.
-
-        Delegates to ``shutil.copyfile`` when called and promises nothing beyond it: a
-        symbolic link is followed, a file at the destination is overwritten, no directory
-        is created, and it raises what ``shutil.copyfile`` raises. This entry and its path
-        are unchanged. The answer is a plain FileSystemEntry at the destination, never an
-        instance of this entry's own class.
-
-        Args:
-            destination: The complete path of the copy, not a directory to copy into.
-        """
-        # The destination as a Path: copyfile and the new entry both take it as given.
-        destination = Path(destination)
-        shutil.copyfile(self.path, destination)
-        return FileSystemEntry(destination)
-
-    def delete(self) -> None:
-        """Delete what is at the path, and keep the path.
-
-        Delegates to ``Path.unlink`` when called and promises nothing beyond it: a symbolic
-        link is removed, not its target, and it raises what ``Path.unlink`` raises, such as
-        FileNotFoundError for a path with nothing at it. The path is retained whether it
-        succeeds or raises.
-        """
-        self.path.unlink()
-
-
-class File(FileSystemEntry):
+class File:
     """One physical file.
 
     **A GOVERNED FILE CARRIES ITS IDENTITY** -- ``file_manifest_id``, the
@@ -332,8 +186,6 @@ class File(FileSystemEntry):
     ``base_path`` -- as ``ManifestSource.data_file()`` supplies them. All four
     are None for a file nothing governs. They are facts handed in, never
     looked up: which state a file is opened at is the caller's selection.
-
-    A File reads its own text and bytes (FS8, #3139), as it writes its text.
     """
 
     def __init__(
@@ -383,8 +235,8 @@ class File(FileSystemEntry):
                 sheet, field widths. Held rather than interpreted here, so a
                 file rebuilt at a new path keeps them.
         """
-        # FileSystemEntry holds the path (FS1, #3121).
-        super().__init__(path)
+        # The location as given: no resolution, authorization or existence check.
+        self.path = Path(path)
         self.encoding = encoding
         self.file_manifest_id = file_manifest_id
         self.file_mutation_id = file_mutation_id
@@ -417,6 +269,10 @@ class File(FileSystemEntry):
         # whoever asks -- the reader or the AI -- and a host takes it (``act``) around
         # an operation and the snapshot it publishes, so the snapshot is that state.
         self._acting = threading.RLock()
+
+    def __repr__(self) -> str:
+        """Name the kind of file and the file, for a failure that has to be read."""
+        return f"{type(self).__name__}({self.path.name!r})"
 
     @property
     def location(self) -> dict[str, int] | None:
@@ -755,7 +611,7 @@ class File(FileSystemEntry):
                 if not self.editing_projection(max_bytes)["actions"]:
                     raise AppError("This file is not available for complete text editing.")
                 if self._working_text is None:
-                    original = self.read_bytes()
+                    original = self.path.read_bytes()
                     if len(original) > max_bytes or self.display_refusal(original):
                         raise AppError("This file is not available for complete text editing.")
                     self._working_text = original.decode(self.encoding)
@@ -808,13 +664,13 @@ class File(FileSystemEntry):
                 raise AppError("This file is not available for text saving.")
             if len(self._working_text.encode(self.encoding)) > self._editing_limit:
                 raise AppError("The edited text exceeds the safe text editing bound.")
-            if self.read_bytes() != self._original_bytes:
+            if self.path.read_bytes() != self._original_bytes:
                 raise AppError("The file changed outside this editor; reopen it before saving.")
             encoding = self.encoding
             if encoding.lower().replace("_", "-") == "utf-8-sig" and not self._original_bytes.startswith(b"\xef\xbb\xbf"):
                 encoding = "utf-8"
             primitive_file_io.write_bytes(self.path, self._working_text.encode(encoding))
-            self._original_bytes = self.read_bytes()
+            self._original_bytes = self.path.read_bytes()
             self._working_text = self._original_bytes.decode(self.encoding)
 
     def language(self, content: str | None = None) -> str:
@@ -829,49 +685,6 @@ class File(FileSystemEntry):
             content: The text already read, where the name alone may not say.
         """
         return classify_text_language(self.path, content=content)
-
-    def read_text(self, *, errors: str = "strict") -> str:
-        """Read this file's content as text, in this File's encoding.
-
-        Delegates to ``Path.read_text`` when called: a symbolic link is followed, newlines
-        are translated, nothing is cached, and what ``Path.read_text`` raises is raised. It
-        authorizes, bounds and records nothing; whether the text may be shown, and recording
-        the read as a run operation, are the caller's.
-
-        Args:
-            errors: How bytes that do not decode are handled, as ``Path.read_text`` takes it.
-
-        Returns:
-            The whole text.
-        """
-        return self.path.read_text(encoding=self.encoding, errors=errors)
-
-    def read_bytes(self) -> bytes:
-        """Read this file's exact bytes.
-
-        Delegates to ``Path.read_bytes`` when called: a symbolic link is followed, nothing
-        is cached, and what ``Path.read_bytes`` raises is raised. It authorizes, bounds and
-        records nothing; those stay with the caller.
-
-        Returns:
-            The whole content.
-        """
-        return self.path.read_bytes()
-
-    def write_text(self, text: str) -> Path:
-        """Replace this file's content with ``text`` (#1133).
-
-        Ordinary text, written as UTF-8 in place, its parent directory made
-        where missing. Structured content is a DataFile's ``write``; recording
-        the write as a run operation is the caller's, through rey_lib.logs.
-
-        Args:
-            text: The file's new content.
-
-        Returns:
-            The path written.
-        """
-        return primitive_file_io.write_text(self.path, text)
 
     def display_refusal(self, content: bytes | None = None) -> str:
         """Why this file must not be shown as text, or empty when it may be (#1133).
@@ -899,121 +712,3 @@ class File(FileSystemEntry):
 
 # The recognised formats with no records and no class of their own.
 file_format("PYTHON", "YAML", "TEXT")(File)
-
-
-class Directory(FileSystemEntry):
-    """Concrete class (#3118; FS4, #3135): a directory, the entry that holds other entries.
-
-    It inherits its path and repr from FileSystemEntry (FS1, #3121) and owns creating the
-    directory at its path and listing what that directory holds (FS5, #3136).
-    """
-
-    def create(self) -> None:
-        """Make the directory at the path, with its missing parents.
-
-        Delegates to ``Path.mkdir`` when called: a symbolic link to a directory is followed,
-        a directory already there is accepted and left as it is, and what ``Path.mkdir``
-        raises is raised, such as FileExistsError where the path is a file. It authorizes and
-        records nothing: when to create, and whether the caller may, stay with the caller.
-        """
-        self.path.mkdir(parents=True, exist_ok=True)
-
-    def children(self, *, order_by: str = "name") -> list[Path]:
-        """List the immediate non-hidden entries of the directory, ordered.
-
-        One level only; no child is traversed. Directories come before files. ``name``
-        orders by case-insensitive name; ``modified_desc`` orders newest modification time
-        first, with names breaking ties. Hidden entries are those ``is_hidden_path`` names.
-        It authorizes and records nothing; presenting a failure stays with the caller.
-
-        Args:
-            order_by: ``name`` or ``modified_desc``.
-
-        Returns:
-            The paths. Empty when the path does not exist or is not a directory.
-
-        Raises:
-            ValueError: ``order_by`` is neither order, whatever is at the path.
-            OSError: An existing directory cannot be read.
-        """
-        if order_by not in ("name", "modified_desc"):
-            raise ValueError("Folder order must be name or modified_desc.")
-        if not self.is_dir():
-            return []
-
-        return sorted(
-            (item for item in self.path.iterdir() if not is_hidden_path(item, self.path)),
-            key=(lambda item: (item.is_file(), -item.stat().st_mtime_ns,
-                               item.name.lower(), item.name)) if order_by == "modified_desc"
-            else (lambda item: (item.is_file(), item.name.lower())),
-        )
-
-    def files(
-        self,
-        patterns: str | Iterable[str] = "*",
-        *,
-        recursive: bool = False,
-        include_hidden: bool = False,
-    ) -> list[Path]:
-        """List the files beneath the directory that match any of the glob patterns.
-
-        Each pattern is used as given: no ``{token}`` is expanded. Only files are listed, a
-        link to a file among them, each path once however many patterns match it. A file
-        that ``is_hidden_path`` names, relative to this directory, is left out unless asked
-        for. It authorizes and records nothing; a missing folder to report stays with the
-        caller.
-
-        Args:
-            patterns: One glob pattern, or several.
-            recursive: Match beneath every level rather than this one.
-            include_hidden: Keep hidden files and files under hidden directories.
-
-        Returns:
-            The matching paths, sorted. Empty when nothing matches.
-        """
-        wanted = [patterns] if isinstance(patterns, str) else patterns
-        matches: dict[str, Path] = {}
-        for pattern in wanted:
-            iterator = self.path.rglob(pattern) if recursive else self.path.glob(pattern)
-            for found in iterator:
-                if found.is_file() and (include_hidden or not is_hidden_path(found, self.path)):
-                    matches[str(found)] = found
-        return sorted(matches.values())
-
-
-class SymbolicLink(FileSystemEntry):
-    """Concrete shell (#3118): a symbolic link, the entry that names another location.
-
-    It inherits its path and repr from FileSystemEntry (FS1, #3121) and states nothing of
-    its own yet.
-    """
-
-
-class FileSystem(FileSystemObject):
-    """Concrete shell (#3118): a file system, the structure that holds entries.
-
-    It states no identity, property or behaviour yet.
-    """
-
-
-class Volume(FileSystemObject):
-    """Concrete shell (#3118): a volume, the storage a file system is mounted from.
-
-    It states no identity, property or behaviour yet.
-    """
-
-
-class FileSystemWatcher:
-    """Concrete shell (#3118): an observer of changes beneath a location.
-
-    Independent of the FileSystemObject hierarchy. It states no identity, property or
-    behaviour yet.
-    """
-
-
-class FileSystemEvent:
-    """Concrete shell (#3118): one observed change to a file system entry.
-
-    Independent of the FileSystemObject hierarchy. It states no identity, property or
-    behaviour yet.
-    """

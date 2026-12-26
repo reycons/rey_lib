@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 from rey_lib.errors.error_utils import AppError
-from rey_lib.files.file_utils import open_text_file
 from rey_lib.files.primitive_file_io import render_jsonl_line, write_jsonl_file
 
 __all__ = [
@@ -207,7 +206,7 @@ def _iter_jsonl_objects(
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Yield strict JSON objects with their physical one-based line numbers."""
     try:
-        with open_text_file(file_path, encoding=encoding) as handle:
+        with Path(file_path).expanduser().open(encoding=encoding) as handle:
             # Iterating the handle streams the file, so the complete raw
             # content is never held in memory at once.
             for line_number, line in enumerate(handle, start=1):

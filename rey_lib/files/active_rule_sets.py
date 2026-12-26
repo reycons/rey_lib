@@ -13,7 +13,6 @@ from typing import Any, Mapping
 from rey_lib.encryption import sha256_file, sha256_text
 from rey_lib.config.config_utils import dump_yaml, parse_yaml
 from rey_lib.errors.error_utils import ConfigError
-from rey_lib.files.file import Directory
 from rey_lib.files.file_utils import (
     matches_file_pattern,
     pattern_to_glob,
@@ -146,7 +145,7 @@ def activate_generated_rule_set(
         raise InputError("Promoted File Operator YAML root is not a mapping.")
     _resolve_items(reparsed["data_engine_rule_sets"])
 
-    Directory(destination.parent).create()
+    destination.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(destination, rendered)
     if ctx is not None:
         log_artifact_reference(run_log,
@@ -265,7 +264,7 @@ def execute_active_rule_set(
         validation_path = review_root / (
             f"{source.stem}.{rule_set.name}.validation.json"
         )
-        Directory(review_root).create()
+        review_root.mkdir(parents=True, exist_ok=True)
         atomic_write_text(validation_path, validation_text)
         review_path = _write_review_record(
             review_root,
@@ -293,7 +292,7 @@ def execute_active_rule_set(
     if source in destinations:
         raise InputError("Active rule-set output path collides with its source.")
 
-    Directory(output_root).create()
+    output_root.mkdir(parents=True, exist_ok=True)
     for destination, (_table, _digest, content) in zip(
         destinations,
         prepared_outputs,
@@ -527,7 +526,7 @@ def _write_review_record(
     rule_set: FileOperatorRuleSet | None = None,
     validation_path: Path | None = None,
 ) -> Path:
-    Directory(review_root).create()
+    review_root.mkdir(parents=True, exist_ok=True)
     record = {
         "schema_version": 1,
         "status": status,

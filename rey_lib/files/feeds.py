@@ -34,7 +34,6 @@ from typing import Any
 
 from rey_lib.errors.error_utils import AppError, ConfigError
 from rey_lib.files.file_routing import FileRoutingError
-from rey_lib.files.file import File
 from rey_lib.files import primitive_file_io
 from rey_lib.files.file_utils import move_file, visible_files
 from rey_lib.logs import AppLogger, log_artifact_reference, log_validation_result, record_file_write
@@ -558,7 +557,7 @@ def _write_profile_outputs(
     state = {"state_ctx": ctx, "app": "data_engine",
              "pipeline": getattr(ctx, "pipeline_name", None), "reason": "profiled"}
     sample_path = output_dir / f"{stem}.redacted.sample{ext}"
-    File.for_path(sample_path).write_text("\n".join(sample_lines))
+    primitive_file_io.write_text(sample_path, "\n".join(sample_lines))
     record_file_write(sample_path, **state)
     log_artifact_reference(run_log, str(sample_path), role="redacted_sample", producer="redactor",
         artifact_group="profiles", producing_app="data_engine",
