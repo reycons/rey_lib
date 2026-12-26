@@ -131,6 +131,7 @@ _DATA_ENGINE_ACTIONS = frozenset({
     "get_datafile_registry",
     "get_http_operation",
     "get_index_object",
+    "get_index_object_search",
     "get_indexed_object",
     "get_indexed_object_reached_by_code",
     "get_indexed_object_related",
@@ -1749,6 +1750,12 @@ class Control:
         rows = self._call_rows("get_index_object", {"code_symbol_id": code_symbol_id},
                                required=True)
         return dict(rows[0]) if rows else None
+
+    def search_index_objects(self, text: str, limit: int) -> list[dict[str, Any]]:
+        """Published symbols and active claims ranked against a description (#3090):
+        code.f_index_object_search."""
+        return [dict(row) for row in self._call_rows(
+            "get_index_object_search", {"text": text, "limit": limit}, required=True)]
 
     def published_repository(self, repository_key: str) -> dict[str, Any] | None:
         """One published repository's facts by repository_key (#1990):
