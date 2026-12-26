@@ -45,10 +45,12 @@ from rey_lib.errors.error_utils import StateError
 
 __all__ = [
     "CLASS_ATTRIBUTE", "CODE_SYMBOL", "IndexArgument", "IndexAssignment", "IndexCallable",
-    "IndexClass", "IndexClassAttribute", "IndexContainer", "IndexFreshness", "IndexFunction",
-    "IndexIdentity",
+    "IndexCandidate", "IndexClaim", "IndexClass", "IndexClassAttribute", "IndexContainer",
+    "IndexFreshness",
+    "IndexFunction", "IndexIdentity",
     "IndexLocation",
     "IndexMember", "IndexMethod", "IndexObject", "IndexOwnedSymbol", "IndexParameter",
+    "IndexProducerRelationship",
     "IndexProperty", "IndexRelationship", "IndexReturnSite", "Knowledge",
 ]
 
@@ -330,6 +332,61 @@ class IndexDefinitionDocumentation:
 
 
 @dataclass(frozen=True)
+class IndexCandidate:
+    """One ranked result of IndexObject.search (#3090): a published symbol or an active claim
+    that shares words with a description. It is a candidate only and states no ownership or
+    authority. An id that does not apply to its kind is None."""
+
+    position: int
+    rank: float
+    kind: str
+    code_symbol_id: int | None
+    canonical_object_id: int | None
+    object_identity_id: int | None
+    repository_key: str | None
+    relative_path: str | None
+    qualified_name: str
+
+
+@dataclass(frozen=True)
+class IndexClaim:
+    """One active canonical claim the symbol owns (#3087), with its object identity (A8)
+    and the outcome the governed evaluation states for it. Nothing is re-evaluated here."""
+
+    canonical_object_id: int
+    object_identity_id: int
+    responsibility: str
+    public_seam: str
+    must_not_bypass: str
+    authority: str
+    #: As code.canonical_object_evaluation_vw states them; None where the read states none.
+    evaluation_outcome: str | None
+    evaluation_reason: str | None
+
+
+@dataclass(frozen=True)
+class IndexProducerRelationship:
+    """One relationship a semantic producer states from or to the symbol (#3081, #3087):
+    its direction, the producer's four flags and its symbol text for the other end. An
+    unresolved end is kept, with the resolution saying why, and is never guessed."""
+
+    direction: str
+    producer: str
+    is_reference: bool
+    is_implementation: bool
+    is_type_definition: bool
+    is_definition: bool
+    resolution: str
+    symbol: str
+    other_code_symbol_id: int | None
+
+    @property
+    def other_knowledge(self) -> Knowledge:
+        """Whether the index established the symbol at the other end."""
+        return Knowledge.PRESENT if self.other_code_symbol_id is not None else Knowledge.UNKNOWN
+
+
+@dataclass(frozen=True)
 class IndexRelationship:
     """One published relationship, as code.relationship_vw states it.
 
@@ -420,6 +477,26 @@ class IndexObject:
     #: The freshness its caller observed for its repository (A7), labelled observed; unknown
     #: where none was supplied. Distinct from ``location.revision``, which is published.
     freshness: IndexFreshness = _UNOBSERVED
+    #: The active claims it owns and the producer relationships from and to it (#3087), and
+    #: whether the read it came from states each at all.
+    claims: tuple[IndexClaim, ...] = ()
+    claims_published: bool = False
+    producer_relationships: tuple[IndexProducerRelationship, ...] = ()
+    producer_relationships_published: bool = False
+
+    @property
+    def claims_knowledge(self) -> Knowledge:
+        """The claims it owns: unknown where the read does not carry them."""
+        if not self.claims_published:
+            return Knowledge.UNKNOWN
+        return Knowledge.PRESENT if self.claims else Knowledge.ABSENT
+
+    @property
+    def producer_relationships_knowledge(self) -> Knowledge:
+        """Its producer relationships: unknown where the read does not carry them."""
+        if not self.producer_relationships_published:
+            return Knowledge.UNKNOWN
+        return Knowledge.PRESENT if self.producer_relationships else Knowledge.ABSENT
 
     @property
     def data_facts_knowledge(self) -> Knowledge:
@@ -467,6 +544,24 @@ class IndexObject:
     def property_classification(self) -> Knowledge:
         """Whether it is a property: not published (#1484), so unknown -- never inferred."""
         return Knowledge.UNKNOWN
+
+    @classmethod
+    def search(cls, control: Any, text: str, limit: int) -> tuple[IndexCandidate, ...]:
+        """The published symbols and active claims most likely relevant to ``text``, best first
+        (#3090), as code.f_index_object_search ranks them. Candidates only: none is an owner.
+
+        Raises ValueError where ``limit`` is outside 1 to 100.
+        """
+        if not 1 <= limit <= 100:
+            raise ValueError(f"a search limit is from 1 to 100, not {limit}")
+        return tuple(IndexCandidate(
+            position=int(row["position"]), rank=float(row["rank"]), kind=row["kind"],
+            code_symbol_id=row.get("code_symbol_id"),
+            canonical_object_id=row.get("canonical_object_id"),
+            object_identity_id=row.get("object_identity_id"),
+            repository_key=row.get("repository_key"), relative_path=row.get("relative_path"),
+            qualified_name=row["qualified_name"],
+        ) for row in control.search_index_objects(text, limit))
 
     @classmethod
     def read(cls, control: Any, code_symbol_id: int,
@@ -562,6 +657,27 @@ class IndexObject:
                 producer=_text(one, "producer"), symbol=_text(one, "symbol"),
                 documentation=_words(one.get("documentation")),
             ) for one in row.get("definition_documentation") or ()),
+            claims=tuple(IndexClaim(
+                canonical_object_id=int(one["canonical_object_id"]),
+                object_identity_id=int(one["object_identity_id"]),
+                responsibility=_text(one, "responsibility"),
+                public_seam=_text(one, "public_seam"),
+                must_not_bypass=_text(one, "must_not_bypass"),
+                authority=_text(one, "authority"),
+                evaluation_outcome=one.get("evaluation_outcome"),
+                evaluation_reason=one.get("evaluation_reason"),
+            ) for one in row.get("claims") or ()),
+            claims_published="claims" in row,
+            producer_relationships=tuple(IndexProducerRelationship(
+                direction=_text(one, "direction"), producer=_text(one, "producer"),
+                is_reference=bool(one.get("is_reference")),
+                is_implementation=bool(one.get("is_implementation")),
+                is_type_definition=bool(one.get("is_type_definition")),
+                is_definition=bool(one.get("is_definition")),
+                resolution=_text(one, "resolution"), symbol=_text(one, "symbol"),
+                other_code_symbol_id=one.get("other_code_symbol_id"),
+            ) for one in row.get("producer_relationships") or ()),
+            producer_relationships_published="producer_relationships" in row,
         )
 
 
