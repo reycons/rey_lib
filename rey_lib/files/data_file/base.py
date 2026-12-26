@@ -115,7 +115,7 @@ class DataFile(File, ABC):
     @property
     @abstractmethod
     def file_type(self) -> str:
-        """The token ``get_reader`` dispatches on for this format."""
+        """The token ``DataFile.for_path`` dispatches on for this format."""
 
     @abstractmethod
     def source_structure(self) -> list[str]:
@@ -263,12 +263,9 @@ class DataFile(File, ABC):
 
         Concrete rather than abstract, and the default is a REFUSAL BY NAME.
         Not every format can be written: a headerless delimited file states
-        its width nowhere, and the unmigrated spreadsheet path is not a
-        DataFile at all. A format that can be written says so by implementing
-        this; one that cannot refuses saying which, in the same shape
-        ``data_file_for`` refuses a format it does not know. Making it
-        abstract would instead force every reader to answer a question about
-        writing.
+        its width nowhere. A format that can be written says so by implementing
+        this; one that cannot refuses saying which. Making it abstract would
+        instead force every reader to answer a question about writing.
 
         Args:
             rows: The records to write. Their first record's keys fix the
@@ -278,7 +275,7 @@ class DataFile(File, ABC):
             Records written.
 
         Raises:
-            ValueError: When this format has no writer.
+            ConfigError: When this format has no writer.
         """
         raise ConfigError(
             f"{type(self).__name__} cannot be written: format "

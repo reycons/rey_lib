@@ -781,10 +781,4 @@ class ProfileTransform(FileTransform):
             _key_fields(data_file),
             profiler_version=self._profiler_version,
         )
-        return (
-            DataFile.for_path(
-                data_file.path, file_type=data_file.file_type,
-                **{**data_file.governed_facts(), "file_mutation_id": mutation_id},
-                **data_file.settings,
-            ),
-        )
+        return (data_file.restated(file_mutation_id=mutation_id),)

@@ -120,13 +120,20 @@ class DelimitedNoHeaderFile(DataFile):
         Returns:
             The names, or an empty list for a file with no rows.
         """
-        declared = self.declared_columns
-        if declared:
-            return declared
-        rows = self._fields()
+        return self.declared_columns or self._names(self._fields())
+
+    def _names(self, rows: list[list[str]]) -> list[str]:
+        """The names of ``rows``' fields: declared, else positional from the first."""
+        if self.declared_columns:
+            return self.declared_columns
         if not rows:
             return []
         return [f"col{position:03d}" for position in range(1, len(rows[0]) + 1)]
+
+    def _keyed(self, rows: list[list[str]]) -> list[dict[str, Any]]:
+        """``rows`` keyed by this file's own column names."""
+        names = self._names(rows)
+        return [dict(zip(names, fields)) for fields in rows]
 
     def read(self) -> list[dict[str, Any]]:
         """Every row, keyed by this file's own column names.
@@ -134,11 +141,7 @@ class DelimitedNoHeaderFile(DataFile):
         EVERY row: the first one is data, and this is the format where that
         needed saying.
         """
-        rows = self._fields()
-        if not rows:
-            return []
-        names = self.source_structure()
-        return [dict(zip(names, fields)) for fields in rows]
+        return self._keyed(self._fields())
 
     def validate(self, expected_columns: list[str] | None = None) -> None:
         """Check the shape, against the destination or against itself.
@@ -159,7 +162,12 @@ class DelimitedNoHeaderFile(DataFile):
         Raises:
             DataStructureError: Naming the first row that disagrees.
         """
-        rows = self._fields()
+        self._check_shape(self._fields(), expected_columns)
+
+    def _check_shape(
+        self, rows: list[list[str]], expected_columns: list[str] | None,
+    ) -> None:
+        """Refuse ``rows`` whose shape :meth:`validate` does not admit."""
         if not rows:
             return
 
@@ -190,10 +198,11 @@ class DelimitedNoHeaderFile(DataFile):
         self,
         expected_columns: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Validate the shape, then read.
+        """Validate the shape, then answer the rows, from one read.
 
-        Both read the file. A headerless file states its width nowhere but in
-        its rows, so unlike a header file there is no cheap check to do first.
+        A headerless file states its width nowhere but in its rows, so the rows
+        that are checked are the rows that are returned.
         """
-        self.validate(expected_columns)
-        return self.read()
+        rows = self._fields()
+        self._check_shape(rows, expected_columns)
+        return self._keyed(rows)

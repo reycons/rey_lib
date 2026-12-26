@@ -15,8 +15,9 @@ workbook reader read before this format had a DataFile. Every cell is read as
 text and an empty cell is ``""``, the same answer a delimited file gives for an
 empty field -- so a workbook and a CSV holding the same table read alike.
 
-The header is the declaration, so this validates BEFORE reading, the cheap order
-a delimited file uses.
+The header is the declaration. ``validate`` reads the header alone;
+``read_validated`` loads the worksheet once and checks the header of what it
+loaded before answering any row.
 """
 
 from __future__ import annotations
@@ -64,8 +65,7 @@ class ExcelDataFile(DataFile):
         Raises:
             DataStructureError: If the workbook cannot be opened or read.
         """
-        sheet = self._load(n_rows=0)
-        return [column.name for column in sheet.available_columns()]
+        return self._columns(self._load(n_rows=0))
 
     def read(self) -> list[dict[str, Any]]:
         """Every row of the first worksheet, as text, keyed by the header."""
@@ -89,11 +89,7 @@ class ExcelDataFile(DataFile):
         without one.
         """
         if expected_columns is None:
-            if not self.source_structure():
-                raise DataStructureError(
-                    f"'{self.path.name}' has no header row, so its columns "
-                    "cannot be established."
-                )
+            self._check_header(self.source_structure(), None)
             return
 
         try:
@@ -102,6 +98,19 @@ class ExcelDataFile(DataFile):
             raise DataStructureError(
                 str(exc), validation_name="load_header"
             ) from exc
+        self._check_header(actual, expected_columns)
+
+    def _check_header(
+        self, actual: list[str], expected_columns: list[str] | None,
+    ) -> None:
+        """Refuse a header :meth:`validate` does not admit."""
+        if expected_columns is None:
+            if not actual:
+                raise DataStructureError(
+                    f"'{self.path.name}' has no header row, so its columns "
+                    "cannot be established."
+                )
+            return
 
         if actual == expected_columns:
             return
@@ -118,10 +127,24 @@ class ExcelDataFile(DataFile):
         self,
         expected_columns: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Validate the header row, THEN read -- the cheap order for this
-        format."""
-        self.validate(expected_columns)
-        return self.read()
+        """Load the worksheet once, check its header row, then answer its rows.
+
+        A workbook whose header is wrong is loaded before it is refused. One
+        that cannot be loaded is opened again, header only, so that a header
+        refusal is still told apart from a failure in the rows.
+        """
+        try:
+            sheet = self._load(dtypes="string")
+        except DataStructureError:
+            self.validate(expected_columns)
+            raise
+        self._check_header(self._columns(sheet), expected_columns)
+        return self._records(sheet)
+
+    @staticmethod
+    def _columns(sheet: Any) -> list[str]:
+        """The loaded worksheet's column names, in order."""
+        return [column.name for column in sheet.available_columns()]
 
     def _load(self, **options: Any) -> Any:
         """Open the workbook and load its first worksheet.

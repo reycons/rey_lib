@@ -39,7 +39,6 @@ __all__ = [
     "matched_tree_files",
     "matches_file_pattern",
     "pattern_to_glob",
-    "preview_file_for_display",
     "run_artifact_path",
     "delete_file",
     "export_db_root",
@@ -328,64 +327,6 @@ def bounded_text_preview(
     }
 
 
-def preview_file_for_display(
-    raw_path: Path | str,
-    *,
-    approved_roots: Iterable[Path | str],
-    max_bytes: int = 262_144,
-    encoding: str = "utf-8",
-) -> dict[str, Any]:
-    """Validate and preview one selected file for console display.
-
-    This helper returns safe metadata and bounded text content only when the file
-    is under an approved Rey root and is not secret-like or binary. It performs no
-    run-log interpretation.
-    """
-    from rey_lib.files.file import File
-
-    path = _resolve_under_approved_roots(raw_path, approved_roots)
-    shown = File(path)
-    blocked = shown.display_refusal()
-    stat = path.stat()
-    base = {
-        "name": path.name,
-        "path": str(path),
-        "exists": True,
-        "size_bytes": stat.st_size,
-        "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
-        "actions": ["view", "copy_path", "open_external", "download"],
-    }
-    if blocked:
-        return {
-            **base,
-            "supported": False,
-            "content": "",
-            "truncated": False,
-            "reason": blocked,
-        }
-
-    data = path.read_bytes()
-    binary = shown.display_refusal(data)
-    if binary:
-        return {
-            **base,
-            "supported": False,
-            "content": "",
-            "truncated": False,
-            "reason": binary,
-        }
-
-    truncated = len(data) > max_bytes
-    content = data[:max_bytes].decode(encoding, errors="replace")
-    return {
-        **base,
-        "supported": True,
-        "content": content,
-        "truncated": truncated,
-        "reason": "",
-    }
-
-
 def pattern_to_glob(file_pattern: str) -> str:
     """
     Convert a configured file pattern with tokens to a filesystem glob.
@@ -430,33 +371,6 @@ def _coerce_glob_patterns(pattern: str | Iterable[str]) -> list[str]:
         if item and item.strip()
     }
     return sorted(glob_patterns or {"*"})
-
-
-def _resolve_under_approved_roots(
-    raw_path: Path | str,
-    approved_roots: Iterable[Path | str],
-) -> Path:
-    """Resolve a file and require it to live under one approved root."""
-    path = Path(raw_path).expanduser().resolve()
-    roots = [Path(root).expanduser().resolve() for root in approved_roots if root]
-    if not roots:
-        raise ConfigError("No approved roots configured for file preview.")
-    for root in roots:
-        try:
-            path.relative_to(root)
-            break
-        except ValueError:
-            continue
-    else:
-        from rey_lib.files.file_routing import FileRoutingError  # noqa: PLC0415 -- import cycle
-        raise FileRoutingError(f"Path is outside approved roots: {path}")
-
-    if not path.exists():
-        raise FileNotFoundError(f"Path does not exist: {path}")
-    if not path.is_file():
-        from rey_lib.files.file_routing import FileRoutingError  # noqa: PLC0415 -- import cycle
-        raise FileRoutingError(f"Path is not a file: {path}")
-    return path
 
 
 def run_artifact_path(
@@ -525,9 +439,8 @@ def file_reference_metadata(
 
     Validates the path under approved Rey roots and returns name/path/exists/size/
     modified/actions — the file-side metadata for a run-log file reference
-    (SGC_Rey_Run_Backend_Helper_API). Unlike ``preview_file_for_display``, a
-    still-approved path that no longer exists is reported as ``exists=False`` rather
-    than raising. Content preview belongs to that helper; run-log interpretation
+    (SGC_Rey_Run_Backend_Helper_API). A still-approved path that no longer exists
+    is reported as ``exists=False`` rather than raising. Run-log interpretation
     belongs to log_utils.
     """
     path = Path(raw_path).expanduser().resolve()

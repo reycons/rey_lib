@@ -466,7 +466,7 @@ class JsonDataFile(KeyedFile):
     def _why_not_a_table(self, document: Any) -> str:
         """Say what was found instead of rows, in the reader's terms.
 
-        Reached only once ``json_record_shape`` has answered no, so every
+        Reached only once ``_record_shape`` has answered no, so every
         branch here describes a document that is genuinely not a table. Each
         names the thing that was actually wrong: a reader sent to look at the
         wrong part of a file is worse served than one told nothing.

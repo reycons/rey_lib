@@ -671,7 +671,13 @@ class MapFile(File):
     def __init__(self, relative_path: str) -> None:
         """The file at ``relative_path`` beneath ``ROOT``: its configured location, never
         a resolved physical path."""
-        super().__init__(Path(self.ROOT) / relative_path)
+        # The identity its host opens it by (#1955, #2149): the same identity a file
+        # opened from its host states, so File answers it as this file's subject.
+        super().__init__(
+            Path(self.ROOT) / relative_path,
+            opening_identity={"kind": self.KIND, "root": self.ROOT,
+                              "relative_path": relative_path},
+        )
         #: Where it is beneath ``ROOT``, as the index states it.
         self.relative_path = relative_path
 
@@ -680,18 +686,11 @@ class MapFile(File):
         """How a map holds it: its configured identity."""
         return self.ROOT, self.relative_path
 
-    def subject_reference(self) -> dict[str, Any]:
-        """This file as a subject (#1955, #2149): the configured identity its host opens it
-        by -- the same identity a file opened from its host states (data_engine's file
-        subject is the identity it was opened by)."""
-        return {"kind": self.KIND, "root": self.ROOT, "relative_path": self.relative_path}
-
     def opening(self, line: int | None = None) -> dict[str, Any]:
         """Its opening through its host: its configured identity, and the line it is to
         show -- its own focus -- where one is given."""
         shown = int(line) if line and int(line) > 0 else None
         if shown is not None:
             self.focus(line=shown)
-        return {"identity": {"kind": self.KIND, "root": self.ROOT,
-                             "relative_path": self.relative_path},
+        return {"identity": self.subject_reference(),
                 **({"focus": {"line": shown}} if shown is not None else {})}

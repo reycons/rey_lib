@@ -340,8 +340,9 @@ class SanitizeTransform(FileTransform):
         # The sanitized file is the mutation sanitization recorded (M7); without
         # that record there is no governed identity to give it.
         if result.file_manifest_record_id is not None:
-            produced.append(_governed_output(
-                data_file, result.destination_path, result.file_manifest_record_id))
+            produced.append(data_file.derived(
+                result.destination_path,
+                file_mutation_id=result.file_manifest_record_id))
         if config.outbox.redacted_copy:
             sister, sister_mutation = _publish_redacted_sister(ctx, run_log,
                 result.destination_path,
@@ -352,21 +353,10 @@ class SanitizeTransform(FileTransform):
                 feed=feed,
                 application=application,
             )
-            produced.append(_governed_output(data_file, sister, sister_mutation))
+            produced.append(data_file.derived(sister, file_mutation_id=sister_mutation))
         return result, tuple(produced)
 
 
-def _governed_output(source: File, path: Path, file_mutation_id: int) -> File:
-    """A file this step produced, at the mutation that recorded it.
-
-    It is the same governed file, so its governed facts -- identity,
-    classification, base path and its original's -- are the source's; only the
-    path and the state are new.
-    """
-    return File.for_path(
-        Path(path),
-        **{**source.governed_facts(), "file_mutation_id": file_mutation_id},
-    )
 
 
 def _files_to_sanitize(ctx: Any, operation: str) -> list[list[dict[str, Any]]]:

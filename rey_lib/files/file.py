@@ -168,16 +168,6 @@ def _discover() -> None:
             importlib.import_module(f"{package.__name__}.{module.name}")
 
 
-def resolved_as(restated: File, original: File) -> File:
-    """``restated``, holding the type ``original`` was resolved as.
-
-    For restating one file: construction alone answers the suffix's type, which
-    loses a declared one.
-    """
-    restated._file_type = original._file_type
-    return restated
-
-
 class File:
     """One physical file.
 
@@ -203,6 +193,7 @@ class File:
         record_type: str | None = None,
         conversion: Mapping[str, Any] | None = None,
         data_profile_key: str | None = None,
+        opening_identity: Mapping[str, Any] | None = None,
         **settings: Any,
     ) -> None:
         """Hold the file, its format settings and, when governed, its identity.
@@ -231,6 +222,9 @@ class File:
                 one did; a fact of that state.
             data_profile_key: The governed file's profile group, as its
                 classification named it -- the manifest's, so it carries over.
+            opening_identity: The identity a host was asked to open (its kind and
+                identity values), held as given. Separate from the path and from
+                the governed identity, and derived from neither.
             settings: Format-specific settings a subclass declares -- delimiter,
                 sheet, field widths. Held rather than interpreted here, so a
                 file rebuilt at a new path keeps them.
@@ -250,6 +244,9 @@ class File:
         self.record_type = record_type
         self.conversion = dict(conversion) if conversion is not None else None
         self.data_profile_key = data_profile_key
+        self._opening_identity = (
+            dict(opening_identity) if opening_identity is not None else None
+        )
         self.settings = settings
         # The format ``for_path`` resolved this file as; None when it was
         # constructed directly, and then ``format`` resolves it the same way.
@@ -337,9 +334,9 @@ class File:
         """The governed File for one governed file's rows, at their working path.
 
         **The declared layout WINS over the suffix**, exactly as a configured
-        load's declared ``file_type`` does -- ``ConfiguredLoad.data_file_for``
-        is the same shape, and for the same reason: the estate has already said
-        what this file is, so nothing guesses from a name. Built through
+        load's declared ``file_type`` does, and for the same reason: the estate
+        has already said what this file is, so nothing guesses from a name.
+        Built through
         ``cls.for_path``, so ``DataFile.file`` resolves through
         ``DataFile.for_path`` and refuses a file with no record semantics.
 
@@ -466,10 +463,9 @@ class File:
     def governed_facts(self) -> dict[str, Any]:
         """This file's governed facts, as ``File.for_path`` takes them.
 
-        For building the File an operation leaves behind: the same governed
-        file at a new path and state, so a caller passes these and states only
-        the new ``file_mutation_id``. One list, so a new fact is carried by
-        every rebuild rather than by the ones somebody remembered.
+        What ``restated``, ``derived`` and ``original_file`` carry into the File
+        an operation leaves behind. One list, so a new fact is carried by every
+        rebuild rather than by the ones somebody remembered.
         """
         return {
             "file_manifest_id": self.file_manifest_id,
@@ -481,6 +477,88 @@ class File:
             "original_mutation_id": self.original_mutation_id,
             "data_profile_key": self.data_profile_key,
         }
+
+    # -- the file an operation leaves behind -------------------------------------
+    #
+    # None of these carries the facts of the old state (record_type, conversion),
+    # the opening identity, which names the old path or state, or anything live:
+    # working text, editing, consent, focus and the act lock start fresh.
+
+    def restated(self, path: Path | None = None, **changed: Any) -> File:
+        """This same file, at a new path or state.
+
+        It is not opened and its type is not resolved again: class, declared
+        type, encoding and format settings are kept, and the format is read from
+        that type and the new suffix. Where a path is given and this file is its
+        own original, the original moves with it. A new classification clears the
+        profile key unless one is named with it.
+
+        Args:
+            path: Where the file now is; None where it has not moved.
+            changed: The governed facts that differ, by ``governed_facts`` name.
+
+        Raises:
+            TypeError: For any other name, which construction would silently
+                take as a format setting.
+        """
+        facts = self.governed_facts()
+        unknown = sorted(set(changed) - set(facts))
+        if unknown:
+            raise TypeError(f"restated() takes only governed facts, not {', '.join(unknown)}.")
+        if path is not None and (
+            self.original_path is None
+            or Path(self.original_path).expanduser().resolve()
+            == self.path.expanduser().resolve()
+        ):
+            facts["original_path"] = str(path)
+            facts["original_mutation_id"] = changed.get(
+                "file_mutation_id", self.file_mutation_id)
+        if changed.get("classification", self.classification) != self.classification:
+            facts["data_profile_key"] = None
+        facts.update(changed)
+        made = type(self)(
+            self.path if path is None else path,
+            encoding=self.encoding, **facts, **self.settings,
+        )
+        made._file_type = self._file_type
+        if self._format is not None:
+            made._format = File._format_of(self._file_type, made.path.suffix)
+        return made
+
+    def derived(self, path: Path | str, *, file_mutation_id: int,
+                file_type: str = "") -> File:
+        """A different physical file produced from this one, at its own mutation.
+
+        It is resolved as any file is, so this file's encoding and settings,
+        which belong to its format, are not carried. It is the same governed
+        file: its identity, classification, base path and original are kept.
+
+        Args:
+            path: The produced file.
+            file_mutation_id: The state that recorded it.
+            file_type: Its declared format token, where the producer knows it.
+        """
+        return File.for_path(path, file_type=file_type, **{
+            **self.governed_facts(), "file_mutation_id": file_mutation_id,
+        })
+
+    def original_file(self) -> File:
+        """The original this file came from, where it is now.
+
+        A file with no separate original is its own, at its own mutation.
+        """
+        original_path = self.original_path or str(self.path)
+        return File.for_path(original_path, **{
+            **self.governed_facts(),
+            "file_mutation_id": (self.original_mutation_id if self.original_path
+                                 else self.file_mutation_id),
+            "original_path": original_path,
+        })
+
+    def subject_reference(self) -> dict[str, Any] | None:
+        """The identity this file was opened by, or None where it was opened by none."""
+        identity = self._opening_identity
+        return dict(identity) if identity is not None else None
 
     def template_context(self) -> dict[str, Any]:
         """The fields a configured template or source field may name, from this
@@ -553,17 +631,21 @@ class File:
                 truncated=truncated,
             )
 
-    def resource(self, reference: str, *, paths: Any, root: str,
-                 relative_path: str) -> str:
+    def resource(self, reference: str, *, paths: Any) -> str:
         """Read a relative image beneath this document's authorized directory.
 
-        The host supplies its retained opening identity and PathResolver. The
-        requester supplies only a URL reference. Both the configured document
+        The document is the configured identity this File was opened by; the host
+        supplies its PathResolver. The requester supplies only a URL reference.
+        Both the configured document
         identity and the resource's real path are authorized, so traversal and
         symlinks cannot escape the document directory or installation roots.
         Image bytes travel as a data URI over the existing JSON transport;
         they are never inserted into the persisted Markdown.
         """
+        identity = self.subject_reference() or {}
+        root, relative_path = identity.get("root"), identity.get("relative_path")
+        if root is None or relative_path is None:
+            raise AppError("This File has no configured resource root.")
         if not isinstance(reference, str) or not reference.strip():
             raise AppError("An image resource requires a relative reference.")
         location = urlsplit(reference)

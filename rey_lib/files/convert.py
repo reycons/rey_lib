@@ -545,11 +545,7 @@ class ConvertTransform(FileTransform):
         # The conversion produces CSV by definition, so the type is declared,
         # never derived from the output's name.
         outputs = tuple(
-            DataFile.for_path(
-                Path(path),
-                file_type="CSV",
-                **{**workbook.governed_facts(), "file_mutation_id": mutation},
-            )
+            workbook.derived(Path(path), file_mutation_id=mutation, file_type="CSV")
             for path, mutation in produced
         )
         if destinations.archive is not None:

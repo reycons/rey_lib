@@ -17,11 +17,10 @@ from rey_lib.redaction.registry import RedactionRegistry
 
 from rey_lib.files.error_utils import InputError
 from rey_lib.files.layouts import layout
-from rey_lib.files.layouts.common import (
+from rey_lib.files.layouts.common import log_summary, write_outputs
+from rey_lib.files.profile_layouts.common import (
     effective_sample_size,
-    log_summary,
     prepare_redaction,
-    write_outputs,
 )
 from rey_lib.files.csv import sample_indices
 
@@ -43,7 +42,7 @@ def process(ctx: Any, run_log, file_path: Path, output_dir: Path, args: Any) -> 
     args : Any
         Parsed CLI/feed arguments (worksheet, redaction, sample_size).
     """
-    sample_size = effective_sample_size(args)
+    sample_size = effective_sample_size(args, error=InputError)
     worksheet   = getattr(args, "worksheet", None) or None
 
     rows = _read_excel(file_path, worksheet)

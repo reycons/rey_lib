@@ -32,6 +32,17 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
+from rey_lib.files.classify import (
+    DiscoveryVariable,
+    FORMAT_MATCHERS,
+    REJECT_FILENAME_MISMATCH,
+    get,
+    required_bool,
+    required_mapping,
+    required_string,
+    validate_captured_variables,
+    variables,
+)
 from rey_lib.files.file_utils import (
     capture_path_variables,
     run_artifact_path,
@@ -59,50 +70,7 @@ __all__ = [
 _CONFIG_SECTION = "file_discoveries"
 _MANIFEST_ARTIFACT_SUFFIX = "file_discovery_manifest"
 _MANIFEST_SCHEMA_VERSION = 1
-_ALLOWED_SOURCES = ("path", "filename", "classification")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
-
-# Closed, deterministic format validators. Adding a format is a deliberate code
-# change here; configuration cannot introduce one.
-_MONTHS = (
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-)
-_FORMAT_MATCHERS = {
-    "mmmyy": f"(?:{'|'.join(_MONTHS)})[0-9]{{2}}",
-}
-
-_REJECT_FILENAME_MISMATCH = "filename_pattern_mismatch"
-_REJECT_VALUE_NOT_ALLOWED = "value_not_allowed"
-_REJECT_FORMAT_INVALID = "format_invalid"
-_REJECT_MISSING_REQUIRED = "missing_required_variable"
-_REJECT_EXCLUDED = "excluded"
-
-
-@dataclass(frozen=True)
-class DiscoveryVariable:
-    """One declared discovery variable, in configured order."""
-
-    name: str
-    source: str
-    required: bool
-    values: tuple[str, ...] | None
-    format: str | None
-
-    @property
-    def anchored(self) -> bool:
-        """Return whether this variable proves its own deterministic boundary."""
-        return bool(self.values) or bool(self.format)
 
 
 @dataclass(frozen=True)
@@ -139,7 +107,7 @@ def resolve_file_discoveries(ctx: Any) -> tuple[Any, ...]:
 
     seen: set[str] = set()
     for index, entry in enumerate(entries):
-        name = str(_get(entry, "name", "")).strip()
+        name = str(get(entry, "name", "")).strip()
         if not name:
             raise RedactorError(
                 f"ctx.file_discoveries[{index}] requires a non-empty 'name'."
@@ -155,18 +123,18 @@ def resolve_file_discoveries(ctx: Any) -> tuple[Any, ...]:
 def _discovery_config(entry: Any, name: str) -> FileDiscoveryConfig:
     """Validate and project one discovery entry into typed configuration."""
 
-    source = _required_mapping(entry, "source", name)
-    filename = _required_mapping(entry, "filename", name)
-    variables = _variables(entry, name)
+    source = required_mapping(entry, "source", name, error=RedactorError)
+    filename = required_mapping(entry, "filename", name, error=RedactorError)
+    declared = variables(entry, name, error=RedactorError)
 
     config = FileDiscoveryConfig(
         name=name,
-        enabled=_required_bool(entry, "enabled", name),
-        source_path_pattern=_required_string(source, "path", name),
-        file_pattern=_required_string(source, "file_pattern", name),
-        outbox=Path(_required_string(entry, "outbox", name)).expanduser(),
-        filename_pattern=_required_string(filename, "pattern", name),
-        variables=variables,
+        enabled=required_bool(entry, "enabled", name, error=RedactorError),
+        source_path_pattern=required_string(source, "path", name, error=RedactorError),
+        file_pattern=required_string(source, "file_pattern", name, error=RedactorError),
+        outbox=Path(required_string(entry, "outbox", name, error=RedactorError)).expanduser(),
+        filename_pattern=required_string(filename, "pattern", name, error=RedactorError),
+        variables=declared,
     )
     _validate_placeholders(config)
     _compile_filename_matcher(config)
@@ -193,9 +161,9 @@ def run_file_discovery(ctx: Any, run_log) -> int:
     failed = 0
 
     for entry in entries:
-        name = str(_get(entry, "name", "")).strip()
+        name = str(get(entry, "name", "")).strip()
         try:
-            enabled = _required_bool(entry, "enabled", name)
+            enabled = required_bool(entry, "enabled", name, error=RedactorError)
         except RedactorError as exc:
             failed += 1
             _record_rule_failure(ctx, run_log, name, exc)
@@ -294,70 +262,6 @@ def _record_rule_failure(ctx: Any, run_log, name: str, exc: Exception) -> None:
 # ---------------------------------------------------------------------------
 # Configuration validation
 # ---------------------------------------------------------------------------
-
-
-def _variables(
-    entry: Any,
-    config_name: str,
-    *,
-    config_kind: str = "File discovery",
-) -> tuple[DiscoveryVariable, ...]:
-    """Return the ordered declared variables, validated independently."""
-    raw = _get(entry, "variables", None)
-    if not isinstance(raw, list):
-        raise RedactorError(
-            f"{config_kind} '{config_name}' requires an ordered 'variables' list."
-        )
-    if not raw:
-        raise RedactorError(f"{config_kind} '{config_name}' declares no variables.")
-
-    seen: set[str] = set()
-    variables: list[DiscoveryVariable] = []
-    for index, item in enumerate(raw):
-        label = f"{config_name}.variables[{index}]"
-        name = _required_string(item, "name", label)
-        if name in seen:
-            raise RedactorError(f"{label} redeclares variable '{name}'.")
-        seen.add(name)
-
-        source = _required_string(item, "source", label)
-        if source not in _ALLOWED_SOURCES:
-            raise RedactorError(
-                f"{label} source must be one of {', '.join(_ALLOWED_SOURCES)}."
-            )
-
-        required = _get(item, "required", True)
-        if not isinstance(required, bool):
-            raise RedactorError(f"{label} 'required' must be a boolean.")
-
-        values = _get(item, "values", None)
-        if values is not None:
-            if not isinstance(values, list) or any(
-                not isinstance(value, str) for value in values
-            ):
-                raise RedactorError(
-                    f"{label} 'values' must be a list of strings or null."
-                )
-            values = tuple(values)
-
-        fmt = _get(item, "format", None)
-        if fmt is not None:
-            if not isinstance(fmt, str) or fmt not in _FORMAT_MATCHERS:
-                raise RedactorError(
-                    f"{label} 'format' must be one of "
-                    f"{', '.join(sorted(_FORMAT_MATCHERS))}."
-                )
-
-        variables.append(
-            DiscoveryVariable(
-                name=name,
-                source=source,
-                required=required,
-                values=values,
-                format=fmt,
-            )
-        )
-    return tuple(variables)
 
 
 def _validate_placeholders(config: FileDiscoveryConfig) -> None:
@@ -486,7 +390,7 @@ def _variable_matcher(variable: DiscoveryVariable) -> str:
         ordered = sorted(variable.values, key=len, reverse=True)
         return "|".join(re.escape(value) for value in ordered)
     if variable.format:
-        return _FORMAT_MATCHERS[variable.format]
+        return FORMAT_MATCHERS[variable.format]
     return "[^/]+?"
 
 
@@ -589,67 +493,20 @@ def _classify_file(
     if match is None:
         # Path-sourced values were captured from the directory and stay reliable.
         return _reject(
-            _REJECT_FILENAME_MISMATCH,
+            REJECT_FILENAME_MISMATCH,
             "Filename does not match the configured filename pattern.",
             dict(path_values),
         )
 
     captured = dict(path_values)
     captured.update({key: value for key, value in match.groupdict().items()})
-    variables, reason_code, reason = _validate_captured_variables(
+    variables, reason_code, reason = validate_captured_variables(
         config.variables,
         captured,
     )
     if reason_code is not None:
         return _reject(reason_code, str(reason), variables)
     return {**base, "status": "accepted", "variables": variables}
-
-
-def _validate_captured_variables(
-    variables: tuple[DiscoveryVariable, ...],
-    captured: Mapping[str, str | None],
-) -> tuple[dict[str, str | None], str | None, str | None]:
-    """Validate captured values in declaration order.
-
-    Returns the values validated before any rejection plus a stable reason code
-    and reason. This is the existing discovery validation contract factored
-    into one reusable boundary for manifest-driven classification.
-    """
-    validated: dict[str, str | None] = {}
-    for variable in variables:
-        value = captured.get(variable.name)
-        if value is None or (variable.required and value == ""):
-            if variable.required:
-                return (
-                    validated,
-                    _REJECT_MISSING_REQUIRED,
-                    f"Required variable '{variable.name}' was not captured.",
-                )
-            validated[variable.name] = None
-            continue
-        if variable.values and value not in variable.values:
-            return (
-                validated,
-                _REJECT_VALUE_NOT_ALLOWED,
-                (
-                    f"Variable '{variable.name}' value '{value}' is not a "
-                    "configured value."
-                ),
-            )
-        if variable.format and not re.fullmatch(
-            _FORMAT_MATCHERS[variable.format], value
-        ):
-            return (
-                validated,
-                _REJECT_FORMAT_INVALID,
-                (
-                    f"Variable '{variable.name}' value '{value}' does not match "
-                    f"format '{variable.format}'."
-                ),
-            )
-        validated[variable.name] = value
-
-    return validated, None, None
 
 
 def _ordered_variables(
@@ -737,57 +594,8 @@ def _run_timestamp(ctx: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _get(value: Any, name: str, default: Any = None) -> Any:
-    if isinstance(value, Mapping):
-        return value.get(name, default)
-    keys = getattr(value, "keys", None)
-    if callable(keys):
-        if name not in keys():
-            return default
-        try:
-            return value[name]
-        except (KeyError, TypeError):
-            return getattr(value, name, default)
-    getter = getattr(value, "get", None)
-    if callable(getter):
-        return getter(name, default)
-    return getattr(value, name, default)
-
-
-def _mapping(value: Any, label: str) -> Mapping[str, Any]:
-    if isinstance(value, Mapping):
-        return value
-    keys = getattr(value, "keys", None)
-    if callable(keys):
-        return {str(key): getattr(value, key) for key in keys()}
-    if hasattr(value, "__dict__"):
-        return vars(value)
-    raise RedactorError(f"{label} must be a mapping.")
-
-
-def _required_mapping(value: Any, key: str, label: str) -> Mapping[str, Any]:
-    mapping = _mapping(value, label)
-    if key not in mapping:
-        raise RedactorError(f"File discovery '{label}' is missing required '{key}'.")
-    return _mapping(mapping[key], f"{label}.{key}")
-
-
-def _required_string(value: Any, key: str, label: str) -> str:
-    result = _get(value, key, None)
-    if not isinstance(result, str) or not result.strip():
-        raise RedactorError(f"{label} requires non-empty string field '{key}'.")
-    return result.strip()
-
-
-def _required_bool(value: Any, key: str, label: str) -> bool:
-    result = _get(value, key, None)
-    if not isinstance(result, bool):
-        raise RedactorError(f"{label} requires boolean field '{key}'.")
-    return result
-
-
 def _optional_bool(value: Any, key: str, label: str, *, default: bool) -> bool:
-    result = _get(value, key, None)
+    result = get(value, key, None)
     if result is None:
         return default
     if not isinstance(result, bool):

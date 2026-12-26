@@ -85,7 +85,7 @@ class PreparedInputProfile:
     columns : list[str]
         Column names included in the prepared input.
     rows_extracted : int
-        Rows returned by the DataSource before any preparation.
+        Rows the source returned before any preparation.
     rows_after_filter : int
         Rows remaining after required_filters were applied.
     rows_sampled : int
@@ -123,7 +123,7 @@ class PreparedInput:
     profile : PreparedInputProfile
         Statistics about what the LLM will see.
     source_ref : str
-        Human-readable label from the originating DataSource.
+        Human-readable label from the originating source.
     source_hash : str
         SHA-256 of the raw extracted data — unchanged by preparation.
     """
@@ -150,7 +150,7 @@ def prepare(
     Parameters
     ----------
     source_data : SourceData
-        Raw data returned by a DataSource.
+        Raw data returned by the source.
     allowed_columns : list[str]
         Columns permitted to reach the LLM.  Empty list means all columns.
     required_filters : list[dict[str, Any]]

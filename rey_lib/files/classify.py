@@ -33,7 +33,7 @@ from rey_lib.config.applications import allowed_values
 from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
 from rey_lib.files import FileRoutingError
 from rey_lib.files.data_file import DataFile
-from rey_lib.files.file import File, resolved_as
+from rey_lib.files.file import File
 from rey_lib.files.governed_file import FileId, is_governed_file_id
 from rey_lib.files.file_transform import FileTransform, MoveTransform
 from rey_lib.files.manifest import FileManifest
@@ -153,7 +153,7 @@ def resolve_classification_source_configs(
     Every malformed enabled source is reported together so callers cannot begin
     manifest processing with a partially valid configuration scope.
     """
-    entries = _get(process_config, "sources", None)
+    entries = get(process_config, "sources", None)
     if not isinstance(entries, list) or not entries:
         raise ClassificationError(
             "Source classification requires a non-empty ordered 'sources' list."
@@ -166,14 +166,14 @@ def resolve_classification_source_configs(
     for index, entry in enumerate(entries):
         label = f"sources[{index}]"
         try:
-            enabled = _required_bool(entry, "enabled", label)
+            enabled = required_bool(entry, "enabled", label)
         except ClassificationError as exc:
             failures.append(f"{label}: {exc}")
             continue
         if not enabled:
             continue
 
-        name = str(_get(entry, "name", "") or "").strip()
+        name = str(get(entry, "name", "") or "").strip()
         failure_name = name or label
         try:
             if not name:
@@ -462,9 +462,9 @@ def _source_entries(process_config: Any) -> dict[str, Any]:
     for the whole scope.
     """
     entries: dict[str, Any] = {}
-    for entry in _get(process_config, "sources", None) or []:
-        name = str(_get(entry, "name", "") or "").strip()
-        if name and _get(entry, "enabled", False) is True:
+    for entry in get(process_config, "sources", None) or []:
+        name = str(get(entry, "name", "") or "").strip()
+        if name and get(entry, "enabled", False) is True:
             entries[name] = entry
     return entries
 
@@ -538,7 +538,7 @@ class ClassifyTransform(FileTransform):
         Raises:
             ClassificationError: If the declaration is invalid.
         """
-        name = str(_get(source, "name", "") or "").strip()
+        name = str(get(source, "name", "") or "").strip()
         self._ctx = ctx
         self._config = _classification_source_config(source, name)
         self._rejection: SourceClassificationOutcome | None = None
@@ -596,8 +596,8 @@ class ClassifyTransform(FileTransform):
                 self._config.classification_type, self._config.source_field,
                 outcome.values, self._config.profile_key_fields,
             )
-            governed = _restated(
-                data_file, classification=classification,
+            governed = data_file.restated(
+                classification=classification,
                 base_path=classification.get("base_path"),
             )
 
@@ -645,7 +645,7 @@ class ClassifyTransform(FileTransform):
             ) from exc
         if not classified:
             return ()
-        recorded = _restated(governed, file_mutation_id=manifest_record_id)
+        recorded = governed.restated(file_mutation_id=manifest_record_id)
 
         # Recorded; now move. A failure here leaves the file where it has been
         # all along -- in the inbox -- and two records standing together say so:
@@ -695,22 +695,6 @@ def _selected_record(data_file: File) -> dict[str, Any]:
         "file_name": data_file.path.name,
         "file": {"path": path, "file_name": data_file.path.name},
     }
-
-
-def _restated(data_file: File, **identity: Any) -> File:
-    """The same file, as the same DataFile subtype, with part of its governed
-    identity restated."""
-    held = {
-        "file_manifest_id": data_file.file_manifest_id,
-        "file_mutation_id": data_file.file_mutation_id,
-        "classification": data_file.classification,
-        "base_path": data_file.base_path,
-    }
-    held.update(identity)
-    restated = type(data_file)(
-        data_file.path, encoding=data_file.encoding, **held, **data_file.settings,
-    )
-    return resolved_as(restated, data_file)
 
 
 def _store_data_profile_key(ctx: Any, outcome: SourceClassificationOutcome) -> None:
@@ -892,7 +876,7 @@ def _classify_by_file_name_regex(
         )
 
     captured = match.groupdict()
-    validated, reason_code, reason = _validate_captured_variables(
+    validated, reason_code, reason = validate_captured_variables(
         config.variables,
         captured,
     )
@@ -1071,50 +1055,50 @@ def _classification_source_config(
     name: str,
 ) -> FileClassificationSourceConfig:
     """Validate and project one enabled classification source."""
-    classification_type = _required_string(entry, "classification_type", name)
+    classification_type = required_string(entry, "classification_type", name)
     if classification_type not in _CLASSIFICATION_TYPES:
         raise ClassificationError(
             f"Source classification '{name}' classification_type "
             f"{classification_type!r} is not a classification method; one of "
             f"{', '.join(supported_classification_types())}."
         )
-    retry_rejects = _get(entry, "retry_rejects", False)
+    retry_rejects = get(entry, "retry_rejects", False)
     if not isinstance(retry_rejects, bool):
         raise ClassificationError(
             f"Source classification '{name}' retry_rejects must be a boolean."
         )
     # Both live in the selection block: which operation this source's work is
     # retrieved for, and which field of the governed file holds its path.
-    file_selection = _required_mapping(entry, "file_selection", name)
-    if _get(file_selection, "procedure", MISSING) is not MISSING:
+    file_selection = required_mapping(entry, "file_selection", name)
+    if get(file_selection, "procedure", MISSING) is not MISSING:
         raise ClassificationError(
             f"Source classification '{name}' file_selection.procedure is retired "
             "(backlog 619): files are retrieved by file_selection.operation "
             "through the manifest retrieval routine. Replace 'procedure' with "
             "'operation'."
         )
-    operation = _required_string(file_selection, "operation", name)
-    source_field = _required_string(file_selection, "source_field", name)
-    processing_value = _get(entry, "processing", MISSING)
+    operation = required_string(file_selection, "operation", name)
+    source_field = required_string(file_selection, "source_field", name)
+    processing_value = get(entry, "processing", MISSING)
     processing = (
         None
         if processing_value is MISSING
-        else _required_string(entry, "processing", name)
+        else required_string(entry, "processing", name)
     )
-    variables = _variables(
+    declared = variables(
         entry,
         name,
         config_kind="Source classification",
     )
-    for variable in variables:
+    for variable in declared:
         if variable.source not in _CLASSIFICATION_VARIABLE_SOURCES:
             raise ClassificationError(
                 f"Source classification '{name}' variable '{variable.name}' "
                 f"must use source {' or '.join(map(repr, _CLASSIFICATION_VARIABLE_SOURCES))}."
             )
 
-    classification = _required_mapping(entry, "classification", name)
-    raw_regex = _required_string(classification, "path_regex", name)
+    classification = required_mapping(entry, "classification", name)
+    raw_regex = required_string(classification, "path_regex", name)
     try:
         path_regex = re.compile(raw_regex)
     except re.error as exc:
@@ -1122,8 +1106,8 @@ def _classification_source_config(
             f"Source classification '{name}' path_regex is invalid: {exc}"
         ) from exc
 
-    _validate_named_groups(name, variables, path_regex)
-    profile_key_fields = _profile_key_fields(classification, name, variables)
+    _validate_named_groups(name, declared, path_regex)
+    profile_key_fields = _profile_key_fields(classification, name, declared)
     return FileClassificationSourceConfig(
         name=name,
         enabled=True,
@@ -1131,7 +1115,7 @@ def _classification_source_config(
         retry_rejects=retry_rejects,
         operation=operation,
         source_field=source_field,
-        variables=variables,
+        variables=declared,
         path_regex=path_regex,
         processing=processing,
         profile_key_fields=profile_key_fields,
@@ -1155,13 +1139,13 @@ def _profile_key_fields(
     the same kind of data, which is the failure this whole increment exists to
     avoid.
     """
-    profile = _get(classification, "profile", MISSING)
+    profile = get(classification, "profile", MISSING)
     if profile is MISSING or profile is None:
         return ()
-    # Through _mapping, as every other block here is read: configuration
+    # Through mapping, as every other block here is read: configuration
     # arrives as a Namespace at runtime and as a plain mapping in a test, and
     # only one of those is a Mapping.
-    profile = _mapping(
+    profile = mapping(
         profile, f"Source classification '{name}' classification.profile")
 
     fields = profile.get("key_fields", MISSING)
@@ -1221,7 +1205,7 @@ def _validate_named_groups(
 
 
 # ---------------------------------------------------------------------------
-# Capture validation and config readers (copied from the legacy discovery)
+# Capture validation and config readers, shared with discovery
 # ---------------------------------------------------------------------------
 
 _ALLOWED_SOURCES = ("path", "filename", "classification")
@@ -1241,7 +1225,7 @@ _MONTHS = (
     "Nov",
     "Dec",
 )
-_FORMAT_MATCHERS = {
+FORMAT_MATCHERS = {
     "mmmyy": f"(?:{'|'.join(_MONTHS)})[0-9]{{2}}",
 }
 
@@ -1253,14 +1237,13 @@ def supported_variable_formats() -> list[str]:
     reads them: a format outside it is refused. Read, never restated -- the
     application publishes this list as the choices for ``variables[].format``.
     """
-    return sorted(_FORMAT_MATCHERS)
+    return sorted(FORMAT_MATCHERS)
 
-_REJECT_FILENAME_MISMATCH = "filename_pattern_mismatch"
+REJECT_FILENAME_MISMATCH = "filename_pattern_mismatch"
 _REJECT_VALUE_NOT_ALLOWED = "value_not_allowed"
 _REJECT_FORMAT_INVALID = "format_invalid"
 _REJECT_MISSING_REQUIRED = "missing_required_variable"
 _REJECT_EXCLUDED = "excluded"
-
 
 
 @dataclass(frozen=True)
@@ -1279,56 +1262,57 @@ class DiscoveryVariable:
         return bool(self.values) or bool(self.format)
 
 
-def _variables(
+def variables(
     entry: Any,
     config_name: str,
     *,
     config_kind: str = "File discovery",
+    error: type[AppError] = ClassificationError,
 ) -> tuple[DiscoveryVariable, ...]:
     """Return the ordered declared variables, validated independently."""
-    raw = _get(entry, "variables", None)
+    raw = get(entry, "variables", None)
     if not isinstance(raw, list):
-        raise ClassificationError(
+        raise error(
             f"{config_kind} '{config_name}' requires an ordered 'variables' list."
         )
     if not raw:
-        raise ClassificationError(f"{config_kind} '{config_name}' declares no variables.")
+        raise error(f"{config_kind} '{config_name}' declares no variables.")
 
     seen: set[str] = set()
     variables: list[DiscoveryVariable] = []
     for index, item in enumerate(raw):
         label = f"{config_name}.variables[{index}]"
-        name = _required_string(item, "name", label)
+        name = required_string(item, "name", label, error=error)
         if name in seen:
-            raise ClassificationError(f"{label} redeclares variable '{name}'.")
+            raise error(f"{label} redeclares variable '{name}'.")
         seen.add(name)
 
-        source = _required_string(item, "source", label)
+        source = required_string(item, "source", label, error=error)
         if source not in _ALLOWED_SOURCES:
-            raise ClassificationError(
+            raise error(
                 f"{label} source must be one of {', '.join(_ALLOWED_SOURCES)}."
             )
 
-        required = _get(item, "required", True)
+        required = get(item, "required", True)
         if not isinstance(required, bool):
-            raise ClassificationError(f"{label} 'required' must be a boolean.")
+            raise error(f"{label} 'required' must be a boolean.")
 
-        values = _get(item, "values", None)
+        values = get(item, "values", None)
         if values is not None:
             if not isinstance(values, list) or any(
                 not isinstance(value, str) for value in values
             ):
-                raise ClassificationError(
+                raise error(
                     f"{label} 'values' must be a list of strings or null."
                 )
             values = tuple(values)
 
-        fmt = _get(item, "format", None)
+        fmt = get(item, "format", None)
         if fmt is not None:
-            if not isinstance(fmt, str) or fmt not in _FORMAT_MATCHERS:
-                raise ClassificationError(
+            if not isinstance(fmt, str) or fmt not in FORMAT_MATCHERS:
+                raise error(
                     f"{label} 'format' must be one of "
-                    f"{', '.join(sorted(_FORMAT_MATCHERS))}."
+                    f"{', '.join(sorted(FORMAT_MATCHERS))}."
                 )
 
         variables.append(
@@ -1343,7 +1327,7 @@ def _variables(
     return tuple(variables)
 
 
-def _validate_captured_variables(
+def validate_captured_variables(
     variables: tuple[DiscoveryVariable, ...],
     captured: Mapping[str, str | None],
 ) -> tuple[dict[str, str | None], str | None, str | None]:
@@ -1375,7 +1359,7 @@ def _validate_captured_variables(
                 ),
             )
         if variable.format and not re.fullmatch(
-            _FORMAT_MATCHERS[variable.format], value
+            FORMAT_MATCHERS[variable.format], value
         ):
             return (
                 validated,
@@ -1390,7 +1374,7 @@ def _validate_captured_variables(
     return validated, None, None
 
 
-def _get(value: Any, name: str, default: Any = None) -> Any:
+def get(value: Any, name: str, default: Any = None) -> Any:
     if isinstance(value, Mapping):
         return value.get(name, default)
     keys = getattr(value, "keys", None)
@@ -1407,7 +1391,12 @@ def _get(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
-def _mapping(value: Any, label: str) -> Mapping[str, Any]:
+def mapping(
+    value: Any,
+    label: str,
+    *,
+    error: type[AppError] = ClassificationError,
+) -> Mapping[str, Any]:
     if isinstance(value, Mapping):
         return value
     keys = getattr(value, "keys", None)
@@ -1415,25 +1404,43 @@ def _mapping(value: Any, label: str) -> Mapping[str, Any]:
         return {str(key): getattr(value, key) for key in keys()}
     if hasattr(value, "__dict__"):
         return vars(value)
-    raise ClassificationError(f"{label} must be a mapping.")
+    raise error(f"{label} must be a mapping.")
 
 
-def _required_mapping(value: Any, key: str, label: str) -> Mapping[str, Any]:
-    mapping = _mapping(value, label)
-    if key not in mapping:
-        raise ClassificationError(f"File discovery '{label}' is missing required '{key}'.")
-    return _mapping(mapping[key], f"{label}.{key}")
+def required_mapping(
+    value: Any,
+    key: str,
+    label: str,
+    *,
+    error: type[AppError] = ClassificationError,
+) -> Mapping[str, Any]:
+    owner = mapping(value, label, error=error)
+    if key not in owner:
+        raise error(f"File discovery '{label}' is missing required '{key}'.")
+    return mapping(owner[key], f"{label}.{key}", error=error)
 
 
-def _required_string(value: Any, key: str, label: str) -> str:
-    result = _get(value, key, None)
+def required_string(
+    value: Any,
+    key: str,
+    label: str,
+    *,
+    error: type[AppError] = ClassificationError,
+) -> str:
+    result = get(value, key, None)
     if not isinstance(result, str) or not result.strip():
-        raise ClassificationError(f"{label} requires non-empty string field '{key}'.")
+        raise error(f"{label} requires non-empty string field '{key}'.")
     return result.strip()
 
 
-def _required_bool(value: Any, key: str, label: str) -> bool:
-    result = _get(value, key, None)
+def required_bool(
+    value: Any,
+    key: str,
+    label: str,
+    *,
+    error: type[AppError] = ClassificationError,
+) -> bool:
+    result = get(value, key, None)
     if not isinstance(result, bool):
-        raise ClassificationError(f"{label} requires boolean field '{key}'.")
+        raise error(f"{label} requires boolean field '{key}'.")
     return result

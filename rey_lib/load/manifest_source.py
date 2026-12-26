@@ -37,7 +37,7 @@ does a mutation merely because it was the entry point.
 What it does NOT do
 -------------------
 **It never reads the physical file.** It resolves the governed context and hands
-the working path to ``data_file_for``; all physical reading stays in the file
+the working path to ``DataFile.file``; all physical reading stays in the file
 object, which already has the registry and the suites for it. A source
 constructed against a path that does not exist still resolves its context.
 
@@ -587,9 +587,8 @@ class ManifestSource:
         """The governed File for the working path.
 
         **The declared layout WINS over the suffix**, exactly as a configured
-        load's declared ``file_type`` does -- ``ConfiguredLoad.data_file_for``
-        is the same shape, and for the same reason: the estate has already said
-        what this file is, so nothing guesses from a name.
+        load's declared ``file_type`` does, and for the same reason: the estate
+        has already said what this file is, so nothing guesses from a name.
 
         A file with a persisted governing type holds records, so it resolves in
         the DataFile hierarchy without being looked at; one without is

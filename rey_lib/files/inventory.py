@@ -251,10 +251,9 @@ class InventoryTransform(FileTransform):
             self.counts.inventory_recorded += 1
         else:
             self.counts.already_inventoried += 1
-        return (File.for_path(
-            data_file.path,
-            encoding=data_file.encoding,
+        return (data_file.restated(
             file_manifest_id=outcome.file_manifest_id,
+            file_mutation_id=None,
             inbox=str(data_file.path.parent),
             original_path=path,
         ),)

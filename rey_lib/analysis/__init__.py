@@ -4,7 +4,7 @@ A shared library domain, consumed by more than one application and by rey_lib
 itself. It owns the analysis object model:
 
     AnalysisContractSpec   what an analysis is contracted to produce
-    DataSource             where its raw data comes from
+    SourceData             the raw data a source hands in
     PreparedInput          what a contract's rules made of that data
     ExecutionRecord        one immutable record of one stage execution
     package                the canonical provider-neutral analysis package
@@ -31,13 +31,7 @@ from rey_lib.analysis.analyzer import (
 )
 from rey_lib.analysis.api import RunRequest, RunResponse
 from rey_lib.analysis.contract import Contract, parse_contract
-from rey_lib.analysis.datasource import (
-    CSVDataSource,
-    DataSource,
-    ExcelDataSource,
-    SourceData,
-    TextDataSource,
-)
+from rey_lib.analysis.datasource import SourceData
 from rey_lib.analysis.package import (
     LlmPackageContract,
     LlmPackageInput,
@@ -63,10 +57,7 @@ __all__ = [
     "STATUS_SUCCESS",
     "AnalysisContractSpec",
     "ApprovalRecord",
-    "CSVDataSource",
     "Contract",
-    "DataSource",
-    "ExcelDataSource",
     "ExecutionRecord",
     "LlmPackageContract",
     "LlmPackageInput",
@@ -74,7 +65,6 @@ __all__ = [
     "RunRequest",
     "RunResponse",
     "SourceData",
-    "TextDataSource",
     "analysis_contract",
     "approve",
     "build_package",

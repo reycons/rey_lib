@@ -54,8 +54,8 @@ from rey_lib.files.feed_config import (
     validate_feed_groups,
 )
 from rey_lib.files.inspection import write_inspection_artifact
-from rey_lib.files.layouts.common import effective_max_sample_values
-from rey_lib.files.layouts.delimited import CsvParts, build_csv_parts
+from rey_lib.files.profile_layouts.common import effective_max_sample_values
+from rey_lib.files.profile_layouts.delimited import CsvParts, build_csv_parts
 
 __all__ = ["match_files_to_feeds", "run_feed_groups", "FeedMatch"]
 
@@ -239,7 +239,7 @@ def _run_single_file_feed(
     processed_path: Path,
 ) -> None:
     """Process a single_file feed: one profile per file, then move each file."""
-    from rey_lib.files.layouts.delimited import build_single_file_profile
+    from rey_lib.files.profile_layouts.delimited import build_single_file_profile
 
     for file_path in match.files:
         file_args = argparse.Namespace(**vars(args))
@@ -249,8 +249,8 @@ def _run_single_file_feed(
         file_args.source_files = [file_path.name]
         file_args.file_count = 1
 
-        parts = build_csv_parts(file_path, file_args)
-        prof = build_single_file_profile(parts, file_args)
+        parts = build_csv_parts(file_path, file_args, error=InputError)
+        prof = build_single_file_profile(parts, file_args, error=InputError)
         _warn_if_any(file_path.name, prof)
         _write_profile_outputs(ctx, run_log, output_dir, file_path.stem, file_path.suffix.lower(),
             [parts.header_line] + parts.sampled_lines, prof,
@@ -292,7 +292,7 @@ def _run_combined_feed(
         On header mismatch or profile validation failure — the whole group is
         rejected by the caller (no partial processing).
     """
-    parts_list = [build_csv_parts(f, args) for f in match.files]
+    parts_list = [build_csv_parts(f, args, error=InputError) for f in match.files]
 
     header_pairs = [(p.file_name, p.header_fields) for p in parts_list]
     header_errors = same_header_errors(header_pairs)

@@ -17,11 +17,11 @@ from rey_lib.redaction.registry import RedactionRegistry
 
 from rey_lib.files.input_utils import parse_ranges
 from rey_lib.files.layouts import layout
-from rey_lib.files.layouts.common import (
+from rey_lib.files.error_utils import InputError
+from rey_lib.files.layouts.common import log_summary, write_outputs
+from rey_lib.files.profile_layouts.common import (
     effective_encoding,
     effective_sample_size,
-    log_summary,
-    write_outputs,
 )
 from rey_lib.files.csv import sample_indices
 from rey_lib.files.file_utils import read_text_file
@@ -45,7 +45,7 @@ def process(ctx: Any, run_log, file_path: Path, output_dir: Path, args: Any) -> 
         Parsed CLI/feed arguments (encoding, redact_ranges, sample_size).
     """
     encoding    = effective_encoding(args)
-    sample_size = effective_sample_size(args)
+    sample_size = effective_sample_size(args, error=InputError)
     ranges, col_names = parse_ranges(args.redact_ranges)
 
     raw_lines = read_text_file(file_path, encoding=encoding).splitlines()

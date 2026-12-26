@@ -1,11 +1,8 @@
 """
 Shared helpers for the Loader's delimited layout functions (row 589, step 5).
 
-Copied from the legacy file_operator ``layouts.common`` module, which stays
-untouched as the reference. Only the profile path's dependency closure is
-copied: effective-setting resolution and the redaction plan. The output writer
-and the per-file summary join this module when a step's production path
-reaches them.
+Effective-setting resolution and the redaction plan, used by the profile path
+and by the file_operator layout handlers.
 
 Public API
 ----------
@@ -23,6 +20,7 @@ from typing import Any
 from rey_lib.logs import AppLogger
 
 from rey_lib.files.input_utils import parse_column_list
+from rey_lib.errors.error_utils import AppError
 from rey_lib.files.profile_errors import ProfilingError
 
 __all__: list[str] = [
@@ -47,21 +45,21 @@ DEFAULT_DELIMITER:   str = ","
 DEFAULT_MAX_SAMPLE_VALUES: int = 10
 
 
-def effective_max_sample_rows(args: Any) -> int:
+def effective_max_sample_rows(args: Any, *, error: type[AppError] = ProfilingError) -> int:
     """Return the one governed sample-row limit from canonical or legacy args."""
     canonical = getattr(args, "max_sample_rows", None)
     legacy = getattr(args, "sample_size", None)
     if canonical is not None and legacy is not None:
-        raise ProfilingError(
+        raise error(
             "max_sample_rows and legacy sample_size cannot both be supplied."
         )
     value = canonical if canonical is not None else legacy
     return int(value) if value else DEFAULT_MAX_SAMPLE_ROWS
 
 
-def effective_sample_size(args: Any) -> int:
+def effective_sample_size(args: Any, *, error: type[AppError] = ProfilingError) -> int:
     """Compatibility wrapper for the canonical sample-row limit resolver."""
-    return effective_max_sample_rows(args)
+    return effective_max_sample_rows(args, error=error)
 
 
 def effective_encoding(args: Any) -> str:

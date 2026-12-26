@@ -1,12 +1,9 @@
 """
 Delimited-file layout functions the Loader profiles through (row 589, step 5).
 
-Copied from the legacy file_operator ``layouts.delimited`` module, which stays
-untouched as the reference. Only the profile path's dependency closure is
-copied, function for function: ``build_csv_parts``,
-``build_clean_single_file_profile`` and the private helpers they call. The
-layout handler (``process``), its registration and the redacted single-file
-profile join this module when a step's production path reaches them.
+``build_csv_parts``, ``build_single_file_profile``,
+``build_clean_single_file_profile`` and the private helpers they call, used by
+the profile path and by the file_operator layout handlers.
 
 Redacts the configured fields between delimiters on each line, preserving the
 raw line so only the sensitive values are substituted (original quoting and
@@ -46,6 +43,7 @@ from rey_lib.files.profile_layouts.common import (
     effective_sample_size,
     prepare_redaction,
 )
+from rey_lib.errors.error_utils import AppError
 from rey_lib.files.profile_errors import ProfilingError
 
 _log = AppLogger(__name__)
@@ -82,6 +80,7 @@ def build_csv_parts(
     args: Any,
     *,
     redact_rows: bool = True,
+    error: type[AppError] = ProfilingError,
 ) -> CsvParts:
     """Read, redact, and sample one delimited CSV file (no output written).
 
@@ -103,7 +102,7 @@ def build_csv_parts(
     """
     delimiter   = effective_delimiter(args)
     encoding    = effective_encoding(args)
-    sample_size = effective_sample_size(args)
+    sample_size = effective_sample_size(args, error=error)
 
     header_contains = getattr(args, "header_contains", None) or None
     source_read = read_csv(
@@ -114,11 +113,11 @@ def build_csv_parts(
         skip_blank_lines=bool(getattr(args, "skip_blank_lines", False)),
     )
     if header_contains and not source_read.header_matched_all:
-        raise ProfilingError(
+        raise error(
             f"Header containing '{header_contains}' not found in file."
         )
     if not source_read.has_header:
-        raise ProfilingError(
+        raise error(
             "Could not identify a delimited header row with sufficient "
             "structural confidence."
         )
@@ -179,9 +178,33 @@ def build_csv_parts(
     )
 
 
-def build_clean_single_file_profile(parts: CsvParts, args: Any) -> dict[str, Any]:
+def build_single_file_profile(
+    parts: CsvParts,
+    args: Any,
+    *,
+    error: type[AppError] = ProfilingError,
+) -> dict[str, Any]:
+    """Build and validate the enriched profile for one CSV file.
+
+    Threads optional feed metadata (``args.feed`` / ``args.profile_scope`` /
+    ``args.source_files``) so single-file profiles carry feed provenance.
+
+    Raises
+    ------
+    AppError
+        ``error``, when the enriched profile fails validation (caller rejects the file).
+    """
+    return _build_profile(parts, args, redacted=True, error=error)
+
+
+def build_clean_single_file_profile(
+    parts: CsvParts,
+    args: Any,
+    *,
+    error: type[AppError] = ProfilingError,
+) -> dict[str, Any]:
     """Build the internal value-bearing profile from the original sample."""
-    return _build_profile(parts, args, redacted=False)
+    return _build_profile(parts, args, redacted=False, error=error)
 
 
 def _without_source_line_column(
@@ -209,6 +232,7 @@ def _build_profile(
     *,
     redacted: bool,
     redacted_columns: list[str] | None = None,
+    error: type[AppError] = ProfilingError,
 ) -> dict[str, Any]:
     """Build one presentation of the shared CSV profile facts."""
     display_rows = parts.sampled_redacted if redacted else parts.sampled_original
@@ -271,7 +295,7 @@ def _build_profile(
     )
     errors = validate_csv_profile(prof)
     if errors:
-        raise ProfilingError(
+        raise error(
             f"Generated CSV profile failed validation for '{parts.file_name}': "
             + " ".join(errors)
         )

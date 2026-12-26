@@ -121,24 +121,14 @@ class FileTransform(ABC):
             # file before failing (convert claims its workbook into processing)
             # names that state in ``_current``, so the ORIGINAL is kicked out
             # from where it now is.
-            state = self._current or data_file
-            original_path = state.original_path or str(state.path)
-            original = File.for_path(Path(original_path), **{
-                **state.governed_facts(),
-                "file_mutation_id": (
-                    state.original_mutation_id
-                    if state.original_path
-                    else state.file_mutation_id
-                ),
-                "original_path": original_path,
-            })
+            original = (self._current or data_file).original_file()
             try:
                 MoveTransform(self._ctx, role="kickouts").apply(original)
             except (ConfigError, file_routing.FileRoutingError, OSError) as kickout_error:
                 # The file's failure is the error to raise; a move that could
                 # not be made must not replace it. Routing has recorded it.
                 _logger.warning("'%s' could not be kicked out: %s",
-                                Path(original_path).name, kickout_error)
+                                original.path.name, kickout_error)
             # AFTER the kickout attempt, moved or not, so the failure's own
             # evidence is never lost to a move that could not be made.
             self._record_failure(data_file, error)
@@ -258,26 +248,10 @@ class MoveTransform(FileTransform):
         # returns is a move routing recorded, and that record is the new state.
         # An ungoverned move records no mutation.
         file_mutation_id = data_file.file_mutation_id if recorded is None else recorded
-        facts = {**data_file.governed_facts(), "file_mutation_id": file_mutation_id}
-        # MOVING THE ORIGINAL MOVES WHERE THE ORIGINAL IS (backlog 624). When
-        # this file is the original -- a classify move to processing, an
-        # archive move, a kickout -- the result's original facts are the new
-        # location and state; a derived file's original stays where it was.
-        if (
-            data_file.original_path is None
-            or Path(data_file.original_path).expanduser().resolve()
-            == Path(data_file.path).expanduser().resolve()
-        ):
-            facts["original_path"] = str(resulting_path)
-            facts["original_mutation_id"] = file_mutation_id
-        return (
-            type(data_file).for_path(
-                resulting_path,
-                file_type=data_file.file_type,
-                **facts,
-                **data_file.settings,
-            ),
-        )
+        # MOVING THE ORIGINAL MOVES WHERE THE ORIGINAL IS (backlog 624): a
+        # classify move to processing, an archive move and a kickout restate the
+        # original with the file; a derived file's original stays where it was.
+        return (data_file.restated(resulting_path, file_mutation_id=file_mutation_id),)
 
     def _plain_move(self, data_file: File) -> File:
         """Move a file nothing governs to the route, with run-log evidence.
@@ -309,8 +283,7 @@ class MoveTransform(FileTransform):
             pipeline=getattr(self._ctx, "pipeline_name", None),
             reason=self._operation or str(destination),
         )
-        return type(data_file).for_path(
-            moved, file_type=data_file.file_type, **data_file.settings)
+        return data_file.restated(moved)
 
     def plan(self, data_file: File) -> Path:
         """Where :meth:`apply` would put this file, changing nothing.

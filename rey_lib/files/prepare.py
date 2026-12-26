@@ -919,10 +919,7 @@ class PrepareTransform(FileTransform):
             self._ctx, bound_run_log(), self._config, self._record, apply=True)
         self._result = result
         return tuple(
-            File.for_path(
-                Path(path),
-                **{**data_file.governed_facts(), "file_mutation_id": mutation},
-            )
+            data_file.derived(Path(path), file_mutation_id=mutation)
             for path, mutation in produced
         )
 
