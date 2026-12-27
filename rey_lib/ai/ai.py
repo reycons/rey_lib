@@ -546,8 +546,6 @@ class AI:
         return {
             "workbench": {
                 "scope": workbench_scope or _DEFAULT_SCOPE,
-                "select": {"role": {"act": "select", "on": "task"},
-                           "command": {"command": "select_task"}, "inputs": {"scope": ["scope"]}},
                 "open": {"role": {"act": "open", "on": "workbench"},
                          "command": {"command": "open_workbench"}},
             },
@@ -586,7 +584,9 @@ class AI:
         A scope's ``settings`` are what it states for itself -- for a task, empty
         means inherit -- and its ``effective`` values are computed here: a browser
         overlaying one on the other would be a second resolver. Each scope
-        declares the edits it takes; Save is declared while an edit is unsaved.
+        declares the edits it takes and, where the Workbench may be selected on
+        it (``selectable_scope``, #3191), its selection; Save is declared while
+        an edit is unsaved.
         Compose before run is read from the governed rows and is not editable.
         Credentials never leave.
 
@@ -661,13 +661,19 @@ class AI:
             label = (str(row.get("task_label") or row.get("task_key") or "")
                      if row is not None else "Default")
             scope_id = name if row is not None else _DEFAULT_SCOPE
+            actions = [_set_setting_action(scope_id, field)
+                       for field in _EDITABLE_SETTINGS
+                       if row is None or field not in _DEFAULT_ONLY_SETTINGS]
+            # Selection is declared where selectable_scope accepts it: an internal
+            # task (#2093) declares none, so no holder has to know which it is.
+            if row is None or row.get("is_selectable") is not False:
+                actions.append({"role": {"act": "select", "on": "task"},
+                                "command": {"command": "select_task", "scope": scope_id}})
             scopes.append({"id": scope_id,
                            "label": label, "is_default": row is None, "settings": scope_stated,
                            "effective": effective, "representations": list(policy["allowed"]),
                            "instruction": resource,
-                           "actions": [_set_setting_action(scope_id, field)
-                                       for field in _EDITABLE_SETTINGS
-                                       if row is None or field not in _DEFAULT_ONLY_SETTINGS]})
+                           "actions": actions})
         return {"available": True, "read_only": False, "scopes": scopes,
                 "actions": [_SAVE_SETTINGS_ACTION] if unsaved else [],
                 # Labelled by the profile's own key (user, 2026-11-03): profiles
