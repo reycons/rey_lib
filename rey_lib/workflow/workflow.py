@@ -66,7 +66,7 @@ from rey_lib.logs import (
 from rey_lib.presentation.map_layout import MapLayout, MapLayoutScope
 from rey_lib.run.run import ABORTED, FAILED, NOT_RUN, SKIPPED, SUCCEEDED
 from rey_lib.workflow.workflow_process import (
-    WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
+    PathContainer, WorkflowContainer, WorkflowProcess, WorkflowStepGroup,
 )
 from rey_lib.workflow.workflow_step import (
     FROM, ONLY, PENDING, RUNNING, TO, WorkflowPart, WorkflowStep,
@@ -721,39 +721,54 @@ class Workflow(WorkflowContainer):
         self.move(name, to)
         self._completed()
 
-    def move_step_to_process(self, step: str, source: WorkflowProcess,
-                             destination: WorkflowProcess, to: int) -> None:
-        """Move one step, the object itself, from one of its processes to another (#1325).
+    def container_keyed(self, key: str) -> PathContainer:
+        """Its process or Step Group, at any depth, whose projection key is ``key``
+        (#2528): the containers its steps and groups are edited in.
 
-        A step moves within its process with ``WorkflowProcess.move_step``; across
-        processes it moves here, as itself: its id, governed id, label, operation,
+        Raises:
+            AppError: When no process or group it holds has that key.
+        """
+        found = next((one for one in (*self.processes, *self.held_groups)
+                      if one.key == key), None)
+        if found is None:
+            raise AppError(f"{self.switch_label} holds no member {key!r}.")
+        return found
+
+    def move_step_to_process(self, step: str, source: PathContainer,
+                             destination: PathContainer, to: int) -> None:
+        """Move one step, the object itself, from one of its processes or Step Groups to
+        another (#1325, #2528).
+
+        A step moves within its container with ``PathContainer.move_step``; across
+        containers it moves here, as itself: its id, governed id, label, operation,
         settings, references and authored process_name are kept -- nothing is
         removed and added again. It goes to position ``to`` (0-based) among the
-        destination's steps, its process becomes the destination, and the
+        destination's members, its container becomes the destination, and the
         Workflow-wide order is restated. Nothing is written: Save sends it under
         the destination, by its governed id.
 
         Args:
             step: The step, by its name (unique Workflow-wide).
-            source: The process that holds it, as the caller resolved it.
-            destination: The process it moves to, as the caller resolved it.
-            to: Its position among the destination's steps, 0 to their count.
+            source: The process or group that holds it, as the caller resolved it.
+            destination: The process or group it moves to, as the caller resolved it.
+            to: Its position among the destination's members, 0 to their count.
 
         Raises:
-            AppError: While a direction runs; when either process is not one of
-                this Workflow's, they are the same process, the source holds no
+            AppError: While a direction runs; when either container is not one this
+                Workflow holds, they are the same container, the source holds no
                 step of that name, the destination's application does not publish
                 the step's operation, or ``to`` names no position.
         """
         self._editing()
-        for process in (source, destination):
-            if not any(one is process for one in self.processes):
-                raise AppError(
-                    f"workflow '{self.name}' holds no such process '{process.name}'.")
+        for container in (source, destination):
+            if not any(one is container for one in (*self.processes, *self.held_groups)):
+                raise AppError(f"workflow '{self.name}' holds no such "
+                               f"{container.member_kind} '{container.member_name}'.")
         if source is destination:
             raise AppError(
-                f"workflow '{self.name}': step '{step}' is already in process "
-                f"'{source.name}'; a step moves within its process with move_step.")
+                f"workflow '{self.name}': step '{step}' is already in "
+                f"{source.switch_label}; a step moves within its {source.member_kind} "
+                f"with move_step.")
         # The destination takes it in from the source (#2217): the step refuses an
         # Application that does not publish its operation, before anything moves.
         destination.move_in(source, step, to)
