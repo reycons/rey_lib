@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
@@ -32,10 +33,11 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from rey_lib.config.config_namespace import Namespace
-from rey_lib.config.config_paths import _apply_path_resolver
+from rey_lib.config.config_paths import PathResolver, _apply_path_resolver
 from rey_lib.config.operation_contract import settings_shape
 from rey_lib.config.registration import REGISTRATION_GROUP, discover_registrations
 from rey_lib.errors.error_utils import ConfigError
+from rey_lib.logs import AppLogger
 
 if TYPE_CHECKING:
     from rey_lib.workflow.engine import StepResult
@@ -74,6 +76,14 @@ JSON_VALUE_TYPE = "json"
 INVOCATION_RUN = "run"
 INVOCATION_HOSTED = "hosted"
 _INVOCATIONS = frozenset({INVOCATION_RUN, INVOCATION_HOSTED})
+
+_log = AppLogger(__name__)
+
+#: Rule 46 records of an application's own IO (backlog 3256): what is being
+#: attempted, and why it was refused. Paths locate it; content is never logged.
+_ATTEMPTING = "Application %s attempting %s: path=%s"
+_ATTEMPTING_PAIR = "Application %s attempting %s: source=%s target=%s"
+_REFUSED = "Application %s refused: reason=%s path=%s"
 
 #: Where a parameter's choices may be resolved from, and how each collection
 #: becomes option values.
@@ -711,6 +721,13 @@ class Application:
     ai: Mapping[str, Any] = field(default_factory=dict, hash=False)
     #: Installation-scoped configuration owned by this application, not ctx.
     settings: Mapping[str, Any] = field(default_factory=dict, hash=False)
+    #: The installation's path context this application's own IO goes through
+    #: (backlog 3256): the very PathResolver it was built with, which owns the
+    #: permitted roots. None where it was built without one, and then every IO
+    #: capability refuses.
+    paths: PathResolver | None = field(
+        default=None, repr=False, compare=False, hash=False,
+    )
 
     #: The presentation an application's settings require (#1150): what the
     #: Console's registry presents it with. Not :attr:`panel`, the retired
@@ -1245,6 +1262,244 @@ class Application:
         """
         return tuple(one.name for one in self.commands)
 
+    # -- Common IO (backlog 3256) ---------------------------------------------
+    #
+    # Plain files and folders beneath the installation's permitted roots. Files
+    # in the governed manifest stay with their existing owners. A path check and
+    # the action after it are two steps: another process that swaps a link
+    # between them is not guarded against.
+
+    def _location(self, path: Any) -> Path:
+        """Where ``path`` leads, links followed, authorized by the path context.
+
+        Raises:
+            ConfigError: when this application holds no path context, or the
+                location is outside the permitted roots.
+        """
+        if self.paths is None:
+            _log.debug(_REFUSED, self.name, "no_path_context", path)
+            raise ConfigError(f"application '{self.name}' holds no path context.")
+        try:
+            return self.paths.authorize(path)
+        except ConfigError:
+            _log.debug(_REFUSED, self.name, "not_authorized", path)
+            raise
+
+    def _entry(self, path: Any) -> Path:
+        """The entry ``path`` names, a link left unfollowed, its folder authorized.
+
+        Raises:
+            ConfigError: as :meth:`_location`, for the folder holding the name.
+        """
+        named = Path(str(path)).expanduser()
+        if named.name in ("", ".."):
+            return self._location(named)
+        return self._location(named.parent) / named.name
+
+    def exists(self, path: Any) -> bool:
+        """Whether anything is at ``path``."""
+        return self._location(path).exists()
+
+    def is_file(self, path: Any) -> bool:
+        """Whether ``path`` is a file."""
+        return self._location(path).is_file()
+
+    def is_folder(self, path: Any) -> bool:
+        """Whether ``path`` is a folder."""
+        return self._location(path).is_dir()
+
+    def read_text(self, path: Any, encoding: str = "utf-8") -> str:
+        """The text of the file at ``path``."""
+        from rey_lib.files.file_utils import read_text_file  # noqa: PLC0415 -- import cycle
+
+        return read_text_file(self._location(path), encoding=encoding)
+
+    def read_bytes(self, path: Any) -> bytes:
+        """The bytes of the file at ``path``."""
+        from rey_lib.files.file_utils import read_bytes_file  # noqa: PLC0415 -- import cycle
+
+        return read_bytes_file(self._location(path))
+
+    def write_text(self, path: Any, text: str, encoding: str = "utf-8") -> Path:
+        """Write ``text`` to ``path``, replacing any existing file."""
+        from rey_lib.files import primitive_file_io  # noqa: PLC0415 -- import cycle
+
+        _log.debug(_ATTEMPTING, self.name, "write_text", path)
+        return primitive_file_io.write_text(self._location(path), text, encoding=encoding)
+
+    def write_bytes(self, path: Any, data: bytes) -> Path:
+        """Write ``data`` to ``path``, replacing any existing file."""
+        from rey_lib.files import primitive_file_io  # noqa: PLC0415 -- import cycle
+
+        _log.debug(_ATTEMPTING, self.name, "write_bytes", path)
+        return primitive_file_io.write_bytes(self._location(path), data)
+
+    def append_text(self, path: Any, text: str, encoding: str = "utf-8") -> Path:
+        """Append ``text`` to the file at ``path``, creating it when missing."""
+        from rey_lib.files import primitive_file_io  # noqa: PLC0415 -- import cycle
+
+        _log.debug(_ATTEMPTING, self.name, "append_text", path)
+        return primitive_file_io.append_text(self._location(path), text, encoding=encoding)
+
+    def copy_file(self, source: Any, target: Any) -> Path:
+        """Copy the file at ``source`` to ``target``, replacing any existing file."""
+        from rey_lib.files.file_utils import copy_file  # noqa: PLC0415 -- import cycle
+
+        _log.debug(_ATTEMPTING_PAIR, self.name, "copy_file", source, target)
+        origin = self._location(source)
+        destination = self._location(target)
+        return copy_file(origin, destination.parent, destination.name)
+
+    def move_file(self, source: Any, target: Any) -> Path:
+        """Move the file or link at ``source`` to ``target``, replacing any existing file.
+
+        A link is moved itself, not what it leads to. It does not move between
+        file systems.
+
+        Raises:
+            IsADirectoryError: when ``source`` is a folder.
+            FileNotFoundError: when nothing is there, or ``source`` is a broken link.
+            ConfigError: when a path is refused, or ``source`` is a link and
+                ``target`` is what it leads to, which the move would destroy.
+        """
+        from rey_lib.files.file_utils import move_file  # noqa: PLC0415 -- import cycle
+
+        _log.debug(_ATTEMPTING_PAIR, self.name, "move_file", source, target)
+        origin = self._entry(source)
+        destination = self._location(target)
+        if origin.is_dir() and not origin.is_symlink():
+            _log.debug(_REFUSED, self.name, "source_is_folder", origin)
+            raise IsADirectoryError(f"Path is not a file: {origin}")
+        if origin.is_symlink() and destination.exists() and origin.exists() \
+                and origin.samefile(destination):
+            _log.debug(_REFUSED, self.name, "target_is_what_link_leads_to", destination)
+            raise ConfigError(f"Cannot move a link onto what it leads to: {destination}")
+        return move_file(origin, destination.parent, destination.name)
+
+    def delete_file(self, path: Any) -> bool:
+        """Delete the file or link at ``path``; False when nothing is there.
+
+        A link is removed itself, whatever it leads to; its target is untouched.
+
+        Raises:
+            ConfigError: when the path is refused.
+            FileRoutingError: when ``path`` is a folder.
+        """
+        from rey_lib.files.file_utils import delete_file  # noqa: PLC0415 -- import cycle
+        from rey_lib.logs import record_file_operation  # noqa: PLC0415
+
+        _log.debug(_ATTEMPTING, self.name, "delete_file", path)
+        entry = self._entry(path)
+        if not entry.is_symlink():
+            return delete_file(entry)
+        entry.unlink()
+        record_file_operation("delete", source_path=str(entry))
+        return True
+
+    def create_folder(self, path: Any) -> Path:
+        """Create the folder at ``path`` and its missing parents; keep an existing one.
+
+        Raises:
+            OSError: when a file is in the way.
+        """
+        _log.debug(_ATTEMPTING, self.name, "create_folder", path)
+        folder = self._location(path)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def list_folder(self, path: Any) -> list[Path]:
+        """The entries one level beneath ``path``, hidden ones left out.
+
+        Empty when ``path`` is not a folder.
+        """
+        from rey_lib.files.file_utils import visible_children  # noqa: PLC0415 -- import cycle
+
+        return visible_children(self._location(path))
+
+    def copy_folder(self, source: Any, target: Any) -> Path:
+        """Copy the folder at ``source`` to ``target``, which must not exist.
+
+        Links inside the folder are copied as links, so what they lead to is
+        never copied.
+
+        Raises:
+            FileExistsError: when anything, a link included, is at ``target``.
+            ConfigError: when a path is refused, or ``target`` is inside ``source``.
+        """
+        _log.debug(_ATTEMPTING_PAIR, self.name, "copy_folder", source, target)
+        origin = self._location(source)
+        destination = self._location(target)
+        if destination.exists() or self._entry(target).is_symlink():
+            _log.debug(_REFUSED, self.name, "target_exists", destination)
+            raise FileExistsError(f"Target already exists: {destination}")
+        if any(one.exists() and one.samefile(origin) for one in destination.parents):
+            _log.debug(_REFUSED, self.name, "target_inside_source", destination)
+            raise ConfigError(f"Target is inside the source folder: {destination}")
+        return Path(shutil.copytree(origin, destination, symlinks=True))
+
+    def move_folder(self, source: Any, target: Any) -> Path:
+        """Move the folder at ``source`` to ``target``, which must not exist.
+
+        Links inside the folder stay links.
+
+        Raises:
+            NotADirectoryError: when ``source`` is not a folder.
+            FileExistsError: when anything, a link included, is at ``target``.
+            ConfigError: when a path is refused, ``source`` is a link or is or
+                contains a permitted root, or ``target`` is inside ``source``.
+        """
+        _log.debug(_ATTEMPTING_PAIR, self.name, "move_folder", source, target)
+        origin = self._entry(source)
+        destination = self._location(target)
+        if origin.is_symlink():
+            _log.debug(_REFUSED, self.name, "is_link", origin)
+            raise ConfigError(f"Cannot move a folder through what is a link: {origin}")
+        if not origin.is_dir():
+            _log.debug(_REFUSED, self.name, "source_is_not_folder", origin)
+            raise NotADirectoryError(f"Path is not a folder: {origin}")
+        if any(one.exists() and one.samefile(origin)
+               for root in self.paths.allowed_roots() for one in (root, *root.parents)):
+            _log.debug(_REFUSED, self.name, "holds_permitted_root", origin)
+            raise ConfigError(f"Folder is or contains a permitted root: {origin}")
+        if destination.exists() or self._entry(target).is_symlink():
+            _log.debug(_REFUSED, self.name, "target_exists", destination)
+            raise FileExistsError(f"Target already exists: {destination}")
+        if any(one.exists() and one.samefile(origin) for one in destination.parents):
+            _log.debug(_REFUSED, self.name, "target_inside_source", destination)
+            raise ConfigError(f"Target is inside the source folder: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        return Path(shutil.move(origin, destination))
+
+    def delete_folder(self, path: Any, recursive: bool = False) -> bool:
+        """Delete the folder at ``path``; False when nothing is there.
+
+        An empty folder only, unless ``recursive``. ``recursive=True`` destroys
+        everything beneath the folder, without recovery and without updating the
+        governed manifest. Links inside are removed, never what they lead to.
+
+        Raises:
+            ConfigError: when the path is refused, is a link, or is or contains a
+                permitted root.
+            OSError: when the folder has content and ``recursive`` is False, or
+                ``path`` is not a folder.
+        """
+        _log.debug(_ATTEMPTING, self.name, "delete_folder", path)
+        folder = self._entry(path)
+        if folder.is_symlink():
+            _log.debug(_REFUSED, self.name, "is_link", folder)
+            raise ConfigError(f"Cannot delete a folder through what is a link: {folder}")
+        if not folder.exists():
+            return False
+        if any(one.exists() and one.samefile(folder)
+               for root in self.paths.allowed_roots() for one in (root, *root.parents)):
+            _log.debug(_REFUSED, self.name, "holds_permitted_root", folder)
+            raise ConfigError(f"Folder is or contains a permitted root: {folder}")
+        if recursive:
+            shutil.rmtree(folder)
+        else:
+            folder.rmdir()
+        return True
+
 
 def hosted_command(ctx: Any, kind: str) -> tuple[Application, ApplicationCommand]:
     """The configured application and hosted command an opening of ``kind`` reaches (#1218).
@@ -1644,6 +1899,7 @@ def _from_registration(
         parameters=parameters,
         parameter_groups=_parameter_groups(cli, parameters, name),
         commands=_commands(cli, ctx, name),
+        paths=getattr(ctx, "paths", None),
         workflow_operations=_operations(registration, name),
         # From the REGISTRATION, as the operations are: the finished mapping
         # the application built from its own implementations.
@@ -1798,6 +2054,7 @@ def _from_declaration(
         log_level=str(entry.get("log_level") or ""),
         ai=_ai_setting(entry, name),
         settings=dict(entry.get("settings") or {}),
+        paths=getattr(ctx, "paths", None),
         parameters=tuple(
             _parameter(one, ctx, name)
             for one in (_plain(item) for item in (cli.get("parameters") or []))
