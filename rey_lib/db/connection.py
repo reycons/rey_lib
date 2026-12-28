@@ -796,19 +796,23 @@ class ConnectionOwner:
             available[name] = self._held(ctx, key, name, identity, record)
         return available
 
-    def _owner_id(self, control: Any, identity: str) -> Optional[int]:
+    def _owner_row(self, control: Any, identity: str) -> Optional[dict[str, Any]]:
+        """The config.user_vw row of the Rey user holding ``identity``, or None."""
         if not identity or not control.binds("find_user"):
             return None
         credential = self._credential(identity)
         if not credential.subject:
             return None
-        row = control.connection_owner_for_identity(credential.issuer, credential.subject)
+        return control.connection_owner_for_identity(credential.issuer, credential.subject) or None
+
+    def _owner_id(self, control: Any, identity: str) -> Optional[int]:
+        row = self._owner_row(control, identity)
         return row.get("user_id") if row else None
 
-    def user_id(self, ctx: Any) -> Optional[int]:
-        """The config.user the context's signed-in user is (#2045), or None.
+    def user(self, ctx: Any) -> Optional[dict[str, Any]]:
+        """The config.user_vw row of the context's signed-in user (#2766), or None.
 
-        Resolved exactly as a private connection's owner is (``_owner_id``): the
+        Resolved exactly as a private connection's owner is (``_owner_row``): the
         credential presented for the context's database identity, its issuer and
         subject, through config.f_user_find to the one Rey user who holds that
         identity. None where the context names no signed-in user, no credential is
@@ -818,9 +822,18 @@ class ConnectionOwner:
         control = getattr(ctx, "shared_control", None)
         if not identity or control is None:
             return None
+        # Only an identity whose credential is presented is looked up.
         with self._guard:
             presented = identity in self._credentials
-        return self._owner_id(control, identity) if presented else None
+        return self._owner_row(control, identity) if presented else None
+
+    def user_id(self, ctx: Any) -> Optional[int]:
+        """The config.user the context's signed-in user is (#2045), or None.
+
+        The ``user_id`` of the row ``user`` answers.
+        """
+        row = self.user(ctx)
+        return row.get("user_id") if row else None
 
     def _visible_definitions(self, ctx: Any, identity: str) -> list[dict[str, Any]]:
         """The user-managed definitions this context may use, as rows of config.connection_vw.
