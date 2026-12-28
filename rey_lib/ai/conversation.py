@@ -358,9 +358,14 @@ class AIConversation:
             history = [dict(one) for one in self._messages]
             presentations = dict(self._presentations)
         messages = []
+        # One exchange shows one record of what ran (#3219): its answer's, where it has one.
+        answered = {one.get("run_id") for one in history
+                    if one.get("role") == _ASSISTANT and one.get("run_id") is not None}
         for message in history:
             shown = {**message, "media_type": "text/plain"}
             if message.get("role") == _USER:
+                if message.get("run_id") in answered:
+                    shown.pop("execution_record", None)
                 shown["outcome"] = self._outcome(message, history)
                 author = message.get("author_user_id")
                 if author is not None or self._require_tree_visibility:

@@ -888,6 +888,10 @@ class AITask:
                      "failed": result.failed, "message": result.message}
                     for result in getattr(answer, "tool_results", ())
                 ],
+                # Rey's own record of what ran (#3219), from the result's evidence:
+                # nothing the model writes reaches it.
+                "execution_record": getattr(
+                    getattr(answer, "evidence", None), "metadata", {}).get("account"),
             },
         }
 

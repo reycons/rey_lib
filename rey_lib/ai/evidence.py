@@ -205,10 +205,16 @@ def result_of(task: Any, result: Any, *, task_run_id: str = "") -> dict[str, Any
         "tool_results": [_plain(answer) for answer in result.tool_results],
         # An answer whose artifact could not be delivered says so (#1714).
         **_delivery_of(output),
+        **_account_of(getattr(result.evidence, "metadata", {}).get("account")),
         "prompt_digest": str(getattr(result.evidence, "prompt_digest", "") or ""),
         "started_at": str(getattr(execution, "started_at", "") or ""),
         "ended_at": str(getattr(execution, "ended_at", "") or ""),
     }, task, task_run_id)
+
+
+def _account_of(account: Any) -> dict[str, Any]:
+    """Rey's account of what an execution ran (#3219), or nothing."""
+    return {"account": account} if account else {}
 
 
 def _delivery_of(output: Any) -> dict[str, Any]:
@@ -272,7 +278,8 @@ def request_usage(executions: Iterable[Mapping[str, Any]], task_run_id: str) -> 
 
 def failure_of(task: Any, status: str, error: str,
                attempts: Sequence[Any] = (), *, task_run_id: str = "",
-               execution_id: str = "", usage: Any = None) -> dict[str, Any]:
+               execution_id: str = "", usage: Any = None,
+               account: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Why the execution ended without an answer: failed, or cancelled.
 
     With the tries it made (``AIExecutionInfo.attempts``), the model's last answer
@@ -288,6 +295,7 @@ def failure_of(task: Any, status: str, error: str,
         "status": str(status),
         "error": str(error),
         "usage": usage_of(usage),
+        **_account_of(account),
         **({"raw_output": str(getattr(tries[-1], "raw_output", "") or ""),
             "attempts": [_attempt(one) for one in tries]} if tries else {}),
     }, task, task_run_id)

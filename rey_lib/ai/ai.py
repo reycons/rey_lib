@@ -41,6 +41,7 @@ from rey_lib.secrets import SecretResolver
 from rey_lib.ai.requests import AIOutputKind
 from rey_lib.ai.results import (
     AIAttempt,
+    AIEvidence,
     AIExecutionInfo,
     AIFinishReason,
     AIOutput,
@@ -1459,6 +1460,7 @@ class AI:
             if session is not None:
                 # One execution at a time on a session: a request continues the one before.
                 session.lock.acquire()
+            toolset: AIToolSet | None = None
             try:
                 steps = {
                     "pydantic_ai": self._run_pydantic_ai,
@@ -1477,7 +1479,7 @@ class AI:
                     **(operations or {}),
                 }
                 toolset = AIToolSet(task.tools, bound, contextual, held=session,
-                                    cancelled=lambda: token.cancelled)
+                                    cancelled=lambda: token.cancelled, task=task.task_key or "")
                 # Streamed only for an observer: without one the run is exactly the
                 # unstreamed request it always was.
                 try:
@@ -1568,6 +1570,7 @@ class AI:
                 # A withdrawal, not a fault: the task records it as its own outcome
                 # and nothing is reported at ERROR. It names this execution (#1748 S2).
                 withdrawn.execution_id = execution_id
+                withdrawn.account = toolset.account() if toolset else None
                 task.cancelled()
                 tell(AIEvent.cancelled(execution_id))
                 raise
@@ -1576,6 +1579,7 @@ class AI:
                 # and so does the execution it ended (#1748 S2).
                 error.attempts = tuple(attempts)
                 error.execution_id = execution_id
+                error.account = toolset.account() if toolset else None
                 task.failed(str(error))
                 tell(AIEvent.failed(execution_id, str(error)))
                 raise
@@ -1585,12 +1589,14 @@ class AI:
                 error.execution_id = execution_id
                 # What the engine measured before the unexpected failure (#1748 S2).
                 error.usage = getattr(cause, "usage", None)
+                error.account = toolset.account() if toolset else None
                 task.failed(str(error))
                 tell(AIEvent.failed(execution_id, str(error)))
                 raise error from cause
             else:
                 result = AIResult(
                     output=output,
+                    evidence=AIEvidence(metadata={"account": toolset.account()}),
                     execution=AIExecutionInfo(
                         execution_id=execution_id,
                         profile_id=task.profile_key,
@@ -1612,6 +1618,9 @@ class AI:
                 tell(AIEvent.completed(execution_id, result))
                 return result
             finally:
+                # Inside another execution's tool call, however this one ended.
+                if toolset is not None:
+                    toolset.report()
                 if session is not None:
                     session.lock.release()
         finally:
@@ -1839,7 +1848,8 @@ class AI:
                    **recording.failure_of(task, "cancelled", str(withdrawn),
                                           task_run_id=task.run_id,
                                           execution_id=getattr(withdrawn, "execution_id", ""),
-                                          usage=getattr(withdrawn, "usage", None)),
+                                          usage=getattr(withdrawn, "usage", None),
+                                          account=getattr(withdrawn, "account", None)),
                    timing=timing())
             raise
         except AIError as error:
@@ -1848,7 +1858,8 @@ class AI:
                                           getattr(error, "attempts", ()),
                                           task_run_id=task.run_id,
                                           execution_id=getattr(error, "execution_id", ""),
-                                          usage=getattr(error, "usage", None)),
+                                          usage=getattr(error, "usage", None),
+                                          account=getattr(error, "account", None)),
                    timing=timing())
             raise
         record_type = (recording.INTERPRETATION_RECORD

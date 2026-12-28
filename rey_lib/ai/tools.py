@@ -16,13 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Mapping, Sequence
 
 import anyio
 
-from rey_lib.ai.errors import AIConfigurationError, AIToolError
+from rey_lib.ai.errors import AICancelled, AIConfigurationError, AIToolError
 from rey_lib.errors.error_utils import AppError
 from rey_lib.logs.app_logger import AppLogger
 
@@ -107,6 +109,13 @@ class AIToolCall:
     arguments: dict[str, Any] = field(default_factory=dict)
 
 
+#: The outcome of a call Rey does not know the ending of: the operation may have taken effect.
+NOT_ESTABLISHED = "not_established"
+#: What the model is told of such a call, whichever engine reports it.
+UNKNOWN_WARNING = ("The outcome is not known: the operation may have taken effect. "
+                   "Do not report it as failed or as completed.")
+
+
 @dataclass(frozen=True)
 class AIToolResult:
     """What the application's tool answered.
@@ -120,6 +129,13 @@ class AIToolResult:
     value: Any = None
     failed: bool = False
     message: str = ""
+    #: What Rey knows happened (#3219): completed, failed, refused, suppressed or
+    #: not_established. Empty on a result an engine reports. An error states that the
+    #: outcome is not established in its ``call_outcome`` attribute; without that, an
+    #: application's error is that application's own answer: failed.
+    outcome: str = ""
+    #: Who decided the outcome: "rey", or the capability that answered.
+    origin: str = ""
 
 
 class AIToolSet:
@@ -145,6 +161,10 @@ class AIToolSet:
     receives the result of the call it duplicates -- and the set hands each
     execution mechanism its tools: Pydantic AI, and the Claude Agent SDK.
 
+    IT ALSO HOLDS THE ACCOUNT OF WHAT RAN (#3219): every call it receives and how
+    each ended, and the accounts of executions that ran inside one of its calls.
+    Arguments and returned values are not part of the account.
+
     REPLAY PROTECTION PREVENTS UNINTENDED DUPLICATE EXECUTION; IT IS NOT A CACHE.
     A duplicate is a non-replay-safe call identical (tool and normalized
     arguments) to the last non-replay-safe call this execution ran. Running any
@@ -164,7 +184,8 @@ class AIToolSet:
 
     def __init__(self, tools: Sequence[AITool], operations: Mapping[str, Operation],
                  contextual: Collection[str] = (), *, held: Any = None,
-                 cancelled: Callable[[], bool] | None = None) -> None:
+                 cancelled: Callable[[], bool] | None = None,
+                 task: str = "") -> None:
         self._tools: dict[str, AITool] = {}
         self._operations: dict[str, Operation] = {}
         names: set[str] = set()
@@ -203,6 +224,61 @@ class AIToolSet:
         self._ended = False
         self._idle = threading.Condition()
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+        # The account (#3219). Calls may run on several threads at once.
+        self._task = task
+        self._lock = threading.Lock()
+        self._calls: list[AIToolCall] = []
+        self._results: dict[str, AIToolResult] = {}
+        self._nested: dict[str, list[dict[str, Any]]] = {}
+        # Where this execution's account goes when it runs inside another's tool call:
+        # taken from the thread that builds this set, as the held sessions are.
+        self._enclosing: list[dict[str, Any]] | None = getattr(_CARRYING, "nested", None)
+
+    def _receive(self, name: str, arguments: Mapping[str, Any]) -> AIToolCall:
+        """Enter one call in the account, in the order it arrived."""
+        with self._lock:
+            call = AIToolCall(str(len(self._calls) + 1), name, dict(arguments))
+            self._calls.append(call)
+        return call
+
+    def _end(self, call: AIToolCall, outcome: str, origin: str = "rey",
+             message: str = "") -> None:
+        """State how one entered call ended."""
+        with self._lock:
+            self._results[call.id] = AIToolResult(
+                call.id, failed=outcome not in ("completed", "suppressed"),
+                message=message, outcome=outcome, origin=origin)
+
+    def _decline(self, name: str, arguments: Mapping[str, Any], message: str) -> None:
+        """Enter a call Rey refused before it was carried out."""
+        self._end(self._receive(name, arguments), "refused", message=message)
+
+    def report(self) -> None:
+        """Give this account to the tool call this execution ran inside, if any."""
+        if self._enclosing is not None:
+            self._enclosing.append(self.account())
+
+    def account(self) -> dict[str, Any]:
+        """What ran, as plain data: each distinct ending of each tool, counted."""
+        with self._lock:
+            counted: Counter[tuple[str, str, str, str]] = Counter()
+            for call in self._calls:
+                ended = self._results.get(call.id)
+                counted[(call.name,
+                         # One entered and not yet ended has no outcome established.
+                         ended.outcome if ended else NOT_ESTABLISHED,
+                         ended.origin if ended else "rey",
+                         ended.message if ended else "")] += 1
+            nested = [one for call in self._calls for one in self._nested.get(call.id, ())]
+        return {
+            "task": self._task,
+            "calls": [
+                {"tool": tool, "outcome": outcome, "origin": origin, "message": message,
+                 "count": count}
+                for (tool, outcome, origin, message), count in counted.items()
+            ],
+            "nested": nested,
+        }
 
     @staticmethod
     def holding() -> tuple[Any, ...]:
@@ -232,10 +308,14 @@ class AIToolSet:
                      withdrawn: threading.Event) -> Any:
         """:meth:`_called`, unless the call or its execution was cancelled before the thread
         began. A call already begun is never interrupted."""
-        if withdrawn.is_set():
-            logger.debug("a served AI tool call was not run: its handler was cancelled")
-            raise AIToolError("The call was cancelled; it was not run.")
-        self._withdrawn()
+        try:
+            if withdrawn.is_set():
+                logger.debug("a served AI tool call was not run: its handler was cancelled")
+                raise AIToolError("The call was cancelled; it was not run.")
+            self._withdrawn()
+        except AIToolError as refused:
+            self._decline(name, arguments, str(refused))
+            raise
         return self._called(name, arguments)
 
     def _admit(self) -> None:
@@ -334,17 +414,28 @@ class AIToolSet:
         Raises:
             AIToolError: when the execution that offered the tool ended or was cancelled.
         """
-        self._admit()
+        try:
+            self._admit()
+        except AIToolError as refused:
+            self._decline(name, arguments, str(refused))
+            raise
+        begun = False
         try:
             if self._turn is None:
                 self._turn = asyncio.Lock()
             async with self._turn:
                 self._withdrawn()
                 withdrawn = threading.Event()
+                begun = True
                 return await AIToolSet._unshaken(
                     asyncio.ensure_future(
                         asyncio.to_thread(self._carried_out, name, arguments, withdrawn)),
                     withdrawn.set)
+        except (AIToolError, asyncio.CancelledError) as stopped:
+            # A call that began is entered by the thread that carries it.
+            if not begun:
+                self._decline(name, arguments, str(stopped) or "The call was cancelled.")
+            raise
         finally:
             self._release()
 
@@ -364,21 +455,61 @@ class AIToolSet:
             AIToolError: when no such tool is offered, or its arguments break
                 its schema.
         """
-        tool = self._tools.get(name)
-        if tool is None:
-            raise AIToolError(f"No AI tool is offered as '{name}'.")
-        validated = tool.validated(arguments)
+        return self._invoke(self._receive(name, arguments))
+
+    def _invoke(self, call: AIToolCall) -> Any:
+        """:meth:`invoke` for a call already entered in the account.
+
+        A call stopped under way, or whose operation raises anything but an application
+        error, has no outcome established; an application error may state that.
+        """
+        name = call.name
+        try:
+            tool = self._tools.get(name)
+            if tool is None:
+                raise AIToolError(f"No AI tool is offered as '{name}'.")
+            validated = tool.validated(call.arguments)
+        except AIToolError as refused:
+            self._end(call, "refused", message=str(refused))
+            raise
         key = tool.replay_key(validated)
         if not tool.replay_safe:
             if key in self._carried:
                 logger.debug("AI tool %s not run again: a duplicate of the last call", name)
+                self._end(call, "suppressed")
                 return self._carried[key]
             # A different call ends the window even if it fails: it may have acted.
             self._carried.clear()
-        value = tool.call(validated, self._operations[name])
+        before = getattr(_CARRYING, "nested", None)
+        _CARRYING.nested = self._nested[call.id] = []
+        try:
+            value = tool.call(validated, self._operations[name])
+        except AICancelled as stopped:
+            self._end(call, NOT_ESTABLISHED, message=str(stopped))
+            raise
+        except AppError as failed:
+            if getattr(failed, "call_outcome", None) == NOT_ESTABLISHED:
+                self._end(call, NOT_ESTABLISHED, message=str(failed))
+            else:
+                self._end(call, "failed", tool.capability_key, str(failed))
+            raise
+        finally:
+            _CARRYING.nested = before
+            if call.id not in self._results:
+                # An exception that is not an application's error is on its way out: it is
+                # recorded, not caught.
+                self._end(call, NOT_ESTABLISHED, message=str(sys.exc_info()[1] or ""))
+        self._end(call, "completed", tool.capability_key)
         if not tool.replay_safe:
             self._carried[key] = value
         return value
+
+    @staticmethod
+    def _unknown_text(error: Exception) -> str:
+        """What the model is told of a call whose outcome Rey does not know (#3219)."""
+        if getattr(error, "call_outcome", None) != NOT_ESTABLISHED:
+            return ""
+        return " " + UNKNOWN_WARNING
 
     def pydantic_tools(self) -> list[Any]:
         """The tools as Pydantic AI carries them.
@@ -402,6 +533,9 @@ class AIToolSet:
                 except AIToolError as invalid:
                     raise ModelRetry(str(invalid)) from invalid
                 except AppError as refused:
+                    unknown = AIToolSet._unknown_text(refused)
+                    if unknown:
+                        raise ModelRetry(f"Tool {name!r}: {refused}{unknown}") from refused
                     raise ModelRetry(
                         f"Tool {name!r} was refused: {refused} "
                         "Do not repeat this unchanged request. Correct its inputs, use "
@@ -450,7 +584,8 @@ class AIToolSet:
                     # a cancel withdraws a call not begun and waits for one that has.
                     value = await carrier._served(name, arguments)
                 except AppError as refused:
-                    return {"content": [{"type": "text", "text": str(refused)}], "is_error": True}
+                    text = str(refused) + AIToolSet._unknown_text(refused)
+                    return {"content": [{"type": "text", "text": text}], "is_error": True}
                 text = value if isinstance(value, str) else json.dumps(value, default=str)
                 return {"content": [{"type": "text", "text": text}]}
             return run
