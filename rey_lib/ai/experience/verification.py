@@ -84,6 +84,11 @@ class VerificationSubject:
         """The object as the index names it: ``schema.object``."""
         return f"{self.schema}.{self.name}"
 
+    @property
+    def names_database_object(self) -> bool:
+        """Whether the subject states a connection, a schema and a name."""
+        return bool(self.connection and self.schema and self.name)
+
 
 @dataclass(frozen=True)
 class EvidenceCheck:
@@ -185,10 +190,11 @@ class ExperienceVerifier:
     ) -> tuple[VerifiedLesson, ...]:
         if self._connection is not None:
             configured_database(self._connection)
+        # Only a database object has executions to read.
         executions = {
             int(row["run_log_id"]) for row in self._control.sql_executions(
                 subject.installation_id, subject.connection, subject.schema, subject.name)
-        }
+        } if subject.names_database_object else set()
         indexed: dict[tuple[str, str], _Indexed] = {}
         conversations: dict[int, dict[int, int] | None] = {}
         return tuple(
@@ -240,6 +246,9 @@ class ExperienceVerifier:
                   authorized_message_ids: frozenset[int] | None) -> EvidenceCheck:
         kind = str(item.get("kind") or "")
         if kind == "execution":
+            if not subject.names_database_object:
+                return EvidenceCheck(item, False, "the subject names no database object, so it "
+                                                  "has no executions")
             run_log_id = int(item.get("run_log_id") or 0)
             if run_log_id in executions:
                 return EvidenceCheck(item, True, "an execution of this object", run_log_id)
