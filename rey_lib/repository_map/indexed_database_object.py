@@ -118,6 +118,81 @@ class IndexedDatabaseObject:
             for row in control.indexed_object_reached_by_code(*self._identity())
         )
 
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> IndexedDatabaseObject:
+        """The object one row of an index read names, by its natural identity (#3200)."""
+        return cls(schema=_text(row, "schema_name"), name=_text(row, "object_name"),
+                   object_type=_text(row, "object_type"), signature=_text(row, "signature"))
+
+    @classmethod
+    def matches(cls, control: Any, reference: dict[str, Any]) -> list[dict[str, Any]]:
+        """The published rows one object reference names (#3200): more than one where two
+        indexed sources hold the object and the reference names no source."""
+        rows = control.index_database_objects(f"{reference['schema']}.{reference['name']}")
+        return [row for row in rows
+                if _text(row, "object_type") == reference["object_type"]
+                and _text(row, "signature") == reference.get("signature", "")
+                and reference.get("source") in (None, _text(row, "source_key"))]
+
+    def member_of(self, row: dict[str, Any]) -> IndexedDatabaseMember:
+        """The member one row of code.f_index_database_members states."""
+        return self.member(
+            f"db:{row.get('db_node_id')}", _text(row, "member_kind"), _text(row, "member_name"),
+            data_type=_text(row, "data_type"), ordinal=row.get("ordinal"),
+            mode=_text(row, "member_mode"), expression=_text(row, "expression"),
+            language=_text(row, "language"))
+
+    def section_items(self, control: Any, row: dict[str, Any],
+                      section: str) -> tuple[str, list[dict[str, Any]]]:
+        """One section of this object (#3197): its knowledge and items, read only for it."""
+        if section == "behaviour":
+            definition = row.get("definition")
+            if not definition:
+                return "unknown", []
+            return "present", [{"kind": "definition", "text": definition}]
+        if section not in ("signature", "members"):
+            return "unknown", []
+        rows = control.index_database_members(row["code_db_object_id"])
+        if section == "signature":
+            declared = [one for one in rows
+                        if one["member_kind"] in ("column", "parameter", "return")]
+            head = {"kind": "declaration", "object_type": self.object_type,
+                    "signature": self.signature, "return_type_kind": row.get("return_type_kind"),
+                    "returns_set": row.get("returns_set")}
+            return "present", [head, *[self.member_facts(one) for one in declared]]
+        items = [self.member_facts(one) for one in rows]
+        return ("present" if items else "absent"), items
+
+    def member_facts(self, row: dict[str, Any]) -> dict[str, Any]:
+        """One member with the reference that names it and its published facts."""
+        member = self.member_of(row)
+        item = {"object": member.subject_reference(), "kind": member.member_kind,
+                "ordinal": member.ordinal, "data_type": member.data_type,
+                "line": row.get("source_line")}
+        for key, value in (("mode", member.mode), ("expression", member.expression),
+                           ("language", member.language),
+                           ("has_default", row.get("has_default"))):
+            if value:
+                item[key] = value
+        return item
+
+    def reference_item(self, row: dict[str, Any], incoming: bool,
+                       near: dict[str, Any]) -> dict[str, Any]:
+        """One row of code.f_index_database_references: both ends -- ``near`` is this
+        object's, or its member's -- and whether it is inside this object."""
+        other = IndexedDatabaseObject.from_row(row)
+        end = other.subject_reference()
+        if row.get("member_name"):
+            end = other.member_of(row).subject_reference()
+        item = {"kind": row["reference_kind"], "from": end if incoming else near,
+                "to": near if incoming else end,
+                "count": int(row.get("occurrence_count") or 0)}
+        if row.get("operations"):
+            item["operations"] = list(row["operations"])
+        if other == self:
+            item["internal"] = True
+        return item
+
     def _identity(self) -> tuple[str, str, str, str]:
         """Its whole natural identity, as every read is asked by it: the signature too."""
         return self.schema, self.name, self.object_type, self.signature or ""

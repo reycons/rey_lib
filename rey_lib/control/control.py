@@ -132,6 +132,29 @@ _DATA_ENGINE_ACTIONS = frozenset({
     "get_http_operation",
     "get_index_object",
     "get_index_object_search",
+    "get_index_symbols_named",
+    "get_index_symbols",
+    "get_index_files",
+    "get_index_database_objects",
+    "get_index_members",
+    "get_index_class_attributes",
+    "get_index_parameters",
+    "get_index_return_sites",
+    "get_index_assignments",
+    "get_index_comments",
+    "get_index_definition_documentation",
+    "get_index_claim_history",
+    "get_index_approved_relationships",
+    "get_index_relationships",
+    "get_index_relationship_object_counts",
+    "get_index_relationship_file_counts",
+    "get_index_edge_details",
+    "get_index_producer_relationships",
+    "get_index_database_members",
+    "get_index_database_references",
+    "get_index_database_reference_counts",
+    "get_index_database_bindings",
+    "get_index_attribute_references",
     "get_indexed_object",
     "get_indexed_object_reached_by_code",
     "get_indexed_object_related",
@@ -1756,6 +1779,289 @@ class Control:
         code.f_index_object_search."""
         return [dict(row) for row in self._call_rows(
             "get_index_object_search", {"text": text, "limit": limit}, required=True)]
+
+    def index_symbols_named(
+            self,
+            name: str,
+            include_tests: bool,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_symbols_named (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_symbols_named", {
+            "name": name,
+            "include_tests": include_tests,
+        }, required=True)]
+
+    def index_symbols(
+            self,
+            code_symbol_ids: list[int],
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_symbols (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_symbols", {
+            "code_symbol_ids": code_symbol_ids,
+        }, required=True)]
+
+    def index_files(
+            self,
+            repository_key: str | None,
+            path: str,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_files (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_files", {
+            "repository_key": repository_key,
+            "path": path,
+        }, required=True)]
+
+    def index_database_objects(
+            self,
+            name: str,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_database_objects (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_database_objects", {
+            "name": name,
+        }, required=True)]
+
+    def index_members(
+            self,
+            code_symbol_ids: list[int] | None,
+            code_file_ids: list[int] | None,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_members (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_members", {
+            "code_symbol_ids": code_symbol_ids,
+            "code_file_ids": code_file_ids,
+        }, required=True)]
+
+    def index_class_attributes(
+            self,
+            code_symbol_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_class_attributes (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_class_attributes", {
+            "code_symbol_id": code_symbol_id,
+        }, required=True)]
+
+    def index_parameters(
+            self,
+            code_symbol_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_parameters (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_parameters", {
+            "code_symbol_id": code_symbol_id,
+        }, required=True)]
+
+    def index_return_sites(
+            self,
+            code_symbol_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_return_sites (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_return_sites", {
+            "code_symbol_id": code_symbol_id,
+        }, required=True)]
+
+    def index_assignments(
+            self,
+            code_symbol_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_assignments (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_assignments", {
+            "code_symbol_id": code_symbol_id,
+        }, required=True)]
+
+    def index_comments(
+            self,
+            code_file_id: int,
+            start_line: int,
+            end_line: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_comments (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_comments", {
+            "code_file_id": code_file_id,
+            "start_line": start_line,
+            "end_line": end_line,
+        }, required=True)]
+
+    def index_definition_documentation(
+            self,
+            code_symbol_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_definition_documentation (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_definition_documentation", {
+            "code_symbol_id": code_symbol_id,
+        }, required=True)]
+
+    def index_claim_history(
+            self,
+            code_symbol_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_claim_history (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_claim_history", {
+            "code_symbol_id": code_symbol_id,
+        }, required=True)]
+
+    def index_approved_relationships(
+            self,
+            object_identity_ids: list[int],
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_approved_relationships (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_approved_relationships", {
+            "object_identity_ids": object_identity_ids,
+        }, required=True)]
+
+    def index_relationships(
+            self,
+            code_symbol_ids: list[int] | None,
+            code_file_ids: list[int] | None,
+            possible_name: str | None,
+            edge_kinds: list[str],
+            incoming: bool,
+            resolved: bool,
+            include_tests: bool,
+            limit: int | None,
+            offset: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_relationships (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_relationships", {
+            "code_symbol_ids": code_symbol_ids,
+            "code_file_ids": code_file_ids,
+            "possible_name": possible_name,
+            "edge_kinds": edge_kinds,
+            "incoming": incoming,
+            "resolved": resolved,
+            "include_tests": include_tests,
+            "limit": limit,
+            "offset": offset,
+        }, required=True)]
+
+    def index_relationship_object_counts(
+            self,
+            code_symbol_ids: list[int] | None,
+            code_file_ids: list[int] | None,
+            edge_kinds: list[str],
+            incoming: bool,
+            include_tests: bool,
+            limit: int | None,
+            offset: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_relationship_object_counts (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_relationship_object_counts", {
+            "code_symbol_ids": code_symbol_ids,
+            "code_file_ids": code_file_ids,
+            "edge_kinds": edge_kinds,
+            "incoming": incoming,
+            "include_tests": include_tests,
+            "limit": limit,
+            "offset": offset,
+        }, required=True)]
+
+    def index_relationship_file_counts(
+            self,
+            code_symbol_ids: list[int] | None,
+            code_file_ids: list[int] | None,
+            possible_name: str | None,
+            edge_kinds: list[str],
+            incoming: bool,
+            resolved: bool,
+            include_tests: bool,
+            by_directory: bool,
+            limit: int | None,
+            offset: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_relationship_file_counts (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_relationship_file_counts", {
+            "code_symbol_ids": code_symbol_ids,
+            "code_file_ids": code_file_ids,
+            "possible_name": possible_name,
+            "edge_kinds": edge_kinds,
+            "incoming": incoming,
+            "resolved": resolved,
+            "include_tests": include_tests,
+            "by_directory": by_directory,
+            "limit": limit,
+            "offset": offset,
+        }, required=True)]
+
+    def index_edge_details(
+            self,
+            code_edge_ids: list[int],
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_edge_details (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_edge_details", {
+            "code_edge_ids": code_edge_ids,
+        }, required=True)]
+
+    def index_producer_relationships(
+            self,
+            code_symbol_id: int,
+            incoming: bool,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_producer_relationships (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_producer_relationships", {
+            "code_symbol_id": code_symbol_id,
+            "incoming": incoming,
+        }, required=True)]
+
+    def index_database_members(
+            self,
+            code_db_object_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_database_members (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_database_members", {
+            "code_db_object_id": code_db_object_id,
+        }, required=True)]
+
+    def index_database_references(
+            self,
+            code_db_object_id: int,
+            code_db_member_id: int | None,
+            incoming: bool,
+            limit: int | None,
+            offset: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_database_references (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_database_references", {
+            "code_db_object_id": code_db_object_id,
+            "code_db_member_id": code_db_member_id,
+            "incoming": incoming,
+            "limit": limit,
+            "offset": offset,
+        }, required=True)]
+
+    def index_database_reference_counts(
+            self,
+            code_db_object_id: int,
+            incoming: bool,
+            limit: int | None,
+            offset: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_database_reference_counts (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_database_reference_counts", {
+            "code_db_object_id": code_db_object_id,
+            "incoming": incoming,
+            "limit": limit,
+            "offset": offset,
+        }, required=True)]
+
+    def index_database_bindings(
+            self,
+            code_symbol_ids: list[int] | None,
+            code_file_ids: list[int] | None,
+            code_db_object_ids: list[int] | None,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_database_bindings (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_database_bindings", {
+            "code_symbol_ids": code_symbol_ids,
+            "code_file_ids": code_file_ids,
+            "code_db_object_ids": code_db_object_ids,
+        }, required=True)]
+
+    def index_attribute_references(
+            self,
+            code_class_attribute_id: int,
+    ) -> list[dict[str, Any]]:
+        """Rows of code.f_index_attribute_references (#3200), unchanged."""
+        return [dict(row) for row in self._call_rows("get_index_attribute_references", {
+            "code_class_attribute_id": code_class_attribute_id,
+        }, required=True)]
 
     def published_repository(self, repository_key: str) -> dict[str, Any] | None:
         """One published repository's facts by repository_key (#1990):
