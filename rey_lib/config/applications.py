@@ -1954,15 +1954,16 @@ def _from_registration(
     )
     operations = _operations(registration, name)
     approved = dict(registration.get("approved_implementations") or {})
+    shared_name = _CREATE_FOLDER["name"]
+    # Before the test for operations: an approval alone conflicts as well.
+    if shared_name in approved or any(op.name == shared_name for op in operations):
+        _log.debug("Application %s refused: reason=shared_operation_conflict operation=%s",
+                   name, shared_name)
+        raise ConfigError(
+            f"Application '{name}' already declares or approves '{shared_name}'. "
+            "Remove the local registration because the bootstrap supplies this operation."
+        )
     if operations:
-        shared_name = _CREATE_FOLDER["name"]
-        if shared_name in approved or any(op.name == shared_name for op in operations):
-            _log.debug("Application %s refused: reason=shared_operation_conflict operation=%s",
-                       name, shared_name)
-            raise ConfigError(
-                f"Application '{name}' already declares or approves '{shared_name}'. "
-                "Remove the local registration because the bootstrap supplies this operation."
-            )
         operations += _operations({"workflow_operations": [_CREATE_FOLDER]}, name)
         approved[shared_name] = Application.create_folder_implementation
     return Application(
