@@ -404,6 +404,21 @@ class ApplicationCommand:
 #: The dialect every published contract is written in.
 _DIALECT = "https://json-schema.org/draft/2020-12/schema"
 
+#: The workflow operation every Python application publishing workflow operations receives
+#: from the bootstrap beside its own (backlog 3278); no application declares it.
+_CREATE_FOLDER: dict[str, Any] = {
+    "name": "create_folder",
+    "description": "Create a folder and its missing parents; keep an existing one.",
+    "contract_definition": {
+        "$schema": _DIALECT,
+        "type": "object",
+        "properties": {"path": {"type": "string", "description": "The folder created."}},
+        "required": ["path"],
+        "additionalProperties": False,
+    },
+    "contract_sample": {"path": ""},
+}
+
 
 class ApplicationContract(ABC):
     """What an application publishes under a JSON Schema contract (#2522): the declaration
@@ -868,6 +883,41 @@ class Application:
         if launched.status == launched.SUCCEEDED:
             return StepResult(name=step.id, status="ok")
         return StepResult(name=step.id, status="failed", detail=launched.error or "")
+
+    @staticmethod
+    def create_folder_implementation(
+        ctx: Any, run_log: Any, settings: Mapping[str, Any], run: Any, step: Any,
+    ) -> "StepResult":
+        """Create the folder a step names, through the step's own Application.
+
+        A dry run (``run.apply`` False) checks the path against the permitted roots and
+        creates nothing, whether or not the step is marked ``apply_only``.
+
+        Args:
+            ctx: The runtime of the Step's Run.
+            run_log: The Step's run log.
+            settings: The Step's settings; ``path`` is the folder.
+            run: The Step's Run, which states whether this direction applies.
+            step: The Step executed; its Application creates the folder.
+
+        Returns:
+            The Step's result.
+
+        Raises:
+            ConfigError: ``path`` is blank or outside the permitted roots.
+        """
+        from rey_lib.workflow.engine import StepResult  # noqa: PLC0415 -- the Step's result
+
+        path = str(settings.get("path") or "")
+        if not path.strip():
+            # A blank path would resolve to the root and succeed without doing anything.
+            _log.debug(_REFUSED, step.application.name, "missing_path", path)
+            raise ConfigError("create_folder needs 'path'.")
+        if not run.apply:
+            step.application._location(path)
+            return StepResult("create_folder", "ok", f"Would create {path}")
+        step.application.create_folder(path)
+        return StepResult("create_folder", "ok", path)
 
     def application_map(self, ctx: Any) -> Any:
         """This live Application's retained, independently navigable input map."""
@@ -1871,10 +1921,11 @@ def _from_registration(
 ) -> Application:
     """A Python application: published capability, declared configuration.
 
-    The published half is taken from the registration and nothing else. What the
-    declaration says about commands is not merged, not a fallback and cannot
-    override -- an entry left behind in the external registry is legacy data,
-    and reading it would keep the authority it lost.
+    The published half is taken from the registration. What the declaration says
+    about commands is not merged, not a fallback and cannot override -- an entry
+    left behind in the external registry is legacy data, and reading it would keep
+    the authority it lost. A registration publishing workflow operations also
+    receives the shared ``create_folder`` operation, after its own (backlog 3278).
     """
     registered_name = str(registration.get("name") or "")
     if registered_name != name:
@@ -1901,6 +1952,11 @@ def _from_registration(
         for one in (_plain(item) for item in (cli.get("parameters") or []))
         if isinstance(one, dict)
     )
+    operations = _operations(registration, name)
+    approved = dict(registration.get("approved_implementations") or {})
+    if operations:
+        operations += _operations({"workflow_operations": [_CREATE_FOLDER]}, name)
+        approved[_CREATE_FOLDER["name"]] = Application.create_folder_implementation
     return Application(
         name=name,
         # THREE SOURCES, IN THAT ORDER. An installation naming an application
@@ -1935,10 +1991,10 @@ def _from_registration(
         parameter_groups=_parameter_groups(cli, parameters, name),
         commands=_commands(cli, ctx, name),
         paths=getattr(ctx, "paths", None),
-        workflow_operations=_operations(registration, name),
+        workflow_operations=operations,
         # From the REGISTRATION, as the operations are: the finished mapping
-        # the application built from its own implementations.
-        approved_implementations=dict(registration.get("approved_implementations") or {}),
+        # the application built from its own implementations, and the shared one.
+        approved_implementations=approved,
         # From the REGISTRATION, beside the operations: the canonical-object
         # capabilities it publishes (#1196 D1).
         capabilities=_capabilities(registration, name),
