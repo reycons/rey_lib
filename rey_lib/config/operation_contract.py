@@ -45,6 +45,20 @@ from jsonschema import Draft202012Validator
 __all__ = ["settings_shape"]
 
 
+def settings_variant(definition: Mapping[str, Any], settings: Any) -> Mapping[str, Any] | None:
+    """The one oneOf branch whose discriminator ``settings`` state, or None."""
+    if not isinstance(settings, Mapping):
+        return None
+    branches = []
+    for branch in definition.get("oneOf", []):
+        selectors = {name: spec for name, spec in branch.get("properties", {}).items()
+                     if "const" in spec or "enum" in spec}
+        if selectors and all(name in settings and Draft202012Validator(spec).is_valid(settings[name])
+                             for name, spec in selectors.items()):
+            branches.append(branch)
+    return branches[0] if len(branches) == 1 else None
+
+
 def settings_shape(definition: Mapping[str, Any], settings: Any) -> dict[str, Any]:
     """The declared hierarchy for the currently selected discriminator variant.
 
@@ -54,17 +68,8 @@ def settings_shape(definition: Mapping[str, Any], settings: Any) -> dict[str, An
     the original full contract; this read only describes its active fields.
     """
     shape = dict(definition)
-    if not isinstance(settings, Mapping):
-        return shape
-    branches = []
-    for branch in definition.get("oneOf", []):
-        selectors = {name: spec for name, spec in branch.get("properties", {}).items()
-                     if "const" in spec or "enum" in spec}
-        if selectors and all(name in settings and Draft202012Validator(spec).is_valid(settings[name])
-                             for name, spec in selectors.items()):
-            branches.append(branch)
-    if len(branches) == 1:
-        branch = branches[0]
+    branch = settings_variant(definition, settings)
+    if branch is not None:
         base = definition.get("properties", {})
         shape["properties"] = {**base, **{
             name: (base[name] if name in base and ("const" in spec or "enum" in spec) else spec)

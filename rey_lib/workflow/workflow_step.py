@@ -1131,6 +1131,11 @@ class WorkflowStep(WorkflowPart):
         not describe, and where the edited value violates its declaration or the
         edit adds a contract violation.
 
+        An edit that selects another variant of the contract moves the settings
+        to it (``ApplicationOperation.carried``), and what that variant requires
+        and does not yet have is entered afterwards; release still refuses it
+        until then.
+
         Raises:
             AppError: When the edit is refused.
         """
@@ -1154,8 +1159,22 @@ class WorkflowStep(WorkflowPart):
             _set_at(self.id, configured, path, self.read_text(name, path, value))
         resolved = (workflow.resolved_settings(configured) if workflow is not None
                     else deepcopy(configured))
-        before_unknown, before = self.operation.review(to_plain_data(self.settings))
-        after_unknown, after = self.operation.review(to_plain_data(resolved))
+        previous = self.operation.variant(self.settings)
+        chosen = self.operation.variant(resolved)
+        moved = chosen is not None and chosen != previous
+        if moved:
+            configured = self.operation.carried(configured, previous, chosen)
+            resolved = (workflow.resolved_settings(configured) if workflow is not None
+                        else deepcopy(configured))
+        before_unknown, before = self.operation.review(
+            to_plain_data(self.settings), self.operation.applied_contract(self.settings))
+        after_unknown, after = self.operation.review(
+            to_plain_data(resolved), self.operation.applied_contract(resolved))
+        if moved:
+            # The new variant's required settings are not yet entered.
+            after = [message for kind, message in self.operation.findings(
+                to_plain_data(resolved), self.operation.applied_contract(resolved))
+                if kind not in ("required", "additionalProperties")]
         # A changed field must itself satisfy its declaration, even if the old
         # value already violated the same enclosing variant.
         edited = _value_at(resolved, path)

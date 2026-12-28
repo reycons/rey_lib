@@ -34,7 +34,7 @@ from jsonschema.exceptions import SchemaError
 
 from rey_lib.config.config_namespace import Namespace
 from rey_lib.config.config_paths import PathResolver, _apply_path_resolver
-from rey_lib.config.operation_contract import settings_shape
+from rey_lib.config.operation_contract import settings_shape, settings_variant
 from rey_lib.config.registration import REGISTRATION_GROUP, discover_registrations
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.logs import AppLogger
@@ -531,6 +531,41 @@ class ApplicationOperation(ApplicationContract):
                 f"Operation '{label}' contract_sample does not satisfy its definition: "
                 + "; ".join(violations)
             )
+
+    def variant(self, settings: Any) -> Mapping[str, Any] | None:
+        """The oneOf variant of its contract that ``settings`` select, or None."""
+        return settings_variant(self.contract or {}, settings)
+
+    def applied_contract(self, settings: Any) -> Mapping[str, Any] | None:
+        """Its contract with the variant ``settings`` select in place of the choice
+        between variants, so each finding names its own setting; None where they
+        select none."""
+        branch = self.variant(settings)
+        if branch is None:
+            return None
+        rest = {key: value for key, value in self.contract.items() if key != "oneOf"}
+        return {**rest, "allOf": [*rest.get("allOf", []), branch]}
+
+    def carried(self, settings: Mapping[str, Any], before: Mapping[str, Any] | None,
+                after: Mapping[str, Any]) -> dict[str, Any]:
+        """``settings`` as they move from variant ``before`` to variant ``after``.
+
+        A setting the contract declares for every variant stays. One ``after`` declares
+        stays unless ``before`` declared it differently. One ``after`` does not declare
+        stays only where ``before`` did not either and ``after`` allows others.
+        """
+        common = self.contract.get("properties", {})
+        held = (before or {}).get("properties", {})
+        wanted = after.get("properties", {})
+
+        def stays(key: str) -> bool:
+            if key in common:
+                return True
+            if key in wanted:
+                return key not in held or held[key] == wanted[key]
+            return key not in held and after.get("additionalProperties") is not False
+
+        return {key: value for key, value in settings.items() if stays(key)}
 
     def specification_at(self, path: list[Any], settings: Any = None) -> dict[str, Any] | None:
         """What its contract declares for the setting at ``path`` (#2522), or None where it
