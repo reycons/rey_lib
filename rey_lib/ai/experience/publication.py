@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Iterable, Mapping
 
 from rey_lib.ai.experience.reconciliation import (
@@ -201,7 +201,6 @@ class StagedGeneration:
     recording_act: str
     recording_run_manifest_id: int | None = None
     experiences: tuple[StagedExperience, ...] = field(default_factory=tuple)
-    submitted_by_user_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -213,7 +212,9 @@ class ExperienceProvenance:
     ai_contract_id: int | None
     generator: str
     generated_ts: Any
-    submitted_by_user_id: int | None = None
+    #: A submission's alone: the run that records it, and the record naming who submitted it.
+    recording_run_id: int | None = None
+    submission_run_log_id: int | None = None
 
 
 class ExperiencePublisher:
@@ -289,15 +290,12 @@ class ExperiencePublisher:
     def _stage(self, publication_key: str, generation: StagedGeneration) -> None:
         """Fill the five stage tables, every row carrying the key."""
         key = {"publication_key": publication_key}
-        submission = ({"submitted_by_user_id": generation.submitted_by_user_id}
-                      if generation.submitted_by_user_id is not None else {})
-        self._insert(_GENERATION_TABLE, (*_GENERATION_COLUMNS, *submission), [{
+        self._insert(_GENERATION_TABLE, _GENERATION_COLUMNS, [{
             **key,
             "generated_ts": generation.generated_ts,
             "generator": generation.generator,
             "recording_act": generation.recording_act,
             "recording_run_manifest_id": generation.recording_run_manifest_id,
-            **submission,
         }])
         self._insert(_EXPERIENCE_TABLE, _EXPERIENCE_COLUMNS, [
             {
@@ -446,11 +444,16 @@ class ExperiencePublisher:
                     if row is not None:
                         key = str(row.get("experience_key") or "")
                         validated[key] = ExperiencePublisher._rejection(subject, row, lesson, provenance)
-        if provenance.submitted_by_user_id is not None:
+        if provenance.submission_run_log_id is not None:
+            # Each experience also carries the record naming who submitted it (#2766).
+            submitter = StagedEvidence("application_action",
+                                       run_log_id=provenance.submission_run_log_id)
             return (StagedGeneration(
                 generated_ts=provenance.generated_ts, generator=provenance.generator,
-                recording_act="submission", experiences=tuple(introduced.values()),
-                submitted_by_user_id=provenance.submitted_by_user_id,
+                recording_act="submission",
+                recording_run_manifest_id=provenance.recording_run_id,
+                experiences=tuple(replace(one, evidence=(*one.evidence, submitter))
+                                  for one in introduced.values()),
             ),) if len(introduced) == decision_count and introduced else ()
         acts = ((_EXTRACTION, introduced), (_VALIDATION_ACT, validated))
         return tuple(
