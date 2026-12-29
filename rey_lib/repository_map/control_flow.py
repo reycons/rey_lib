@@ -214,9 +214,9 @@ class PythonFlow(FlowGraph):
             yes = self.sequence(node.body, after, targets, ctx)
             no = self.sequence(node.orelse, after, targets, ctx)
             return self.condition(node.test, yes, no, targets, ctx)
-        if isinstance(node, (ast.While, ast.For)):
+        if isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
             header = "while"
-            if isinstance(node, ast.For):
+            if isinstance(node, (ast.For, ast.AsyncFor)):
                 # The header as written ends at the first colon after the
                 # iterable that is not inside a comment.
                 segment = b"".join(self.source_lines[node.lineno - 1:node.body[0].lineno])
@@ -501,9 +501,9 @@ class JavaScriptFlow(FlowGraph):
             alternative = field("alternative")
             no = self.statement(alternative, after, targets, ctx) if alternative else after
             return self.condition(field("condition"), yes, no, targets, ctx)
-        if kind in ("while_statement", "do_statement", "for_statement"):
+        if kind in ("while_statement", "do_statement", "for_statement", "for_in_statement"):
             header = kind
-            if kind == "for_statement":
+            if kind in ("for_statement", "for_in_statement"):
                 body = field("body")
                 rows = body.start_point[0] - node.start_point[0]
                 # Columns are bytes, counted from the node only on its first row.
@@ -511,6 +511,13 @@ class JavaScriptFlow(FlowGraph):
                 end += body.start_point[1] - (0 if rows else node.start_point[1])
                 header = node.text[:end].decode().rstrip()
             loop = self.make(node, "loop", ctx, header)
+            if kind == "for_in_statement":
+                # for-in, for-of and for await: one iterable, evaluated once.
+                inner = {**targets, "break": after, "continue": loop}
+                self.edge(loop, self.statement(field("body"), loop, inner, ctx), "item")
+                self.edge(loop, after, "exhausted")
+                self.edge(loop, targets["raise"], "exception")
+                return self.expression(field("right"), loop, targets, ctx)
             increment = field("increment")
             repeat = self.expression(increment, loop, targets, ctx)
             body = self.statement(field("body"), repeat,
