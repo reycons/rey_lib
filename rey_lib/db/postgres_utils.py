@@ -1449,7 +1449,10 @@ def _list_table_indexes(
 def _list_table_constraints(
     conn: Any, db_name: str, schema: str, table: str
 ) -> list[dict[str, Any]]:
-    """Return one table's constraints from the catalog, each with the dependencies it records."""
+    """Return one table's constraints from the catalog, each with the dependencies it records.
+
+    A constraint trigger is not one of them: its trigger row is its one definition.
+    """
     cursor = conn.cursor()
     try:
         cursor.execute(
@@ -1458,7 +1461,7 @@ def _list_table_constraints(
             FROM pg_constraint con
             JOIN pg_class c ON c.oid = con.conrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s AND c.relname = %s
+            WHERE n.nspname = %s AND c.relname = %s AND con.contype <> 't'
             ORDER BY con.conname
             """,
             [schema, table],
@@ -3461,6 +3464,9 @@ _DEPENDENCY_ROOTS: dict[str, tuple[str, str, str]] = {
 #: relation; the system's own objects (those the server was built with) are not dependencies.
 #: A dependency the inventory cannot state as an object it lists is returned as unresolved: the
 #: answer is then incomplete, and its dependencies are not available.
+#: A name inside a routine's text body (PL/pgSQL, or SQL written as a string) is not recorded
+#: by the catalogue: the routine states the edges that are, and claims no other name absent.
+#: Restoring such a script requires the restoring session to set check_function_bodies = off.
 _DEPENDENCIES_STATEMENT = """
     WITH root AS ({root}),
     owner AS (
@@ -3551,24 +3557,8 @@ _DEPENDENCIES_STATEMENT = """
         AND (ns.nspname IS NULL OR (ns.nspname NOT IN ('pg_catalog', 'information_schema')
                                     AND ns.nspname NOT LIKE 'pg_toast%%'
                                     AND ns.nspname NOT LIKE 'pg_temp%%'))
-    {untracked}
+    
 """
-
-#: What the catalogue does not record, by kind: the dependencies of what a routine's text body
-#: names. The catalogue records those of its signature and of a SQL-standard body (prosqlbody),
-#: and nothing of a PL/pgSQL body or of SQL written as a string, so no answer for such a routine
-#: is the whole of it. A routine of the server's own languages has no body to name anything.
-_UNTRACKED_BODY = """
-    UNION ALL
-    SELECT 'unresolved', NULL, NULL, NULL
-    FROM pg_proc p
-    JOIN root ON root.oid = p.oid
-    JOIN pg_language l ON l.oid = p.prolang
-    WHERE p.prosqlbody IS NULL AND l.lanname NOT IN ('internal', 'c')
-"""
-_DEPENDENCIES_UNTRACKED: dict[str, str] = {
-    "functions": _UNTRACKED_BODY, "procedures": _UNTRACKED_BODY,
-}
 
 
 def _postgres_dependencies(
@@ -3591,6 +3581,10 @@ def _postgres_dependencies(
     index) -- a partial answer is never given as the whole of it. A sequence's own ownership by
     a column is not one: the sequence's DDL states no owner, and the column's default is what
     names the sequence.
+
+    A routine states the edges the catalogue records. Names inside a text body are not
+    recorded and are not claimed absent, so a script of such routines is restored with
+    ``check_function_bodies = off``, as a native dump is.
     """
     source = _DEPENDENCY_ROOTS.get(object_type)
     if source is None:
@@ -3598,7 +3592,6 @@ def _postgres_dependencies(
     root_class, root, extra = source
     statement = _DEPENDENCIES_STATEMENT.format(
         root=root, root_class=root_class, extra=extra,
-        untracked=_DEPENDENCIES_UNTRACKED.get(object_type, ""),
     )
     cursor = conn.cursor()
     try:
@@ -4563,10 +4556,15 @@ def trigger_native_definition(conn: Any, schema: str, table: str, name: str) -> 
     A metadata primitive: ``pg_get_triggerdef``, retrieved by schema, table
     and trigger name -- never by a handle a caller carries, and never
     composed here. Empty when the table has no such trigger.
+
+    ``pg_get_triggerdef`` omits the enabled state, so a state other than the default is
+    stated by a following ``ALTER TABLE`` statement.
     """
     rows = fetch_rows(
         conn,
-        "SELECT pg_get_triggerdef(tr.oid, true) AS definition "
+        "SELECT pg_get_triggerdef(tr.oid, true) AS definition, tr.tgenabled AS enabled, "
+        "quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS table_name, "
+        "quote_ident(tr.tgname) AS trigger_name "
         "FROM pg_trigger tr "
         "JOIN pg_class c ON c.oid = tr.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -4574,7 +4572,14 @@ def trigger_native_definition(conn: Any, schema: str, table: str, name: str) -> 
         "AND NOT tr.tgisinternal",
         {"schema": schema, "table": table, "name": name},
     )
-    return str((rows[0] if rows else {}).get("definition") or "")
+    row = rows[0] if rows else {}
+    definition = str(row.get("definition") or "")
+    state = {"D": "DISABLE", "R": "ENABLE REPLICA", "A": "ENABLE ALWAYS"}.get(
+        str(row.get("enabled"))
+    )
+    if definition and state:
+        definition += f";\nALTER TABLE {row['table_name']} {state} TRIGGER {row['trigger_name']}"
+    return definition
 
 
 def constraint_native_definition(conn: Any, schema: str, table: str, name: str) -> str:
