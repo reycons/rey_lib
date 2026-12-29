@@ -809,12 +809,17 @@ _OWNED_CLASS_TYPES = ("class_declaration", "abstract_class_declaration")
 def _class_nodes(node: Node, owns_body: bool) -> list[Node]:
     """What a class declaration gives to its own walk, or to the enclosing one.
 
-    The class owns its static blocks. The enclosing declaration evaluates the
-    heritage, the decorators and any computed member name.
+    The class owns its static blocks and field initializers. The enclosing
+    declaration evaluates the heritage, the decorators and computed member names.
     """
     body = node.child_by_field_name("body")
     if owns_body:
-        return [c for c in body.named_children if c.type == "class_static_block"]
+        held = [
+            c if c.type == "class_static_block" else c.child_by_field_name("value")
+            for c in body.named_children
+            if c.type in ("class_static_block", "public_field_definition", "field_definition")
+        ]
+        return [c for c in held if c is not None]
     names = [
         member.child_by_field_name("name") or member.child_by_field_name("property")
         for member in body.named_children
