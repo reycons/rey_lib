@@ -180,6 +180,10 @@ class Connection:
         self._requested_role = requested_role
         #: When the token the open handle was opened with expires (#1578).
         self._opened_until: Optional[float] = None
+        #: Held while the handle is looked for and opened, so callers arriving
+        #: together open one. Reentrant: an open that asks for this handle again
+        #: on its own thread never waits on itself.
+        self._opening = threading.RLock()
 
     def __repr__(self) -> str:
         state = "open" if self._handle is not None else "closed"
@@ -269,8 +273,14 @@ class Connection:
 
         Reused on every later call, which is the point of sharing the object:
         repeated operations against one configured connection do not each open
-        their own.
+        their own. Looking for it and opening it are one step (#3172): the lock
+        is this connection's alone, and nothing done through the handle holds it.
         """
+        with self._opening:
+            return self._held_handle()
+
+    def _held_handle(self) -> Any:
+        """The body of ``handle``, run under this connection's opening lock."""
         if self._credential is None:
             if self._handle is None:
                 self._handle = _db.get_connection(self._config, ctx=self._ctx)
@@ -529,6 +539,15 @@ class ConnectionOwner:
         #: Who is told each user's credential as it is presented and withdrawn.
         self._watchers: dict[str, list[Callable[[Any], None]]] = {}
         self._guard = threading.Lock()
+        #: One lock per held key, held from the look for it to its holding, so
+        #: callers arriving together create one (#3172). Lock order: a key's
+        #: lock, then ``_guard``; never the reverse, and never two keys'.
+        self._creating: dict[tuple[str, ...], threading.Lock] = {}
+
+    def _creation(self, key: tuple[str, ...]) -> threading.Lock:
+        """The lock creating ``key`` is done under; unrelated keys never share one."""
+        with self._guard:
+            return self._creating.setdefault(key, threading.Lock())
 
     def __repr__(self) -> str:
         return f"<ConnectionOwner {len(self._owned)} held>"
@@ -929,19 +948,22 @@ class ConnectionOwner:
         if role is not None:
             raise ConfigError("A requested database role applies only to a "
                               "signed-in-user database connection.")
-        held = self._owned.get(key)
-        if held is not None and _built_from(held, key, record):
-            return held
-        # AN HTTP ENDPOINT IS A CONNECTION TOO, declared in the same list and
-        # held by the same owner -- only the object differs. Imported here so
-        # rey_lib.web_utils is never an import-time dependency of rey_lib.db.
-        if _provider_of(record) == _HTTP_PROVIDER:
-            from rey_lib.web_utils import HttpConnection  # noqa: PLC0415
+        with self._creation(key):
+            with self._guard:
+                held = self._owned.get(key)
+            if held is not None and _built_from(held, key, record):
+                return held
+            # AN HTTP ENDPOINT IS A CONNECTION TOO, declared in the same list and
+            # held by the same owner -- only the object differs. Imported here so
+            # rey_lib.web_utils is never an import-time dependency of rey_lib.db.
+            if _provider_of(record) == _HTTP_PROVIDER:
+                from rey_lib.web_utils import HttpConnection  # noqa: PLC0415
 
-            built: Any = HttpConnection(record, ctx=ctx)
-        else:
-            built = Connection(record, ctx=ctx)
-        self._owned[key] = built
+                built: Any = HttpConnection(record, ctx=ctx)
+            else:
+                built = Connection(record, ctx=ctx)
+            with self._guard:
+                self._owned[key] = built
         _replaced(held)
         return built
 
@@ -1001,13 +1023,15 @@ class ConnectionOwner:
         # Without a requested role the login is the user's own authorized role, read from
         # their current credential as the connection opens (Connection.handle).
         user_key = key + (_USER_NAMESPACE, identity, role or "")
-        built = Connection(record, ctx=ctx, credential=lambda: self._credential(identity),
-                           requested_role=role)
-        with self._guard:
-            held = self._owned.get(user_key)
+        with self._creation(user_key):
+            with self._guard:
+                held = self._owned.get(user_key)
             if held is not None and _built_from(held, user_key, record):
                 return held
-            self._owned[user_key] = built
+            built = Connection(record, ctx=ctx, credential=lambda: self._credential(identity),
+                               requested_role=role)
+            with self._guard:
+                self._owned[user_key] = built
         _replaced(held)
         return built
 
@@ -1015,32 +1039,38 @@ class ConnectionOwner:
         """The held HttpConnection for one governed connection definition."""
         key = (_config_identity(ctx), _GOVERNED_NAMESPACE, name)
         wanted = dict(definition)
-        held = self._owned.get(key)
-        if held is not None:
-            differing = sorted(
-                field for field in set(wanted) | set(self._definitions[key])
-                if wanted.get(field) != self._definitions[key].get(field)
+        with self._creation(key):
+            with self._guard:
+                held = self._owned.get(key)
+                agreed = self._definitions.get(key)
+            if held is None:
+                from rey_lib.web_utils import HttpConnection  # noqa: PLC0415
+
+                built = HttpConnection({**wanted, "name": name}, ctx=ctx)
+                with self._guard:
+                    self._owned[key] = built
+                    self._definitions[key] = wanted
+                return built
+        # A held definition never changes, so it is compared, and the refusal
+        # said, outside the locks.
+        differing = sorted(
+            field for field in set(wanted) | set(agreed)
+            if wanted.get(field) != agreed.get(field)
+        )
+        if differing:
+            # logs reaches the control layer, which uses this module.
+            from rey_lib.logs import AppLogger  # noqa: PLC0415
+
+            AppLogger(__name__).debug(
+                "connection: refused -- governed connection %s asked for with differing %s",
+                name, ", ".join(differing),
             )
-            if differing:
-                # logs reaches the control layer, which uses this module.
-                from rey_lib.logs import AppLogger  # noqa: PLC0415
-
-                AppLogger(__name__).debug(
-                    "connection: refused -- governed connection %s asked for with differing %s",
-                    name, ", ".join(differing),
-                )
-                raise ConfigError(
-                    f"connection: governed connection '{name}' is already held with a "
-                    f"different definition ({', '.join(differing)} differ). Every governed "
-                    f"job naming one connection must agree on it."
-                )
-            return held
-        from rey_lib.web_utils import HttpConnection  # noqa: PLC0415
-
-        built = HttpConnection({**wanted, "name": name}, ctx=ctx)
-        self._owned[key] = built
-        self._definitions[key] = wanted
-        return built
+            raise ConfigError(
+                f"connection: governed connection '{name}' is already held with a "
+                f"different definition ({', '.join(differing)} differ). Every governed "
+                f"job naming one connection must agree on it."
+            )
+        return held
 
     def close(self) -> None:
         """Close every connection held, and hold none.
@@ -1049,10 +1079,11 @@ class ConnectionOwner:
         failure does not stop the rest -- the alternative is that a single
         broken handle leaves the others open.
         """
-        held, self._owned = list(self._owned.values()), {}
-        self._definitions = {}
-        self._credentials = {}
-        self._watchers = {}
+        with self._guard:
+            held, self._owned = list(self._owned.values()), {}
+            self._definitions = {}
+            self._credentials = {}
+            self._watchers = {}
         for connection in held:
             connection.close()
 
