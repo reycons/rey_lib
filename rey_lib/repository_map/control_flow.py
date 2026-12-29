@@ -233,6 +233,11 @@ class PythonFlow(FlowGraph):
                 test = self.condition(node.test, body, exhausted, targets, ctx)
                 self.edge(loop, test, "repeat")
                 return loop
+            if any(isinstance(part, (ast.Attribute, ast.Subscript)) for part in ast.walk(node.target)):
+                # A computed target is evaluated for each item, before the body.
+                body = self.expression(node.target, body, targets, ctx)
+                if isinstance(node.target, (ast.Tuple, ast.List, ast.Starred)):
+                    self.reasons.add("iteration target evaluation")
             self.edge(loop, body, "item")
             self.edge(loop, exhausted, "exhausted")
             self.edge(loop, targets["raise"], "exception")
@@ -514,7 +519,13 @@ class JavaScriptFlow(FlowGraph):
             if kind == "for_in_statement":
                 # for-in, for-of and for await: one iterable, evaluated once.
                 inner = {**targets, "break": after, "continue": loop}
-                self.edge(loop, self.statement(field("body"), loop, inner, ctx), "item")
+                body = self.statement(field("body"), loop, inner, ctx)
+                left = field("left")
+                # The target is evaluated for each item, before the body.
+                item = self.expression(left, body, targets, ctx)
+                if item != body and left.type in ("object_pattern", "array_pattern"):
+                    self.reasons.add("iteration target evaluation")
+                self.edge(loop, item, "item")
                 self.edge(loop, after, "exhausted")
                 self.edge(loop, targets["raise"], "exception")
                 return self.expression(field("right"), loop, targets, ctx)
