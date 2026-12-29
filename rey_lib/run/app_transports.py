@@ -172,7 +172,8 @@ class AppTransport:
 
     def request(
         self, command: Mapping[str, Any], timeout: float = IO_REQUEST_SECONDS,
-        following: Optional[Listener] = None,
+        following: Optional[Listener] = None, *,
+        withdraw: bool = False,
     ) -> dict[str, Any]:
         """Send one command and answer the message the application pushes for it (#1127).
 
@@ -194,6 +195,10 @@ class AppTransport:
         Pending before the command is sent, so an answer however fast is never
         missed; no longer pending whatever happens.
 
+        WITHDRAWN WHEN GIVEN UP (#3173): with ``withdraw``, a request whose first
+        answer does not arrive in time sends its cancellation (``request_cancel``),
+        so the application drops what the request asked it to make.
+
         Raises:
             AppError: When no answer arrives within ``timeout`` seconds, or the
                 application ends before answering -- naming the command asked.
@@ -211,6 +216,8 @@ class AppTransport:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if withdraw:
+                        self._withdraw(request_id)
                     raise AppError(
                         f"The application did not answer {name!r} within {timeout:g} s."
                     )
@@ -230,6 +237,14 @@ class AppTransport:
         finally:
             with self._guard:
                 self._pending.pop(request_id, None)
+
+    def _withdraw(self, request_id: str) -> None:
+        """Tell the application a request given up on is withdrawn (#3173)."""
+        try:
+            self.send({REQUEST_CANCEL: True, "request_id": request_id})
+        except (StateError, *CLOSED_ERRORS):
+            # The application has ended: what the request asked for ended with it.
+            _logger.info("A withdrawn request found its application ended.")
 
     def close(self, *, requested_by: Optional[threading.Thread] = None,
               closed: Optional[Callable[[], None]] = None) -> None:
