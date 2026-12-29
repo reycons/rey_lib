@@ -29,6 +29,7 @@ from typing import Any, Iterable, Iterator, Optional
 from rey_lib.encryption import sha256_file
 from rey_lib.logs import AppLogger, log_run_record, record_file_operation
 from rey_lib.errors.error_utils import ConfigError
+from rey_lib.requester import Requester
 
 __all__ = [
     "bounded_text_preview",
@@ -67,6 +68,21 @@ _logger = AppLogger(__name__)
 # Public API
 # ---------------------------------------------------------------------------
 
+def _listed(folder: Path | str) -> Path:
+    """The folder an enumeration below is about to list, for a requester who may (#3283).
+
+    Every enumeration this module offers takes its folder from here, so a caller has no
+    check to remember and a refused folder does not say what, or whether anything, is in it.
+
+    Raises:
+        AccessRefused: When the process's requester may not reach the folder.
+    """
+    requester = Requester.current()
+    requester.require(folder, "list")
+    requester.record(folder, "list")
+    return Path(folder)
+
+
 def input_files(
     folder: Path,
     pattern: str | Iterable[str],
@@ -93,7 +109,7 @@ def input_files(
         Sorted list of matching file paths. Empty list if folder does
         not exist or no files match.
     """
-    folder = Path(folder)
+    folder = _listed(folder)
     if not folder.exists():
         _logger.debug("input_files: folder does not exist: %s", folder)
         return []
@@ -112,7 +128,7 @@ def visible_files(
     recursive: bool = True,
 ) -> list[Path]:
     """Return non-hidden files in ``folder`` matching one or more glob patterns."""
-    root = Path(folder)
+    root = _listed(folder)
     if not root.exists():
         _logger.debug("visible_files: folder does not exist: %s", root)
         return []
@@ -131,7 +147,7 @@ def input_tree_files(
     skip_suffixes: Iterable[str] = (".yaml", ".yml"),
 ) -> list[Path]:
     """Return non-hidden input files recursively under ``folder``."""
-    root = Path(folder)
+    root = _listed(folder)
     if not root.exists():
         _logger.debug("input_tree_files: folder does not exist: %s", root)
         return []
@@ -161,7 +177,7 @@ def matched_tree_files(
 
 def find_named_files(folder: Path, filename: str) -> list[Path]:
     """Return recursive non-hidden files with the exact filename."""
-    root = Path(folder)
+    root = _listed(folder)
     if not root.exists():
         _logger.debug("find_named_files: folder does not exist: %s", root)
         return []
@@ -294,7 +310,7 @@ def visible_children(folder: Path, *, order_by: str = "name") -> list[Path]:
     """
     if order_by not in ("name", "modified_desc"):
         raise ValueError("Folder order must be name or modified_desc.")
-    directory = Path(folder)
+    directory = _listed(folder)
     if not directory.is_dir():
         _logger.debug("visible_children: not a directory: %s", directory)
         return []
@@ -311,10 +327,12 @@ def bounded_text_preview(
     max_bytes: int,
     *,
     encoding: str = "utf-8",
+    data: bytes | None = None,
 ) -> dict[str, Any]:
-    """Return a bounded text preview for one file."""
+    """Return a bounded text preview for one file, from ``data`` where its File read it."""
     file_path = Path(path)
-    data = file_path.read_bytes()
+    if data is None:
+        data = file_path.read_bytes()
     truncated = len(data) > max_bytes
     content = data[:max_bytes].decode(encoding, errors="replace")
 

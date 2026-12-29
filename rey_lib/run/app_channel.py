@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 
 from rey_lib.errors.error_utils import AppError, ConfigError, StateError
 from rey_lib.files.json import json_value
+from rey_lib.requester import LAUNCH_PORT_ENV, Requester
 from rey_lib.run import async_runtime
 from rey_lib.run.process import Process
 from rey_lib.run.run import Execution
@@ -56,7 +57,7 @@ __all__ = [
 ]
 
 #: Where a launched application finds its launcher, and the token it proves itself with.
-_ADDRESS_ENV = "REY_APP_EXECUTE_PORT"
+_ADDRESS_ENV = LAUNCH_PORT_ENV
 _TOKEN_ENV = "REY_APP_EXECUTE_TOKEN"
 #: Set when the launcher sends a signed-in user's database credential after the hello
 #: (#1578). Its value says only that one is coming; the credential is never in it.
@@ -299,6 +300,9 @@ class LaunchedApp(Execution):
                     child_env.setdefault("PATH", os.environ["PATH"])
                 self._connected.put(False)
                 self._events.put(None)
+            # Who the process works for (#3283): stated on every launch, over anything
+            # inherited or given, so what it launches in turn is told the same.
+            child_env.update(Requester.of(self._ctx).environment())
             self._process = self._loop.call(self._open, list(command), self._cwd, child_env)
         except Exception as launch_error:
             try:

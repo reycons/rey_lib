@@ -25,19 +25,24 @@ from __future__ import annotations
 import base64
 import importlib
 import mimetypes
+import os
 import pkgutil
 import re
 import threading
 
+from contextlib import contextmanager
 from fnmatch import fnmatch
+from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Final, Mapping
+from types import FunctionType
+from typing import Any, Callable, Final, Iterator, Mapping
 from urllib.parse import unquote, urlsplit
 
 from rey_lib.errors.error_utils import AppError
 from rey_lib.content import Content
 from rey_lib.files import primitive_file_io
 from rey_lib.files.file_utils import bounded_text_preview
+from rey_lib.requester import AccessRefused, Requester
 from rey_lib.viewers.language import classify_text_language
 
 __all__ = [
@@ -168,6 +173,24 @@ def _discover() -> None:
             importlib.import_module(f"{package.__name__}.{module.name}")
 
 
+#: The operations that expose or change a file's contents, by name. A format that defines
+#: one has it governed as its class is made (``File.__init_subclass__``).
+_CONTENT_OPERATIONS: Final[tuple[str, ...]] = (
+    "read", "read_validated", "validate", "sample", "record_shape", "source_structure",
+    "read_jsonl_records", "write", "append",
+)
+
+
+def _governed(operation: Callable[..., Any]) -> Callable[..., Any]:
+    """One format's content operation, authorized by the File it is asked of (#3283)."""
+    @wraps(operation)
+    def governed(self: File, *args: Any, **kwargs: Any) -> Any:
+        with self._access(operation.__name__):
+            return operation(self, *args, **kwargs)
+
+    return governed
+
+
 class File:
     """One physical file.
 
@@ -176,7 +199,22 @@ class File:
     ``base_path`` -- as ``ManifestSource.data_file()`` supplies them. All four
     are None for a file nothing governs. They are facts handed in, never
     looked up: which state a file is opened at is the caller's selection.
+
+    **IT ENFORCES ACCESS TO ITSELF** (#3283). Who asks is the process's trusted
+    ``Requester``, never something a caller hands in. A File that requester may not
+    reach is not constructed -- whichever route, format or rebuild made it -- and each
+    operation in ``_CONTENT_OPERATIONS``, on this class or any format's, is authorized
+    and recorded again as it happens. A caller has no check to remember. ``path`` is a
+    fact, not an authorization: code that opens it without this object is outside it.
     """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Govern the content operations this format defines, so no format can omit it."""
+        super().__init_subclass__(**kwargs)
+        for name in _CONTENT_OPERATIONS:
+            defined = cls.__dict__.get(name)
+            if isinstance(defined, FunctionType):
+                setattr(cls, name, _governed(defined))
 
     def __init__(
         self,
@@ -229,8 +267,12 @@ class File:
                 sheet, field widths. Held rather than interpreted here, so a
                 file rebuilt at a new path keeps them.
         """
-        # The location as given: no resolution, authorization or existence check.
+        # The location as given: not resolved here, and it need not exist. Whoever asks
+        # must be able to reach it (#3283), or there is no File.
         self.path = Path(path)
+        Requester.current().require(self.path, "open")
+        # The operations already recorded: one record each, not one per redraw.
+        self._recorded: set[str] = set()
         self.encoding = encoding
         self.file_manifest_id = file_manifest_id
         self.file_mutation_id = file_mutation_id
@@ -270,6 +312,59 @@ class File:
     def __repr__(self) -> str:
         """Name the kind of file and the file, for a failure that has to be read."""
         return f"{type(self).__name__}({self.path.name!r})"
+
+    # -- who may do this ---------------------------------------------------------
+
+    @contextmanager
+    def _access(self, operation: str) -> Iterator[None]:
+        """Authorize and record one content operation, and again once it has been done.
+
+        A path that leads somewhere else by the end -- a symlink swapped under a
+        format's reader -- is refused, and what was read is not answered.
+
+        Raises:
+            AccessRefused: When the requester may not reach this file.
+        """
+        requester = Requester.current()
+        requester.require(self.path, operation)
+        authorized = self.path.resolve() if requester.restricted else None
+        if operation not in self._recorded:
+            self._recorded.add(operation)
+            requester.record(self.path, operation)
+        yield
+        if authorized is not None and self.path.resolve() != authorized:
+            requester.record(self.path, operation, allowed=False)
+            raise AccessRefused("The file changed while it was being read.")
+
+    def _person_only(self, operation: str) -> None:
+        """Refuse ``operation`` unless a person asks: consent and editing are a person's.
+
+        Raises:
+            AccessRefused: When the requester is not a person.
+        """
+        requester = Requester.current()
+        requester.require_person(self.path, operation)
+        requester.record(self.path, operation)
+
+    def _bytes(self) -> bytes:
+        """The whole file, read from the very file that was authorized.
+
+        The open file is compared with where the path leads after it was opened, so a
+        symlink swapped between the check and the open is refused, not read.
+
+        Raises:
+            AccessRefused: When what was opened is not the authorized file.
+        """
+        requester = Requester.current()
+        with self.path.open("rb") as opened:
+            if requester.restricted:
+                location = self.path.resolve()
+                requester.require(location, "read")
+                if not os.path.samestat(os.fstat(opened.fileno()),
+                                        location.stat(follow_symlinks=False)):
+                    requester.record(self.path, "read", allowed=False)
+                    raise AccessRefused("The file changed while it was being opened.")
+            return opened.read()
 
     @property
     def location(self) -> dict[str, int] | None:
@@ -604,7 +699,7 @@ class File:
             text is in, its file-owned HTML when applicable, whether it was
             truncated, and its refusal when it may not be shown.
         """
-        with self._acting:
+        with self._acting, self._access("display"):
             if self._working_text is not None:
                 encoded = self._working_text.encode(self.encoding)
                 text = encoded[:max_bytes].decode(self.encoding, errors="ignore")
@@ -613,7 +708,8 @@ class File:
             else:
                 refused = self.display_refusal()
                 if not refused:
-                    preview = bounded_text_preview(self.path, max_bytes, encoding=self.encoding)
+                    preview = bounded_text_preview(self.path, max_bytes, encoding=self.encoding,
+                                                   data=self._bytes())
                     text = preview["content"]
                     refused = self.display_refusal(
                         text.encode(self.encoding, "ignore"),
@@ -663,7 +759,8 @@ class File:
         media_type, _encoding = mimetypes.guess_type(path.name)
         if media_type is None or not media_type.startswith("image/"):
             raise AppError("The referenced resource is not an image.")
-        content = base64.b64encode(path.read_bytes()).decode("ascii")
+        with image._access("resource"):
+            content = base64.b64encode(image._bytes()).decode("ascii")
         return f"data:{media_type};base64,{content}"
 
     def editing_projection(self, max_bytes: int) -> dict[str, Any]:
@@ -689,11 +786,12 @@ class File:
         with self._acting:
             if not isinstance(enabled, bool):
                 raise AppError("File editing requires a boolean.")
+            self._person_only("set_editing")
             if enabled:
                 if not self.editing_projection(max_bytes)["actions"]:
                     raise AppError("This file is not available for complete text editing.")
                 if self._working_text is None:
-                    original = self.path.read_bytes()
+                    original = self._bytes()
                     if len(original) > max_bytes or self.display_refusal(original):
                         raise AppError("This file is not available for complete text editing.")
                     self._working_text = original.decode(self.encoding)
@@ -714,6 +812,7 @@ class File:
         with self._acting:
             if not isinstance(enabled, bool):
                 raise AppError("Allow LLM requires a boolean.")
+            self._person_only("set_allow_llm")
             self._allow_llm = enabled
 
     def require_allow_llm(self) -> None:
@@ -729,6 +828,7 @@ class File:
     def edit_text(self, text: str) -> None:
         """Change this live object's working text. Only Save writes the file."""
         with self._acting:
+            self._person_only("edit_text")
             if not self._editing or self._original_bytes is None:
                 raise AppError("Enable file editing before changing its text.")
             if not isinstance(text, str):
@@ -740,6 +840,7 @@ class File:
     def save_text(self) -> None:
         """Save working text through this same File, refusing an external change."""
         with self._acting:
+            self._person_only("save_text")
             if self._working_text is None or self._original_bytes is None:
                 raise AppError("This file has no text edit to save.")
             if self.display_refusal(self._working_text.encode(self.encoding)):
