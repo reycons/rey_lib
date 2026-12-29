@@ -1247,7 +1247,7 @@ def extract_python_writes_and_accesses(
 
     writes: list[AssignmentRecord] = []
     accesses: list[AccessRecord] = []
-    for owner, qualified_name in _recorded_bodies(tree):
+    for owner, qualified_name in _statement_owners(tree):
         for node in _own_nodes(owner):
             writes.extend(_writes_of(recorded_path, node, owner, qualified_name))
             access = _access_of(recorded_path, node, owner, qualified_name)
@@ -1260,6 +1260,20 @@ def extract_python_writes_and_accesses(
 #: to it, not to whatever encloses it, so a traversal that is looking for one
 #: declaration's facts stops here.
 _NESTED_DECLARATIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _statement_owners(tree: ast.Module) -> list[tuple[ast.AST, str]]:
+    """The recorded callables, and each class nested in one, with their names."""
+    owners: list[tuple[ast.AST, str]] = []
+    pending = deque(_recorded_bodies(tree))
+    while pending:
+        owner, qualified_name = pending.popleft()
+        owners.append((owner, qualified_name))
+        pending.extend(
+            (node, f"{qualified_name}.{node.name}")
+            for node in _own_nodes(owner)
+            if isinstance(node, ast.ClassDef) and node is not owner)
+    return owners
 
 
 def _own_nodes(owner: ast.AST) -> list[ast.AST]:
@@ -1296,6 +1310,12 @@ def _own_nodes(owner: ast.AST) -> list[ast.AST]:
         node = todo.popleft()
         nodes.append(node)
         if node is not owner and isinstance(node, _NESTED_DECLARATIONS):
+            continue
+        if isinstance(node, ast.ClassDef):
+            # A nested class keeps its body; the enclosing declaration still
+            # evaluates its decorators, bases and keywords.
+            todo.extend(node.body if node is owner else
+                        (*node.decorator_list, *node.bases, *node.keywords))
             continue
         todo.extend(ast.iter_child_nodes(node))
     return nodes
@@ -1468,7 +1488,7 @@ def extract_python_raise_sites(
     recorded_path = source_path if source_path is not None else path.as_posix()
 
     sites: list[RaiseSiteRecord] = []
-    for owner, qualified_name in _recorded_bodies(tree):
+    for owner, qualified_name in _statement_owners(tree):
         own = [node for node in _own_nodes(owner) if isinstance(node, ast.Raise)]
         own.sort(key=lambda node: (node.lineno, node.col_offset))
         for ordinal, node in enumerate(own):
