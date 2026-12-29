@@ -31,6 +31,7 @@ a routed request or a log; the environment says only that one is coming.
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import os
 import queue
@@ -694,11 +695,13 @@ class AttachedApp:
         # another waits for it; emit never takes this lock. Whether a close has finished.
         self._closer = threading.Lock()
         self._closed = False
-        # The newest projection not yet written, and whether a projection write is
-        # under way: while one is, a later projection replaces the one waiting, so an
-        # unread launcher holds the latest state, never every state (#2132). Only the
-        # loop's thread touches them (#2554).
-        self._unsent_projection: Optional[dict[str, Any]] = None
+        # What waits to be written, in order, and the newest entry of each hosted object
+        # (None: of the application itself): a later projection replaces that object's
+        # waiting one, so an unread launcher holds its latest state, never every state
+        # (#2132, #3174), and whether the one writer is at work. Only the loop's thread
+        # touches them (#2554).
+        self._unsent: collections.deque[list[Any]] = collections.deque()
+        self._newest: dict[Optional[str], list[Any]] = {}
         self._projecting = False
         # The requests this application has sent and not yet had answered, by
         # request_id: where commands() hands each answer when it arrives.
@@ -895,9 +898,9 @@ class AttachedApp:
 
         It never waits for delivery (#2132): the write is the loop's, so the object
         emitting -- a Workflow announcing a step's outcome, say -- carries on whether
-        the launcher reads, lags or has gone. A message holding only a projection is
-        state, not an event: while a projection write is under way, a later one
-        replaces the one waiting, so the latest projection is what is published.
+        the launcher reads, lags or has gone. A message holding only a projection (and
+        the hosted object it is of) is state, not an event: while it waits to be written,
+        a later one replaces it, so the latest projection is what is published.
 
         Raises:
             StateError: Once :meth:`close` has begun (#2553): what is emitted after
@@ -908,37 +911,53 @@ class AttachedApp:
             if self._closing:
                 raise StateError("the channel is closing or closed; nothing more can be emitted.")
             self._sends = [one for one in self._sends if not one.done()]
-            if set(value) == {"projection"}:
-                self._sends.append(self._loop.start(self._send_projections, value))
-                return
-            self._sends.append(self._loop.start(self._channel.send, value))
+            self._sends.append(self._loop.start(self._send_projections, value))
 
-    async def _send_projections(self, value: dict[str, Any]) -> None:
-        """Write the newest projection until none waits (#2132).
+    async def _send_projections(self, value: Optional[dict[str, Any]] = None) -> None:
+        """Queue one message and write what waits: one writer, in order (#2132, #3174).
 
-        Run on the loop's own thread, which is the only one to touch the projection state
-        (#2554): it needs no lock, so the loop never depends on one an emitting thread holds
-        while it waits for the loop to take its task. A projection that arrives while another
-        is being written replaces the one waiting, and the write already under way carries it.
+        A message holding only a projection, with or without its hosted object, replaces the
+        projection of that object still waiting for the writer -- only while nothing else of
+        that object was queued after it, so no projection passes an answer, an error, an event
+        or a ``released`` of its own object. Different objects never replace each other; every
+        other message is written, in the order emitted.
 
-        A write that fails as the transport documents (``CLOSED_ERRORS``) does not strand the
-        projection waiting behind it (#2553): the newest waiting one is still written, the
-        first failure is kept and raised once none waits -- the write's own error, as
-        ``close`` collects it. The state is reset on every way out, cancellation and a failure
-        outside the transport's contract included, which propagate at once.
+        Run on the loop's own thread, which is the only one to touch what waits (#2554): it
+        needs no lock. A write that fails as the transport documents (``CLOSED_ERRORS``) does
+        not strand what waits behind it (#2553): the rest is still written, and the first
+        failure is raised once none waits, as ``close`` collects it. A cancelled write takes
+        with it the projection waiting behind it for the same object, and nothing else. The
+        writer is free again on every way out.
         """
-        self._unsent_projection = value
+        if value is not None:
+            owner = str(value["object"]) if "object" in value else None
+            state = set(value) in ({"projection"}, {"projection", "object"})
+            last = self._newest.get(owner)
+            if state and last is not None and last[0]:
+                last[1] = value
+                return
+            entry = [state, value, owner]
+            self._unsent.append(entry)
+            self._newest[owner] = entry
         if self._projecting:
             return
         self._projecting = True
         failure: Optional[BaseException] = None
         try:
-            while self._unsent_projection is not None:
-                value, self._unsent_projection = self._unsent_projection, None
+            while self._unsent:
+                _state, waiting, owner = entry = self._unsent.popleft()
+                if self._newest.get(owner) is entry:
+                    del self._newest[owner]
                 try:
-                    await self._channel.send(value)
+                    await self._channel.send(waiting)
                 except async_runtime.CLOSED_ERRORS as closed:
                     failure = failure or closed
+                except asyncio.CancelledError as cancelled:
+                    behind = self._newest.get(owner)
+                    if behind is not None and behind[0]:
+                        self._unsent.remove(behind)
+                        del self._newest[owner]
+                    failure = failure or cancelled
         finally:
             self._projecting = False
         if failure is not None:
@@ -969,6 +988,8 @@ class AttachedApp:
                 return
             with self._sending:
                 self._closing = True
+                # One last turn for the writer: whatever an earlier failure left waiting.
+                self._sends.append(self._loop.start(self._send_projections))
                 sends = list(self._sends)
             self._release_waiting()
             for send in sends:
