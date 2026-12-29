@@ -404,14 +404,31 @@ class ReyConnection:
         with self._execution_condition:
             me = threading.get_ident()
             # Use outside an operation waits for whoever has the handle's own session.
+            arrived = time.monotonic()
             while (self._execution_thread not in (None, me)
                    or self._base_owner not in (None, me)):
                 self._execution_condition.wait()
+            waited = time.monotonic() - arrived
+            if self._concurrent and waited > RECORDED_WAIT_SECONDS:
+                self._record_unscoped_wait(waited)
             if self._closed:
                 raise DatabaseError("the connection handle is closed")
             if self._active is None:
                 self._active = self._first_session()
             return self._active
+
+    def _record_unscoped_wait(self, waited: float) -> None:
+        """Record a wait by a call made outside any operation, naming its caller (#3217 O3)."""
+        import traceback  # noqa: PLC0415
+
+        from rey_lib.logs import AppLogger  # noqa: PLC0415
+
+        callers = " < ".join(
+            f"{frame.name}:{frame.lineno}"
+            for frame in reversed(traceback.extract_stack(limit=8)[:-2]))
+        AppLogger(__name__).warning(
+            f"connection: a call outside an operation waited {waited:.3f} s for the "
+            f"connection's own session; caller: {callers}")
 
     def _first_session(self) -> Any:
         """Open the handle's own session, trying again while the server is full (#3217 B3)."""
