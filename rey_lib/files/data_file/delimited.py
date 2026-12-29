@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from rey_lib.files.file import file_format
+from rey_lib.files.file import file_format, writes_the_authorized_file
 from rey_lib.data.errors import DataStructureError
 from rey_lib.files.data_file.base import DataFile
 from rey_lib.logs import AppLogger, record_file_operation
@@ -117,6 +117,7 @@ class DelimitedHeaderFile(DataFile):
                 validation_name="load_header",
             )
 
+    @writes_the_authorized_file
     def write(self, rows: list[dict[str, Any]]) -> int:
         """Write the rows, header first, through this format's own writer.
 
@@ -137,9 +138,10 @@ class DelimitedHeaderFile(DataFile):
 
         if not rows:
             raise DataStructureError(f"Cannot write {self!r}: there are no rows.")
-        write_delimited_rows(
-            self.path, rows, minimal_quoting=bool(self.settings.get("minimal_quoting")),
-        )
+        with self._authorized_target("write") as target:
+            write_delimited_rows(
+                target, rows, minimal_quoting=bool(self.settings.get("minimal_quoting")),
+            )
         _logger.debug("Wrote %d row(s) to %r", len(rows), self)
         return len(rows)
 

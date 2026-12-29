@@ -180,15 +180,26 @@ _CONTENT_OPERATIONS: Final[tuple[str, ...]] = (
     "read_jsonl_records", "write", "append",
 )
 
-#: Those that change the file through a writer that opens the path.
+#: Those that change the file.
 _WRITING_OPERATIONS: Final[tuple[str, ...]] = ("write", "append")
+
+
+def writes_the_authorized_file(operation: Callable[..., Any]) -> Callable[..., Any]:
+    """Declare that a format writes through ``File._authorized_target``.
+
+    A writer that does not say so opens the path itself, so only a requester who is
+    not restricted may use it.
+    """
+    operation._writes_the_authorized_file = True
+    return operation
 
 
 def _governed(operation: Callable[..., Any]) -> Callable[..., Any]:
     """One format's content operation, authorized by the File it is asked of (#3283)."""
     @wraps(operation)
     def governed(self: File, *args: Any, **kwargs: Any) -> Any:
-        with self._access(operation.__name__):
+        bound = getattr(operation, "_writes_the_authorized_file", False)
+        with self._access(operation.__name__, bound=bound):
             return operation(self, *args, **kwargs)
 
     return governed
@@ -319,19 +330,20 @@ class File:
     # -- who may do this ---------------------------------------------------------
 
     @contextmanager
-    def _access(self, operation: str) -> Iterator[None]:
+    def _access(self, operation: str, *, bound: bool = False) -> Iterator[None]:
         """Authorize and record one content operation, and again once it has been done.
 
-        A format's writer opens the path itself, so a link swapped under it would receive
-        the write: only a requester who is not restricted may use one. A path that leads
-        somewhere else by the end is refused too, and what was read is not answered.
+        A writer that opens the path itself would write wherever a link swapped under it
+        led, so a restricted requester may use only a writer ``bound`` to the authorized
+        file. A path that leads somewhere else by the end is refused too, and what was
+        read is not answered.
 
         Raises:
             AccessRefused: When the requester may not reach this file.
         """
         requester = Requester.current()
         requester.require(self.path, operation)
-        if operation in _WRITING_OPERATIONS:
+        if operation in _WRITING_OPERATIONS and not bound:
             requester.require_person(self.path, operation)
         authorized = self.path.resolve() if requester.restricted else None
         if operation not in self._recorded:
@@ -340,7 +352,7 @@ class File:
         yield
         if authorized is not None and self.path.resolve() != authorized:
             requester.record(self.path, operation, allowed=False)
-            raise AccessRefused("The file changed while it was being read.")
+            raise AccessRefused("The file changed while it was being used.")
 
     def _person_only(self, operation: str) -> None:
         """Refuse ``operation`` unless a person asks: consent and editing are a person's.
@@ -364,6 +376,42 @@ class File:
             AccessRefused: When what was opened is not the authorized file.
         """
         return self._bytes() if Requester.current().restricted else None
+
+    @contextmanager
+    def _authorized_target(self, operation: str) -> Iterator[Path]:
+        """The path a format's writer writes to, for ``write`` or ``append``.
+
+        For a restricted requester that is a private staging path. What the writer leaves
+        there is then put into the authorized folder, opened without following a link,
+        so a link swapped under ``self.path`` receives nothing. Anyone else writes the
+        path itself.
+
+        Raises:
+            AccessRefused: When the requester may not reach the file, or it changed.
+        """
+        requester = Requester.current()
+        if not requester.restricted:
+            yield self.path
+            return
+        target = self.path.resolve()
+        requester.require(target, operation)
+        with primitive_file_io.private_staging() as folder:
+            staged = Path(folder) / target.name
+            yield staged
+            data = staged.read_bytes()
+        put = (primitive_file_io.append_in_directory if operation == "append"
+               else primitive_file_io.replace_in_directory)
+        try:
+            directory = primitive_file_io.open_directory(target.parent)
+            try:
+                put(directory, target.name, data)
+            finally:
+                os.close(directory)
+        except OSError as failure:
+            if target.resolve() == target:
+                raise
+            requester.record(self.path, operation, allowed=False)
+            raise AccessRefused("The file changed while it was being written.") from failure
 
     def _bytes(self) -> bytes:
         """The whole file, read from the very file that was authorized.
