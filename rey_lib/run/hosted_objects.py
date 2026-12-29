@@ -446,11 +446,11 @@ class _HostedThread:
         """Queue work that code already counted asks for; its answer comes back here.
 
         Raises:
-            ConfigError: When the object is gone.
+            ConfigError: When the object is gone, or ``part`` is no longer held.
         """
         waiter: Future = Future()
         with self.guard:
-            if self.retired():
+            if self.retired() or (part is not None and part.state != "held"):
                 raise ConfigError(_NOT_ACCEPTED)
             self._add(kind, part, message.get("command"), message, None, waiter)
         return waiter
