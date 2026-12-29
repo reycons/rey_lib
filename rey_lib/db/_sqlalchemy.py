@@ -422,7 +422,12 @@ class ReyConnection:
         second beside it would pass the ceiling.
         """
         session = getattr(self._local, "session", None)
-        return self._engine.connect() if session is None else _Lent(session)
+        if session is None:
+            return self._engine.connect()
+        if _has_transaction(session):
+            raise DatabaseError(
+                "this query has a transaction open: commit or roll it back first")
+        return _Lent(session)
 
     def _give_back(self) -> Any:
         """Give the handle's own session back when nothing holds it, answering it; else None.
