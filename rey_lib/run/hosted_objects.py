@@ -911,10 +911,12 @@ class _HostedThread:
         with self.guard:
             self._close("release")
         self._retire_unfinished()
-        while self._unfinished():
+        while True:
+            with self.guard:  # retired in the step that finds nothing counted
+                if not self._unfinished():
+                    self.state = max(self.state, _RETIRED)
+                    break
             self._leftover(self._next())
-        with self.guard:
-            self.state = max(self.state, _RETIRED)
         for part in list(self._parts):
             if part.state != "released":
                 self._release_part(part, None)
@@ -952,7 +954,7 @@ class HostedObjects:
         self._guard = threading.RLock()
         #: Each id to the object that answers it; a part's id to its owning object.
         self._held: dict[str, _HostedThread] = {}
-        #: The collection: every object whose thread has not ended.
+        #: The collection: every object whose thread may still be running.
         self._objects: list[_HostedThread] = []
         # Where the channel this instance serves sends; set when serving begins.
         self._emit: Callable[[dict[str, Any]], None] | None = None
@@ -1104,8 +1106,9 @@ class HostedObjects:
         Raises:
             ConfigError: When the object is not held, or takes no more work.
         """
-        with self._guard:
-            held = next((one for one in self._objects if one.hosted is hosted), None)
+        with self._guard:  # a released one may still be ending its thread
+            held = next((one for one in self._objects
+                         if one.hosted is hosted and one.state < _RELEASED), None)
         if held is None:
             raise ConfigError("The object is not held: its work cannot be counted.")
         held.hand_on(work)
@@ -1226,6 +1229,7 @@ class HostedObjects:
             starts, so it can publish nothing and releases what it makes.
         """
         run = partial(self._run, held, make, unregister)
+        self._reap()
         with self._guard:
             if not self._ending:
                 self._held[held.object_id] = held
@@ -1240,16 +1244,22 @@ class HostedObjects:
 
     def _run(self, held: _HostedThread, make: Callable[[Emit], Hosted],
              unregister: Callable[[], None] | None) -> None:
-        """One object's thread: its life, then it leaves the collection."""
+        """One object's thread: its life, then its ids go. It stays in the collection."""
         held.live(make)
         if unregister is not None:
             unregister()
         with self._guard:
             for object_id in [key for key, one in self._held.items() if one is held]:
                 del self._held[object_id]
-            if held in self._objects:
-                self._objects.remove(held)
         self._active(-1)
+
+    def _reap(self) -> None:
+        """Drop from the collection the objects whose threads have ended."""
+        with self._guard:
+            objects = list(self._objects)
+        ended = {one for one in objects if not one.alive()}  # read with no lock held
+        with self._guard:
+            self._objects[:] = [one for one in self._objects if one not in ended]
 
     def _refuse(self, send: Emit, refusal: AppError, name: str, object_id: str,
                 request_id: Any) -> None:
