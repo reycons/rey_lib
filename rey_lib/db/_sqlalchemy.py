@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 from rey_lib.errors.error_utils import ConfigError, DatabaseError
@@ -432,6 +432,17 @@ def is_sqlalchemy_connection(conn: Any) -> bool:
     return isinstance(conn, ReyConnection)
 
 
+def _reading(conn: Any) -> Any:
+    """Hold ``conn`` for one read that uses its session beyond taking it (#3235).
+
+    An Inspector keeps the session across many statements with no cursor or
+    transaction to show for it; unheld, another thread's operation on the shared
+    handle gives that session back under it. A handle that is not SQLAlchemy-backed
+    holds nothing here and is refused by ``core_connection``.
+    """
+    return conn.execution() if isinstance(conn, ReyConnection) else nullcontext()
+
+
 def inspect_schema(conn: Any, schema: str) -> dict[str, Any]:
     """Return normalized Inspector metadata without exposing SA objects."""
     try:
@@ -439,63 +450,64 @@ def inspect_schema(conn: Any, schema: str) -> dict[str, Any]:
     except ImportError as exc:  # pragma: no cover - dependency installation guard
         raise ConfigError("SQLAlchemy is required for database inspection.") from exc
 
-    sa_conn = core_connection(conn)
-    inspector = inspect(sa_conn)
-    tables: list[dict[str, Any]] = []
-    for table_name in inspector.get_table_names(schema=schema):
-        columns = []
-        for column in inspector.get_columns(table_name, schema=schema):
-            column_type = column.get("type")
-            if hasattr(column_type, "compile"):
-                type_name = str(column_type.compile(dialect=sa_conn.dialect))
-            else:
-                type_name = str(column_type or "")
-            columns.append(
+    with _reading(conn):
+        sa_conn = core_connection(conn)
+        inspector = inspect(sa_conn)
+        tables: list[dict[str, Any]] = []
+        for table_name in inspector.get_table_names(schema=schema):
+            columns = []
+            for column in inspector.get_columns(table_name, schema=schema):
+                column_type = column.get("type")
+                if hasattr(column_type, "compile"):
+                    type_name = str(column_type.compile(dialect=sa_conn.dialect))
+                else:
+                    type_name = str(column_type or "")
+                columns.append(
+                    {
+                        "name": str(column.get("name", "")),
+                        "type": type_name,
+                        "nullable": bool(column.get("nullable", True)),
+                        "default": column.get("default"),
+                    }
+                )
+            tables.append(
                 {
-                    "name": str(column.get("name", "")),
-                    "type": type_name,
-                    "nullable": bool(column.get("nullable", True)),
-                    "default": column.get("default"),
+                    "name": str(table_name),
+                    "columns": columns,
+                    "primary_key": dict(
+                        inspector.get_pk_constraint(table_name, schema=schema) or {}
+                    ),
+                    "foreign_keys": [
+                        dict(value)
+                        for value in inspector.get_foreign_keys(table_name, schema=schema)
+                    ],
+                    "indexes": [
+                        dict(value)
+                        for value in inspector.get_indexes(table_name, schema=schema)
+                    ],
+                    "unique_constraints": [
+                        dict(value)
+                        for value in inspector.get_unique_constraints(table_name, schema=schema)
+                    ],
+                    "check_constraints": [
+                        dict(value)
+                        for value in inspector.get_check_constraints(table_name, schema=schema)
+                    ],
                 }
             )
-        tables.append(
-            {
-                "name": str(table_name),
-                "columns": columns,
-                "primary_key": dict(
-                    inspector.get_pk_constraint(table_name, schema=schema) or {}
-                ),
-                "foreign_keys": [
-                    dict(value)
-                    for value in inspector.get_foreign_keys(table_name, schema=schema)
-                ],
-                "indexes": [
-                    dict(value)
-                    for value in inspector.get_indexes(table_name, schema=schema)
-                ],
-                "unique_constraints": [
-                    dict(value)
-                    for value in inspector.get_unique_constraints(table_name, schema=schema)
-                ],
-                "check_constraints": [
-                    dict(value)
-                    for value in inspector.get_check_constraints(table_name, schema=schema)
-                ],
-            }
-        )
 
-    views = [
-        {
-            "name": str(view_name),
-            "definition": inspector.get_view_definition(view_name, schema=schema),
+        views = [
+            {
+                "name": str(view_name),
+                "definition": inspector.get_view_definition(view_name, schema=schema),
+            }
+            for view_name in inspector.get_view_names(schema=schema)
+        ]
+        return {
+            "schemas": [str(name) for name in inspector.get_schema_names()],
+            "tables": tables,
+            "views": views,
         }
-        for view_name in inspector.get_view_names(schema=schema)
-    ]
-    return {
-        "schemas": [str(name) for name in inspector.get_schema_names()],
-        "tables": tables,
-        "views": views,
-    }
 
 
 def inspect_schema_structure(conn: Any, schema: str) -> dict[str, Any]:
@@ -512,42 +524,43 @@ def inspect_schema_structure(conn: Any, schema: str) -> dict[str, Any]:
     except ImportError as exc:  # pragma: no cover - dependency installation guard
         raise ConfigError("SQLAlchemy is required for database inspection.") from exc
 
-    inspector = inspect(core_connection(conn))
-    tables: list[dict[str, Any]] = []
-    for table_name in inspector.get_table_names(schema=schema):
-        pk = inspector.get_pk_constraint(table_name, schema=schema) or {}
-        tables.append({
-            "name": str(table_name),
-            "primary_key": (
-                {"name": pk.get("name"),
-                 "constrained_columns": list(pk.get("constrained_columns") or [])}
-                if pk.get("constrained_columns") else {}
-            ),
-            "foreign_keys": [
-                {"name": fk.get("name"),
-                 "constrained_columns": list(fk.get("constrained_columns") or []),
-                 "referred_schema": fk.get("referred_schema"),
-                 "referred_table": fk.get("referred_table"),
-                 "referred_columns": list(fk.get("referred_columns") or [])}
-                for fk in inspector.get_foreign_keys(table_name, schema=schema)
-            ],
-            "indexes": [
-                {"name": ix.get("name"),
-                 "column_names": list(ix.get("column_names") or []),
-                 "unique": bool(ix.get("unique", False))}
-                for ix in inspector.get_indexes(table_name, schema=schema)
-            ],
-            "unique_constraints": [
-                {"name": uq.get("name"), "column_names": list(uq.get("column_names") or [])}
-                for uq in inspector.get_unique_constraints(table_name, schema=schema)
-            ],
-            "check_constraints": [
-                {"name": ck.get("name")}
-                for ck in inspector.get_check_constraints(table_name, schema=schema)
-            ],
-        })
-    views = [{"name": str(name)} for name in inspector.get_view_names(schema=schema)]
-    return {"tables": tables, "views": views}
+    with _reading(conn):
+        inspector = inspect(core_connection(conn))
+        tables: list[dict[str, Any]] = []
+        for table_name in inspector.get_table_names(schema=schema):
+            pk = inspector.get_pk_constraint(table_name, schema=schema) or {}
+            tables.append({
+                "name": str(table_name),
+                "primary_key": (
+                    {"name": pk.get("name"),
+                     "constrained_columns": list(pk.get("constrained_columns") or [])}
+                    if pk.get("constrained_columns") else {}
+                ),
+                "foreign_keys": [
+                    {"name": fk.get("name"),
+                     "constrained_columns": list(fk.get("constrained_columns") or []),
+                     "referred_schema": fk.get("referred_schema"),
+                     "referred_table": fk.get("referred_table"),
+                     "referred_columns": list(fk.get("referred_columns") or [])}
+                    for fk in inspector.get_foreign_keys(table_name, schema=schema)
+                ],
+                "indexes": [
+                    {"name": ix.get("name"),
+                     "column_names": list(ix.get("column_names") or []),
+                     "unique": bool(ix.get("unique", False))}
+                    for ix in inspector.get_indexes(table_name, schema=schema)
+                ],
+                "unique_constraints": [
+                    {"name": uq.get("name"), "column_names": list(uq.get("column_names") or [])}
+                    for uq in inspector.get_unique_constraints(table_name, schema=schema)
+                ],
+                "check_constraints": [
+                    {"name": ck.get("name")}
+                    for ck in inspector.get_check_constraints(table_name, schema=schema)
+                ],
+            })
+        views = [{"name": str(name)} for name in inspector.get_view_names(schema=schema)]
+        return {"tables": tables, "views": views}
 
 
 def inspect_primary_key(conn: Any, schema: str, table: str) -> list[str]:
@@ -557,8 +570,9 @@ def inspect_primary_key(conn: Any, schema: str, table: str) -> list[str]:
     one table, for the providers SQLAlchemy inspects. Empty when the table has
     no primary key.
     """
-    inspector, _ = _inspector(conn)
-    constraint = inspector.get_pk_constraint(table, schema=schema) or {}
+    with _reading(conn):
+        inspector, _ = _inspector(conn)
+        constraint = inspector.get_pk_constraint(table, schema=schema) or {}
     return [str(name) for name in constraint.get("constrained_columns") or []]
 
 
@@ -624,11 +638,12 @@ def _primitive(value: Any) -> str | int | float | bool | None:
 
 
 def metadata_list_schemas(conn: Any, catalog: str) -> list[dict[str, Any]]:
-    inspector, _sa_conn = _inspector(conn)
-    return [
-        {"catalog": str(catalog), "name": str(name)}
-        for name in inspector.get_schema_names()
-    ]
+    with _reading(conn):
+        inspector, _sa_conn = _inspector(conn)
+        return [
+            {"catalog": str(catalog), "name": str(name)}
+            for name in inspector.get_schema_names()
+        ]
 
 
 def metadata_get_columns(
@@ -637,28 +652,29 @@ def metadata_get_columns(
     schema: str,
     table: str,
 ) -> list[dict[str, Any]]:
-    inspector, sa_conn = _inspector(conn)
-    result: list[dict[str, Any]] = []
-    for position, column in enumerate(
-        inspector.get_columns(table, schema=schema), start=1
-    ):
-        column_type = column.get("type")
-        type_text = (
-            str(column_type.compile(dialect=sa_conn.dialect))
-            if hasattr(column_type, "compile")
-            else str(column_type or "")
-        )
-        result.append(
-            {
-                "catalog": str(catalog),
-                "schema": str(schema),
-                "table": str(table),
-                "name": str(column.get("name", "")),
-                "ordinal_position": position,
-                "type": type_text,
-                "nullable": bool(column.get("nullable", True)),
-                "default": _primitive(column.get("default")),
-            }
-        )
+    with _reading(conn):
+        inspector, sa_conn = _inspector(conn)
+        result: list[dict[str, Any]] = []
+        for position, column in enumerate(
+            inspector.get_columns(table, schema=schema), start=1
+        ):
+            column_type = column.get("type")
+            type_text = (
+                str(column_type.compile(dialect=sa_conn.dialect))
+                if hasattr(column_type, "compile")
+                else str(column_type or "")
+            )
+            result.append(
+                {
+                    "catalog": str(catalog),
+                    "schema": str(schema),
+                    "table": str(table),
+                    "name": str(column.get("name", "")),
+                    "ordinal_position": position,
+                    "type": type_text,
+                    "nullable": bool(column.get("nullable", True)),
+                    "default": _primitive(column.get("default")),
+                }
+            )
     return result
 
