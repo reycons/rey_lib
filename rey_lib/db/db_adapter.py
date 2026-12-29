@@ -1217,6 +1217,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "index_native_definition")
         return read(conn, schema, table, index)
 
+    @_one_operation
     def index_definition(
         self, conn: Any, schema: str, table: str, index: str, catalog: dict[str, Any],
     ) -> str:
@@ -1232,6 +1233,7 @@ class DBAdapter:
         write = self._require_provider_capability(conn, "index_definition")
         return str(write(conn, schema, table, index, catalog))
 
+    @_one_operation
     def constraint_definition(
         self, conn: Any, schema: str, table: str, name: str, catalog: dict[str, Any],
     ) -> str:
@@ -1248,6 +1250,7 @@ class DBAdapter:
         write = self._require_provider_capability(conn, "constraint_definition")
         return str(write(conn, schema, table, name, catalog))
 
+    @_one_operation
     def sequence_definition(self, conn: Any, schema: str, name: str) -> str:
         """One sequence's definition, written in the provider's own syntax (#3040).
 
@@ -1402,6 +1405,7 @@ class DBAdapter:
         write = self._require_provider_capability(conn, "identity_clause")
         return str(write(conn, identity))
 
+    @_one_operation
     def view_definition(self, conn: Any, schema: str, view: str) -> str:
         """One view's own DDL, in the provider's syntax (#3040).
 
