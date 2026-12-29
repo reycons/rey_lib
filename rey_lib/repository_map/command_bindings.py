@@ -325,15 +325,57 @@ def python_request_bindings(path: Path, language: str, source_path: str | None =
     from rey_lib.repository_map.python_extractor import _parse, _own_nodes, _recorded_bodies
     tree = _parse(path)
     recorded = _recorded_bodies(tree)
-    counts = Counter(name for _, name in recorded)
-    functions = {name: fn for fn, name in recorded if counts[name] == 1}
-    bodies = {name: list(_own_nodes(fn)) for name, fn in functions.items()}
+    # Keyed by declaration, never by name: repeated names are distinct functions.
+    names = dict(recorded)
+    functions = {fn: fn for fn in names}
+    bodies = {fn: list(_own_nodes(fn)) for fn in names}
     writes = {name: Counter(n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
               for name, nodes in bodies.items()}
     params = {name: [a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)]
               for name, fn in functions.items()}
     messages = {name: {} for name in functions}
     selectors = {name: {} for name in functions}
+
+    scope_of: dict[ast.AST, ast.AST] = {}
+    declared: dict[tuple[ast.AST, str], list[ast.AST]] = {}
+
+    def place(node, scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope_of[child] = scope
+                declared.setdefault((scope, child.name), []).append(child)
+                place(child, child)
+            else:
+                place(child, scope)
+
+    place(tree, tree)
+
+    def only(scope, called):
+        found = declared.get((scope, called), [])
+        return found[0] if len(found) == 1 and found[0] in functions else None
+
+    def is_local_value(scope, called):
+        args = scope.args
+        arguments = (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+        return any(a and a.arg == called for a in arguments) or any(
+            isinstance(n, ast.Name) and n.id == called and isinstance(n.ctx, ast.Store)
+            for n in _own_nodes(scope))
+
+    def resolve(caller, called):
+        # Python's scopes: the caller, each enclosing function, then the module.
+        scope = caller
+        while scope is not tree:
+            if not isinstance(scope, ast.ClassDef):
+                if is_local_value(scope, called):
+                    return None
+                if (scope, called) in declared:
+                    return only(scope, called)
+            scope = scope_of[scope]
+        return only(tree, called)
+
+    def method_of(caller, attribute):
+        owner = scope_of[caller]
+        return only(owner, attribute) if isinstance(owner, ast.ClassDef) else None
     def add(table, name, variable, span):
         if table is messages and any(
                 isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
@@ -346,7 +388,10 @@ def python_request_bindings(path: Path, language: str, source_path: str | None =
         held = table[name].setdefault(variable, set())
         before = len(held); held.add(span)
         return len(held) != before
-    for name, variable in _hosted_answer_parameters(tree).items():
+    hosted = _hosted_answer_parameters(tree)
+    offered = Counter(names.values())
+    for name, variable in [(key, hosted[names[key]]) for key in functions
+                           if names[key] in hosted and offered[names[key]] == 1]:
         if name in functions and not writes[name][variable]:
             add(messages, name, variable, (functions[name].lineno, functions[name].end_lineno))
     for name, nodes in bodies.items():
@@ -394,13 +439,13 @@ def python_request_bindings(path: Path, language: str, source_path: str | None =
                 if not isinstance(node, ast.Call) or any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
                     continue
                 callee, bound = None, False
-                if isinstance(node.func, ast.Name) and node.func.id in functions and not writes[name][node.func.id] and node.func.id not in params[name]:
-                    callee = node.func.id
+                if isinstance(node.func, ast.Name):
+                    callee = resolve(name, node.func.id)
                 elif (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
-                      and node.func.value.id == 'self' and '.' in name and params[name][:1] == ['self']
+                      and node.func.value.id == 'self' and '.' in names[name] and params[name][:1] == ['self']
                       and not writes[name]['self']):
-                    candidate = name.rsplit('.', 1)[0] + '.' + node.func.attr
-                    if candidate in functions:
+                    candidate = method_of(name, node.func.attr)
+                    if candidate:
                         callee, bound = candidate, True
                 if not callee:
                     continue
@@ -432,8 +477,8 @@ def python_request_bindings(path: Path, language: str, source_path: str | None =
                 command = ('request-false:' if negative else 'request:') + value.value
                 key = f'{test.lineno}:{test.col_offset}:{test.end_lineno}:{test.end_col_offset}:condition:'
                 result.append(FlowFact({'record_type': 'command_binding',
-                    'record_id': f'command_binding:{source_path or path.as_posix()}:{name}:{key}:{command}',
-                    'source_path': source_path or path.as_posix(), 'owner_qualified_name': name,
+                    'record_id': f'command_binding:{source_path or path.as_posix()}:{names[name]}:{key}:{command}',
+                    'source_path': source_path or path.as_posix(), 'owner_qualified_name': names[name],
                     'owner_line': fn.lineno, 'owner_column': fn.col_offset,
                     'node_key': key, 'command': command, 'branch': 'false' if negative else 'true'}))
     return result
