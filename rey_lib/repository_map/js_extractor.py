@@ -774,7 +774,7 @@ def extract_js_writes_and_accesses(
 
     writes: list[AssignmentRecord] = []
     accesses: list[AccessRecord] = []
-    for owner, qualified_name in _js_recorded_bodies(root):
+    for owner, qualified_name in _js_statement_owners(root):
         own = _own_nodes(owner)
         written_subscripts: set[int] = set()
         for node in own:
@@ -801,6 +801,44 @@ _NESTED_DECLARATIONS = frozenset({
     "function_declaration", "function_expression", "arrow_function",
     "generator_function_declaration", "generator_function", "method_definition",
 })
+
+
+_OWNED_CLASS_TYPES = ("class_declaration", "abstract_class_declaration")
+
+
+def _class_nodes(node: Node, owns_body: bool) -> list[Node]:
+    """What a class declaration gives to its own walk, or to the enclosing one.
+
+    The class owns its static blocks. The enclosing declaration evaluates the
+    heritage, the decorators and any computed member name.
+    """
+    body = node.child_by_field_name("body")
+    if owns_body:
+        return [c for c in body.named_children if c.type == "class_static_block"]
+    names = [
+        member.child_by_field_name("name") or member.child_by_field_name("property")
+        for member in body.named_children
+    ]
+    return [c for c in node.named_children if c != body] + [
+        name for name in names
+        if name is not None and name.type == "computed_property_name"
+    ]
+
+
+def _js_statement_owners(root: Node) -> list[tuple[Node, str]]:
+    """The recorded callables, and each class nested in one, with their names."""
+    owners: list[tuple[Node, str]] = []
+    pending = list(_js_recorded_bodies(root))
+    while pending:
+        owner, qualified_name = pending.pop(0)
+        owners.append((owner, qualified_name))
+        pending.extend(
+            (node, f"{qualified_name}.{js_text(node.child_by_field_name('name'))}")
+            for node in _own_nodes(owner)
+            if node.type in _OWNED_CLASS_TYPES and node != owner
+            and node.child_by_field_name("name") is not None
+        )
+    return owners
 
 
 def _own_nodes(owner: Node) -> list[Node]:
@@ -834,6 +872,9 @@ def _own_nodes(owner: Node) -> list[Node]:
         node = stack.pop()
         nodes.append(node)
         if node is not owner and node.type in _NESTED_DECLARATIONS:
+            continue
+        if node.type in _OWNED_CLASS_TYPES:
+            stack.extend(reversed(_class_nodes(node, node is owner)))
             continue
         stack.extend(reversed(node.named_children))
     return nodes
@@ -937,7 +978,7 @@ def extract_js_return_sites(
     recorded_path = source_path if source_path is not None else path.as_posix()
 
     sites: list[ReturnSiteRecord] = []
-    for owner, qualified_name in _js_recorded_bodies(root):
+    for owner, qualified_name in _js_statement_owners(root):
         owner_line, owner_column = _js_owner_position(owner)
         own = [node for node in _own_nodes(owner)
                if node.type == "return_statement"]
@@ -1008,7 +1049,7 @@ def extract_js_raise_sites(
     recorded_path = source_path if source_path is not None else path.as_posix()
 
     sites: list[RaiseSiteRecord] = []
-    for owner, qualified_name in _js_recorded_bodies(root):
+    for owner, qualified_name in _js_statement_owners(root):
         owner_line, owner_column = _js_owner_position(owner)
         own = [node for node in _own_nodes(owner)
                if node.type == "throw_statement"]
