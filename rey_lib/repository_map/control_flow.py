@@ -215,7 +215,17 @@ class PythonFlow(FlowGraph):
             no = self.sequence(node.orelse, after, targets, ctx)
             return self.condition(node.test, yes, no, targets, ctx)
         if isinstance(node, (ast.While, ast.For)):
-            loop = self.make(node, "loop", ctx, "while" if isinstance(node, ast.While) else "for next")
+            header = "while"
+            if isinstance(node, ast.For):
+                # The header as written ends at the first colon after the
+                # iterable that is not inside a comment.
+                segment = b"".join(self.source_lines[node.lineno - 1:node.body[0].lineno])
+                colon = sum(map(len, self.source_lines[node.lineno - 1:node.iter.end_lineno - 1]))
+                colon += node.iter.end_col_offset
+                while segment[colon:colon + 1] != b":":
+                    colon = segment.index(b"\n", colon) if segment[colon:colon + 1] == b"#" else colon + 1
+                header = segment[node.col_offset:colon].decode().rstrip()
+            loop = self.make(node, "loop", ctx, header)
             inner = {**targets, "break": after, "continue": loop}
             body = self.sequence(node.body, loop, inner, ctx)
             exhausted = self.sequence(node.orelse, after, targets, ctx)
@@ -492,7 +502,15 @@ class JavaScriptFlow(FlowGraph):
             no = self.statement(alternative, after, targets, ctx) if alternative else after
             return self.condition(field("condition"), yes, no, targets, ctx)
         if kind in ("while_statement", "do_statement", "for_statement"):
-            loop = self.make(node, "loop", ctx, kind)
+            header = kind
+            if kind == "for_statement":
+                body = field("body")
+                rows = body.start_point[0] - node.start_point[0]
+                # Columns are bytes, counted from the node only on its first row.
+                end = sum(len(line) + 1 for line in node.text.split(b"\n")[:rows])
+                end += body.start_point[1] - (0 if rows else node.start_point[1])
+                header = node.text[:end].decode().rstrip()
+            loop = self.make(node, "loop", ctx, header)
             increment = field("increment")
             repeat = self.expression(increment, loop, targets, ctx)
             body = self.statement(field("body"), repeat,
