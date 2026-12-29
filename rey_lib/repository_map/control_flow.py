@@ -495,6 +495,42 @@ class JavaScriptFlow(FlowGraph):
         return result
 
     def statement(self, node: Any, after: str, targets: dict[str, str], ctx: str) -> str:
+        """The entry of one statement, after the per-item assignment if it is a loop body."""
+        if node.type == "for_in_statement":
+            # The body carries its loop: these plain values hold no parent.
+            node.child_by_field_name("body").fields["iteration_of"] = node
+        entry = self._statement(node, after, targets, ctx)
+        loop = node.child_by_field_name("iteration_of")
+        if loop is None:
+            return entry
+        return self._iteration_target(loop, entry, targets, ctx)
+
+    def _iteration_target(self, loop: Any, body: str, targets: dict[str, str], ctx: str) -> str:
+        """Assign into a member or subscript target before the body, as Python's flow does.
+
+        The loop evaluates the target's base and key into whatever this returns.
+        """
+        target = loop.child_by_field_name("left")
+        while target.type in ("parenthesized_expression", "non_null_expression",
+                              "as_expression", "satisfies_expression"):
+            target = target.named_children[0]
+        if target.type in ("member_expression", "subscript_expression"):
+            key = self.make(target, "expression", ctx)
+            self.edge(key, body)
+            self.edge(key, targets["raise"], "exception")
+            return key
+        if target.type in ("array_pattern", "object_pattern"):
+            pending = [target]
+            while pending:
+                part = pending.pop()
+                if part.type in ("member_expression", "subscript_expression", "assignment_pattern",
+                                 "object_assignment_pattern", "computed_property_name"):
+                    self.reasons.add("iteration target evaluation")
+                    break
+                pending.extend(part.named_children)
+        return body
+
+    def _statement(self, node: Any, after: str, targets: dict[str, str], ctx: str) -> str:
         kind = node.type
         field = node.child_by_field_name
         if kind == "statement_block":
