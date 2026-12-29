@@ -159,6 +159,7 @@ def open_csv(
     required_header: Sequence[str] = (),
     skip_blank_lines: bool = False,
     include_all_rows: bool = False,
+    data: bytes | None = None,
 ) -> CsvStream:
     """Answer a file's structure, then stream its rows without holding them.
 
@@ -186,10 +187,16 @@ def open_csv(
 
     ``skip_blank_lines`` remains independent and still applies, so a caller
     requiring one row per physical line leaves it unset.
+
+    ``data`` is the file's bytes where its File read them: they are streamed and
+    ``path`` only names them.
     """
     source_path = Path(path)
     try:
-        handle = source_path.open(encoding=encoding, errors=errors, newline="")
+        handle = (
+            source_path.open(encoding=encoding, errors=errors, newline="") if data is None
+            else io.TextIOWrapper(io.BytesIO(data), encoding=encoding, errors=errors, newline="")
+        )
     except OSError as exc:
         raise CsvReadError(f"Cannot read '{source_path}': {exc}") from exc
 

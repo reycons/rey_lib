@@ -180,6 +180,9 @@ _CONTENT_OPERATIONS: Final[tuple[str, ...]] = (
     "read_jsonl_records", "write", "append",
 )
 
+#: Those that change the file through a writer that opens the path.
+_WRITING_OPERATIONS: Final[tuple[str, ...]] = ("write", "append")
+
 
 def _governed(operation: Callable[..., Any]) -> Callable[..., Any]:
     """One format's content operation, authorized by the File it is asked of (#3283)."""
@@ -319,14 +322,17 @@ class File:
     def _access(self, operation: str) -> Iterator[None]:
         """Authorize and record one content operation, and again once it has been done.
 
-        A path that leads somewhere else by the end -- a symlink swapped under a
-        format's reader -- is refused, and what was read is not answered.
+        A format's writer opens the path itself, so a link swapped under it would receive
+        the write: only a requester who is not restricted may use one. A path that leads
+        somewhere else by the end is refused too, and what was read is not answered.
 
         Raises:
             AccessRefused: When the requester may not reach this file.
         """
         requester = Requester.current()
         requester.require(self.path, operation)
+        if operation in _WRITING_OPERATIONS:
+            requester.require_person(self.path, operation)
         authorized = self.path.resolve() if requester.restricted else None
         if operation not in self._recorded:
             self._recorded.add(operation)
@@ -345,6 +351,19 @@ class File:
         requester = Requester.current()
         requester.require_person(self.path, operation)
         requester.record(self.path, operation)
+
+    def _authorized_content(self) -> bytes | None:
+        """What a format's reader parses in place of the path, for a restricted requester.
+
+        A reader that opened the path could open another file than the one authorized, and
+        a path swapped and then put back passes the check made afterwards. So the reader is
+        handed the bytes read from the authorized file. None for anyone else, whose reader
+        streams the path.
+
+        Raises:
+            AccessRefused: When what was opened is not the authorized file.
+        """
+        return self._bytes() if Requester.current().restricted else None
 
     def _bytes(self) -> bytes:
         """The whole file, read from the very file that was authorized.

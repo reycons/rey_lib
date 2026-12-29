@@ -220,7 +220,9 @@ class JsonlFile(KeyedFile):
         """
         from rey_lib.files.jsonl import read_jsonl_file
 
-        return [dict(line.record) for line in read_jsonl_file(self.path, encoding=self.encoding)]
+        lines = read_jsonl_file(
+            self.path, encoding=self.encoding, data=self._authorized_content())
+        return [dict(line.record) for line in lines]
 
     def read_jsonl_records(
         self, content: str | None = None, *, max_records: int | None = 250,
@@ -239,6 +241,7 @@ class JsonlFile(KeyedFile):
             content = read_text_file(
                 self.path, encoding=self.encoding,
                 errors=self.settings.get("errors", "strict"),
+                data=self._authorized_content(),
             )
         # Supplied text is already identified as JSONL by its owner (close).
         # Physical messaging contexts retain their original suffix policy.
@@ -316,7 +319,8 @@ class JsonDataFile(KeyedFile):
         """
         from rey_lib.files.json import read_json_file
 
-        return self._rows(read_json_file(self.path, encoding=self.encoding))
+        return self._rows(read_json_file(
+            self.path, encoding=self.encoding, data=self._authorized_content()))
 
     @classmethod
     def _discovered_as(cls, path: Path, encoding: str) -> type[File]:
@@ -424,7 +428,9 @@ class JsonDataFile(KeyedFile):
             return None                 # this object is not retained
 
         try:
-            text = self.path.read_text(encoding=self.encoding)
+            data = self._authorized_content()
+            text = (self.path.read_text(encoding=self.encoding) if data is None
+                    else data.decode(self.encoding))
             top = json.loads(text, object_pairs_hook=_note)
         except OSError as exc:
             raise JsonReadError(

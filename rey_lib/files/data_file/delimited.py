@@ -69,6 +69,7 @@ class DelimitedHeaderFile(DataFile):
             errors=self.settings.get("errors", "replace"),
             delimiter=self.settings.get("delimiter", ","),
             required_header=required, include_all_rows=True,
+            data=self._authorized_content(),
         )
         iterator = stream.rows
         # Start the generator before any validation so its finally owns closure.

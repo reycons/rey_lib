@@ -192,9 +192,17 @@ def read_text_file(
     *,
     encoding: str = "utf-8",
     errors: str = "strict",
+    data: bytes | None = None,
 ) -> str:
-    """Read a text file through the shared file utility boundary."""
-    text = Path(path).read_text(encoding=encoding, errors=errors)
+    """Read a text file through the shared file utility boundary.
+
+    ``data`` is the file's bytes where its File read them; they are decoded with the
+    newline translation a text read applies, and ``path`` only names them.
+    """
+    text = (
+        Path(path).read_text(encoding=encoding, errors=errors) if data is None
+        else data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
+    )
     record_file_operation("read", source_path=str(path))
     return text
 

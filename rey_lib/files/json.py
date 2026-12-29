@@ -176,8 +176,9 @@ def read_json_file(
     *,
     encoding: str = "utf-8",
     expect: type | tuple[type, ...] | None = None,
+    data: bytes | None = None,
 ) -> Any:
-    """Read and decode one JSON file.
+    """Read and decode one JSON file, from ``data`` where its File read it.
 
     The path is reported in any decode failure, so a caller never has to
     reconstruct which file was bad. Reading goes through the shared file
@@ -186,7 +187,7 @@ def read_json_file(
     """
     source_path = Path(path)
     try:
-        text = read_text_file(source_path, encoding=encoding)
+        text = read_text_file(source_path, encoding=encoding, data=data)
     except (OSError, UnicodeError) as exc:
         # Bytes that will not decode are a read failure, not malformed JSON.
         # Reporting them as a syntax error would send a caller looking for a
