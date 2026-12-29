@@ -97,6 +97,8 @@ class AccessGrant:
     #: The user's authorized database roles, as the access token carries them in the
     #: client's database_roles_claim (#1617); empty where none is declared or carried.
     database_roles: tuple[str, ...] = ()
+    #: The Keycloak groups the session's validated ID token stated at sign-in (#3283).
+    groups: tuple[str, ...] = ()
 
 _Built = TypeVar("_Built")
 
@@ -467,7 +469,8 @@ class AuthenticationOwner:
                                access_token=held.grant.access_token,
                                expires_at=held.expires_at, subject=held.subject,
                                database_roles=_database_roles(held.client,
-                                                              held.grant.access_token))
+                                                              held.grant.access_token),
+                               groups=tuple(session.groups))
 
     # -- sessions -------------------------------------------------------------
 

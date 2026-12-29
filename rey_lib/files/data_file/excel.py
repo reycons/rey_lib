@@ -165,10 +165,11 @@ class ExcelDataFile(DataFile):
 
         _logger.debug("Reading worksheet %d of %r", _FIRST_SHEET, self)
         try:
-            return fastexcel.read_excel(self.path).load_sheet(
+            data = self._authorized_content()
+            return fastexcel.read_excel(self.path if data is None else data).load_sheet(
                 _FIRST_SHEET, **options
             )
-        except fastexcel.FastExcelError as exc:
+        except (fastexcel.FastExcelError, OSError) as exc:
             raise DataStructureError(
                 f"Cannot read '{self.path.name}': {exc}"
             ) from exc

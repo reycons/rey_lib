@@ -21,7 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from rey_lib.files.file import File, file_format
+from rey_lib.files.file import File, file_format, writes_the_authorized_file
 from rey_lib.data.errors import DataStructureError
 from rey_lib.files.data_file.base import DataFile, RecordShape
 from rey_lib.logs import AppLogger
@@ -220,7 +220,9 @@ class JsonlFile(KeyedFile):
         """
         from rey_lib.files.jsonl import read_jsonl_file
 
-        return [dict(line.record) for line in read_jsonl_file(self.path, encoding=self.encoding)]
+        lines = read_jsonl_file(
+            self.path, encoding=self.encoding, data=self._authorized_content())
+        return [dict(line.record) for line in lines]
 
     def read_jsonl_records(
         self, content: str | None = None, *, max_records: int | None = 250,
@@ -239,6 +241,7 @@ class JsonlFile(KeyedFile):
             content = read_text_file(
                 self.path, encoding=self.encoding,
                 errors=self.settings.get("errors", "strict"),
+                data=self._authorized_content(),
             )
         # Supplied text is already identified as JSONL by its owner (close).
         # Physical messaging contexts retain their original suffix policy.
@@ -257,6 +260,7 @@ class JsonlFile(KeyedFile):
             records = records[:max_records]
         return content, records
 
+    @writes_the_authorized_file
     def write(self, records: list[dict[str, Any]]) -> int:
         """Write one record per line, through this format's own writer.
 
@@ -268,10 +272,12 @@ class JsonlFile(KeyedFile):
         """
         from rey_lib.files.primitive_file_io import write_jsonl_file
 
-        write_jsonl_file(self.path, records)
+        with self._authorized_target("write") as target:
+            write_jsonl_file(target, records)
         _logger.debug("Wrote %d record(s) to %r", len(records), self)
         return len(records)
 
+    @writes_the_authorized_file
     def append(self, record: dict[str, Any]) -> Path:
         """Add one record to the end of this file, as one JSON line (#1133).
 
@@ -286,7 +292,9 @@ class JsonlFile(KeyedFile):
         """
         from rey_lib.files.primitive_file_io import append_jsonl
 
-        return append_jsonl(self.path, record)
+        with self._authorized_target("append") as target:
+            append_jsonl(target, record)
+        return self.path
 
 
 @file_format("JSON")
@@ -316,7 +324,8 @@ class JsonDataFile(KeyedFile):
         """
         from rey_lib.files.json import read_json_file
 
-        return self._rows(read_json_file(self.path, encoding=self.encoding))
+        return self._rows(read_json_file(
+            self.path, encoding=self.encoding, data=self._authorized_content()))
 
     @classmethod
     def _discovered_as(cls, path: Path, encoding: str) -> type[File]:
@@ -342,6 +351,7 @@ class JsonDataFile(KeyedFile):
             return File
         return cls if shape.holds_records else File
 
+    @writes_the_authorized_file
     def write(self, value: Any) -> int:
         """Write one JSON value to this file as the loader's file target writes it.
 
@@ -364,7 +374,8 @@ class JsonDataFile(KeyedFile):
         from rey_lib.files import primitive_file_io
 
         text = json.dumps(value, default=str, indent=2, sort_keys=True) + "\n"
-        primitive_file_io.atomic_write_text(self.path, text, encoding="utf-8")
+        with self._authorized_target("write") as target:
+            primitive_file_io.atomic_write_text(target, text, encoding="utf-8")
         written = len(value) if isinstance(value, list) else 1
         _logger.debug("Wrote %d record(s) to %r", written, self)
         return written
@@ -424,7 +435,9 @@ class JsonDataFile(KeyedFile):
             return None                 # this object is not retained
 
         try:
-            text = self.path.read_text(encoding=self.encoding)
+            data = self._authorized_content()
+            text = (self.path.read_text(encoding=self.encoding) if data is None
+                    else data.decode(self.encoding))
             top = json.loads(text, object_pairs_hook=_note)
         except OSError as exc:
             raise JsonReadError(
