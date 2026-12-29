@@ -121,6 +121,7 @@ class ReyConnection:
         self._held: dict[int, Any] = {}       # id(operation) -> session in a transaction
         self._queue: list[object] = []        # operations waiting, in order of arrival
         self._checking = False                # one extra is admitted at a time
+        self._closing = False                 # no new operation once close began
 
     def _wake_execution(self) -> None:
         with self._execution_condition:
@@ -207,6 +208,8 @@ class ReyConnection:
                 operation._check_cancelled()
                 self._running += 1
                 return self._held.pop(id(operation))
+            if self._closing:
+                raise DatabaseError("the connection handle is closed")
             self._queue.append(ticket)
         try:
             while True:
@@ -483,6 +486,7 @@ class ReyConnection:
         with self._execution_condition:
             if self._closed:
                 return
+            self._closing = True
             while (self._execution_thread not in (None, threading.get_ident())
                    or self._running > own):
                 self._execution_condition.wait()
