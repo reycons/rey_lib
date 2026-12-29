@@ -611,7 +611,7 @@ class DBAdapter:
         from contextlib import nullcontext
         from rey_lib.db._sqlalchemy import ReyConnection
 
-        with conn.execution() if isinstance(conn, ReyConnection) else nullcontext():
+        with conn.execution(paged=offset is not None) if isinstance(conn, ReyConnection) else nullcontext():
             provider = self._provider_for_conn(conn)
             backend = _backend(provider)
             if offset is not None:

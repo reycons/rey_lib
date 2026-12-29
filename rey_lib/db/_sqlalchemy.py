@@ -128,8 +128,12 @@ class ReyConnection:
             self._execution_condition.notify_all()
 
     @contextmanager
-    def execution(self) -> Iterator[None]:
-        """Give one canonical operation its session until cleanup ends."""
+    def execution(self, paged: bool = False) -> Iterator[None]:
+        """Give one canonical operation its session until cleanup ends.
+
+        A ``paged`` read waits for a session no longer than it waited for one
+        before (#3217 O2); a statement waits as long as it has to.
+        """
         from rey_lib.db.database_query import DatabaseQuery  # noqa: PLC0415
 
         operation = DatabaseQuery._current()
@@ -152,7 +156,7 @@ class ReyConnection:
         taken = False
         session = None
         try:
-            session = self._take(operation)
+            session = self._take(operation, POOL_CHECKOUT_SECONDS if paged else None)
             taken = True
             self._local.scoped, self._local.session = True, session
             if operation is not None:
@@ -193,7 +197,7 @@ class ReyConnection:
                     self._execution_thread = None
                     self._execution_condition.notify_all()
 
-    def _take(self, operation: Any) -> Any:
+    def _take(self, operation: Any, longest: float | None = None) -> Any:
         """The session for one operation: None for the handle's own, else another.
 
         The one its open transaction is on, where it has one. Otherwise, in
@@ -203,6 +207,7 @@ class ReyConnection:
         ticket = object()
         arrived = time.monotonic()
         limit = ""                            # the capacity limit this wait reached
+        deadline = None if longest is None else arrived + longest
         with self._execution_condition:
             if operation is not None and id(operation) in self._held:
                 operation._check_cancelled()
@@ -221,7 +226,7 @@ class ReyConnection:
                     if self._queue[0] is not ticket:
                         if self._extras >= POOL_OPERATION_OVERFLOW:
                             limit = limit or "N1"
-                        self._execution_condition.wait()
+                        self._await_session(deadline)
                         continue
                     if (self._base_owner is None and not self._own_session_held()
                             and self._extras <= POOL_OPERATION_OVERFLOW):
@@ -235,7 +240,7 @@ class ReyConnection:
                     if self._extras >= POOL_OPERATION_OVERFLOW or self._checking:
                         if self._extras >= POOL_OPERATION_OVERFLOW:
                             limit = limit or "N1"
-                        self._execution_condition.wait()
+                        self._await_session(deadline)
                         continue
                     self._extras += 1
                     self._running += 1
@@ -251,7 +256,7 @@ class ReyConnection:
                 limit = "N2"
                 with self._execution_condition:
                     # Refused: wait for room here or on the server, then try again.
-                    self._execution_condition.wait(random.uniform(0.5, 1.5))
+                    self._await_session(deadline, random.uniform(0.5, 1.5))
         finally:
             with self._execution_condition:
                 self._queue.remove(ticket)
@@ -263,6 +268,16 @@ class ReyConnection:
                 AppLogger(__name__).warning(
                     f"connection: an operation waited {waited:.3f} s for a session; "
                     f"limit reached: {limit}")
+
+    def _await_session(self, deadline: float | None, pause: float | None = None) -> None:
+        """Wait to be woken, refusing an operation whose time limit has passed."""
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise DatabaseError(
+                    "no session became free for this paged read within its time limit")
+            pause = left if pause is None else min(pause, left)
+        self._execution_condition.wait(pause)
 
     def _own_session_held(self) -> bool:
         """Whether the handle's own session is held by a cursor or a transaction."""
