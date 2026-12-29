@@ -437,6 +437,20 @@ def _row_count(cursor: Any) -> int | None:
     return None if count < 0 else count
 
 
+def _one_operation(method: Any) -> Any:
+    """Run ``method`` as one operation on its connection's session (#3217)."""
+    from contextlib import nullcontext  # noqa: PLC0415
+    from functools import wraps  # noqa: PLC0415
+
+    @wraps(method)
+    def operation(self: Any, conn: Any, *args: Any, **kwargs: Any) -> Any:
+        scope = getattr(conn, "execution", None)
+        with scope() if scope is not None else nullcontext():
+            return method(self, conn, *args, **kwargs)
+
+    return operation
+
+
 class DBAdapter:
     """
     Dispatch DB operations to the correct backend based on connection config.
@@ -732,12 +746,14 @@ class DBAdapter:
             return False
         return getattr(backend, normalized, None) is not None
 
+    @_one_operation
     def list_catalogs(self, conn: Any) -> list[dict[str, str]]:
         """Return the catalog/database to which ``conn`` is attached."""
         provider = self._require_metadata_capability(conn, "catalogs")
         catalog = str(_backend(provider).get_current_database(conn))
         return [{"name": catalog}]
 
+    @_one_operation
     def list_schemas(self, conn: Any) -> list[dict[str, str]]:
         """Return normalized schemas visible to the current connection."""
         provider = self._require_metadata_capability(conn, "schemas")
@@ -758,6 +774,7 @@ class DBAdapter:
             for name in sorted(name for name in names if name)
         ]
 
+    @_one_operation
     def inspect_database_references(
         self,
         conn: Any,
@@ -794,6 +811,7 @@ class DBAdapter:
             )
         return inspect(conn, schema)
 
+    @_one_operation
     def list_procedures(
         self,
         conn: Any,
@@ -805,6 +823,7 @@ class DBAdapter:
         """
         return self._list_routines(conn, "procedures", schema)
 
+    @_one_operation
     def list_functions(
         self,
         conn: Any,
@@ -834,6 +853,7 @@ class DBAdapter:
         """
         return self._list_routines(conn, "functions", schema)
 
+    @_one_operation
     def get_schema_metadata(
         self, conn: Any, schema: str, *, database_name: str = "",
     ) -> dict[str, Any]:
@@ -959,6 +979,7 @@ class DBAdapter:
     # Function and procedure execution (PostgreSQL control database)
     # ------------------------------------------------------------------
 
+    @_one_operation
     def call_routine(self, conn: Any, call: RoutineCall) -> Any:
         """One normalized routine call, rendered by whichever provider this is (#1689).
 
@@ -1010,6 +1031,7 @@ class DBAdapter:
             conn, catalog, schema, name,
         )
 
+    @_one_operation
     def table_column_catalog(
         self, conn: Any, schema: str, table: str, *, database_name: str = "",
     ) -> list[dict[str, Any]] | None:
@@ -1029,6 +1051,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "table_column_catalog")
         return read(conn, schema, table, database_name=database_name)
 
+    @_one_operation
     def list_database_objects(
         self, conn: Any, database: str | None = None, kinds: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
@@ -1107,6 +1130,7 @@ class DBAdapter:
                 f"DBAdapter: provider '{self._provider_for_conn(conn)}' does not support "
                 f"'{operation}' of '{kind}'.")
 
+    @_one_operation
     def object_native_definition(self, conn: Any, kind: str, parts: dict[str, str]) -> str:
         """One object's definition as the destination database itself supplies it (#3040).
 
@@ -1122,6 +1146,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "object_native_definition")
         return str(read(conn, kind, parts))
 
+    @_one_operation
     def table_exists(self, conn: Any, catalog: str, schema: str, table: str) -> bool:
         """Whether the provider's catalog holds a table of this schema and name.
 
@@ -1133,6 +1158,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "table_exists")
         return bool(read(conn, catalog, schema, table))
 
+    @_one_operation
     def view_native_definition(self, conn: Any, schema: str, view: str) -> str:
         """A view's definition exactly as the destination database supplies it.
 
@@ -1146,6 +1172,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "view_native_definition")
         return str(read(conn, schema, view))
 
+    @_one_operation
     def table_native_definition(self, conn: Any, schema: str, table: str) -> str:
         """The complete table definition the destination database itself supplies.
 
@@ -1158,6 +1185,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "table_native_definition")
         return read(conn, schema, table)
 
+    @_one_operation
     def index_column_catalog(
         self, conn: Any, schema: str, table: str, index: str, *, database_name: str = "",
     ) -> dict[str, Any]:
@@ -1176,6 +1204,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "index_column_catalog")
         return read(conn, schema, table, index, database_name=database_name)
 
+    @_one_operation
     def index_native_definition(self, conn: Any, schema: str, table: str, index: str) -> str:
         """The index definition the destination database itself supplies.
 
@@ -1410,6 +1439,7 @@ class DBAdapter:
         plan = self._require_provider_capability(conn, "replace_rows_plan")
         return plan(conn, table, source, listed)
 
+    @_one_operation
     def constraint_catalog(
         self, conn: Any, schema: str, table: str, name: str, *, database_name: str = "",
     ) -> dict[str, Any]:
@@ -1428,6 +1458,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "constraint_catalog")
         return read(conn, schema, table, name, database_name=database_name)
 
+    @_one_operation
     def constraint_native_definition(
         self, conn: Any, schema: str, table: str, name: str,
     ) -> str:
@@ -1442,6 +1473,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "constraint_native_definition")
         return read(conn, schema, table, name)
 
+    @_one_operation
     def user_type_catalog(self, conn: Any, schema: str, name: str) -> dict[str, Any]:
         """One user-defined type as the provider's catalog states it.
 
@@ -1455,6 +1487,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "user_type_catalog")
         return read(conn, schema, name)
 
+    @_one_operation
     def sequence_catalog(self, conn: Any, schema: str, name: str) -> dict[str, Any]:
         """One sequence as the provider's catalog states it.
 
@@ -1467,6 +1500,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "sequence_catalog")
         return read(conn, schema, name)
 
+    @_one_operation
     def sequence_native_definition(self, conn: Any, schema: str, name: str) -> str:
         """The sequence definition the destination database itself supplies.
 
@@ -1479,6 +1513,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "sequence_native_definition")
         return str(read(conn, schema, name))
 
+    @_one_operation
     def trigger_native_definition(self, conn: Any, schema: str, table: str, name: str) -> str:
         """One trigger's definition as the destination database itself supplies it.
 
@@ -1492,6 +1527,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "trigger_native_definition")
         return str(read(conn, schema, table, name))
 
+    @_one_operation
     def routine_native_definition(
         self, conn: Any, schema: str, name: str, signature: str, kind: str,
     ) -> str:
@@ -1509,6 +1545,7 @@ class DBAdapter:
         read = self._require_provider_capability(conn, "get_routine_definition")
         return str(read(conn, "", schema, name, signature, kind))
 
+    @_one_operation
     def get_table_columns(
         self,
         conn: Any,
@@ -1528,6 +1565,7 @@ class DBAdapter:
         describe = self._require_provider_capability(conn, "get_table_columns")
         return describe(conn, schema, table)
 
+    @_one_operation
     def bulk_insert(
         self,
         conn: Any,
@@ -1566,6 +1604,7 @@ class DBAdapter:
         insert_rows = self._require_provider_capability(conn, "bulk_insert")
         return insert_rows(conn, schema, table, rows, columns)
 
+    @_one_operation
     def insert(self, conn: Any, schema: str, table: str, row: dict[str, Any]) -> Any:
         """The provider's statement inserting one row, and its parameters (#1687).
 
@@ -1577,6 +1616,7 @@ class DBAdapter:
         """
         return self._require_provider_capability(conn, "insert")(conn, schema, table, row)
 
+    @_one_operation
     def update(
         self,
         conn: Any,
@@ -1595,6 +1635,7 @@ class DBAdapter:
             conn, schema, table, values, criteria,
         )
 
+    @_one_operation
     def delete(
         self, conn: Any, schema: str, table: str, criteria: dict[str, Any],
     ) -> int:
@@ -1606,6 +1647,7 @@ class DBAdapter:
         """
         return self._require_provider_capability(conn, "delete")(conn, schema, table, criteria)
 
+    @_one_operation
     def insert_from_path(
         self,
         conn: Any,

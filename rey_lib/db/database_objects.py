@@ -5527,6 +5527,21 @@ def _qualified(adapter: Any, conn: Any, identity: DatabaseObjectIdentity) -> str
     )
 
 
+def _one_operation(method: Any) -> Any:
+    """Run ``method`` as one operation on its connection's session (#3217)."""
+    from contextlib import nullcontext  # noqa: PLC0415
+    from functools import wraps  # noqa: PLC0415
+
+    @wraps(method)
+    def operation(adapter: Any, conn: Any, *args: Any, **kwargs: Any) -> Any:
+        scope = getattr(conn, "execution", None)
+        with scope() if scope is not None else nullcontext():
+            return method(adapter, conn, *args, **kwargs)
+
+    return operation
+
+
+@_one_operation
 def _atomic_call(
     adapter: Any, conn: Any, identity: DatabaseObjectIdentity, statements: str,
     undo: list[str],

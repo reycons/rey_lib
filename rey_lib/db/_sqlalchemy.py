@@ -7,7 +7,10 @@ use while provider implementations use the helpers in this module.
 
 from __future__ import annotations
 
+import random
 import threading
+import time
+import weakref
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -23,6 +26,16 @@ POOL_MAX_OVERFLOW = 0
 #: How long a checkout waits for the bound session before it is refused, so that
 #: a second checkout ends in an error rather than a hang.
 POOL_CHECKOUT_SECONDS = 30.0
+#: PostgreSQL sessions beyond the first, for operations running at once (#3217):
+#: six for one configured connection, and nothing opened in advance.
+POOL_OPERATION_OVERFLOW = 5
+#: How long an operation waits for the session in hand before adding one.
+EXTRA_SESSION_WAIT_SECONDS = 0.05
+#: Server places kept for every process's first sessions; an added session is
+#: admitted only outside them (#3217, plan section 3.2: 36 in ordinary use).
+FIRST_SESSION_RESERVE = 36
+# A wait for a session longer than this leaves one log record (#3217 O3).
+RECORDED_WAIT_SECONDS = 0.25
 
 
 def _has_transaction(session: Any) -> bool:
@@ -76,49 +89,98 @@ class ReyConnection:
     This is deliberately not a new application contract.  It implements the
     connection lifecycle methods existing callers use and retains DBAPI cursor
     access solely for approved vendor-specific fallbacks.
+
+    ONE SESSION FOR EACH OPERATION RUNNING AT ONCE (#3217), PostgreSQL. A slow
+    operation no longer holds up another on the same configured connection:
+    while the handle's own session is in use, the next operation takes one of
+    up to five more, which is ended when it is done. A transaction an operation
+    leaves open stays with that ``DatabaseQuery`` alone. Other providers keep
+    one session and admit one thread at a time.
     """
 
     def __init__(self, provider: str, engine: Any, connection: Any = None) -> None:
         """Own the Engine for life; hold a session only while it is in use (#1309).
 
         ``connection`` is the session the opener verified the configuration
-        with, kept as the one in use until ``release_idle``. Every operation on
-        this handle uses that one session, so nested use never asks the bounded
-        pool for a second.
+        with, kept as the handle's own until ``release_idle``.
         """
         self.provider = provider
         self._engine = engine
-        self._active: Any = connection
+        self._active = connection
         self._open_cursors = 0
         self._closed = False
         self._guard = threading.RLock()
         self._cancel_guard = threading.Lock()
         self._execution_condition = threading.Condition(self._guard)
         self._execution_thread: int | None = None
+        self._concurrent = provider == "postgres"
+        self._local = threading.local()
+        self._base_owner: int | None = None   # thread whose operation has the own session
+        self._running = 0                     # operations under way
+        self._extras = 0                      # sessions beyond the handle's own
+        self._held: dict[int, Any] = {}       # id(operation) -> session in a transaction
+        self._queue: list[object] = []        # operations waiting, in order of arrival
+        self._checking = False                # one extra is admitted at a time
 
     def _wake_execution(self) -> None:
         with self._execution_condition:
             self._execution_condition.notify_all()
 
     @contextmanager
-    def execution(self):
-        """Keep one canonical operation on this shared handle until cleanup ends."""
-        from rey_lib.db.database_query import DatabaseQuery
+    def execution(self) -> Iterator[None]:
+        """Give one canonical operation its session until cleanup ends."""
+        from rey_lib.db.database_query import DatabaseQuery  # noqa: PLC0415
 
         operation = DatabaseQuery._current()
+        if not self._concurrent:
+            with self._serialized(operation):
+                yield
+            return
+        if getattr(self._local, "scoped", False):
+            # Nested work of the same call chain uses the session it already has.
+            try:
+                if operation is not None:
+                    operation._check_cancelled()
+                yield
+            finally:
+                if operation is not None:
+                    operation._release_native()
+            return
+        if operation is not None:
+            operation._bind_wait(self._wake_execution)
+        taken = False
+        session = None
+        try:
+            session = self._take(operation)
+            taken = True
+            self._local.scoped, self._local.session = True, session
+            if operation is not None:
+                operation._check_cancelled()
+            yield
+        finally:
+            self._local.scoped, self._local.session = False, None
+            try:
+                if operation is not None:
+                    operation._release_native()
+            finally:
+                if taken:
+                    self._finish(operation, session)
+
+    @contextmanager
+    def _serialized(self, operation: Any) -> Iterator[None]:
+        """Admit one thread at a time to a provider's one session."""
         thread = threading.get_ident()
         if operation is not None:
             operation._bind_wait(self._wake_execution)
         acquired = False
-        with self._execution_condition:
-            while self._execution_thread not in (None, thread):
-                if operation is not None and operation._cancel_event.is_set():
-                    break
-                self._execution_condition.wait()
-            if self._execution_thread is None:
-                self._execution_thread = thread
-                acquired = True
         try:
+            with self._execution_condition:
+                while (self._execution_thread not in (None, thread)
+                       and not (operation is not None and operation._cancel_event.is_set())):
+                    self._execution_condition.wait()
+                if self._execution_thread is None:
+                    self._execution_thread = thread
+                    acquired = True
             if operation is not None:
                 operation._check_cancelled()
             yield
@@ -130,18 +192,186 @@ class ReyConnection:
                     self._execution_thread = None
                     self._execution_condition.notify_all()
 
+    def _take(self, operation: Any) -> Any:
+        """The session for one operation: None for the handle's own, else another.
+
+        The one its open transaction is on, where it has one. Otherwise, in
+        order of arrival: the handle's own when free, and after a moment's wait
+        for it one more, so that one operation at a time never opens a second.
+        """
+        ticket = object()
+        arrived = time.monotonic()
+        limit = ""                            # the capacity limit this wait reached
+        with self._execution_condition:
+            if operation is not None and id(operation) in self._held:
+                operation._check_cancelled()
+                self._running += 1
+                return self._held.pop(id(operation))
+            self._queue.append(ticket)
+        try:
+            while True:
+                with self._execution_condition:
+                    if operation is not None:
+                        operation._check_cancelled()
+                    if self._closed:
+                        raise DatabaseError("the connection handle is closed")
+                    if self._queue[0] is not ticket:
+                        if self._extras >= POOL_OPERATION_OVERFLOW:
+                            limit = limit or "N1"
+                        self._execution_condition.wait()
+                        continue
+                    if (self._base_owner is None and not self._own_session_held()
+                            and self._extras <= POOL_OPERATION_OVERFLOW):
+                        self._base_owner = threading.get_ident()
+                        self._running += 1
+                        return None
+                    remaining = arrived + EXTRA_SESSION_WAIT_SECONDS - time.monotonic()
+                    if remaining > 0:
+                        self._execution_condition.wait(remaining)
+                        continue
+                    if self._extras >= POOL_OPERATION_OVERFLOW or self._checking:
+                        if self._extras >= POOL_OPERATION_OVERFLOW:
+                            limit = limit or "N1"
+                        self._execution_condition.wait()
+                        continue
+                    self._extras += 1
+                    self._running += 1
+                    self._checking = True
+                try:
+                    session = self._extra_session()
+                finally:
+                    with self._execution_condition:
+                        self._checking = False
+                        self._execution_condition.notify_all()
+                if session is not None:
+                    return session
+                limit = "N2"
+                with self._execution_condition:
+                    # Refused: wait for room here or on the server, then try again.
+                    self._execution_condition.wait(random.uniform(0.5, 1.5))
+        finally:
+            with self._execution_condition:
+                self._queue.remove(ticket)
+                self._execution_condition.notify_all()
+            waited = time.monotonic() - arrived
+            if limit and waited > RECORDED_WAIT_SECONDS:
+                from rey_lib.logs import AppLogger  # noqa: PLC0415
+
+                AppLogger(__name__).warning(
+                    f"connection: an operation waited {waited:.3f} s for a session; "
+                    f"limit reached: {limit}")
+
+    def _own_session_held(self) -> bool:
+        """Whether the handle's own session is held by a cursor or a transaction."""
+        return self._active is not None and (
+            self._open_cursors > 0 or _has_transaction(self._active))
+
+    def _extra_session(self) -> Any:
+        """Open and admit one more session; None where the server has no room."""
+        from sqlalchemy.exc import OperationalError  # noqa: PLC0415
+
+        session = None
+        admitted = False
+        try:
+            session = self._engine.connect()
+            admitted = self._admitted(session)
+        except OperationalError as exc:
+            if not _server_is_full(exc):
+                raise
+        finally:
+            if not admitted:
+                if session is not None:
+                    _end_physically(session)
+                with self._execution_condition:
+                    self._extras -= 1
+                    self._running -= 1
+                    self._execution_condition.notify_all()
+        return session if admitted else None
+
+    def _admitted(self, session: Any) -> bool:
+        """Whether the server still has its reserve with this session counted (#3217 B1)."""
+        dialect = getattr(getattr(self._engine, "dialect", None), "name", "")
+        if dialect != "postgresql":
+            return True
+        from sqlalchemy import Integer, cast, column, func, select, table  # noqa: PLC0415
+
+        def setting(name: str) -> Any:
+            """One server setting as a number; 0 where the server has none."""
+            return cast(func.coalesce(func.current_setting(name, True), "0"), Integer)
+
+        activity = table("pg_stat_activity", column("usename"), column("datid"))
+        counted = select(func.count()).select_from(activity).where(
+            activity.c.usename.is_not(None), activity.c.datid.is_not(None))
+        limit, sessions = session.execute(select(
+            setting("max_connections") - setting("superuser_reserved_connections")
+            - setting("reserved_connections"), counted.scalar_subquery())).one()
+        return int(sessions) <= int(limit) - FIRST_SESSION_RESERVE
+
+    def _finish(self, operation: Any, session: Any) -> None:
+        """Take an operation's session back, or keep it for its open transaction."""
+        extra = session is not None
+        kept = session if extra else self._active
+        retain = operation is not None and kept is not None and _has_transaction(kept)
+        surplus = None
+        with self._execution_condition:
+            self._running -= 1
+            if not extra:
+                self._base_owner = None
+                if retain:
+                    # It is its owner's alone now; the handle takes another.
+                    self._active = None
+                    self._extras += 1
+            if retain:
+                self._held[id(operation)] = kept
+                weakref.finalize(operation, self._owner_ended, id(operation))
+            elif extra:
+                self._extras -= 1
+            elif (self._extras and not self._queue and self._active is not None
+                    and not self._own_session_held()):
+                # Idle beside sessions in use, with nothing waiting for it.
+                surplus, self._active = self._active, None
+            self._execution_condition.notify_all()
+        if extra and not retain:
+            _end_physically(session)
+        if surplus is not None:
+            _end_physically(surplus)
+
+    def _owner_ended(self, key: int) -> None:
+        """A transaction's owner is gone. This runs on any thread: only start the work."""
+        threading.Thread(target=self._abandon, args=(key,), daemon=True).start()
+
+    def _abandon(self, key: int) -> None:
+        """Roll back and end the session of a transaction whose owner has ended."""
+        from rey_lib.logs import AppLogger  # noqa: PLC0415
+
+        with self._execution_condition:
+            session = self._held.pop(key, None)
+        if session is None:
+            return
+        try:
+            session.rollback()
+        finally:
+            _end_physically(session)
+            with self._execution_condition:
+                self._extras -= 1
+                self._execution_condition.notify_all()
+            AppLogger(__name__).warning(
+                "connection: rolled back a transaction whose owner ended")
+
     @contextmanager
-    def cancellation_connection(self):
+    def cancellation_connection(self) -> Iterator["ReyConnection"]:
         """MySQL's authorized, bounded, same-identity query-cancellation session."""
         if self.provider != "mysql":
-            raise UnsupportedDatabaseCapabilityError("An auxiliary cancellation session is MySQL-only.")
+            raise UnsupportedDatabaseCapabilityError(
+                "An auxiliary cancellation session is MySQL-only.")
         with self._cancel_guard:
-            _, create_engine = _sqlalchemy()
+            from sqlalchemy import create_engine  # noqa: PLC0415
+
             # Reuse the established Engine's actual connector (including its
             # governed identity/connect hooks); normal pool bounds stay intact.
-            engine = create_engine(self._engine.url, creator=self._engine.pool._creator,
-                                   pool_size=1, max_overflow=0,
-                                   pool_timeout=POOL_CHECKOUT_SECONDS)
+            engine = create_engine(
+                self._engine.url, creator=self._engine.pool._creator,
+                pool_size=1, max_overflow=0, pool_timeout=POOL_CHECKOUT_SECONDS)
             control = ReyConnection(self.provider, engine)
             try:
                 yield control
@@ -149,71 +379,117 @@ class ReyConnection:
                 control.close()
 
     def _session(self) -> Any:
-        """The session in use, checked out of the Engine's pool on first need."""
+        """The session this call chain works on, checked out on first need."""
+        session = getattr(self._local, "session", None)
+        if session is not None:
+            return session
         with self._execution_condition:
-            while self._execution_thread not in (None, threading.get_ident()):
+            me = threading.get_ident()
+            # Use outside an operation waits for whoever has the handle's own session.
+            while (self._execution_thread not in (None, me)
+                   or self._base_owner not in (None, me)):
                 self._execution_condition.wait()
             if self._closed:
                 raise DatabaseError("the connection handle is closed")
             if self._active is None:
-                self._active = self._engine.connect()
+                self._active = self._first_session()
             return self._active
 
-    def _give_back(self) -> Any:
-        """Return the session in use to the pool when nothing holds it; else None.
+    def _first_session(self) -> Any:
+        """Open the handle's own session, trying again while the server is full (#3217 B3)."""
+        from rey_lib.db.database_query import DatabaseQuery  # noqa: PLC0415
+        from sqlalchemy.exc import OperationalError  # noqa: PLC0415
 
-        Nothing is given back while a cursor is open on it or a transaction has
-        been begun on it: those are the two ways a caller still holds it.
+        operation = DatabaseQuery._current()
+        deadline = time.monotonic() + POOL_CHECKOUT_SECONDS
+        while True:
+            try:
+                return self._engine.connect()
+            except OperationalError as exc:
+                if (not self._concurrent or not _server_is_full(exc)
+                        or time.monotonic() >= deadline):
+                    raise
+            self._execution_condition.wait(random.uniform(0.5, 1.5))
+            if operation is not None:
+                operation._check_cancelled()
+            if self._closed:
+                raise DatabaseError("the connection handle is closed")
+
+    def _borrow(self) -> Any:
+        """A session for a read that needs one to itself (#3217 R10).
+
+        An operation already on an extra session reads on that one: taking a
+        second beside it would pass the ceiling.
+        """
+        session = getattr(self._local, "session", None)
+        return self._engine.connect() if session is None else _Lent(session)
+
+    def _give_back(self) -> Any:
+        """Give the handle's own session back when nothing holds it, answering it; else None.
+
+        Nothing is given back while another thread's operation is on it, a cursor
+        is open on it or a transaction has been begun on it: those are the ways a
+        caller still holds it. An operation with a transaction of its own open
+        may not take a second session beside it.
 
         The session is closed back to the pool inside the guard (#1394): a checkout
         (``_session``) waits on the guard, never on the pool for a session that is
         being given back.
         """
+        from rey_lib.db.database_query import DatabaseQuery  # noqa: PLC0415
+
         with self._guard:
+            operation = DatabaseQuery._current()
+            if operation is not None and id(operation) in self._held:
+                raise DatabaseError(
+                    "this query has a transaction open: commit or roll it back first")
             session = self._active
-            if (self._execution_thread not in (None, threading.get_ident())
-                    or session is None or self._open_cursors > 0 or _has_transaction(session)):
+            if session is None:
+                return None
+            me = threading.get_ident()
+            if (self._execution_thread not in (None, me)
+                    or self._base_owner not in (None, me)
+                    or self._open_cursors or _has_transaction(session)):
                 return None
             self._active = None
             session.close()
-        return session
+            return session
 
     def release_idle(self) -> bool:
         """End the idle physical session, if the handle holds one nobody is using.
 
         Returns True when a session was ended. The Engine stays; the next
-        operation checks a fresh session out. Never ends a session a cursor or
-        a transaction still holds.
+        operation checks a fresh session out. Never ends a session a cursor, a
+        transaction or an operation still holds, and never empties the pool while
+        another session of this handle is in use (#3217).
 
-        The give-back and the dispose are one step under the guard (#1394). A
-        checkout begun inside that step waited the pool's whole checkout bound
-        (30 s) for a session the dispose had already taken; now a checkout either
-        completes before the release or begins after it, on the fresh pool.
-
-        This coordinates checkout with release only. A statement executing on the
-        session (taken through ``core_connection``, used outside the guard) is not
-        tracked as holding it, so releasing while a statement runs is not made safe
-        here (#1394 limitation).
+        The give-back and the dispose are one step under the guard (#1394).
         """
         with self._guard:
             if self._closed or self._give_back() is None:
                 return False
-            self._engine.dispose()
-        return True
+            if not self._extras and self._base_owner is None:
+                self._engine.dispose()
+            return True
 
     def close(self) -> None:
-        if self._closed:
-            return
-        try:
-            with self._execution_condition:
-                while self._execution_thread not in (None, threading.get_ident()):
-                    self._execution_condition.wait()
-                session, self._active = self._active, None
-            if session is not None:
-                session.close()
-        finally:
-            self._engine.dispose()
+        """Wait for running operations, end every session and dispose the Engine."""
+        own = 1 if getattr(self._local, "scoped", False) else 0
+        with self._execution_condition:
+            if self._closed:
+                return
+            while (self._execution_thread not in (None, threading.get_ident())
+                   or self._running > own):
+                self._execution_condition.wait()
+            session, self._active = self._active, None
+            held, self._held = list(self._held.values()), {}
             self._closed = True
+            self._execution_condition.notify_all()
+        for one in held:
+            _end_physically(one)
+        if session is not None:
+            session.close()
+        self._engine.dispose()
 
     def commit(self) -> None:
         self._session().commit()
@@ -229,7 +505,7 @@ class ReyConnection:
         with self._guard:
             cursor = raw_dbapi_connection(self).cursor(*args, **kwargs)
             self._open_cursors += 1
-        return ReyCursor(self, cursor)
+            return ReyCursor(self, cursor)
 
     def _cursor_closed(self) -> None:
         with self._guard:
@@ -242,6 +518,39 @@ class ReyConnection:
         if exc_type is not None:
             self.rollback()
         self.close()
+
+
+class _Lent:
+    """An operation's own session lent to a read; closing it leaves it open."""
+
+    def __init__(self, session: Any) -> None:
+        self._lent = session
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lent, name)
+
+    def close(self) -> None:
+        """The operation ends the session, not the read."""
+
+
+def _overflow(provider: str) -> int:
+    """How many sessions beyond one an Engine of ``provider`` may hold (#3217)."""
+    return POOL_OPERATION_OVERFLOW if provider == "postgres" else POOL_MAX_OVERFLOW
+
+
+def _end_physically(session: Any) -> None:
+    """End a surplus session at the server, not merely return it to the pool."""
+    detach = getattr(session, "detach", None)
+    if detach is not None:
+        detach()
+    session.close()
+
+
+def _server_is_full(exc: Exception) -> bool:
+    """Whether a connect was refused only because the server has no room."""
+    said = str(exc)
+    return "too many clients" in said or "remaining connection slots" in said
+
 
 
 class ReyCursor:
@@ -317,7 +626,7 @@ def open_connection(
         # The bound (#1309): one session per configuration, none beyond it, a
         # bounded wait for it, and a stale pooled session noticed before use.
         pool_size=POOL_SIZE,
-        max_overflow=POOL_MAX_OVERFLOW,
+        max_overflow=_overflow(provider),
         pool_timeout=POOL_CHECKOUT_SECONDS,
         pool_pre_ping=True,
         **({"isolation_level": isolation_level} if isolation_level else {}),
@@ -387,7 +696,7 @@ def own_connection(conn: Any, *, isolation_level: str = "") -> Iterator[Any]:
     from sqlalchemy.exc import TimeoutError as PoolTimeout  # noqa: PLC0415
 
     try:
-        borrowed = conn._engine.connect()
+        borrowed = conn._borrow()
     except PoolTimeout as exc:
         from rey_lib.db.database_query import DatabaseQuery
 
