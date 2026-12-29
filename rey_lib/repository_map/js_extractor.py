@@ -17,6 +17,8 @@ defines it is graph work in INC-004.
 
 from __future__ import annotations
 
+from collections import Counter
+
 from pathlib import Path
 from typing import Any, Callable
 
@@ -276,6 +278,12 @@ def extract_js_symbols(
             )
         )
 
+    for name, node, declaration, kind, qualified in _js_nested_declarations(root):
+        symbols.append(_symbol(
+            recorded_path, node, declaration, name, kind,
+            exported=False, owner=qualified.rpartition(".")[0],
+        ))
+
     symbols.sort(key=lambda symbol: (symbol.source_line, symbol.source_column, symbol.name))
     return SymbolInventory(path=recorded_path, language=language, symbols=tuple(symbols))
 
@@ -524,6 +532,9 @@ def extract_js_parameters(
         parameters.extend(_js_parameters_of(
             recorded_path, statement, name_node, _text(name_node)
         ))
+    for _name, node, declaration, kind, qualified in _js_nested_declarations(root):
+        if kind != SYMBOL_KIND_CLASS:
+            parameters.extend(_js_parameters_of(recorded_path, declaration, node, qualified))
     return parameters
 
 
@@ -570,6 +581,19 @@ def extract_js_class_attributes(
             attribute = _js_class_attribute(
                 recorded_path, member, _text(name_node),
                 owner_line, owner_column, len(attributes),
+            )
+            if attribute is not None:
+                attributes.append(attribute)
+    for _name, _node, declaration, kind, qualified in _js_nested_declarations(root):
+        body = declaration.child_by_field_name("body")
+        if kind != SYMBOL_KIND_CLASS or body is None:
+            continue
+        owner_line, owner_column = _js_owner_position(declaration)
+        for member in body.named_children:
+            if member.type not in _FIELD_MEMBERS:
+                continue
+            attribute = _js_class_attribute(
+                recorded_path, member, qualified, owner_line, owner_column, len(attributes),
             )
             if attribute is not None:
                 attributes.append(attribute)
@@ -1060,7 +1084,7 @@ def _js_returned_facts(value: Node | None) -> tuple[str | None, str | None]:
     return _RETURNED_KINDS.get(value.type, VALUE_KIND_OTHER), None
 
 
-def _js_recorded_bodies(root: Node) -> list[tuple[Node, str]]:
+def _js_top_level_bodies(root: Node) -> list[tuple[Node, str]]:
     """Return the declarations whose insides are recorded, with their names."""
     bodies: list[tuple[Node, str]] = []
     for statement, _exported in _top_level_statements(root):
@@ -1078,6 +1102,61 @@ def _js_recorded_bodies(root: Node) -> list[tuple[Node, str]]:
             continue
         bodies.append((statement, _text(name_node)))
     return bodies
+
+
+
+
+def _js_nested_declarations(root: Node) -> list[tuple[str, Node, Node, str, str]]:
+    """Return each named function, class and method declared inside a callable.
+
+    Each is ``(name, name_node, declaration, symbol_kind, qualified_name)``,
+    named after the declarations enclosing it and, at the top level, the
+    variable holding it; anonymous callables add nothing. One whose owner's name
+    is shared by another symbol of the file is left out:
+    ``code.p_publish_symbol`` refuses a file in which an owner matches two
+    symbols.
+    """
+    named = _CLASS_DECLARATIONS | {"function_declaration", "generator_function_declaration"}
+    statements = [statement for statement, _exported in _top_level_statements(root)]
+    shared = Counter(name for statement in statements for name, *_ in _declarations(statement))
+    for statement in statements:
+        name_node = statement.child_by_field_name("name")
+        if statement.type in _CLASS_DECLARATIONS and name_node is not None:
+            shared.update(f"{_text(name_node)}.{name}" for name, *_ in _methods(statement))
+    shared.update(name for name, *_ in _re_export_names(root))
+    shared.update(name for name, *_ in _global_publications(root))
+    found: list[tuple[str, Node, Node, str, str]] = []
+    pending: list[tuple[Node, str, bool]] = [(root, "", False)]
+    for node, prefix, inside in pending:  # grows as the tree is walked
+        class_name = (node.parent.child_by_field_name("name")
+                      if node.type == "class_body" and node.parent.type in _CLASS_DECLARATIONS
+                      else None)
+        for child in node.named_children:
+            name_node = child.child_by_field_name("name")
+            declared = child.type in named
+            method = class_name is not None and child.type in _METHOD_MEMBERS
+            holder = not prefix and not inside and child.type == "variable_declarator"
+            child_prefix = prefix
+            if name_node is not None and (declared or method
+                                          or holder and name_node.type == "identifier"):
+                own = _text(name_node)
+                child_prefix = f"{prefix}.{own}" if prefix else own
+                if inside and declared:
+                    found.extend((*one, child_prefix) for one in _declarations(child))
+                elif inside and method:
+                    found.append((own, name_node, child, SYMBOL_KIND_METHOD, child_prefix))
+            pending.append((child, child_prefix, inside or child.type in _NESTED_DECLARATIONS))
+    shared.update(full for *_, full in found)
+    return [one for one in found if shared[one[4].rpartition(".")[0]] <= 1]
+
+
+def _js_recorded_bodies(root: Node) -> list[tuple[Node, str]]:
+    """Return the declarations whose insides are recorded, with their names."""
+    return _js_top_level_bodies(root) + [
+        (declaration, qualified)
+        for _name, _node, declaration, kind, qualified in _js_nested_declarations(root)
+        if kind != SYMBOL_KIND_CLASS
+    ]
 
 
 def _js_target_facts(target: Node) -> tuple[str, str | None, str | None, str | None] | None:

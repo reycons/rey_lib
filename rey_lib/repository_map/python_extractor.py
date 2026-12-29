@@ -13,7 +13,8 @@ from __future__ import annotations
 import ast
 import io
 import tokenize
-from collections import deque
+from collections import Counter, deque
+from dataclasses import replace
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -295,27 +296,25 @@ def extract_python_symbols(
 
     # A callable explicitly returned in a literal catalogue has a source identity
     # even when its factory defines it locally. Do not inventory arbitrary locals.
-    known = {(one.source_line, one.source_column) for one in symbols}
-    for node, qualified in _recorded_bodies(tree):
-        if (node.lineno, node.col_offset) in known:
-            continue
+
+    for node, qualified, kind in _nested_declarations(tree):
         owner, _, name = qualified.rpartition(".")
+        is_class = isinstance(node, ast.ClassDef)
         name_line, name_column = _name_position(source_lines, node.lineno, node.col_offset, name)
-        callable_docstring = ast.get_docstring(node, clean=False)
-        if callable_docstring is not None:
-            callable_docstring = "".join(
-                f"\\u{ord(char):04x}" if char == "\x00" or "\ud800" <= char <= "\udfff" else char
-                for char in callable_docstring
-            )
+        nested_docstring = ast.get_docstring(node, clean=False)
+        if nested_docstring is not None:
+            nested_docstring = _escaped(nested_docstring)
         symbols.append(SymbolRecord(
             source_path=recorded_path, source_line=node.lineno, source_column=node.col_offset,
-            name=name, owner=owner, symbol_kind=SYMBOL_KIND_FUNCTION,
+            name=name, owner=owner, symbol_kind=kind,
             end_line=node.end_lineno, end_column=node.end_col_offset,
-            returns_annotation=ast.unparse(node.returns) if node.returns else None,
-            is_generator=_is_generator(node), name_line=name_line, name_column=name_column,
-            docstring=callable_docstring,
+            returns_annotation=None if is_class or not node.returns else ast.unparse(node.returns),
+            is_generator=not is_class and _is_generator(node),
+            name_line=name_line, name_column=name_column,
+            docstring=nested_docstring,
             is_async=isinstance(node, ast.AsyncFunctionDef),
-            decorators=_decorators_of(node, source_text)))
+            decorators=_decorators_of(node, source_text),
+            class_keywords=_class_keywords_of(node, source_text) if is_class else ()))
 
     symbols.sort(key=lambda symbol: (symbol.source_line, symbol.source_column, symbol.name))
     module_docstring = ast.get_docstring(tree, clean=False)
@@ -1051,6 +1050,11 @@ def extract_python_class_attributes(
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             attributes.extend(_class_attributes_of(recorded_path, node))
+    attributes.extend(
+        replace(attribute, owner_qualified_name=qualified)
+        for node, qualified, kind in _nested_declarations(tree) if kind == SYMBOL_KIND_CLASS
+        for attribute in _class_attributes_of(recorded_path, node)
+    )
     return attributes
 
 
@@ -1577,10 +1581,12 @@ def _is_generator(owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     )
 
 
-def _recorded_bodies(
+
+
+def _top_level_bodies(
     tree: ast.Module,
 ) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]:
-    """Return the declarations whose insides are recorded, with their names."""
+    """Return the top-level functions and the methods of top-level classes."""
     bodies: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]] = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1589,14 +1595,47 @@ def _recorded_bodies(
             for member in node.body:
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     bodies.append((member, f"{node.name}.{member.name}"))
-    for owner, qualified in list(bodies):
-        returned = {value.id for node in _own_nodes(owner) if isinstance(node, ast.Return)
-                    and isinstance(node.value, ast.Dict) for value in node.value.values
-                    if isinstance(value, ast.Name)}
-        for child in owner.body:
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name in returned:
-                bodies.append((child, f"{qualified}.{child.name}"))
     return bodies
+
+
+
+
+def _nested_declarations(tree: ast.Module) -> list[tuple[ast.stmt, str, str]]:
+    """Return each function and class declared anywhere inside a callable.
+
+    Each is ``(node, qualified_name, symbol_kind)``, named after every function
+    and class enclosing it. One whose owner's name is shared by another
+    declaration of the file is left out: ``code.p_publish_symbol`` refuses a
+    file in which an owner matches two symbols.
+    """
+    declarations = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    shared = Counter(name for node in tree.body for name, *_ in _declarations(node))
+    shared.update(f"{node.name}.{name}" for node in tree.body if isinstance(node, ast.ClassDef)
+                  for name, *_ in _methods(node))
+    found: list[tuple[ast.stmt, str, str]] = []
+    pending: list[tuple[ast.AST, str, bool, bool]] = [(tree, "", False, False)]
+    for node, prefix, inside, in_class in pending:  # grows as the tree is walked
+        for child in ast.iter_child_nodes(node):
+            if not isinstance(child, declarations):
+                pending.append((child, prefix, inside, in_class))
+                continue
+            name = f"{prefix}.{child.name}" if prefix else child.name
+            is_class = isinstance(child, ast.ClassDef)
+            if inside:
+                kind = (SYMBOL_KIND_CLASS if is_class
+                        else SYMBOL_KIND_METHOD if in_class else SYMBOL_KIND_FUNCTION)
+                found.append((child, name, kind))
+            pending.append((child, name, inside or not is_class, is_class))
+    shared.update(name for _node, name, _kind in found)
+    return [one for one in found if shared[one[1].rpartition(".")[0]] <= 1]
+
+
+def _recorded_bodies(tree: ast.Module) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]:
+    """Return the declarations whose insides are recorded, with their names."""
+    return _top_level_bodies(tree) + [
+        (node, qualified) for node, qualified, kind in _nested_declarations(tree)
+        if kind != SYMBOL_KIND_CLASS
+    ]
 
 
 def _target_facts(target: ast.expr) -> tuple[str, str | None, str | None, str | None] | None:
