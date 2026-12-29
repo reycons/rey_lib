@@ -607,13 +607,33 @@ class ConnectionOwner:
         ConfigError
             When no name is given, the configuration declares none by that
             name, or a governed definition disagrees with the one held.
+        AccessRefused
+            When whoever the work is for is not a person, and the connection
+            neither logs in as them nor declares ``llm`` (#3284).
         """
+        return self._resolved(ctx, name, definition, role=role, requester=_requester(ctx))
+
+    def internal(self, ctx: Any, name: str) -> Connection:
+        """A connection Control needs for its own work, whoever that is for (#3284).
+
+        The one it is reached through, on which it runs its own bound routines and never
+        a requester's statement, and one it only reads the database name of. For Control
+        alone: ``resolve`` refuses the same name to an AI by its definition, as any other.
+        """
+        return self._resolved(ctx, name)
+
+    def _resolved(
+        self, ctx: Any, name: str, definition: Optional[dict[str, Any]] = None,
+        *, role: Optional[str] = None, requester: Any = None,
+    ) -> Connection:
+        """What ``resolve`` answers, refused where ``requester`` is given and may not use it."""
         if not name:
             raise ConfigError("connection: no connection name was given.")
         if definition is not None:
             if role is not None:
                 raise ConfigError("A requested database role applies only to a "
                                   "signed-in-user database connection.")
+            _require_open_to(requester, str(name), definition)
             return self._governed(ctx, str(name), definition)
 
         # Translate BEFORE the cache key is built. The contract above is that
@@ -627,12 +647,15 @@ class ConnectionOwner:
             raise ConfigError(f"connection: '{name}' is reserved for installation internals.")
 
         key = (_config_identity(ctx), str(name))
+        record = definitions.get(str(name))
+        if record is not None:
+            # Asked every time: what is held was built for whoever asked first (#3284).
+            _require_open_to(requester, str(name), record)
         held = self._owned.get(key)
         if held is not None and role is None:
             return held
         identity = _database_identity(ctx)
 
-        record = definitions.get(str(name))
         if record is None:
             # Declared first: the installation's connections (system connections)
             # answer before anything else. Only a name they do not declare is looked
@@ -647,6 +670,7 @@ class ConnectionOwner:
             # The definition was just read; what is held for it is answered only while
             # it was built from that same definition (_held, #1611).
             record, key = defined
+            _require_open_to(requester, str(name), record)
         return self._held(ctx, key, str(name), identity, record, role=role)
 
     def present(self, identity: str, credential: Any) -> None:
@@ -898,10 +922,12 @@ class ConnectionOwner:
         declared and no other usable definition shares it -- an ambiguous name
         resolves to none, so it is listed as none. Each is the same object
         ``resolve`` answers for it, held by this owner; nothing opens until used.
+        What ``resolve`` would refuse whoever the work is for is not listed (#3284).
 
         Raises:
             ConfigError: As ``resolve`` does for a declared connection.
         """
+        requester = _requester(ctx)
         identity = _database_identity(ctx)
         declarations = _connection_definitions(ctx)
         control = getattr(ctx, "control", None)
@@ -913,6 +939,7 @@ class ConnectionOwner:
             name: self.resolve(ctx, name)
             for name, record in declarations.items()
             if name not in internal and (identity or not _requires_signed_in_user(record))
+            and _open_to(requester, record)
         }
         rows = self._visible_definitions(ctx, identity)
         counts: dict[str, int] = {}
@@ -924,6 +951,8 @@ class ConnectionOwner:
                 continue
             record = Connection.record_of(row)
             if not identity and _requires_signed_in_user(record):
+                continue
+            if not _open_to(requester, record):
                 continue
             key = (_config_identity(ctx), f"{_DEFINED_NAMESPACE}:{row['connection_id']}")
             found[name] = self._held(ctx, key, name, identity, record)
@@ -1206,6 +1235,40 @@ def _requires_signed_in_user(record: Any) -> bool:
     return str(kind or "").strip().lower() == SIGNED_IN_USER
 
 
+def _requester(ctx: Any) -> Any:
+    """Who the work done through ``ctx`` is for (#3283)."""
+    from rey_lib.requester import Requester  # noqa: PLC0415 -- logs reaches this module
+
+    return Requester.of(ctx)
+
+
+def _open_to(requester: Any, record: Any) -> bool:
+    """Whether ``requester`` may use the connection ``record`` defines (#3284): the one rule.
+
+    A person, and the installation's own work, may use any. Anyone else uses one that
+    logs in as themselves, where the database decides what they reach, or one its
+    definition declares ``llm``: true and nothing else that merely reads as true.
+    """
+    if requester is None or not requester.restricted or _requires_signed_in_user(record):
+        return True
+    declared = record.get("llm") if isinstance(record, dict) else getattr(record, "llm", None)
+    return declared is True
+
+
+def _require_open_to(requester: Any, name: str, record: Any) -> None:
+    """Refuse, and record, a connection that is not open to ``requester``.
+
+    Raises:
+        AccessRefused: When it is not.
+    """
+    if _open_to(requester, record):
+        return
+    from rey_lib.requester import AccessRefused  # noqa: PLC0415 -- logs reaches this module
+
+    requester.record(f"connection {name}", "connect", allowed=False)
+    raise AccessRefused(f"connection: '{name}' is not open to the identity that asked for it.")
+
+
 def _connection_definitions(ctx: Any) -> dict[str, Any]:
     """Return the configured connection records, keyed by name.
 
@@ -1367,13 +1430,17 @@ def build_connections(ctx: Any) -> dict[str, Connection]:
 
     A connection that must authenticate as the signed-in user (#1578) is not
     built for a context naming no user -- an application starting up, say: it
-    is resolved later, per user, and is never opened another way.
+    is resolved later, per user, and is never opened another way. One not open to
+    whoever the process works for (#3284) is not built either: asking for it is refused
+    where it is asked for, and does not stop the application starting.
     """
+    requester = _requester(ctx)
     identity = _database_identity(ctx)
     return {
         name: _OWNER.resolve(ctx, name)
         for name, record in _connection_definitions(ctx).items()
         if name != "bootstrap" and (identity or not _requires_signed_in_user(record))
+        and _open_to(requester, record)
     }
 
 
