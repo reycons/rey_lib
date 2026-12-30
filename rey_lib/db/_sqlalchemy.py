@@ -48,6 +48,52 @@ _FORGET = ("CLOSE ALL", "SET SESSION AUTHORIZATION DEFAULT", "RESET ALL", "UNLIS
            "DISCARD SEQUENCES")
 
 
+def _admits_nothing_once_expired(
+    session_for: Callable[[Any], Any],
+) -> Callable[[Any], Any]:
+    """Refuse further work on an expired session that an open cursor still holds (#3298).
+
+    The cursor's own work finishes.  An operation already executing, and a transaction
+    already open, are admitted work and are not refused.
+    """
+
+    def admit(handle: Any) -> Any:
+        """The session, unless this call would add work to an expired one."""
+        session = session_for(handle)
+        if (session is handle._active and handle._open_cursors
+                and not getattr(handle._local, "ending", False)
+                and handle._execution_thread is None and _expired(session)
+                and not _has_transaction(session)):
+            raise DatabaseError(
+                "the session's credential has expired; it admits no further work "
+                "until the cursor open on it is closed")
+        return session
+
+    return admit
+
+
+def _retires_once_idle(closed: Callable[[Any], None]) -> Callable[[Any], None]:
+    """End an expired session as soon as the last work holding it completes (#3298)."""
+
+    def retire(handle: Any) -> None:
+        """Run the completion, then retire the session nothing else holds.
+
+        ``commit`` and ``rollback`` finish admitted work, so the session is theirs
+        even once its credential has expired.
+        """
+        ending = getattr(handle._local, "ending", False)
+        handle._local.ending = True
+        try:
+            closed(handle)
+        finally:
+            handle._local.ending = ending
+        with handle._guard:
+            if not handle._open_cursors and handle._execution_thread is None:
+                handle._retire_expired()
+
+    return retire
+
+
 def _has_transaction(session: Any) -> bool:
     """Whether ``session`` holds a transaction on the server.
 
@@ -490,6 +536,7 @@ class ReyConnection:
             finally:
                 control.close()
 
+    @_admits_nothing_once_expired
     def _session(self) -> Any:
         """The session this call chain works on, checked out on first need."""
         session = getattr(self._local, "session", None)
@@ -641,9 +688,11 @@ class ReyConnection:
             session.close()
         self._engine.dispose()
 
+    @_retires_once_idle
     def commit(self) -> None:
         self._session().commit()
 
+    @_retires_once_idle
     def rollback(self) -> None:
         self._session().rollback()
 
@@ -657,6 +706,7 @@ class ReyConnection:
             self._open_cursors += 1
             return ReyCursor(self, cursor)
 
+    @_retires_once_idle
     def _cursor_closed(self) -> None:
         with self._guard:
             self._open_cursors = max(0, self._open_cursors - 1)
