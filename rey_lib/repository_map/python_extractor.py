@@ -13,7 +13,7 @@ from __future__ import annotations
 import ast
 import io
 import tokenize
-from collections import Counter, deque
+from collections import deque
 from dataclasses import replace
 from dataclasses import dataclass
 from pathlib import Path
@@ -273,6 +273,10 @@ def extract_python_symbols(
                     )
                 )
 
+    # A conditional module definition declares its name as a direct one does.
+    declared_names.update(
+        qualified for _node, qualified, _kind in _nested_declarations(tree) if "." not in qualified
+    )
     dunder_all_line, dunder_all_column, dunder_all_end = _dunder_all_location(tree)
     for name in sorted(exported_names - declared_names):
         imported = imported_names.get(name)
@@ -1621,33 +1625,34 @@ def _top_level_bodies(
 
 
 def _nested_declarations(tree: ast.Module) -> list[tuple[ast.stmt, str, str]]:
-    """Return each function and class declared anywhere inside a callable.
+    """Return every def and class the top-level inventory does not already emit.
 
     Each is ``(node, qualified_name, symbol_kind)``, named after every function
-    and class enclosing it. One whose owner's name is shared by another
-    declaration of the file is left out: ``code.p_publish_symbol`` refuses a
-    file in which an owner matches two symbols.
+    and class enclosing it. Definitions sharing a name in one scope keep that
+    name and differ by position; none is left out.
     """
     declarations = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    shared = Counter(name for node in tree.body for name, *_ in _declarations(node))
-    shared.update(f"{node.name}.{name}" for node in tree.body if isinstance(node, ast.ClassDef)
-                  for name, *_ in _methods(node))
+    # Module statements and the methods of module classes are emitted already.
+    emitted = {id(node) for node in tree.body}
+    emitted.update(
+        id(member) for node in tree.body if isinstance(node, ast.ClassDef)
+        for member in node.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
     found: list[tuple[ast.stmt, str, str]] = []
-    pending: list[tuple[ast.AST, str, bool, bool]] = [(tree, "", False, False)]
-    for node, prefix, inside, in_class in pending:  # grows as the tree is walked
+    pending: list[tuple[ast.AST, str, bool]] = [(tree, "", False)]
+    for node, prefix, in_class in pending:  # grows as the tree is walked
         for child in ast.iter_child_nodes(node):
             if not isinstance(child, declarations):
-                pending.append((child, prefix, inside, in_class))
+                pending.append((child, prefix, in_class))
                 continue
             name = f"{prefix}.{child.name}" if prefix else child.name
             is_class = isinstance(child, ast.ClassDef)
-            if inside:
+            if id(child) not in emitted:
                 kind = (SYMBOL_KIND_CLASS if is_class
                         else SYMBOL_KIND_METHOD if in_class else SYMBOL_KIND_FUNCTION)
                 found.append((child, name, kind))
-            pending.append((child, name, inside or not is_class, is_class))
-    shared.update(name for _node, name, _kind in found)
-    return [one for one in found if shared[one[1].rpartition(".")[0]] <= 1]
+            pending.append((child, name, is_class))
+    return found
 
 
 def _recorded_bodies(tree: ast.Module) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]:

@@ -681,13 +681,16 @@ def _js_parameters_of(
         The parameter records.
     """
     formal = declaration.child_by_field_name("parameters")
-    if formal is None:
+    # 'x => x' carries its one parameter in a field of its own.
+    bare = declaration.child_by_field_name("parameter")
+    if formal is None and bare is None:
         return []
     line, column = locating.start_point
 
     records: list[ParameterRecord] = []
     for ordinal, node in enumerate(
-        child for child in formal.named_children if child.type != "comment"
+        [bare] if formal is None
+        else [child for child in formal.named_children if child.type != "comment"]
     ):
         name_node = node.child_by_field_name("pattern") or _js_first_identifier(node)
         if name_node is None:
@@ -834,14 +837,19 @@ def _js_statement_owners(root: Node) -> list[tuple[Node, str]]:
     """The recorded callables, and each class nested in one, with their names."""
     owners: list[tuple[Node, str]] = []
     pending = list(_js_recorded_bodies(root))
+    # A nested class's name is the one its symbol carries, anonymous scopes included.
+    classes = {
+        declaration.id: qualified
+        for _name, _node, declaration, kind, qualified in _js_nested_declarations(root)
+        if kind == SYMBOL_KIND_CLASS
+    }
     while pending:
         owner, qualified_name = pending.pop(0)
         owners.append((owner, qualified_name))
         pending.extend(
-            (node, f"{qualified_name}.{js_text(node.child_by_field_name('name'))}")
+            (node, classes[node.id])
             for node in _own_nodes(owner)
-            if node.type in _OWNED_CLASS_TYPES and node != owner
-            and node.child_by_field_name("name") is not None
+            if node.id in classes and node != owner
         )
     return owners
 
@@ -878,7 +886,9 @@ def _own_nodes(owner: Node) -> list[Node]:
         nodes.append(node)
         if node is not owner and node.type in _NESTED_DECLARATIONS:
             continue
-        if node.type in _OWNED_CLASS_TYPES:
+        if node.type in _OWNED_CLASS_TYPES or (
+            node.type == "class" and _js_binding(node) is not None
+        ):
             stack.extend(reversed(_class_nodes(node, node is owner)))
             continue
         stack.extend(reversed(node.named_children))
@@ -1152,48 +1162,147 @@ def _js_top_level_bodies(root: Node) -> list[tuple[Node, str]]:
 
 
 
-def _js_nested_declarations(root: Node) -> list[tuple[str, Node, Node, str, str]]:
-    """Return each named function, class and method declared inside a callable.
+#: Functions that carry their own name, when they carry one.
+_NAMED_FUNCTIONS = frozenset({"function_declaration", "generator_function_declaration"})
 
-    Each is ``(name, name_node, declaration, symbol_kind, qualified_name)``,
-    named after the declarations enclosing it and, at the top level, the
-    variable holding it; anonymous callables add nothing. One whose owner's name
-    is shared by another symbol of the file is left out:
-    ``code.p_publish_symbol`` refuses a file in which an owner matches two
-    symbols.
+#: Expressions that take the name of what they are bound to.
+_BOUND_EXPRESSIONS = frozenset(
+    {"arrow_function", "function_expression", "generator_function", "class"}
+)
+
+#: Callables and classes: each opens a lexical scope. Methods are added where used.
+_SCOPE_NODES = _BOUND_EXPRESSIONS | _NAMED_FUNCTIONS | frozenset(
+    {"class_declaration", "abstract_class_declaration"}
+)
+
+#: Syntax that may stand between an expression and what binds it.
+_BINDING_WRAPPERS = frozenset({
+    "parenthesized_expression", "as_expression", "satisfies_expression",
+    "non_null_expression", "type_assertion",
+})
+
+#: A class field names its value and is published as an attribute, not a symbol.
+_FIELD_BINDERS = frozenset({"public_field_definition", "field_definition"})
+
+#: Each binding form: its name field, its value field and the static name kinds.
+_BINDER_FIELDS = {
+    "variable_declarator": ("name", "value", frozenset({"identifier"})),
+    "assignment_expression": ("left", "right", frozenset({"identifier"})),
+    "pair": ("key", "value", frozenset({"property_identifier", "string", "number"})),
+    "public_field_definition": (
+        "name", "value",
+        frozenset({"property_identifier", "private_property_identifier", "string"}),
+    ),
+    "field_definition": (
+        "name", "value",
+        frozenset({"property_identifier", "private_property_identifier", "string"}),
+    ),
+}
+
+
+def _js_nested_declarations(root: Node) -> list[tuple[str, Node, Node, str, str]]:
+    """Return every definition the top-level inventory does not already emit.
+
+    Each is ``(name, name_node, declaration, symbol_kind, qualified_name)``. The
+    qualified name is the complete lexical ancestry in dot notation: every
+    enclosing function, method and class, and at module level the variable
+    holding an object or a call. A callable or class with no name contributes
+    ``<anonymous_N>``, where N counts from 1, in source order, the anonymous ones
+    whose nearest enclosing callable or class is the same. Definitions sharing a
+    name in one scope keep that name and differ by position; none is left out.
     """
-    named = _CLASS_DECLARATIONS | {"function_declaration", "generator_function_declaration"}
-    statements = [statement for statement, _exported in _top_level_statements(root)]
-    shared = Counter(name for statement in statements for name, *_ in _declarations(statement))
-    for statement in statements:
-        name_node = statement.child_by_field_name("name")
-        if statement.type in _CLASS_DECLARATIONS and name_node is not None:
-            shared.update(f"{_text(name_node)}.{name}" for name, *_ in _methods(statement))
-    shared.update(name for name, *_ in _re_export_names(root))
-    shared.update(name for name, *_ in _global_publications(root))
+    emitted: set[int] = set()
+    for statement, _exported in _top_level_statements(root):
+        emitted.add(statement.id)
+        if statement.type in _CLASS_DECLARATIONS:
+            body = statement.child_by_field_name("body")
+            emitted.update(
+                member.id for member in (body.named_children if body is not None else ())
+                if member.type in _METHOD_MEMBERS
+            )
+        elif statement.type in _VARIABLE_STATEMENTS:
+            emitted.update(
+                one.id for one in statement.named_children if one.type == "variable_declarator"
+            )
     found: list[tuple[str, Node, Node, str, str]] = []
-    pending: list[tuple[Node, str, bool]] = [(root, "", False)]
-    for node, prefix, inside in pending:  # grows as the tree is walked
-        class_name = (node.parent.child_by_field_name("name")
-                      if node.type == "class_body" and node.parent.type in _CLASS_DECLARATIONS
-                      else None)
-        for child in node.named_children:
-            name_node = child.child_by_field_name("name")
-            declared = child.type in named
-            method = class_name is not None and child.type in _METHOD_MEMBERS
-            holder = not prefix and not inside and child.type == "variable_declarator"
-            child_prefix = prefix
-            if name_node is not None and (declared or method
-                                          or holder and name_node.type == "identifier"):
-                own = _text(name_node)
-                child_prefix = f"{prefix}.{own}" if prefix else own
-                if inside and declared:
-                    found.extend((*one, child_prefix) for one in _declarations(child))
-                elif inside and method:
-                    found.append((own, name_node, child, SYMBOL_KIND_METHOD, child_prefix))
-            pending.append((child, child_prefix, inside or child.type in _NESTED_DECLARATIONS))
-    shared.update(full for *_, full in found)
-    return [one for one in found if shared[one[4].rpartition(".")[0]] <= 1]
+    anonymous: Counter[int] = Counter()
+    # Each entry: the node, its ancestry, and the nearest enclosing callable or class.
+    pending: list[tuple[Node, str, int]] = [(root, "", root.id)]
+    while pending:
+        node, prefix, scope = pending.pop()
+        binding = _js_binding(node)
+        name, name_node, binder, kind = None, None, None, SYMBOL_KIND_FUNCTION
+        opens = node.type in _SCOPE_NODES
+        if node.type in _CLASS_DECLARATIONS or node.type in _NAMED_FUNCTIONS:
+            name_node = node.child_by_field_name("name")
+            name = _text(name_node) if name_node is not None else None
+            if node.type in _CLASS_DECLARATIONS:
+                kind = SYMBOL_KIND_CLASS
+        elif node.type in _METHOD_MEMBERS and node.parent.type in ("class_body", "object"):
+            opens = True
+            name_node = node.child_by_field_name("name")
+            if (name_node is not None and name_node.type != "computed_property_name"
+                    and ("." not in _text(name_node) or node.id in emitted)):
+                name, kind = _text(name_node), SYMBOL_KIND_METHOD
+        elif binding is not None:
+            name, name_node, binder = binding
+            if node.type == "class":
+                kind = SYMBOL_KIND_CLASS
+        segment = name
+        if segment is None and opens:
+            anonymous[scope] += 1
+            segment = f"<anonymous_{anonymous[scope]}>"
+        qualified = f"{prefix}.{segment}" if prefix and segment else segment or prefix
+        if (
+            name is not None
+            and node.id not in emitted
+            # A class field is published as a class attribute, not as a symbol.
+            and (binder is None
+                 or (binder.type not in _FIELD_BINDERS and binder.id not in emitted))
+        ):
+            found.append((name, name_node, node, kind, qualified))
+        if node.type == "variable_declarator" and not prefix and scope == root.id:
+            held = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+            while value is not None and value.type in _BINDING_WRAPPERS:
+                value = value.named_children[0] if value.named_children else None
+            if held is not None and held.type == "identifier" and (
+                value is None or value.type not in _SCOPE_NODES
+            ):
+                qualified = _text(held)
+        inner = node.id if opens else scope
+        pending.extend((child, qualified, inner) for child in reversed(node.named_children))
+    return found
+
+
+def _js_binding(node: Node) -> tuple[str, Node, Node] | None:
+    """Return what a function or class expression is bound to, or ``None``.
+
+    Bound means the initializer of a variable, the value assigned to a plain
+    identifier, or the value of a statically named property or class field. The
+    answer is ``(name, name_node, binding_node)``.
+    """
+    if node.type not in _BOUND_EXPRESSIONS:
+        return None
+    held = node
+    while held.parent is not None and held.parent.type in _BINDING_WRAPPERS:
+        held = held.parent
+    binder = held.parent
+    if binder is None or binder.type not in _BINDER_FIELDS:
+        return None
+    name_field, value_field, name_types = _BINDER_FIELDS[binder.type]
+    if binder.child_by_field_name(value_field) != held:
+        return None
+    name_node = binder.child_by_field_name(name_field)
+    if name_node is None:
+        name_node = binder.child_by_field_name("property")
+    if name_node is None or name_node.type not in name_types:
+        return None
+    name = _text(name_node)
+    if name_node.type == "string":
+        name = name[1:-1]
+    # A segment holds no dot, so such a key names nothing.
+    return (name, name_node, binder) if name and "." not in name else None
 
 
 def _js_recorded_bodies(root: Node) -> list[tuple[Node, str]]:
@@ -1370,7 +1479,8 @@ def _js_owner_position(owner: Node) -> tuple[int, int]:
     The symbol inventory locates a declaration at its *name*, so the owner
     reference has to use the same point or it would not join.
     """
-    name_node = owner.child_by_field_name("name")
+    binding = _js_binding(owner)
+    name_node = binding[1] if binding is not None else owner.child_by_field_name("name")
     line, column = (name_node or owner).start_point
     return line + 1, column
 
@@ -1549,6 +1659,12 @@ def _js_jsdoc(declaration: Node) -> str | None:
         The ``/** ... */`` comment text, delimiters included, where one ends on
         the row before the declaration's first row; otherwise None.
     """
+    binding = _js_binding(declaration)
+    if binding is not None:
+        # The block sits above the whole binding statement.
+        declaration = binding[2]
+        if declaration.type in ("variable_declarator", "assignment_expression"):
+            declaration = declaration.parent
     first_row = _js_first_row(declaration)
     outer = _js_outer(declaration)
     # Class-member decorators are siblings of the member, and an ordinary
@@ -1608,6 +1724,10 @@ def extract_js_comments(
             declaration.type in _DECLARATION_KINDS
             or declaration.type in _METHOD_MEMBERS
             or declaration.type == "variable_declarator"
+            or (declaration.type == "pair"
+                and _js_binding(declaration.child_by_field_name("value")) is not None)
+            or (declaration.type == "assignment_expression"
+                and _js_binding(declaration.child_by_field_name("right")) is not None)
         ):
             declaration = declaration.parent
         first_row = _js_first_row(declaration) if declaration is not None else point[0]
@@ -1697,6 +1817,19 @@ def _js_comment_member_facts(root: Node) -> list[tuple[int, int, int, str, int, 
                     facts.extend(_js_parameter_facts(member, member_name))
             continue
         facts.extend(_js_parameter_facts(statement, name_node))
+    for _name, name_node, declaration, kind, _qualified in _js_nested_declarations(root):
+        if kind != SYMBOL_KIND_CLASS:
+            facts.extend(_js_parameter_facts(declaration, name_node))
+            continue
+        body = declaration.child_by_field_name("body")
+        owner_line, owner_column = _js_owner_position(declaration)
+        for member in (body.named_children if body is not None else ()):
+            member_name = (member.child_by_field_name("name")
+                           or member.child_by_field_name("property"))
+            if member.type in _FIELD_BINDERS and member_name is not None:
+                facts.append((_js_first_row(member) + 1, member.start_point[0] + 1,
+                              member.start_point[1], "class_attribute",
+                              owner_line, owner_column, _text(member_name)))
     return facts
 
 
@@ -1714,7 +1847,9 @@ def _js_parameter_facts(
         Facts in the shape ``_js_comment_member_facts`` returns.
     """
     formal = declaration.child_by_field_name("parameters")
-    if formal is None:
+    # 'x => x' carries its one parameter in a field of its own.
+    bare = declaration.child_by_field_name("parameter")
+    if formal is None and bare is None:
         return []
     line, column = locating.start_point
     facts = []

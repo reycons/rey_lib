@@ -441,6 +441,20 @@ class JavaScriptFlow(FlowGraph):
             self.reasons.add(kind)
         if kind in ("arrow_function", "function_expression", "generator_function"):
             return after  # defining a function does not execute its body
+        if kind == "method_definition":
+            # The body is the method's own flow; a computed name is evaluated here.
+            name = node.child_by_field_name("name")
+            if name is not None and name.type == "computed_property_name":
+                return self.expression(name, after, targets, ctx)
+            return after
+        if kind == "class":
+            # Heritage and decorators run here. The body belongs to the class.
+            self.reasons.add("class expression evaluation")
+            result = after
+            for child in reversed(node.named_children):
+                if child.type != "class_body":
+                    result = self.expression(child, result, targets, ctx)
+            return result
         if kind in ("ternary_expression", "conditional_expression"):
             yes = self.expression(node.child_by_field_name("consequence"), after, targets, ctx)
             no = self.expression(node.child_by_field_name("alternative"), after, targets, ctx)
