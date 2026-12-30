@@ -38,7 +38,6 @@ from rey_lib.config.operation_contract import settings_shape, settings_variant
 from rey_lib.config.registration import REGISTRATION_GROUP, discover_registrations
 from rey_lib.errors.error_utils import ConfigError
 from rey_lib.logs import AppLogger
-from rey_lib.requester import Requester
 
 if TYPE_CHECKING:
     from rey_lib.workflow.engine import StepResult
@@ -1366,10 +1365,7 @@ class Application:
             _log.debug(_REFUSED, self.name, "no_path_context", path)
             raise ConfigError(f"application '{self.name}' holds no path context.")
         try:
-            location = self.paths.authorize(path)
-            # And within what whoever this process works for may reach (#3283).
-            Requester.current().require(location, "application_io")
-            return location
+            return self.paths.authorize(path)
         except ConfigError:
             _log.debug(_REFUSED, self.name, "not_authorized", path)
             raise

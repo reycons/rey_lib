@@ -100,7 +100,6 @@ def read_jsonl_file(
     filters: Mapping[str, Any] | None = None,
     fields: Sequence[str] | None = None,
     encoding: str = "utf-8",
-    data: bytes | None = None,
 ) -> list[JsonlRecord]:
     """
     Read a JSONL file strictly, in physical file order.
@@ -126,8 +125,6 @@ def read_jsonl_file(
         Omitted entirely, the complete parsed object is returned.
     encoding : str
         Text encoding the file is decoded with.
-    data : bytes | None
-        The file's bytes where its File read them; ``path`` then only names them.
 
     Returns
     -------
@@ -147,7 +144,7 @@ def read_jsonl_file(
     projection = _validated_fields(fields)
 
     records: list[JsonlRecord] = []
-    for line_number, parsed in _iter_jsonl_objects(file_path, encoding=encoding, data=data):
+    for line_number, parsed in _iter_jsonl_objects(file_path, encoding=encoding):
         if not _matches(parsed, selected):
             continue
         records.append(
@@ -205,28 +202,22 @@ def search_jsonl_file(
 
 
 def _iter_jsonl_objects(
-    file_path: Path, *, encoding: str = "utf-8", data: bytes | None = None
+    file_path: Path, *, encoding: str = "utf-8"
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Yield strict JSON objects with their physical one-based line numbers."""
-    if data is not None:
-        text = data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
-        yield from _parsed_lines(file_path, text.split("\n"))
-        return
     try:
         with Path(file_path).expanduser().open(encoding=encoding) as handle:
             # Iterating the handle streams the file, so the complete raw
             # content is never held in memory at once.
-            yield from _parsed_lines(file_path, handle)
+            for line_number, line in enumerate(handle, start=1):
+                if not line.strip():
+                    continue
+                yield (
+                    line_number,
+                    _parse_line(file_path, line_number, line),
+                )
     except OSError as exc:
         raise JsonlReadError(f"Cannot read JSONL file '{file_path}': {exc}") from exc
-
-
-def _parsed_lines(file_path: Path, lines: Any) -> Iterator[tuple[int, dict[str, Any]]]:
-    """Each nonblank line's object with its physical line number."""
-    for line_number, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        yield line_number, _parse_line(file_path, line_number, line)
 
 
 def _validated_path(path: Path | str) -> Path:

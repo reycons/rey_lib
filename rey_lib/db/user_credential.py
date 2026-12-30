@@ -43,20 +43,17 @@ class UserCredential:
         database_roles: The user's authorized database roles, as Keycloak assigned
             them (#1617): the role a signed-in connection logs in as. Empty where
             none was carried.
-        groups: The Keycloak groups of the validated sign-in (#3283): what says whether
-            the user is a person. Empty where none was carried, which says nobody is.
 
     Raises:
         ConfigError: When the issuer, client or token is empty.
     """
 
     __slots__ = ("_login", "_issuer", "_client_id", "_token", "_expires_at", "_subject",
-                 "_database_roles", "_groups")
+                 "_database_roles")
 
     def __init__(self, *, login: str, issuer: str, client_id: str, token: str,
                  expires_at: float, subject: str = "",
-                 database_roles: tuple[str, ...] = (),
-                 groups: tuple[str, ...] = ()) -> None:
+                 database_roles: tuple[str, ...] = ()) -> None:
         if not issuer or not client_id or not token:
             raise ConfigError("A user credential needs an issuer, a client and a token.")
         self._login = str(login)
@@ -66,7 +63,6 @@ class UserCredential:
         self._expires_at = float(expires_at)
         self._subject = str(subject or "")
         self._database_roles = tuple(str(role) for role in database_roles if role)
-        self._groups = frozenset(str(group) for group in groups if group)
 
     def __repr__(self) -> str:
         return f"<UserCredential login={self._login}>"
@@ -96,10 +92,6 @@ class UserCredential:
         """The user's authorized database roles, as Keycloak assigned them (#1617)."""
         return self._database_roles
 
-    def is_member_of(self, group: str) -> bool:
-        """Whether the validated sign-in stated membership of ``group`` (#3283)."""
-        return group in self._groups
-
     @property
     def expires_at(self) -> float:
         """When the token expires, in seconds since the epoch."""
@@ -125,8 +117,7 @@ class UserCredential:
         """
         return {"login": self._login, "issuer": self._issuer, "client_id": self._client_id,
                 "token": self._token, "expires_at": self._expires_at,
-                "subject": self._subject, "database_roles": list(self._database_roles),
-                "groups": sorted(self._groups)}
+                "subject": self._subject, "database_roles": list(self._database_roles)}
 
     @classmethod
     def from_channel_form(cls, form: Any) -> "UserCredential":
@@ -142,5 +133,4 @@ class UserCredential:
                    token=str(form.get("token") or ""),
                    expires_at=float(form.get("expires_at") or 0),
                    subject=str(form.get("subject") or ""),
-                   database_roles=tuple(str(role) for role in (form.get("database_roles") or ())),
-                   groups=tuple(str(group) for group in (form.get("groups") or ())))
+                   database_roles=tuple(str(role) for role in (form.get("database_roles") or ())))

@@ -99,7 +99,6 @@ class DelimitedNoHeaderFile(DataFile):
                 errors="replace",
                 delimiter=delimiter,
                 include_all_rows=True,
-                data=self._authorized_content(),
             )
             return [
                 list(row.fields)

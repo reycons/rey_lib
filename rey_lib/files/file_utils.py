@@ -29,7 +29,6 @@ from typing import Any, Iterable, Iterator, Optional
 from rey_lib.encryption import sha256_file
 from rey_lib.logs import AppLogger, log_run_record, record_file_operation
 from rey_lib.errors.error_utils import ConfigError
-from rey_lib.requester import Requester
 
 __all__ = [
     "bounded_text_preview",
@@ -68,21 +67,6 @@ _logger = AppLogger(__name__)
 # Public API
 # ---------------------------------------------------------------------------
 
-def _listed(folder: Path | str) -> Path:
-    """The folder an enumeration below is about to list, for a requester who may (#3283).
-
-    Every enumeration this module offers takes its folder from here, so a caller has no
-    check to remember and a refused folder does not say what, or whether anything, is in it.
-
-    Raises:
-        AccessRefused: When the process's requester may not reach the folder.
-    """
-    requester = Requester.current()
-    requester.require(folder, "list")
-    requester.record(folder, "list")
-    return Path(folder)
-
-
 def input_files(
     folder: Path,
     pattern: str | Iterable[str],
@@ -109,7 +93,7 @@ def input_files(
         Sorted list of matching file paths. Empty list if folder does
         not exist or no files match.
     """
-    folder = _listed(folder)
+    folder = Path(folder)
     if not folder.exists():
         _logger.debug("input_files: folder does not exist: %s", folder)
         return []
@@ -128,7 +112,7 @@ def visible_files(
     recursive: bool = True,
 ) -> list[Path]:
     """Return non-hidden files in ``folder`` matching one or more glob patterns."""
-    root = _listed(folder)
+    root = Path(folder)
     if not root.exists():
         _logger.debug("visible_files: folder does not exist: %s", root)
         return []
@@ -147,7 +131,7 @@ def input_tree_files(
     skip_suffixes: Iterable[str] = (".yaml", ".yml"),
 ) -> list[Path]:
     """Return non-hidden input files recursively under ``folder``."""
-    root = _listed(folder)
+    root = Path(folder)
     if not root.exists():
         _logger.debug("input_tree_files: folder does not exist: %s", root)
         return []
@@ -177,7 +161,7 @@ def matched_tree_files(
 
 def find_named_files(folder: Path, filename: str) -> list[Path]:
     """Return recursive non-hidden files with the exact filename."""
-    root = _listed(folder)
+    root = Path(folder)
     if not root.exists():
         _logger.debug("find_named_files: folder does not exist: %s", root)
         return []
@@ -192,17 +176,9 @@ def read_text_file(
     *,
     encoding: str = "utf-8",
     errors: str = "strict",
-    data: bytes | None = None,
 ) -> str:
-    """Read a text file through the shared file utility boundary.
-
-    ``data`` is the file's bytes where its File read them; they are decoded with the
-    newline translation a text read applies, and ``path`` only names them.
-    """
-    text = (
-        Path(path).read_text(encoding=encoding, errors=errors) if data is None
-        else data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
-    )
+    """Read a text file through the shared file utility boundary."""
+    text = Path(path).read_text(encoding=encoding, errors=errors)
     record_file_operation("read", source_path=str(path))
     return text
 
@@ -318,7 +294,7 @@ def visible_children(folder: Path, *, order_by: str = "name") -> list[Path]:
     """
     if order_by not in ("name", "modified_desc"):
         raise ValueError("Folder order must be name or modified_desc.")
-    directory = _listed(folder)
+    directory = Path(folder)
     if not directory.is_dir():
         _logger.debug("visible_children: not a directory: %s", directory)
         return []
@@ -335,12 +311,10 @@ def bounded_text_preview(
     max_bytes: int,
     *,
     encoding: str = "utf-8",
-    data: bytes | None = None,
 ) -> dict[str, Any]:
-    """Return a bounded text preview for one file, from ``data`` where its File read it."""
+    """Return a bounded text preview for one file."""
     file_path = Path(path)
-    if data is None:
-        data = file_path.read_bytes()
+    data = file_path.read_bytes()
     truncated = len(data) > max_bytes
     content = data[:max_bytes].decode(encoding, errors="replace")
 

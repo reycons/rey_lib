@@ -75,10 +75,6 @@ __all__ = [
     "write_jsonl_file",
     "atomic_write_text",
     "atomic_write_bytes",
-    "private_staging",
-    "open_directory",
-    "replace_in_directory",
-    "append_in_directory",
 ]
 
 
@@ -537,62 +533,6 @@ def durable_write_bytes(
     tier would otherwise be told its data is safe when it is not.
     """
     return _tiered_write(path, data, _TIER_MAXIMUM, create_parents)
-
-
-def private_staging() -> tempfile.TemporaryDirectory[str]:
-    """A directory only this user can reach, removed with what it holds."""
-    return tempfile.TemporaryDirectory()
-
-
-def open_directory(path: Path) -> int:
-    """Open the directory at the absolute ``path``, following no link on the way.
-
-    Missing directories are created, each inside the one already open. The caller
-    closes the descriptor returned.
-
-    Raises:
-        OSError: When a part of the path is a link or not a directory.
-    """
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    held = os.open(path.anchor, flags)
-    try:
-        for part in path.parts[1:]:
-            try:
-                below = os.open(part, flags, dir_fd=held)
-            except FileNotFoundError:
-                os.mkdir(part, dir_fd=held)
-                below = os.open(part, flags, dir_fd=held)
-            os.close(held)
-            held = below
-    except BaseException:
-        os.close(held)
-        raise
-    return held
-
-
-def replace_in_directory(directory: int, name: str, data: bytes) -> None:
-    """Atomically replace ``name`` inside the open ``directory``; a link there is replaced."""
-    staged = f".{name}.{os.urandom(8).hex()}.tmp"
-    descriptor = os.open(
-        staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
-        os.replace(staged, name, src_dir_fd=directory, dst_dir_fd=directory)
-    except BaseException:
-        os.unlink(staged, dir_fd=directory)
-        raise
-
-
-def append_in_directory(directory: int, name: str, data: bytes) -> None:
-    """Append to ``name`` inside the open ``directory``.
-
-    Raises:
-        OSError: When ``name`` is a link.
-    """
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
-    with os.fdopen(os.open(name, flags, 0o666, dir_fd=directory), "ab") as handle:
-        handle.write(data)
 
 
 def _atomic_write(target: Path, data: bytes) -> Path:
