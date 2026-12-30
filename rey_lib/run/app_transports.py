@@ -107,6 +107,7 @@ class AppTransport:
         # it ended, and everything it emitted has been pushed.
         self._on_end = on_end
         self._pumping = 0
+        self._let_go = False
         self._guard = threading.Lock()
         self._app: Any = app
         #: The application this transport's context launched, by name (#1325): who a
@@ -267,9 +268,18 @@ class AppTransport:
         """
         if self._app is None:
             return
-        self._app.close()
+        released = self._app.close()
         if closed is not None:
             closed()
+        if released is False:
+            # Let go while still working (#3186): the pumps are not joined. They
+            # keep draining, and the last one to end closes again.
+            with self._guard:
+                self._let_go = True
+                over = bool(self._pumps) and self._pumping == 0
+            if over:
+                self._app.close()
+            return
         requester = requested_by if requested_by is not None else threading.current_thread()
         with self._guard:
             pumps = list(self._pumps)
@@ -290,6 +300,7 @@ class AppTransport:
             with self._guard:
                 self._pumping -= 1
                 last = self._pumping == 0
+                let_go = last and self._let_go
                 followed = list(self._following.items()) if last else []
                 if last:
                     self._following.clear()
@@ -299,6 +310,13 @@ class AppTransport:
                           "request_id": request_id, REQUEST_END: True})
             if last and self._on_end is not None:
                 self._on_end()
+            if let_go:
+                try:
+                    self._app.close()
+                except Exception as exc:  # noqa: BLE001 -- the pump thread's boundary
+                    error = AppError("An application that was let go could not be closed.")
+                    error.__cause__ = exc
+                    error.report("application transport close", source=__name__)
 
     def _push(self, message: dict[str, Any]) -> None:
         """Route or answer one message, or tell every subscriber.

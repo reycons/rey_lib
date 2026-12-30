@@ -248,6 +248,11 @@ class LaunchedApp(Execution):
         self._process: Any = None
         #: Whether close has released this launch's process transport (#1168).
         self._released = False
+        # Whether the application reports work that must finish, how often it
+        # has, and whether close let it go while it did (#3186).
+        self._working = False
+        self._works = 0
+        self._let_go = False
         #: The signed-in user's credential carried to the application (#1578): the
         #: message waiting for the hello, the call that stops the carrying, and the
         #: lock that orders a message against the attachment.
@@ -381,6 +386,12 @@ class LaunchedApp(Execution):
         self._mark("connected")
         self._connected.put(True)
         while (message := await channel.receive()) is not None:
+            if isinstance(message, dict) and set(message) == {"working"}:
+                # For this launcher alone, never its subscribers (#3186).
+                if message["working"]:
+                    self._works += 1
+                self._working = bool(message["working"])
+                continue
             self._mark("event")
             self._events.put(message)
         self._mark("channel closed")
@@ -544,7 +555,7 @@ class LaunchedApp(Execution):
 
         self._uncarry = connection_owner().watch(identity, carry)
 
-    def close(self) -> None:
+    def close(self) -> bool:
         """End the application, then release the loop.
 
         An application that has attached and is still running is asked to close
@@ -552,6 +563,13 @@ class LaunchedApp(Execution):
         own; one that has not ended by then, or never attached, is stopped, and
         killed if it has not ended ``_KILL_GRACE_SECONDS`` after that. One
         that has already ended is not asked, nor is one whose channel has ended.
+
+        An application that reported work that must finish, when it was asked or
+        during the grace, is not stopped or killed (#3186). This answers False and
+        releases nothing; a later close waits for its exit and releases.
+
+        Returns:
+            False when the application was let go while still working, else True.
         """
         if self._uncarry is not None:
             self._uncarry()
@@ -561,8 +579,13 @@ class LaunchedApp(Execution):
             # launch that failed settled itself; one never launched is settled here.
             if self._loop is None and self.status not in self.TERMINAL:
                 self.finish(self.NOT_RUN, detail="The application was never launched.")
-            return
+            return True
+        let_go = False
         try:
+            if self._let_go:
+                # Let go before: settled from the real exit, never stopped.
+                self.wait()
+            works, working = self._works, self._working
             if self._channel is not None and self.exit_code is None:
                 try:
                     self.send({"command": "close"})
@@ -576,6 +599,12 @@ class LaunchedApp(Execution):
                     except TimeoutError:
                         # It did not end when asked; it is stopped below.
                         pass
+            if self.exit_code is None and (working or self._works > works):
+                # Work that must finish was reported when the application was
+                # asked, or since: it is neither stopped nor killed (#3186).
+                self._let_go = let_go = True
+                self._mark("let go while working")
+                return False
             self.stop()
             if self.exit_code is None:
                 # SIGTERM is cooperative where its application declared a termination
@@ -594,29 +623,33 @@ class LaunchedApp(Execution):
                     self._attachment.cancel()
                 self.wait()
         finally:
-            # What this launch owns is released whatever its settlement did: a settlement
-            # that could not be persisted is raised as it was, uncommitted, and leaves no
-            # transport or loop behind.
-            if not self._released:
-                # The process has ended; its Process releases it on this loop now, not by a
-                # collector after the loop is gone, and whatever still writes to its output
-                # keeps a reader (#1168). This execution keeps its flag only to order its
-                # own lifecycle: a second close makes no call through the closed loop.
-                self._released = True
-                # Output a descendant still holds open is not waited for: the reader is
-                # cancelled, which is not a read failure.
-                self._output_reader.cancel()
-                self._loop.call(self._process.close)
-            self._loop.close()
-            # Its channel is over with the loop, whatever launched it: whatever reads its
-            # events is told so, attached or never, and whatever waits for it to attach
-            # is told it never will (#1175). Said again where it was already said.
-            self._events.put(None)
-            try:
-                self._connected.put_nowait(False)
-            except queue.Full:
-                # It had already attached, or been refused: that answer stands.
-                pass
+            # An application let go is still running: it keeps its loop and its
+            # output reader, and a later close releases them (#3186).
+            if not let_go:
+                # What this launch owns is released whatever its settlement did: a settlement
+                # that could not be persisted is raised as it was, uncommitted, and leaves no
+                # transport or loop behind.
+                if not self._released:
+                    # The process has ended; its Process releases it on this loop now, not by a
+                    # collector after the loop is gone, and whatever still writes to its output
+                    # keeps a reader (#1168). This execution keeps its flag only to order its
+                    # own lifecycle: a second close makes no call through the closed loop.
+                    self._released = True
+                    # Output a descendant still holds open is not waited for: the reader is
+                    # cancelled, which is not a read failure.
+                    self._output_reader.cancel()
+                    self._loop.call(self._process.close)
+                self._loop.close()
+                # Its channel is over with the loop, whatever launched it: whatever reads its
+                # events is told so, attached or never, and whatever waits for it to attach
+                # is told it never will (#1175). Said again where it was already said.
+                self._events.put(None)
+                try:
+                    self._connected.put_nowait(False)
+                except queue.Full:
+                    # It had already attached, or been refused: that answer stands.
+                    pass
+        return True
 
     def process_finished(self, exit_code: Optional[int]) -> None:
         """Settle this execution from the process's observed end.
@@ -711,6 +744,9 @@ class AttachedApp:
         # request_id: where commands() hands each answer when it arrives.
         self._pending: dict[str, queue.Queue[Optional[dict[str, Any]]]] = {}
         self._waiting = threading.Lock()
+        # The work that must finish before this application is ended (#3186).
+        self._unfinished_work = 0
+        self._counting = threading.Lock()
 
     def commands(self) -> Iterator[dict[str, Any]]:
         """The launcher's commands, in order, until it closes the channel.
@@ -916,6 +952,39 @@ class AttachedApp:
                 raise StateError("the channel is closing or closed; nothing more can be emitted.")
             self._sends = [one for one in self._sends if not one.done()]
             self._sends.append(self._loop.start(self._send_projections, value))
+
+    def finishes(self, work: Any) -> Any:
+        """Count ``work`` as work that must finish before this application is ended.
+
+        The launcher is told when the first such work starts and when the last one
+        ends, however it ends (#3186). It is told on this channel, never through
+        a hosted object, which may be released while its work is still running.
+
+        Args:
+            work: The future of the work.
+
+        Returns:
+            ``work`` itself.
+        """
+        with self._counting:
+            self._unfinished_work += 1
+            if self._unfinished_work == 1:
+                self._say_working(True)
+        work.add_done_callback(self._work_ended)
+        return work
+
+    def _work_ended(self, _work: Any) -> None:
+        with self._counting:
+            self._unfinished_work -= 1
+            if self._unfinished_work == 0:
+                self._say_working(False)
+
+    def _say_working(self, working: bool) -> None:
+        try:
+            self.emit({"working": working})
+        except StateError:
+            # The channel is closing: there is no one left to tell.
+            pass
 
     async def _send_projections(self, value: Optional[dict[str, Any]] = None) -> None:
         """Queue one message and write what waits: one writer, in order (#2132, #3174).
