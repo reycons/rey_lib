@@ -1226,10 +1226,11 @@ def _js_nested_declarations(root: Node) -> list[tuple[str, Node, Node, str, str]
             )
     found: list[tuple[str, Node, Node, str, str]] = []
     anonymous: Counter[int] = Counter()
-    # Each entry: the node, its ancestry, and the nearest enclosing callable or class.
-    pending: list[tuple[Node, str, int]] = [(root, "", root.id)]
+    # Each entry: the node, its ancestry, the nearest enclosing callable or class,
+    # and whether any callable encloses it.
+    pending: list[tuple[Node, str, int, bool]] = [(root, "", root.id, False)]
     while pending:
-        node, prefix, scope = pending.pop()
+        node, prefix, scope, inside = pending.pop()
         binding = _js_binding(node)
         name, name_node, binder, kind = None, None, None, SYMBOL_KIND_FUNCTION
         opens = node.type in _SCOPE_NODES
@@ -1253,13 +1254,18 @@ def _js_nested_declarations(root: Node) -> list[tuple[str, Node, Node, str, str]
             anonymous[scope] += 1
             segment = f"<anonymous_{anonymous[scope]}>"
         qualified = f"{prefix}.{segment}" if prefix and segment else segment or prefix
-        if (
-            name is not None
-            and node.id not in emitted
-            # A class field is published as a class attribute, not as a symbol.
-            and (binder is None
-                 or (binder.type not in _FIELD_BINDERS and binder.id not in emitted))
-        ):
+        # A bound expression, and a member of an object literal or of a bound
+        # class expression, is a definition only inside a callable. A class
+        # field is published as a class attribute, not as a symbol.
+        if binder is not None:
+            eligible = inside and binder.type not in _FIELD_BINDERS
+        elif node.type == "method_definition" and node.parent.type == "object":
+            eligible = inside
+        elif node.type in _METHOD_MEMBERS and node.parent.parent.type == "class":
+            eligible = inside or _js_binding(node.parent.parent) is None
+        else:
+            eligible = True
+        if name is not None and eligible and node.id not in emitted:
             found.append((name, name_node, node, kind, qualified))
         if node.type == "variable_declarator" and not prefix and scope == root.id:
             held = node.child_by_field_name("name")
@@ -1271,7 +1277,11 @@ def _js_nested_declarations(root: Node) -> list[tuple[str, Node, Node, str, str]
             ):
                 qualified = _text(held)
         inner = node.id if opens else scope
-        pending.extend((child, qualified, inner) for child in reversed(node.named_children))
+        callable_ = inside or (opens and node.type not in _CLASS_DECLARATIONS
+                               and node.type != "class")
+        pending.extend(
+            (child, qualified, inner, callable_) for child in reversed(node.named_children)
+        )
     return found
 
 
