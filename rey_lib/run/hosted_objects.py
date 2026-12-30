@@ -76,6 +76,8 @@ from rey_lib.run.app_channel import IO_REQUEST_SECONDS, on_request_cancel
 __all__ = ["Emit", "Hosted", "HostedObjects", "ServedObject"]
 
 _logger = AppLogger(__name__)
+# Where a serving application's time went, apart from its other records (#3180).
+_timings = AppLogger(f"{__name__}.timings")
 
 #: At shutdown, what every object has in total before it is asked whether it is
 #: overdue, inside the launcher's own limit (#3166 D3b). Counted work is waited for.
@@ -315,6 +317,10 @@ class _HostedThread:
         #: The first projection, or why there is none.
         self.opening: Future = Future()
         self._channel = channel
+        # What the opening is of, when it began and when it was built (#3180).
+        self.kind = ""
+        self.began = time.monotonic()
+        self.constructed: float | None = None
         self._active = active
         self._announce = announce
         self._inbox: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -330,6 +336,11 @@ class _HostedThread:
     def start(self, target: Callable[[], None]) -> None:
         self.thread = threading.Thread(target=target, name="hosted-object", daemon=True)
         self.thread.start()
+        if self._announce is not None:
+            held = threading.Timer(IO_REQUEST_SECONDS, self._say_held)
+            held.daemon = True
+            self.opening.add_done_callback(lambda _done: held.cancel())
+            held.start()
 
     def alive(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
@@ -364,8 +375,35 @@ class _HostedThread:
             if self.reason:  # asked to close while opening
                 self._advance_to_closing()
             self.opening.set_result(projection)
+        self._record_opening("opened")
         self._flush()
         return True
+
+    def named(self, kind: str) -> None:
+        """Say what this opening is of, for its timed record."""
+        self.kind = kind
+
+    def _record_opening(self, outcome: str) -> None:
+        """One timed record of an opening this application was asked for (#3180)."""
+        if self._announce is None:
+            return
+        now, built = time.monotonic(), self.constructed
+        if outcome != "opened":
+            outcome += " during " + ("construction" if built is None else "first projection")
+        _timings.info(
+            "hosted objects: open of %s %s after %.3f s "
+            "(construction %.3f s, first projection %.3f s).",
+            self.kind or "object", outcome, now - self.began,
+            (built or now) - self.began, 0.0 if built is None else now - built)
+
+    def _say_held(self) -> None:
+        """Name the step an opening is still in once it is held past the limit (#3180)."""
+        if not self.opening.done():
+            _timings.warning(
+                "hosted objects: open of %s is still in %s after %.0f s.",
+                self.kind or "object",
+                "construction" if self.constructed is None else "first projection",
+                time.monotonic() - self.began)
 
     def refuse_opening(self, refusal: AppError) -> bool:
         """Refuse the opening where it is still unanswered; False where it is not."""
@@ -378,6 +416,8 @@ class _HostedThread:
             self.opening.set_exception(refusal)
             self._inbox.put({"kind": "close"})
         if self._announce is not None:
+            self._record_opening("timed out" if "no initial projection" in str(refusal)
+                                 else "failed")
             refusal.report("hosted objects: open", source=__name__)
         self._flush()
         return True
@@ -400,6 +440,9 @@ class _HostedThread:
                 for entry in self._entries.values():
                     entry["answer"] = "none"
             self._inbox.put({"kind": "close"})
+
+        if self.reason == "withdrawn" and self.opening.done() and self.opening.exception():
+            self._record_opening("withdrawn")
 
     def overdue(self, spare: bool) -> bool | None:
         """Answer the shutdown deadline, in one step.
@@ -689,6 +732,7 @@ class _HostedThread:
 
         def construct() -> None:
             self.hosted = make(self.emit)
+            self.constructed = time.monotonic()
 
         refusal = HostedObjects._guarded(construct)
         if refusal is not None:
@@ -1132,12 +1176,16 @@ class HostedObjects:
                 projected before commands, using the same opaque object contract.
         """
         self._emit = channel.emit
+        began = time.monotonic()
+        _timings.info("hosted objects: serving.")
         try:
             if opening is not None:
                 subject, identity = opening
                 held = _HostedThread(channel.emit, self._active, {})
+                held.named(str(subject))
                 self._start(held, partial(self._construct, subject, dict(identity or {})))
                 self._waited(held)
+            _timings.info("hosted objects: ready in %.3f s.", time.monotonic() - began)
             for command in channel.commands():
                 name = str(command.get("command") or "")
                 if name == "close":
@@ -1147,7 +1195,9 @@ class HostedObjects:
                 _logger.info("hosted objects: the launcher detached holding %d object(s).",
                              len(self))
         finally:
+            closing = time.monotonic()
             self._shut_down()
+            _timings.info("hosted objects: shut down in %.3f s.", time.monotonic() - closing)
             self._emit = None
             self._ending = False
 
@@ -1210,6 +1260,7 @@ class HostedObjects:
                              {} if request_id is None else {"request_id": request_id})
         unregister = None if request_id is None else on_request_cancel(
             str(request_id), partial(self._withdraw, held))
+        held.named(str(command.get("subject") or ""))
         self._start(held, partial(self._construct, str(command.get("subject") or ""),
                                   dict(command.get("identity") or {})), unregister)
 
