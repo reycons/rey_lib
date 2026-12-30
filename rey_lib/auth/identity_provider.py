@@ -178,7 +178,9 @@ class IdentityProvider:
         )
         answer = _json_object(response)
         if response.status_code != 200:
-            error = str(answer.get("error") or "") if answer else ""
+            # The provider's own code and description, which carry no credential (#3189).
+            error = ": ".join(filter(None, (str(answer.get(key) or "") for key in
+                                            ("error", "error_description")))) if answer else ""
             raise AuthenticationError(
                 f"identity provider '{self._name}': the token endpoint answered "
                 f"{response.status_code}{f' ({error})' if error else ''}."

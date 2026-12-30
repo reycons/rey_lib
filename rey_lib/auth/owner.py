@@ -453,12 +453,13 @@ class AuthenticationOwner:
             if held.expires_at - self._wall_clock() <= margin:
                 try:
                     held.grant = held.client.refresh(held.grant.refresh_token)
-                except AuthenticationError:
+                except AuthenticationError as failure:
                     self.revoke_session(session.id)
                     _logger.info(
                         "identity provider %s: session revoked, the sign-in could not be "
-                        "renewed subject=%s issuer=%s client=%s",
-                        session.provider, session.subject, session.issuer, session.client)
+                        "renewed subject=%s issuer=%s client=%s after %.0f s without a renewal: %s",
+                        session.provider, session.subject, session.issuer, session.client,
+                    self._wall_clock() - (held.expires_at - held.grant.expires_in), failure)
                     raise AuthenticationError(
                         "The sign-in could not be renewed; sign in again.") from None
                 held.expires_at = self._wall_clock() + held.grant.expires_in
