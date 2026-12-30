@@ -665,12 +665,13 @@ class RunLog:
         records = self.records()
         if not records:
             return None
-        sections = self._run_log_sections(records)
+        related = self._record_index(records)
+        sections = self._run_log_sections(records, related=related)
         identity = self._run_log_identity(records, sections)
         return results_summary.build_results_summary(
             sections, identity, records, {"kind": "app"},
             timestamp=datetime.now(timezone.utc).isoformat(),
-            normalized_artifacts=self.normalize_artifacts(records),
+            normalized_artifacts=self.normalize_artifacts(records, related=related),
         )
 
     def generate_summary(self) -> Optional[int]:
@@ -1101,7 +1102,12 @@ class RunLog:
                 original["preferred"] = False
                 original["redacted_by"] = artifact["path"]
 
-    def normalize_artifacts(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def normalize_artifacts(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        related: tuple[dict, dict] | None = None,
+    ) -> list[dict[str, Any]]:
         """Normalize run-log records into grounded, producer-tagged artifacts.
 
         Reads artifact-creating records (ARTIFACT_REFERENCE / manifest entries) and
@@ -1116,13 +1122,16 @@ class RunLog:
         ----------
         records : list[dict[str, Any]]
             Parsed, ordered run-log records.
+        related : tuple[dict, dict] | None
+            The record index of ``records``; built here when not handed over.
 
         Returns
         -------
         list[dict[str, Any]]
             Normalized artifact entries, in first-seen order.
         """
-        related = self._record_index(records)
+        if related is None:
+            related = self._record_index(records)
         records = list(records or [])
         moves = self._artifact_lineage(records)
         by_key: dict[str, dict[str, Any]] = {}
@@ -1190,14 +1199,20 @@ class RunLog:
             "results": {"records": [], "count": 0},
         }
 
-    def _run_log_sections(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+    def _run_log_sections(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        related: tuple[dict, dict] | None = None,
+    ) -> dict[str, Any]:
         """Project typed run-log records into execution/files/results groups.
 
         File movement (FILE_OPERATION) stays in execution and is additionally surfaced
         as a file-centric ``files.file_operations`` view. Only created/generated files
         become artifacts; moved/copied/read files never do.
         """
-        related = self._record_index(records)
+        if related is None:
+            related = self._record_index(records)
         sections = self._empty_run_sections()
         files = sections["files"]
         # One canonical movement map for the whole run, reused for file-operation lineage
