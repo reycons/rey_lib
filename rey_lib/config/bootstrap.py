@@ -194,6 +194,12 @@ def build_ctx_for_app(
         from rey_lib.logs.log_writer import build_log_writer
 
         AppLogger._configure(ctx, operation, build_log_writer(ctx, operation))
+        if started_here is not None:
+            try:
+                Execution.settle_ended(ctx.shared_control)
+            except Exception as failure:  # noqa: BLE001 -- the application still starts
+                AppError(f"Ended Runs could not be settled: {type(failure).__name__}").report(
+                    "settling ended processes", source=__name__)
     except BaseException as exc:
         if started_here is not None:
             # A termination carries the status its application declared; anything

@@ -25,6 +25,45 @@ class Process:
     (DEC-3.1, DEC-8.2), and it invents no exit code (DEC-6.9).
     """
 
+    @staticmethod
+    def identity(pid: int) -> Optional[tuple[str, str]]:
+        """Where ``pid`` lives and when that process started (#3181).
+
+        The first value names one boot of one pid space; the second the operating
+        system's start time, empty where no such process runs. None where either
+        cannot be read, and on a system this is not written for: nothing is then
+        known, and nothing is to be settled on it.
+        """
+        import os
+        import platform
+        import subprocess
+
+        try:
+            if platform.system() == "Linux":
+                with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as boot:
+                    domain = f"linux:{boot.read().strip()}:{os.readlink('/proc/self/ns/pid')}"
+                try:
+                    with open(f"/proc/{int(pid)}/stat", encoding="ascii", errors="replace") as stat:
+                        fields = stat.read().rsplit(")", 1)[1].split()
+                except (FileNotFoundError, ProcessLookupError):
+                    return domain, ""
+                # A process that has exited and not been reaped is ended.
+                return domain, "" if fields[0] == "Z" else fields[19]
+            if platform.system() == "Darwin":
+                booted = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.boottime"],
+                                        text=True, timeout=5)
+                domain = f"darwin:{platform.node()}:{booted.split('}')[0].strip()}"
+                try:
+                    listed = subprocess.check_output(["/bin/ps", "-o", "stat=,lstart=", "-p", str(int(pid))],
+                                            text=True, timeout=5)
+                except subprocess.CalledProcessError as missing:
+                    return (domain, "") if missing.returncode == 1 else None
+                state, _, started = listed.strip().partition(" ")
+                return domain, "" if state.startswith("Z") else " ".join(started.split())
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return None
+        return None
+
     def __init__(self, process: async_runtime.Process, command: Sequence[str]) -> None:
         """Hold ``process``, already started with ``command``; :meth:`start` makes a Process.
 

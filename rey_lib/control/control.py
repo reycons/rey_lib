@@ -190,6 +190,16 @@ _DATA_ENGINE_ACTIONS = frozenset({
 })
 
 
+def _this_process() -> tuple[Optional[str], Optional[str]]:
+    """This process's domain and start time, or neither where they cannot be read."""
+    from rey_lib.run.process import Process
+
+    identity = Process.identity(os.getpid())
+    if identity is None or not identity[1]:
+        return None, None
+    return identity
+
+
 class Control:
     """Runtime access to the control database through its procedure map."""
 
@@ -1276,6 +1286,22 @@ class Control:
             )
         installation.attach_installation_id(resolved)
 
+    @property
+    def process_domain(self) -> Optional[str]:
+        """Where this process lives, recorded with each Run it creates (#3181)."""
+        return _this_process()[0]
+
+    @property
+    def process_id(self) -> Optional[int]:
+        """This process, recorded with each Run it creates (#3181)."""
+        return os.getpid() if _this_process()[0] else None
+
+    @property
+    def process_started(self) -> Optional[str]:
+        """When this process started, which tells it from a later one of its id."""
+        return _this_process()[1]
+
+
     def create_run_manifest(self, subject_type: Optional[str] = None,
                             subject_id: Optional[str] = None,
                             subject_name: Optional[str] = None,
@@ -1332,7 +1358,8 @@ class Control:
 
     def find_run_manifest(self, *, app_name: str = "", subject_type: str = "",
                           subject_id: str = "", status: str = "",
-                          limit: Optional[int] = None,
+                          process_domain: Optional[str] = None, process_id: Optional[int] = None,
+        limit: Optional[int] = None,
                           required: bool = True) -> list[dict[str, Any]]:
         """Return the recorded runs matching every criterion supplied.
 
@@ -1739,7 +1766,8 @@ class Control:
         """
         rows = self._call_rows("get_database_object_reach", {
             "catalog": catalog, "provider": provider, "schema": schema, "name": name,
-            "object_type": object_type, "signature": signature, "limit": limit,
+            "object_type": object_type, "signature": signature, "process_domain": process_domain, "process_id": process_id,
+            "limit": limit,
         }, required=True)
         return dict(rows[0]) if rows else None
 

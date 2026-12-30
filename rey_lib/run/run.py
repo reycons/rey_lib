@@ -64,6 +64,7 @@ the same parent reads.
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -406,6 +407,41 @@ class Execution:
         )
 
     # -- settlement ---------------------------------------------------------
+
+    @classmethod
+    def settle_ended(cls, control: Any, process_id: Optional[int] = None,
+                     status: str = "ABORTED") -> int:
+        """Settle the RUNNING Runs of processes that have ended; answer how many (#3181).
+
+        A Run is settled only where it records this installation, this process
+        domain and a process that is certainly not the one now holding its id.
+        Everything missing or unreadable is left as it is. The Run is opened
+        again after that is known, and settled only if still running.
+        ``process_id`` narrows the search to one process whose exit was seen.
+        """
+        from rey_lib.run.process import Process
+
+        installation = getattr(control, "installation_id", None)
+        me = None if installation is None else Process.identity(os.getpid())
+        if me is None:
+            return 0
+        rows = control.find_run_manifest(status=cls.RUNNING, process_domain=me[0],
+                                         process_id=process_id, limit=10000)
+        settled = 0
+        for row in rows:
+            pid, started = row.get("process_id"), row.get("process_started")
+            if (row.get("installation_id") != installation
+                    or row.get("process_domain") != me[0] or not pid or not started
+                    or (process_id is not None and int(pid) != process_id)):
+                continue
+            now = Process.identity(int(pid))
+            if now is None or now[1] == started:
+                continue
+            execution = cls.open(control, int(row["run_manifest_id"]))
+            if execution is not None and execution.status == cls.RUNNING:
+                execution.finish(status)
+                settled += 1
+        return settled
 
     def finish(
         self,

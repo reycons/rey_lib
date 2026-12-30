@@ -647,6 +647,8 @@ class LaunchedApp(Execution):
                     pass
         return True
 
+
+
     def process_finished(self, exit_code: Optional[int]) -> None:
         """Settle this execution from the process's observed end.
 
@@ -670,6 +672,15 @@ class LaunchedApp(Execution):
                      if exit_code < 0
                      else f"The application process exited with status {exit_code}.")
         self.finish(status, error=error)
+        if exit_code is not None and self._process is not None:
+            # What the ended process left running. A failure changes nothing here:
+            # the exit is already recorded.
+            try:
+                Execution.settle_ended(self._control, process_id=self._process.pid)
+            except Exception as failure:  # noqa: BLE001
+                AppError(f"The Runs of process {self._process.pid} could not be settled: "
+                         f"{type(failure).__name__}").report(
+                    "settling an ended process", source=__name__)
 
 
 class AttachedApp:
