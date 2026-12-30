@@ -1015,23 +1015,34 @@ class RunLog:
             current = moves[current]
         return current
 
-    def _related_records(self,
-        records: list[dict[str, Any]], keys: set[str],
-    ) -> tuple[list[str], list[int]]:
-        """Return (record ids, 1-based source lines) of records grounded to ``keys``."""
-        ids: list[str] = []
-        lines: list[int] = []
-        for line, record in enumerate(records, start=1):
-            values = {str(record.get(field) or "") for field in _LINK_FIELDS}
+    def _record_index(self, records: list[dict[str, Any]]) -> tuple[dict, dict]:
+        """Return the relation from value to records, built once per summary.
+
+        The first map gives each grounding value the 1-based source lines of the
+        records that hold it; the second gives each such line its record id.
+        """
+        lines_by_value: dict[str, list[int]] = {}
+        ids_by_line: dict[int, str] = {}
+        for index, record in enumerate(records, start=1):
+            values = {str(record.get(key) or "") for key in (
+                "path", "source_path", "target_path", "destination_path",
+                "current_path", "artifact_id", "correlation_id")}
             values.discard("")
-            if not values & keys:
-                continue
-            lines.append(line)
+            for value in values:
+                lines_by_value.setdefault(value, []).append(index)
             record_id = (record.get("run_log_id") or record.get("artifact_id")
                          or record.get("correlation_id"))
             if record_id:
-                ids.append(str(record_id))
-        return ids, lines
+                ids_by_line[index] = str(record_id)
+        return lines_by_value, ids_by_line
+
+    def _related_records(
+        self, related: tuple[dict, dict], keys: set[str]
+    ) -> tuple[list[str], list[int]]:
+        """Return (record ids, 1-based source lines) of records grounded to ``keys``."""
+        lines_by_value, ids_by_line = related
+        lines = sorted({line for key in keys for line in lines_by_value.get(key, ())})
+        return [ids_by_line[line] for line in lines if line in ids_by_line], lines
 
     def _producer_for(self, record: dict[str, Any]) -> str:
         """Return the artifact's producer from its explicit tag, else its app, else unknown."""
@@ -1111,6 +1122,7 @@ class RunLog:
         list[dict[str, Any]]
             Normalized artifact entries, in first-seen order.
         """
+        related = self._record_index(records)
         records = list(records or [])
         moves = self._artifact_lineage(records)
         by_key: dict[str, dict[str, Any]] = {}
@@ -1126,7 +1138,7 @@ class RunLog:
                 value = str(record.get(field) or "")
                 if value:
                     keys.add(value)
-            ids, lines = self._related_records(records, keys)
+            ids, lines = self._related_records(related, keys)
             artifact = {
                 "id": str(record.get("artifact_id") or path),
                 "label": str(record.get("display_name") or record.get("name")
@@ -1185,6 +1197,7 @@ class RunLog:
         as a file-centric ``files.file_operations`` view. Only created/generated files
         become artifacts; moved/copied/read files never do.
         """
+        related = self._record_index(records)
         sections = self._empty_run_sections()
         files = sections["files"]
         # One canonical movement map for the whole run, reused for file-operation lineage
@@ -1216,7 +1229,7 @@ class RunLog:
             elif record_type == "FILE_OPERATION":
                 files["file_operations"]["records"].append(record)
                 files["file_operations"]["files"].append(
-                    self._file_operation_entry(record, records, moves)
+                    self._file_operation_entry(record, related, moves)
                 )
             elif record_type == "ARTIFACT_MANIFEST":
                 files["artifacts"]["records"].append(record)
@@ -1278,7 +1291,7 @@ class RunLog:
 
     def _file_operation_entry(self,
         record: dict[str, Any],
-        records: list[dict[str, Any]],
+        related: tuple,
         moves: dict[str, str],
     ) -> dict[str, Any]:
         """Return an enriched, file-centric row for a FILE_OPERATION execution record.
@@ -1305,7 +1318,7 @@ class RunLog:
         for field in ("correlation_id", "artifact_id"):
             keys.add(str(record.get(field) or ""))
         keys.discard("")
-        related_ids, related_lines = self._related_records(records, keys)
+        related_ids, related_lines = self._related_records(related, keys)
 
         display_source = current_path or raw_path
         return {
@@ -1441,18 +1454,22 @@ class RunLog:
                 f"Run log's first record carries no run_id: run {self.run_id}. Every durable run "
                 "record carries one; a record without it is malformed, not legacy."
             )
-        # The completion belonging to the top-level run, matched by id rather than
-        # taken as the last one written. Children write their own RUN_COMPLETE, and
-        # relying on the parent finishing last made the reported status depend on
-        # completion ordering rather than on identity.
-        complete = next(
+        # The latest lifecycle record of the top-level run, matched by id rather
+        # than taken as the last one written. Children write their own, and relying
+        # on the parent finishing last made the reported status depend on completion
+        # ordering rather than on identity.
+        lifecycle = next(
             (
                 record for record in reversed(records)
-                if str(record.get("record_type") or "").upper() == "RUN_COMPLETE"
+                if str(record.get("record_type") or "").upper() in ("RUN_START", "RUN_COMPLETE")
                 and str(record.get("run_id") or "") == str(top_level_run_id)
             ),
             {},
         )
+        # A RUN_START no RUN_COMPLETE answers is an unfinished direction (#3187):
+        # it failed and has no end, whatever an earlier direction completed with.
+        unfinished = str(lifecycle.get("record_type") or "").upper() == "RUN_START"
+        complete = {} if unfinished else lifecycle
         warning_count = sum(
             1 for record in records
             if str(record.get("record_type") or "").upper() == "WARNING"
@@ -1467,7 +1484,7 @@ class RunLog:
             "run_timestamp": str(first.get("run_timestamp") or self.run_timestamp),
             "run_started_at": str(first.get("run_started_at") or first.get("timestamp") or ""),
             "run_completed_at": str(complete.get("timestamp") or ""),
-            "status": str(complete.get("status") or ""),
+            "status": "failed" if unfinished else str(complete.get("status") or ""),
             "warning_count": warning_count,
             "error_count": error_count,
             "app": str(first.get("app") or ""),
