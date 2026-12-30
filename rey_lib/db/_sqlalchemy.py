@@ -38,6 +38,14 @@ FIRST_SESSION_RESERVE = 36
 RECORDED_WAIT_SECONDS = 0.25
 # Where a physical session records when the credential it was opened with expires (#3298).
 _UNTIL = "rey_credential_expires_at"
+# Marks a physical session already admitted, so reusing it is not judged again (#3217).
+_ADMITTED = "rey_admitted"
+# What a PostgreSQL session forgets as it goes back to the pool: cursors, role and
+# settings, listens, advisory locks, plans, temporary tables and sequence state. Not
+# DISCARD ALL, which would also drop the driver's own prepared statements.
+_FORGET = ("CLOSE ALL", "SET SESSION AUTHORIZATION DEFAULT", "RESET ALL", "UNLISTEN *",
+           "SELECT pg_advisory_unlock_all()", "DISCARD PLANS", "DISCARD TEMP",
+           "DISCARD SEQUENCES")
 
 
 def _has_transaction(session: Any) -> bool:
@@ -238,7 +246,9 @@ class ReyConnection:
                         self._running += 1
                         return None
                     remaining = arrived + EXTRA_SESSION_WAIT_SECONDS - time.monotonic()
-                    if remaining > 0:
+                    # The moment's wait spares a login; with a session already
+                    # logged in and idle there is none to spare.
+                    if remaining > 0 and not self._idle_sessions():
                         self._execution_condition.wait(remaining)
                         continue
                     if self._extras >= POOL_OPERATION_OVERFLOW or self._checking:
@@ -273,6 +283,11 @@ class ReyConnection:
                     f"connection: an operation waited {waited:.3f} s for a session; "
                     f"limit reached: {limit}")
 
+    def _idle_sessions(self) -> int:
+        """How many logged-in sessions the pool is keeping for reuse."""
+        pool = getattr(self._engine, "pool", None)
+        return pool.checkedin() if pool is not None else 0
+
     def _await_session(self, deadline: float | None, pause: float | None = None) -> None:
         """Wait to be woken, refusing an operation whose time limit has passed."""
         if deadline is not None:
@@ -296,7 +311,11 @@ class ReyConnection:
         admitted = False
         try:
             session = self._engine.connect()
-            admitted = self._admitted(session)
+            kept = _pool_record(session)
+            # Only a new physical session takes a place on the server.
+            admitted = bool(kept and kept.get(_ADMITTED)) or self._admitted(session)
+            if admitted and kept is not None:
+                kept[_ADMITTED] = True
         except OperationalError as exc:
             if not _server_is_full(exc):
                 raise
@@ -367,14 +386,27 @@ class ReyConnection:
                     self._extras += 1
             self._execution_condition.notify_all()
         if extra and not retain:
-            self._end_counted(session)
+            # A cancel request may still be on its way to a cancelled operation's
+            # session, so that one is not given to another.
+            cancel = getattr(operation, "_cancel_event", None)
+            cancelled = cancel is not None and cancel.is_set()
+            self._end_counted(session, reuse=not cancelled)
         if surplus is not None:
-            self._end_counted(surplus)
+            self._end_counted(surplus, reuse=True)
 
-    def _end_counted(self, session: Any) -> None:
-        """End one counted session; its place is free only once it has closed (#3217)."""
+    def _end_counted(self, session: Any, reuse: bool = False) -> None:
+        """Give up one counted session; its place is free only once that is done (#3217).
+
+        ``reuse`` returns it to the pool, still authenticated, for the next
+        operation. One that holds a transaction, has expired or cannot be read
+        is ended instead.
+        """
         try:
-            _end_physically(session)
+            if (reuse and _resets(session) and not self._closing and not _has_transaction(session)
+                    and not _expired(session)):
+                session.close()
+            else:
+                _end_physically(session)
         finally:
             with self._execution_condition:
                 self._extras -= 1
@@ -576,10 +608,17 @@ class ReyConnection:
         The give-back and the dispose are one step under the guard (#1394).
         """
         with self._guard:
-            if self._closed or self._give_back() is None:
+            if self._closed:
                 return False
-            if not self._extras and self._base_owner is None:
-                self._engine.dispose()
+            given = self._give_back() is not None
+            pool = getattr(self._engine, "pool", None)
+            if (self._extras or self._base_owner is not None or self._active is not None
+                    or (pool is not None and pool.checkedout())):
+                return given
+            # Wholly idle: end what the pool keeps for reuse too.
+            if not given and not (pool is not None and pool.checkedin()):
+                return False
+            self._engine.dispose()
             return True
 
     def close(self) -> None:
@@ -683,6 +722,38 @@ def _expired(session: Any) -> bool:
     return isinstance(info, dict) and _past(info.get(_UNTIL))
 
 
+def _resets(session: Any) -> bool:
+    """Whether the session's pool clears its state when it takes it back.
+
+    Only such a session may be kept for another operation: any other would hand
+    that operation this one's temporary tables and settings (#3217).
+    """
+    pool = getattr(getattr(session, "engine", None), "pool", None)
+    # Read from the listener list: event.contains() loses a pool once disposed.
+    return pool is not None and _forget_session_state in list(pool.dispatch.reset)
+
+
+def _forget_session_state(driver: Any, _record: Any, _state: Any) -> None:
+    """Leave a PostgreSQL session going idle in the pool with nothing of its last use."""
+    if getattr(driver, "closed", False):
+        return
+    driver.rollback()
+    autocommit = driver.autocommit
+    driver.autocommit = True
+    try:
+        # One at a time: sent as one batch they slowed the session's later reads.
+        for command in _FORGET:
+            driver.execute(command, prepare=False)
+    finally:
+        driver.autocommit = autocommit
+
+
+def _pool_record(session: Any) -> dict[str, Any] | None:
+    """What the pool keeps with a session's physical connection; None where it has none."""
+    info = getattr(getattr(session, "connection", None), "info", None)
+    return info if isinstance(info, dict) else None
+
+
 def _end_physically(session: Any) -> None:
     """End a session at the server before its place in the pool is free (#3217).
 
@@ -774,8 +845,11 @@ def open_connection(
         connect_args=connect_args or {},
         # The bound (#1309): one session per configuration, none beyond it, a
         # bounded wait for it, and a stale pooled session noticed before use.
-        pool_size=POOL_SIZE,
-        max_overflow=_overflow(provider),
+        # PostgreSQL keeps every place it has for reuse (#3217): an overflow place
+        # would be closed on return and logged in again for the next operation.
+        pool_size=POOL_SIZE + _overflow(provider),
+        max_overflow=POOL_MAX_OVERFLOW,
+        pool_use_lifo=True,
         pool_timeout=POOL_CHECKOUT_SECONDS,
         pool_pre_ping=True,
         **({"isolation_level": isolation_level} if isolation_level else {}),
@@ -788,6 +862,11 @@ def open_connection(
                 return dialect.connect(*cargs, **cparams)
 
         event.listen(engine, "do_connect", _connect_presenting)
+    if provider == "postgres":
+        from sqlalchemy import event  # noqa: PLC0415
+
+        if getattr(engine, "pool", None) is not None:
+            event.listen(engine.pool, "reset", _forget_session_state)
     try:
         connection = engine.connect()
     except Exception:
@@ -987,9 +1066,22 @@ def inspect_schema_structure(conn: Any, schema: str) -> dict[str, Any]:
 
     with _reading(conn):
         inspector = inspect(core_connection(conn))
+        names = inspector.get_table_names(schema=schema)
+        # Each fact is read once for the whole schema, not once per table (#3217):
+        # one table's opening reads this, and per table it was five queries each.
+        read: dict[str, Any] = {}
+        if names:
+            for fact in ("pk_constraint", "foreign_keys", "indexes",
+                         "unique_constraints", "check_constraints"):
+                read[fact] = getattr(inspector, f"get_multi_{fact}")(schema=schema)
+
+        def of(fact: str, table_name: str) -> Any:
+            """One fact's entries for one table."""
+            return read[fact].get((schema, table_name)) or []
+
         tables: list[dict[str, Any]] = []
-        for table_name in inspector.get_table_names(schema=schema):
-            pk = inspector.get_pk_constraint(table_name, schema=schema) or {}
+        for table_name in names:
+            pk = read["pk_constraint"].get((schema, table_name)) or {}
             tables.append({
                 "name": str(table_name),
                 "primary_key": (
@@ -1003,21 +1095,21 @@ def inspect_schema_structure(conn: Any, schema: str) -> dict[str, Any]:
                      "referred_schema": fk.get("referred_schema"),
                      "referred_table": fk.get("referred_table"),
                      "referred_columns": list(fk.get("referred_columns") or [])}
-                    for fk in inspector.get_foreign_keys(table_name, schema=schema)
+                    for fk in of("foreign_keys", table_name)
                 ],
                 "indexes": [
                     {"name": ix.get("name"),
                      "column_names": list(ix.get("column_names") or []),
                      "unique": bool(ix.get("unique", False))}
-                    for ix in inspector.get_indexes(table_name, schema=schema)
+                    for ix in of("indexes", table_name)
                 ],
                 "unique_constraints": [
                     {"name": uq.get("name"), "column_names": list(uq.get("column_names") or [])}
-                    for uq in inspector.get_unique_constraints(table_name, schema=schema)
+                    for uq in of("unique_constraints", table_name)
                 ],
                 "check_constraints": [
                     {"name": ck.get("name")}
-                    for ck in inspector.get_check_constraints(table_name, schema=schema)
+                    for ck in of("check_constraints", table_name)
                 ],
             })
         views = [{"name": str(name)} for name in inspector.get_view_names(schema=schema)]
