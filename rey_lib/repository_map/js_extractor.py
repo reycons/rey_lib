@@ -1285,6 +1285,27 @@ def _js_nested_declarations(root: Node) -> list[tuple[str, Node, Node, str, str]
     return found
 
 
+def _or_recovered_class(binding):
+    """Keep the name of a class declaration the grammar failed to read.
+
+    The grammar cannot parse ``f<typeof import('x')>()``, and its error recovery
+    reads the class declaration that follows as a class expression nothing binds.
+    A named class that no binder holds, directly inside a statement carrying a
+    parse error, is that declaration.
+    """
+    def bound(node: Node):
+        found = binding(node)
+        if found is None and node.type == "class" and node.parent is not None \
+                and node.parent.has_error:
+            name = node.child_by_field_name("name")
+            if name is not None:
+                return _text(name), name, node
+        return found
+
+    return bound
+
+
+@_or_recovered_class
 def _js_binding(node: Node) -> tuple[str, Node, Node] | None:
     """Return what a function or class expression is bound to, or ``None``.
 
@@ -1538,7 +1559,9 @@ def _symbol(
     # Where the name itself is written (backlog 872): the locating node, when
     # it is exactly the name. tree-sitter already counts zero-based rows and
     # UTF-8 byte columns -- Rey's canonical position as it stands.
-    named_here = _text(node) == name
+    # A quoted key spells its name between quotes and is still where it is named.
+    named_here = _text(node) == name or (
+        node.type == "string" and _text(node)[1:-1] == name)
     return SymbolRecord(
         source_path=recorded_path,
         source_line=line + 1,
