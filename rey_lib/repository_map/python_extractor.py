@@ -1267,17 +1267,11 @@ _NESTED_DECLARATIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
 
 def _statement_owners(tree: ast.Module) -> list[tuple[ast.AST, str]]:
-    """The recorded callables, and each class nested in one, with their names."""
-    owners: list[tuple[ast.AST, str]] = []
-    pending = deque(_recorded_bodies(tree))
-    while pending:
-        owner, qualified_name = pending.popleft()
-        owners.append((owner, qualified_name))
-        pending.extend(
-            (node, f"{qualified_name}.{node.name}")
-            for node in _own_nodes(owner)
-            if isinstance(node, ast.ClassDef) and node is not owner)
-    return owners
+    """The recorded callables, and each class nested in a class or callable, with their names."""
+    return [*_recorded_bodies(tree),
+            *((node, qualified_name)
+              for node, qualified_name, _ in _nested_declarations(tree)
+              if isinstance(node, ast.ClassDef) and "." in qualified_name)]
 
 
 def _own_nodes(owner: ast.AST) -> list[ast.AST]:

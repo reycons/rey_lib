@@ -359,6 +359,8 @@ def python_request_bindings(path: Path, language: str, source_path: str | None =
         arguments = (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
         return any(a and a.arg == called for a in arguments) or any(
             isinstance(n, ast.Name) and n.id == called and isinstance(n.ctx, ast.Store)
+            or isinstance(n, (ast.Import, ast.ImportFrom))
+            and any((a.asname or a.name.split('.')[0]) == called for a in n.names)
             for n in _own_nodes(scope))
 
     def resolve(caller, called):
