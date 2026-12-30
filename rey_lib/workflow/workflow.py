@@ -1231,6 +1231,10 @@ class Workflow(WorkflowContainer):
                 # the path Run releases (#1735, #2165) and its editor (#1325).
                 **super().projection(),
                 "name": self.name,
+                # Each object's reference and its own selected state, for the notice.
+                "selection": [{"reference": one.subject_reference(), "selected": one.selected}
+                              for one in (self, *self.processes, *self.held_groups,
+                                          *self.held_steps)],
                 # Its map's title (#1720): its own name and the type of map it is, presented
                 # by the shared MapPanel as every map's title is.
                 "title": {"name": self.name, "map_type": "Workflow Map"},
