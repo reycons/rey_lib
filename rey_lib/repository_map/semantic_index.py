@@ -564,6 +564,8 @@ def _read_documents(
     refused = 0
     out_of_scope = 0
     defined: set[str] = set()
+    # Per document with locals: the published symbol named at each position.
+    published: dict[str, dict[tuple[int, int], str]] = {}
     # What the producer says each defined symbol is documented as: the
     # SymbolInformation entries, kept in the producer's own order and unsplit
     # (#3047). Never interpreted, only carried beside the definition. A document
@@ -616,6 +618,8 @@ def _read_documents(
             converted.append((occurrence, *position))
             if occurrence.symbol_roles & _DEFINITION_ROLE:
                 defined.add(occurrence.symbol)
+        if defined_locals:
+            published[path] = _published_names(repo_root / path, file_languages[path], path)
         read.append((path, converted, defined_locals))
 
     # Every entry of every distinct statement, in the order stated: an entry is
@@ -649,7 +653,9 @@ def _read_documents(
             qualified = None
             reference = None
             if is_definition:
-                qualified = None if symbol.startswith("local ") else _qualified_name(symbol)
+                # A local is a definition only where it names a published symbol.
+                qualified = (published.get(path, {}).get((start_line, start_column))
+                             if symbol.startswith("local ") else _qualified_name(symbol))
                 if qualified is None:
                     continue
                 key: tuple[Any, ...] = ("definition", path, start_line, start_column, symbol)
@@ -766,6 +772,25 @@ def _read_documents(
         refused_external_symbols=refused_external_symbols,
     ))
     return evidence
+
+
+def _published_names(path: Path, language: str, source_path: str) -> dict[tuple[int, int], str]:
+    """Return each published symbol's qualified name by its name position.
+
+    A compiler local is document scoped and states no qualified name, so the
+    declaration it defines is known by where its name stands. A position two
+    symbols share names neither.
+    """
+    from rey_lib.repository_map.js_extractor import extract_js_symbols, supported_js_languages
+    from rey_lib.repository_map.python_extractor import extract_python_symbols
+
+    extract = (extract_js_symbols if language in supported_js_languages()
+               else extract_python_symbols)
+    held: dict[tuple[int, int], set[str]] = {}
+    for one in extract(path, language, source_path).symbols:
+        if one.name_line is not None:
+            held.setdefault((one.name_line, one.name_column), set()).add(one.qualified_name)
+    return {position: next(iter(names)) for position, names in held.items() if len(names) == 1}
 
 
 def _relationship(
