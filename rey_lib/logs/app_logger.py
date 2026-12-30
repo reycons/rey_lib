@@ -395,11 +395,33 @@ class _UngovernedStderr:
         return getattr(self._stream, name)
 
 
+def _report_uncaught_thread(args: Any) -> None:
+    """Record a thread's uncaught exception once: type, thread and code location (#3194).
+
+    Python's own hook writes the traceback to stderr line by line, with the
+    exception message, which may quote data. Neither reaches the run log here.
+    """
+    if issubclass(args.exc_type, SystemExit):
+        return
+    traceback = args.exc_traceback
+    while traceback is not None and traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    where = ("an unknown location" if traceback is None else
+             f"{traceback.tb_frame.f_code.co_filename}:{traceback.tb_lineno} "
+             f"in {traceback.tb_frame.f_code.co_name}")
+    thread = "unknown" if args.thread is None else args.thread.name
+    said = f"uncaught {args.exc_type.__name__} in thread {thread} at {where}"
+    AppError(said).report(said, source="rey_lib.logs")
+
+
 def _bridge_stderr_to_logger() -> None:
     """Send post-handover stderr to the run log rather than the startup capture."""
     if isinstance(sys.stderr, _UngovernedStderr):
         return
     sys.stderr = _UngovernedStderr(sys.stderr)
+    import threading
+
+    threading.excepthook = _report_uncaught_thread
 
 
 def _stderr_is_watched() -> bool:
