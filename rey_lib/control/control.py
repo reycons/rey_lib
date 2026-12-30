@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping, Optional, Sequence
 
-from rey_lib.db.connection import connection_owner
+from rey_lib.db.connection import shared_connection, connection_owner
 from rey_lib.db.procedure_map import (
     ProcedureMap, get_procedure_map, resolve_routine_binding,
 )
@@ -496,7 +496,7 @@ class Control:
         if not name:
             return None
         try:
-            return connection_owner().internal(self._ctx, name)
+            return shared_connection(self._ctx, name)
         except ConfigError:
             return None
 
@@ -2494,6 +2494,7 @@ class Control:
         form: only the identity as given is read.
         """
         from rey_lib.ai.experience.verification import equivalent_identities
+        from rey_lib.db.connection import shared_connection
         from rey_lib.errors.error_utils import ConfigError
 
         identity = dict(subject_identity)
@@ -2501,10 +2502,7 @@ class Control:
         name = str(identity.get("connection") or "")
         if name and "catalog" in identity:
             try:
-                # Only the database it names is read, so the subject keeps one lineage
-                # whoever asks; nothing opens (#3284).
-                forms = equivalent_identities(
-                    identity, connection_owner().internal(self._ctx, name))
+                forms = equivalent_identities(identity, shared_connection(self._ctx, name))
             except ConfigError:
                 forms = (identity,)
         rows: dict[int, dict[str, Any]] = {}
