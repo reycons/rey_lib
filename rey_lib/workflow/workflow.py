@@ -235,6 +235,7 @@ class Workflow(WorkflowContainer):
         #: owner state naming one of its own parts, None where it is opened whole.
         self.focused_process: Optional[WorkflowProcess] = None
         self.focused_step: Optional[WorkflowStep] = None
+        self.selected: Any = None
         # THE APPLICABLE PATH (#2343): the latest of the reviewed selection and the
         # executed direction -- the running one while it runs -- as its selectors; empty,
         # the whole Workflow. The steps they name are resolved from the Workflow as it is
@@ -574,6 +575,32 @@ class Workflow(WorkflowContainer):
             run_id=run_id,
             identified=identified,
         )
+
+    child_types: tuple[str, ...] = ("application",)
+
+    def select_object(self, identity: Mapping[str, Any]) -> bool:
+        """Select this Workflow or one part it holds (#3312).
+
+        The one selected object the tree and the Map both change and show.
+        Execution focus is separate and is not moved. ``identity`` names the
+        object by its Map key, this Workflow's id or the part's governed id.
+        An empty key clears the selection; an object held elsewhere changes
+        nothing.
+        """
+        parts = (*self.processes, *self.held_groups, *self.held_steps)
+        key = str(identity.get("key") or "")
+        if key:
+            found = next((one for one in (self, *parts) if one.key == key), None)
+        elif str(identity.get("workflow_id") or "") == str(self.workflow_id):
+            found = self
+        else:
+            found = next(
+                (one for one in parts if one.governed_id is not None
+                 and str(identity.get(one.identity_field) or "") == str(one.governed_id)),
+                None)
+        if found is not None or identity.get("key") == "":
+            self.selected = found
+        return found is not None
 
     def focus(self, *, workflow_process_id: Any = None, workflow_step_id: Any = None) -> None:
         """Open this Workflow at one of its own processes or steps (backlog 1126).
@@ -1202,6 +1229,9 @@ class Workflow(WorkflowContainer):
                 # Partial (#2200), whether it takes part in execution (#2165), its place on
                 # the path Run releases (#1735, #2165) and its editor (#1325).
                 **super().projection(),
+                "selected": (self.selected.key if self.selected in (
+                    self, *self.processes, *self.held_groups, *self.held_steps)
+                    else None),
                 "name": self.name,
                 # Its map's title (#1720): its own name and the type of map it is, presented
                 # by the shared MapPanel as every map's title is.

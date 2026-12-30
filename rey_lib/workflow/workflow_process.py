@@ -501,6 +501,8 @@ class PathContainer(WorkflowContainer):
         kind = WorkflowStepGroup if entry.get("type") == "group" else WorkflowStep
         return kind.hydrate(entry, application=application, workflow=workflow)
 
+    child_types: tuple[str, ...] = ("step", "serial group", "parallel group")
+
     def add_step(self, operation: str, name: str, after: Optional[str] = None) -> WorkflowStep:
         """Add a step of its Application to its members, after ``after`` or at the end.
 
@@ -799,7 +801,10 @@ class WorkflowStepGroup(PathContainer):
         """What it shows (#2204): its domain read, with its mode's hint, its editor and
         whether its Workflow's map shows its members (#2131)."""
         return {**self.domain_read(), "mode_hint": self.mode_hint, "form": self.form(),
-                "expanded": self.workflow.shows_members(self)}
+                "expanded": self.workflow.shows_members(self),
+                "child_types": list(self.child_types)}
+
+    identity_field = "workflow_step_group_id"
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204): its mode beside what every
@@ -1155,6 +1160,8 @@ class WorkflowProcess(PathContainer):
             "fields": self.fields(),
             "steps": self.projected_steps(),
         }
+
+    identity_field = "workflow_process_id"
 
     def domain_read(self) -> dict[str, Any]:
         """Itself and its steps' domain reads, without presentation (#1199 S3, #2204):

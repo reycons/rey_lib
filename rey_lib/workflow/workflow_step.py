@@ -327,6 +327,7 @@ class WorkflowPart(ABC):
             "included": self.included,
             "on_path": self.workflow.on_path(self),
             "form": self.form(),
+            "child_types": list(self.child_types),
         }
 
     def presented_settings(self) -> list[dict[str, Any]]:
@@ -994,6 +995,9 @@ class WorkflowStep(WorkflowPart):
             "state": self.state,
             "run_id": self.current_run.run_id if self.current_run is not None else None,
         }
+
+    child_types: tuple[str, ...] = ()
+    identity_field = "workflow_step_id"
 
     def projected_steps(self) -> list[dict[str, Any]]:
         """Its own projection, which its Application lists among its steps (#2218)."""
