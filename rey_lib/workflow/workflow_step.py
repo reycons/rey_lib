@@ -82,6 +82,10 @@ TO = "TO"
 
 
 class WorkflowPart(ABC):
+    # Whether this object is selected, held by the object itself; a class that is
+    # never clicked reads False. Selection is not execution focus.
+    selected: bool = False
+
     """What every part of a Workflow states of itself (#2199, #2204) -- the Workflow, an
     Application, a Step Group and a step: the container holding it, its projection key,
     the Workflow at its root, and its own controls.
@@ -328,6 +332,8 @@ class WorkflowPart(ABC):
             "on_path": self.workflow.on_path(self),
             "form": self.form(),
             "child_types": list(self.child_types),
+            "selected": self.selected,
+            "key": self.key,
         }
 
     def presented_settings(self) -> list[dict[str, Any]]:
@@ -997,7 +1003,7 @@ class WorkflowStep(WorkflowPart):
         }
 
     child_types: tuple[str, ...] = ()
-    identity_field = "workflow_step_id"
+
 
     def projected_steps(self) -> list[dict[str, Any]]:
         """Its own projection, which its Application lists among its steps (#2218)."""
