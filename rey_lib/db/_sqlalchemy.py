@@ -63,6 +63,7 @@ def _admits_nothing_once_expired(
         if (session is handle._active and handle._open_cursors
                 and not getattr(handle._local, "ending", False)
                 and handle._execution_thread is None and _expired(session)
+                and not getattr(handle._local, "scoped", False)
                 and not _has_transaction(session)):
             raise DatabaseError(
                 "the session's credential has expired; it admits no further work "
@@ -489,7 +490,8 @@ class ReyConnection:
     def _retire_expired(self) -> None:
         """End the handle's own expired session, once nothing holds it. Guard held."""
         session = self._active
-        if session is None or not _expired(session) or self._own_session_held():
+        if (session is None or not _expired(session) or self._own_session_held()
+                or self._base_owner is not None):
             return
         self._active = None
         _end_physically(session)
