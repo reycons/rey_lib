@@ -966,25 +966,21 @@ class AttachedApp:
         Returns:
             ``work`` itself.
         """
-        with self._counting:
-            self._unfinished_work += 1
-            if self._unfinished_work == 1:
-                self._say_working(True)
-        work.add_done_callback(self._work_ended)
+        def count(step: int) -> None:
+            with self._counting:
+                before = self._unfinished_work
+                self._unfinished_work += step
+                if before and self._unfinished_work:
+                    return
+                try:
+                    self.emit({"working": self._unfinished_work > 0})
+                except StateError:
+                    # The channel is closing: there is no one left to tell.
+                    pass
+
+        count(1)
+        work.add_done_callback(lambda _work: count(-1))
         return work
-
-    def _work_ended(self, _work: Any) -> None:
-        with self._counting:
-            self._unfinished_work -= 1
-            if self._unfinished_work == 0:
-                self._say_working(False)
-
-    def _say_working(self, working: bool) -> None:
-        try:
-            self.emit({"working": working})
-        except StateError:
-            # The channel is closing: there is no one left to tell.
-            pass
 
     async def _send_projections(self, value: Optional[dict[str, Any]] = None) -> None:
         """Queue one message and write what waits: one writer, in order (#2132, #3174).
