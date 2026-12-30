@@ -378,8 +378,12 @@ class _UngovernedStderr:
             # text cannot be assumed free of data values (#1357). The record
             # states that an ungoverned write happened, and the context names
             # only the event.
-            error = AppError("ungoverned stderr write")
-            error.report("ungoverned stderr write", source="rey_lib.logs")
+            import threading
+
+            said = (f"ungoverned stderr write from {_written_from()} "
+                    f"(thread {threading.current_thread().name})")
+            error = AppError(said)
+            error.report(said, source="rey_lib.logs")
         finally:
             self._reporting = False
 
@@ -412,6 +416,26 @@ def _report_uncaught_thread(args: Any) -> None:
     thread = "unknown" if args.thread is None else args.thread.name
     said = f"uncaught {args.exc_type.__name__} in thread {thread} at {where}"
     AppError(said).report(said, source="rey_lib.logs")
+
+
+def _written_from() -> str:
+    """Where the text being written to stderr came from: a code location, never the text.
+
+    The first caller outside this module and the standard library (#3194), else
+    the immediate caller outside this module.
+    """
+    library = os.path.dirname(os.__file__)
+    frame = sys._getframe(1)
+    nearest = None
+    while frame is not None:
+        path = frame.f_code.co_filename
+        if path != __file__:
+            here = f"{path}:{frame.f_lineno} in {frame.f_code.co_name}"
+            nearest = nearest or here
+            if not path.startswith(library) or "-packages" in path:
+                return here
+        frame = frame.f_back
+    return nearest or "an unknown location"
 
 
 def _bridge_stderr_to_logger() -> None:
