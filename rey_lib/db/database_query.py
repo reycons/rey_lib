@@ -615,7 +615,13 @@ class DatabaseQuery:
                                                and self._saved_definition["installation_id"] is None
                                            ) else {}))
             except AppError as refusal:
-                self._save_error = str(refusal)
+                said = str(refusal)
+                if "SQLSTATE 42501" in said:
+                    self._save_error = (
+                        "You are not allowed to save this query: your database account "
+                        "does not have permission (SQLSTATE 42501). Your text is kept.")
+                    raise DatabaseError(self._save_error) from None
+                self._save_error = said
                 raise
             self.saved_query_id = int(saved["saved_query_id"])
             self._saved_definition.update(saved)
