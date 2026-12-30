@@ -31,6 +31,7 @@ from hashlib import sha1
 from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Iterable, Mapping
 
+from rey_lib.db.db_adapter import _one_operation as _one_read
 from rey_lib.config.applications import allowed_values
 from rey_lib.data.logical_type import LogicalType
 from rey_lib.db.database_query import DatabaseQuery
@@ -2215,6 +2216,7 @@ class DatabaseObject:
             cls, depends_on=_stated_dependencies(row), **cls._row_state(row))
 
     @classmethod
+    @_one_read
     def read(cls, conn: Any, *given: Any) -> "DatabaseObject":
         """The object an identity names (#3040): the one read of every type.
 

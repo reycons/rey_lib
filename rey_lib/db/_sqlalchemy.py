@@ -36,6 +36,8 @@ EXTRA_SESSION_WAIT_SECONDS = 0.05
 FIRST_SESSION_RESERVE = 36
 # A wait for a session longer than this leaves one log record (#3217 O3).
 RECORDED_WAIT_SECONDS = 0.25
+# Where a physical session records when the credential it was opened with expires (#3298).
+_UNTIL = "rey_credential_expires_at"
 
 
 def _has_transaction(session: Any) -> bool:
@@ -184,6 +186,7 @@ class ReyConnection:
                        and not (operation is not None and operation._cancel_event.is_set())):
                     self._execution_condition.wait()
                 if self._execution_thread is None:
+                    self._retire_expired()
                     self._execution_thread = thread
                     acquired = True
             if operation is not None:
@@ -230,6 +233,7 @@ class ReyConnection:
                         continue
                     if (self._base_owner is None and not self._own_session_held()
                             and self._extras <= POOL_OPERATION_OVERFLOW):
+                        self._retire_expired()
                         self._base_owner = threading.get_ident()
                         self._running += 1
                         return None
@@ -306,7 +310,18 @@ class ReyConnection:
                     self._execution_condition.notify_all()
         return session if admitted else None
 
-    def _admitted(self, session: Any) -> bool:
+    def _admitted(self, session):
+        """Whether this new session is admitted, leaving it with no transaction open.
+
+        The count is a statement, so SQLAlchemy begins a transaction for it. Left open,
+        the session refuses the isolation change a paged read makes (#3217).
+        """
+        try:
+            return self._within_threshold(session)
+        finally:
+            session.rollback()
+
+    def _within_threshold(self, session: Any) -> bool:
         """Whether the server still has its reserve with this session counted (#3217 B1)."""
         dialect = getattr(getattr(self._engine, "dialect", None), "name", "")
         if dialect != "postgresql":
@@ -342,17 +357,64 @@ class ReyConnection:
             if retain:
                 self._held[id(operation)] = kept
                 weakref.finalize(operation, self._owner_ended, id(operation))
-            elif extra:
-                self._extras -= 1
-            elif (self._extras and not self._queue and self._active is not None
-                    and not self._own_session_held()):
-                # Idle beside sessions in use, with nothing waiting for it.
-                surplus, self._active = self._active, None
+            elif not extra:
+                self._retire_expired()
+                if (self._extras and not self._queue and self._active is not None
+                        and not self._own_session_held()):
+                    # Idle beside sessions in use, with nothing waiting for it. It
+                    # counts as one of them until it has closed.
+                    surplus, self._active = self._active, None
+                    self._extras += 1
             self._execution_condition.notify_all()
         if extra and not retain:
-            _end_physically(session)
+            self._end_counted(session)
         if surplus is not None:
-            _end_physically(surplus)
+            self._end_counted(surplus)
+
+    def _end_counted(self, session: Any) -> None:
+        """End one counted session; its place is free only once it has closed (#3217)."""
+        try:
+            _end_physically(session)
+        finally:
+            with self._execution_condition:
+                self._extras -= 1
+                self._execution_condition.notify_all()
+
+    def renew_with(self, expiry: Callable[[], float | None],
+                   opened_until: float | None) -> None:
+        """Retire each session once the credential it was opened with expires (#3298).
+
+        ``expiry`` answers when the credential current now expires, and refuses
+        where no session may be opened; it is asked before every physical
+        connect. ``opened_until`` is that moment for the session already held.
+        A retired session is replaced inside this handle, so the ceiling is one.
+        """
+        from sqlalchemy import event, exc  # noqa: PLC0415
+
+        def record_expiry(_dialect: Any, record: Any, _cargs: Any, _cparams: Any) -> None:
+            until = expiry()
+            if _past(until):
+                raise DatabaseError("connection: the signed-in user's credential has expired")
+            record.info[_UNTIL] = until
+
+        def refuse_expired(_driver: Any, record: Any, _proxy: Any) -> None:
+            if _past(record.info.get(_UNTIL)):
+                # The pool closes this one and connects again with the current credential.
+                raise exc.DisconnectionError("the session's credential has expired")
+
+        event.listen(self._engine, "do_connect", record_expiry, insert=True)
+        event.listen(self._engine, "checkout", refuse_expired)
+        with self._guard:
+            if self._active is not None:
+                self._active.connection.info[_UNTIL] = opened_until
+
+    def _retire_expired(self) -> None:
+        """End the handle's own expired session, once nothing holds it. Guard held."""
+        session = self._active
+        if session is None or not _expired(session) or self._own_session_held():
+            return
+        self._active = None
+        _end_physically(session)
 
     def _owner_ended(self, key: int) -> None:
         """A transaction's owner is gone. This runs on any thread: only start the work."""
@@ -413,6 +475,10 @@ class ReyConnection:
                 self._record_unscoped_wait(waited)
             if self._closed:
                 raise DatabaseError("the connection handle is closed")
+            # An operation already on the session keeps it until it is done.
+            if (self._execution_thread is None
+                    and not getattr(self._local, "scoped", False)):
+                self._retire_expired()
             if self._active is None:
                 self._active = self._first_session()
             return self._active
@@ -462,6 +528,10 @@ class ReyConnection:
         if _has_transaction(session):
             raise DatabaseError(
                 "this query has a transaction open: commit or roll it back first")
+        # An earlier statement leaves SQLAlchemy a transaction of its own even in
+        # autocommit, where the server holds none; the read cannot be set up over it.
+        if getattr(session, "in_transaction", bool)():
+            session.rollback()
         return _Lent(session)
 
     def _give_back(self) -> Any:
@@ -562,16 +632,37 @@ class ReyConnection:
 
 
 class _Lent:
-    """An operation's own session lent to a read; closing it leaves it open."""
+    """An operation's own session lent to a read, and given back as it was (#3217)."""
 
     def __init__(self, session: Any) -> None:
+        """Keep how the session was set when it was lent."""
         self._lent = session
+        pooled = getattr(session, "connection", None)
+        driver = getattr(pooled, "driver_connection", pooled)
+        self._autocommit = bool(getattr(driver, "autocommit", False))
+        self._options = dict(getattr(session, "get_execution_options", dict)())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._lent, name)
 
     def close(self) -> None:
-        """The operation ends the session, not the read."""
+        """The operation ends the session, not the read; the read's settings end here."""
+        session = self._lent
+        if getattr(session, "closed", False) or getattr(session, "invalidated", False):
+            return
+        current = dict(getattr(session, "get_execution_options", dict)())
+        # Refused at lending while a transaction was open, so this one is the read's.
+        if getattr(session, "in_transaction", bool)():
+            session.rollback()
+        restored: dict[str, Any] = {}
+        if current.get("isolation_level") != self._options.get("isolation_level"):
+            restored["isolation_level"] = self._options.get("isolation_level") or (
+                "AUTOCOMMIT" if self._autocommit else session.default_isolation_level)
+        for name in ("no_parameters", "postgresql_readonly"):
+            if current.get(name) != self._options.get(name):
+                restored[name] = self._options.get(name, False)
+        if restored:
+            session.execution_options(**restored)
 
 
 def _overflow(provider: str) -> int:
@@ -579,11 +670,28 @@ def _overflow(provider: str) -> int:
     return POOL_OPERATION_OVERFLOW if provider == "postgres" else POOL_MAX_OVERFLOW
 
 
+def _past(until: float | None) -> bool:
+    """Whether a credential's expiry has been reached; None never expires."""
+    return until is not None and time.time() >= until
+
+
+def _expired(session: Any) -> bool:
+    """Whether ``session`` was opened with a credential that has since expired (#3298)."""
+    if getattr(session, "closed", False) or getattr(session, "invalidated", False):
+        return False
+    info = getattr(getattr(session, "connection", None), "info", None)
+    return isinstance(info, dict) and _past(info.get(_UNTIL))
+
+
 def _end_physically(session: Any) -> None:
-    """End a surplus session at the server, not merely return it to the pool."""
-    detach = getattr(session, "detach", None)
-    if detach is not None:
-        detach()
+    """End a session at the server before its place in the pool is free (#3217).
+
+    Invalidating closes the driver connection while the pool still counts it;
+    detaching first would admit another while this one was still open.
+    """
+    invalidate = getattr(session, "invalidate", None)
+    if invalidate is not None and not getattr(session, "closed", False):
+        invalidate()
     session.close()
 
 
@@ -749,17 +857,20 @@ def own_connection(conn: Any, *, isolation_level: str = "") -> Iterator[Any]:
             f"by an open cursor or transaction (waited {POOL_CHECKOUT_SECONDS:g} s)"
         ) from exc
     try:
+        # ``borrowed`` stays what is closed below: a lent session answers
+        # execution_options with itself, and closing that would end it (#3217).
+        configured = borrowed
         if isolation_level:
-            borrowed = borrowed.execution_options(
+            configured = borrowed.execution_options(
                 isolation_level=isolation_level,
             )
         from rey_lib.db.database_query import DatabaseQuery
 
         operation = DatabaseQuery._current()
         if operation is not None:
-            pooled = borrowed.connection
+            pooled = configured.connection
             operation._bind_native(conn, getattr(pooled, "driver_connection", pooled))
-        yield borrowed
+        yield borrowed if isinstance(borrowed, _Lent) else configured
     finally:
         # Returned to the pool whatever happened. A borrowed connection left
         # checked out is the leak this whole change is about.

@@ -180,6 +180,8 @@ class Connection:
         self._requested_role = requested_role
         #: When the token the open handle was opened with expires (#1578).
         self._opened_until: Optional[float] = None
+        #: The database role the open handle logs in as (#3298).
+        self._opened_role: Optional[str] = None
         #: Held while the handle is looked for and opened, so callers arriving
         #: together open one. Reentrant: an open that asks for this handle again
         #: on its own thread never waits on itself.
@@ -285,23 +287,61 @@ class Connection:
             if self._handle is None:
                 self._handle = _db.get_connection(self._config, ctx=self._ctx)
             return self._handle
-        # A user-context connection (#1578): a handle opened with a token that has
-        # since expired is closed, never reused; the next one opens with the
-        # credential current now. Asking for it first refuses a withdrawn identity.
+        # A user-context connection (#1578): asking for the credential first refuses a
+        # withdrawn identity. At expiry a handle that retires its own sessions is kept
+        # while the role is unchanged (#3298), so new work does not wait for running
+        # work; otherwise it is closed, and the next opens with the credential current now.
         current = self._credential()
         if self._handle is not None and self._opened_until is not None \
                 and time.time() >= self._opened_until:
-            self.close()
+            if self._renews(current):
+                self._opened_until = current.expires_at
+            else:
+                self.close()
         if self._handle is None:
-            # The login is the requested role, or the user's own authorized database role
-            # (#1617) -- never the record's username.
+            role = self._login_role(current)
             self._handle = _db.get_connection(
-                self._config, ctx=self._ctx, credential=self._credential,
-                role=(self._requested_role if self._requested_role is not None
-                      else _authorized_role(self._name, current)),
+                self._config, ctx=self._ctx, credential=self._credential, role=role,
             )
             self._opened_until = current.expires_at
+            self._opened_role = role
+            renew_with = getattr(self._handle, "renew_with", None)
+            if callable(renew_with):
+                renew_with(lambda: self._session_expiry(role), current.expires_at)
         return self._handle
+
+    def _login_role(self, current: Any) -> str:
+        """The requested role, or the user's own authorized database role (#1617).
+
+        Never the record's username.
+        """
+        if self._requested_role is not None:
+            return self._requested_role
+        return _authorized_role(self._name, current)
+
+    def _renews(self, current: Any) -> bool:
+        """Whether the open handle serves ``current`` by replacing its sessions (#3298)."""
+        if (not callable(getattr(self._handle, "renew_with", None))
+                or getattr(self._handle, "_closed", False)):
+            return False
+        try:
+            return self._login_role(current) == self._opened_role
+        except ConfigError:
+            return False  # No one role is authorized: close, and the open says why.
+
+    def _session_expiry(self, role: str) -> float:
+        """When a session opened now as ``role`` expires; refused under another role (#3298).
+
+        Asked by the handle before each physical connect, so a handle a caller kept
+        opens nothing for a withdrawn identity or a role the user no longer holds.
+        """
+        current = self._credential()
+        if self._login_role(current) != role:
+            raise ConfigError(
+                f"connection: '{self._name}': the signed-in user's database role has changed; "
+                "this handle opens no further session."
+            )
+        return current.expires_at
 
     def close(self) -> None:
         """Close the live handle if one is open. Safe to call more than once.
@@ -707,10 +747,14 @@ class ConnectionOwner:
                      if len(key) == 5 and key[2] == _USER_NAMESPACE and key[3] == identity]
             held = [self._owned.pop(key) for key in ended]
             watchers = list(self._watchers.get(identity, ()))
-        for connection in held:
-            connection.close()
-        for watcher in watchers:
-            watcher(None)
+        # Told first (#3298): closing waits for running work, and whoever carries
+        # the credential on must not wait with it.
+        try:
+            for watcher in watchers:
+                watcher(None)
+        finally:
+            for connection in held:
+                connection.close()
         return len(held)
 
     def _credential(self, identity: str) -> Any:
