@@ -750,6 +750,36 @@ class Workflow(WorkflowContainer):
         self.move(name, to)
         self._completed()
 
+    def rename_process(self, name: str, new_name: str) -> None:
+        """Rename one process, the object itself, where it stands (#3333).
+
+        Raises:
+            AppError: While a direction runs; when the Workflow holds no such process, or
+                the new name is blank or another process has it.
+        """
+        self._editing()
+        self.rename_part(self.member(name), new_name, self.processes)
+        self._completed()
+
+    def rename_part(self, part: WorkflowPart, name: str, named: Iterable[WorkflowPart]) -> None:
+        """Have one of its parts take a new name, one no other of ``named`` has, and restate
+        the selected path under it (#3333): the path releases the same parts as before.
+
+        Raises:
+            AppError: For a blank name, or one another of ``named`` has.
+        """
+        previous = part.member_name
+        self.require_free_name(name, f"{self.switch_label}: {part.member_kind} '{previous}'")
+        taken = next((one for one in named if one is not part and one.member_name == name), None)
+        if taken is not None:
+            raise AppError(f"{self.switch_label} already has a {taken.member_kind} '{name}'.")
+        restated = [(held, key) for held in (self._selected, self._direction_selected)
+                    for key, value in held.items()
+                    if value == previous and self._part_named(value) is part]
+        part.take_name(name)
+        for held, key in restated:
+            held[key] = name
+
     def container_keyed(self, key: str) -> PathContainer:
         """Its process or Step Group, at any depth, whose projection key is ``key``
         (#2528): the containers its steps and groups are edited in.
@@ -1205,7 +1235,8 @@ class Workflow(WorkflowContainer):
     #: What it is: the top of its containers, which its parts find as their Workflow.
     member_kind = "workflow"
     #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).
-    operations = ("set_enabled", "add_process", "remove_process", "move_process", "move_part", "save",
+    operations = ("set_enabled", "add_process", "remove_process", "move_process",
+                  "move_part", "rename_process", "save",
                   "select", "toggle_group", "save_cli_command")
 
     def answers_to(self, identifier: str) -> bool:

@@ -100,6 +100,10 @@ class WorkflowContainer(WorkflowPart, ABC):
         by (#2165)."""
         return self.name
 
+    def take_name(self, name: str) -> None:
+        """Be named ``name`` from now on (#3333)."""
+        self.name = name
+
     @property
     @abstractmethod
     def contained(self) -> tuple[Any, ...]:
@@ -572,6 +576,27 @@ class PathContainer(WorkflowContainer):
         self.move(self.member_of_kind(name, WorkflowStepGroup.member_kind).member_name, to)
         self._completed()
 
+    def rename_step(self, name: str, new_name: str) -> None:
+        """Rename one of its member steps, the object itself, where it stands (#3333)."""
+        self._rename(name, new_name, WorkflowStep.member_kind)
+
+    def rename_group(self, name: str, new_name: str) -> None:
+        """Rename one of its member groups, the object itself, where it stands (#3333)."""
+        self._rename(name, new_name, WorkflowStepGroup.member_kind)
+
+    def _rename(self, name: str, new_name: str, kind: str) -> None:
+        """Rename its member of that kind. Steps and Step Groups share one namespace across
+        the Workflow (#2507), so the Workflow refuses a name either has.
+
+        Raises:
+            AppError: While a direction runs; when it holds no such member of that kind, or
+                the new name is blank or taken.
+        """
+        workflow = self._editing()
+        workflow.rename_part(self.member_of_kind(name, kind), new_name,
+                             (*workflow.held_steps, *workflow.held_groups))
+        self._completed()
+
     def move_in(self, source: "PathContainer", name: str, to: int) -> None:
         """Take its source's member ``name``, a step or a group (#3333), into its own
         members at position ``to`` (0-based), the member itself -- its identity, settings
@@ -692,7 +717,7 @@ class WorkflowStepGroup(PathContainer):
     #: What it answers to an operate command (#2132, #2165): its mode, its On/Off and
     #: its own members.
     operations = ("update", "set_enabled", "add_step", "remove_step", "move_step",
-                  "add_group", "remove_group", "move_group")
+                  "add_group", "remove_group", "move_group", "rename_step", "rename_group")
 
     def actions(self) -> list[dict[str, Any]]:
         """Its own controls (#2204): every part's, then its +/- (#2131), which its
@@ -1121,7 +1146,7 @@ class WorkflowProcess(PathContainer):
     saved_ids_key = "processes"
     #: What it answers to an operate command (#2132, #2165): its On/Off and its path.
     operations = ("set_enabled", "add_step", "remove_step", "move_step", "add_group",
-                  "remove_group", "move_group")
+                  "remove_group", "move_group", "rename_step", "rename_group")
 
     def subject_reference(self) -> dict[str, Any]:
         """This Application path as a subject (#1955, #2152): its Workflow supplies its

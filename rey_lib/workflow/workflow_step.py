@@ -206,6 +206,10 @@ class WorkflowPart(ABC):
     def member_name(self) -> str:
         """The name its container finds it by, and a selector names it by (#2214)."""
 
+    @abstractmethod
+    def take_name(self, name: str) -> None:
+        """Be named ``name`` from now on, itself otherwise unchanged (#3333)."""
+
     @property
     @abstractmethod
     def switch_state(self) -> str:
@@ -956,6 +960,13 @@ class WorkflowStep(WorkflowPart):
     def member_name(self) -> str:
         """The name a container finds it by: its id."""
         return self.id
+
+    def take_name(self, name: str) -> None:
+        """Be named ``name`` from now on (#3333). Its label follows only where it was the
+        name; its authored process name is its own."""
+        if self.label == self.id:
+            self.label = name
+        self.id = name
 
     @property
     def included(self) -> bool:
