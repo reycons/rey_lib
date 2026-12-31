@@ -766,16 +766,38 @@ class Workflow(WorkflowContainer):
         the selected path under it (#3333): the path releases the same parts as before.
 
         Raises:
-            AppError: For a blank name, or one another of ``named`` has.
+            AppError: For a name that is not nonblank text, one another of ``named`` has,
+                or one under which a held selector would no longer name the same part.
         """
         previous = part.member_name
         self.require_free_name(name, f"{self.switch_label}: {part.member_kind} '{previous}'")
         taken = next((one for one in named if one is not part and one.member_name == name), None)
         if taken is not None:
             raise AppError(f"{self.switch_label} already has a {taken.member_kind} '{name}'.")
-        restated = [(held, key) for held in (self._selected, self._direction_selected)
-                    for key, value in held.items()
-                    if value == previous and self._part_named(value) is part]
+        restated = []
+        rivals = [one for one in self.parts_named(name) if one is not part]
+        for held in (self._selected, self._direction_selected):
+            for key, value in held.items():
+                if value is None:
+                    continue
+                target = self._part_named(value)
+                follows = target is part and value == previous
+                if not follows and value != name:
+                    continue
+                # The strongest answer to a selector is the part it names (#2225): the
+                # renamed part may neither lose its own path nor take another's.
+                if target is part:
+                    moved = any(one.selector_precedence <= part.selector_precedence
+                                for one in rivals)
+                else:
+                    moved = bool(part.held_steps) and (
+                        part.selector_precedence <= target.selector_precedence)
+                if moved:
+                    raise AppError(
+                        f"{self.switch_label}: naming {part.member_kind} '{previous}' "
+                        f"'{name}' would change the selected path '{value}'.")
+                if follows:
+                    restated.append((held, key))
         part.take_name(name)
         for held, key in restated:
             held[key] = name
@@ -848,24 +870,23 @@ class Workflow(WorkflowContainer):
                 it, or ``to`` names no position.
         """
         self._editing()
-        moved = next((one for one in (*self.held_steps, *self.held_groups)
-                      if one.key == part), None)
-        if moved is None:
+        moved = self.part(part)
+        if not isinstance(moved, (WorkflowStep, WorkflowStepGroup)):
             raise AppError(f"{self.switch_label} holds no step or group {part!r}.")
         self.container_keyed(container).move_in(moved.container, moved.member_name, to)
         self._completed()
 
     def require_free_name(self, name: str, what: str) -> None:
-        """Refuse a blank name.
+        """Refuse a name that is not nonblank text.
 
         Whether a name is taken is the container's to refuse where it holds the member
         (``WorkflowContainer._adopt``, #2507): Steps and Step Groups share one namespace
         in a Workflow, a selection names either (#2132).
 
         Raises:
-            AppError: For a blank name.
+            AppError: For a name that is not text, or is blank.
         """
-        if not str(name or "").strip():
+        if not isinstance(name, str) or not name.strip():
             raise AppError(f"{what} needs a name.")
 
     def refuse_edit_while_directing(self) -> None:
