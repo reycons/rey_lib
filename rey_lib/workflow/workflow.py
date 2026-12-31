@@ -295,18 +295,18 @@ class Workflow(WorkflowContainer):
         governed id -- the reference workflow_app has always published for it."""
         return {"kind": "workflow", "workflow_id": self.workflow_id}
 
-    def toggle_group(self, ordinal: Any) -> None:
+    def toggle_group(self, key: Any) -> None:
         """Show or hide a Step Group's members on its map, the group's +/- (#2131).
 
         Presentation state the Workflow holds, as it holds its map layout; nothing is
         saved and no execution changes.
 
         Raises:
-            AppError: When no group has that ordinal.
+            AppError: When no group has that key.
         """
-        group = self.part(f"{WorkflowStepGroup.member_kind}:{ordinal}")
+        group = next((one for one in self.held_groups if one.key == key), None)
         if group is None:
-            raise AppError(f"workflow '{self.name}' holds no step group {ordinal!r}.")
+            raise AppError(f"workflow '{self.name}' holds no step group {key!r}.")
         self._collapsed ^= {group}
         self._changed(self, None)
 
@@ -344,6 +344,12 @@ class Workflow(WorkflowContainer):
 
     def edit_map_layout(self, geometry: Any, scope: Any) -> None:
         """Hold a reported geometry edit of the arrangement ``scope`` names; only Save writes it."""
+        positions = geometry.get("positions") if isinstance(geometry, Mapping) else None
+        held = {one.key for one in (*self.processes, *self.held_groups, *self.held_steps)}
+        if any(found not in held for name in positions or ()
+               for found in WorkflowPart.temporary_key.findall(str(name))):
+            # Drawn before a Save or a removal; the next report replaces it whole.
+            return
         self._map_layout().edit(geometry, MapLayoutScope.given(scope), _LAYOUT_SCOPE)
         self._changed(self, None)
 
@@ -954,10 +960,17 @@ class Workflow(WorkflowContainer):
                 f"for {len(self.processes)}, {steps} and {groups}.")
         # Answered in saved order, depth first (#2132): each Application takes its own and
         # gives its members theirs (#2211).
+        drawn = [(one, one.key)
+                 for one in (*self.processes, *self.held_groups, *self.held_steps)]
         self.take_saved_ids({"processes": iter(saved["processes"]),
                              "steps": iter(saved["steps"]), "groups": iter(saved_groups)})
         self._saved = self.configured_definition()
-        self._changed(self, None)
+        renamed = {key: one.key for one, key in drawn if one.key != key}
+        try:
+            if self._layout is not None and renamed:
+                self._layout.restate(renamed)
+        finally:
+            self._changed(self, None)
 
     def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
         """Give each of its Applications its saved id (#2211); its own is its workflow_id,
@@ -1064,7 +1077,7 @@ class Workflow(WorkflowContainer):
                 "role": {"act": "toggle", "on": "members"},
                 "pressed": group not in self._collapsed,
                 "command": {"command": "operate", "object": self.key,
-                            "operation": "toggle_group", "arguments": {"ordinal": group.ordinal}}}
+                            "operation": "toggle_group", "arguments": {"key": group.key}}}
 
     def actions(self) -> list[dict[str, Any]]:
         """Its own controls: every part's, then Save as CLI Command (#2174)."""
@@ -1254,7 +1267,7 @@ class Workflow(WorkflowContainer):
                 "state": self.run_state,
                 # The part this Workflow is opened at (backlog 1126), None when whole.
                 "focus": None if self.focused_process is None else {
-                    "process": self.focused_process.ordinal,
+                    "process": self.focused_process.key,
                     "step": None if self.focused_step is None else self.focused_step.id,
                 },
                 "processes": [process.projection() for process in self.processes],
