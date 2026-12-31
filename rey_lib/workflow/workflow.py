@@ -46,6 +46,7 @@ import threading
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
+from contextlib import contextmanager
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from rey_lib.config.applications import Application
@@ -265,6 +266,8 @@ class Workflow(WorkflowContainer):
         self._collapsed: set[WorkflowStepGroup] = set()
         # The command line Save as CLI Command last wrote (#2174); None until it is pressed.
         self._cli_command: Optional[str] = None
+        # The arrangement before each edit since the last Save, latest last (#3333).
+        self._history: list[tuple[Any, ...]] = []
 
     @staticmethod
     def _identity(workflow_id: Any) -> int:
@@ -1001,6 +1004,8 @@ class Workflow(WorkflowContainer):
         """
         try:
             self._save_definition()
+            # What is saved is not undone: its parts now stand for saved rows.
+            self._history.clear()
         except (AppError, ConnectionError) as exc:
             raise AppError(f"Workflow and Map layout not saved: {exc}") from exc
         try:
@@ -1273,7 +1278,7 @@ class Workflow(WorkflowContainer):
     #: What it is: the top of its containers, which its parts find as their Workflow.
     member_kind = "workflow"
     #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).
-    operations = ("set_enabled", "add_process", "remove_process", "move_process",
+    operations = ("undo", "set_enabled", "add_process", "remove_process", "move_process",
                   "move_part", "rename_process", "save",
                   "select", "toggle_group", "save_cli_command")
 
@@ -1281,6 +1286,61 @@ class Workflow(WorkflowContainer):
         """Whether a selector naming ``identifier`` names it (#2165, #2225): its own name
         selects the whole of it, whatever it holds."""
         return identifier == self.name
+
+    @property
+    def undo_depth(self) -> int:
+        """How many edits since the last Save can be undone (#3333)."""
+        return len(self._history)
+
+    @contextmanager
+    def recording(self) -> Iterator[None]:
+        """Keep the arrangement as it stood before a command that changes it (#3333).
+
+        A command that is refused, changes no arrangement, or itself takes from the
+        history adds nothing to it.
+        """
+        before = self._arrangement()
+        depth = len(self._history)
+        yield
+        if len(self._history) == depth and self._arrangement()[:2] != before[:2]:
+            self._history.append(before)
+
+    def _arrangement(self) -> tuple[Any, ...]:
+        """What every container holds, each part's name and On/Off, and the selection."""
+        holders = (self, *self.processes, *self.held_groups)
+        parts = (*self.processes, *self.held_groups, *self.held_steps)
+        return (
+            (self.enabled, tuple((one, tuple(one.contained)) for one in holders)),
+            tuple((one, one.member_name, one.enabled, getattr(one, "mode", None))
+                  for one in parts),
+            dict(self._selected),
+            dict(self._direction_selected),
+        )
+
+    def undo(self) -> None:
+        """Reverse the latest edit, putting the same objects back where they were (#3333).
+
+        Raises:
+            AppError: While a direction runs, or when there is nothing to undo.
+        """
+        self._editing()
+        if not self._history:
+            raise AppError("There is nothing to undo.")
+        (enabled, holders), parts, selected, direction = self._history.pop()
+        self.enabled = enabled
+        for part, name, switched, mode in parts:
+            part.take_name(name)
+            part.enabled = switched
+            if mode is not None:
+                part.mode = mode
+        for holder in (self, *self.processes, *self.held_groups):
+            for member in holder.contained:
+                member.released()
+            holder._hold(())
+        for holder, members in holders:
+            holder._contain(members)
+        self._selected, self._direction_selected = dict(selected), dict(direction)
+        self._completed()
 
     def _editing(self) -> "Workflow":
         """Itself, while it may be edited."""
@@ -1323,6 +1383,8 @@ class Workflow(WorkflowContainer):
                 # the path Run releases (#1735, #2165) and its editor (#1325).
                 **super().projection(),
                 "name": self.name,
+                # How many edits can be undone (#3333).
+                "undo_depth": self.undo_depth,
                 # Each object's reference and its own selected state, for the notice.
                 "selection": [{"reference": one.subject_reference(), "selected": one.selected,
                                "key": one.key, "container": one.container_key,

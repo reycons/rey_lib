@@ -563,7 +563,8 @@ class WorkflowPart(ABC):
         if operation not in self.operations:
             raise AppError(f"{self.member_kind} {self.key} answers "
                            f"{', '.join(self.operations)}, not {operation!r}.")
-        getattr(self, operation)(**dict(arguments))
+        with (self.workflow or self).recording():
+            getattr(self, operation)(**dict(arguments))
 
 
 class WorkflowStep(WorkflowPart):
