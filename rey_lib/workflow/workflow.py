@@ -992,6 +992,25 @@ class Workflow(WorkflowContainer):
         self._changed(self, None)
 
     def save(self) -> None:
+        """Save the Workflow, then its current Map layout, every time (#3333).
+
+        Raises:
+            AppError: "Workflow and Map layout not saved" when the Workflow is not saved,
+                the layout then not being attempted; "Workflow saved; Map layout not
+                saved" when only the layout fails. Saving again writes both.
+        """
+        try:
+            self._save_definition()
+        except AppError as exc:
+            raise AppError(f"Workflow and Map layout not saved: {exc}") from exc
+        try:
+            self._map_layout().save(_LAYOUT_SCOPE, _LAYOUT_SCOPE)
+        except AppError as exc:
+            raise AppError(f"Workflow saved; Map layout not saved: {exc}") from exc
+        finally:
+            self._changed(self, None)
+
+    def _save_definition(self) -> None:
         """Save the complete working definition to the governed workflow it came from.
 
         THE WORKFLOW SAVES ITSELF, as the Loader's Transform does: its definition
@@ -1031,7 +1050,6 @@ class Workflow(WorkflowContainer):
         self.take_saved_ids({"processes": iter(saved["processes"]),
                              "steps": iter(saved["steps"]), "groups": iter(saved_groups)})
         self._saved = self.configured_definition()
-        self._changed(self, None)
 
     def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
         """Give each of its Applications its saved id (#2211); its own is its workflow_id,
@@ -1125,11 +1143,10 @@ class Workflow(WorkflowContainer):
         return None
 
     def save_actions(self) -> list[dict[str, Any]]:
-        """Save (#1325), on every part while the working definition is unsaved."""
-        return ([{"id": "save", "role": {"act": "save", "on": "definition"},
+        """Save (#1325), on every part, always (#3333)."""
+        return [{"id": "save", "role": {"act": "save", "on": "definition"},
                   "command": {"command": "operate", "object": self.key,
                               "operation": "save", "arguments": {}}}]
-                if self.unsaved() else [])
 
     def members_toggle(self, group: WorkflowStepGroup) -> dict[str, Any]:
         """A group's +/- (#2131): whether its map shows its members, the map state this
