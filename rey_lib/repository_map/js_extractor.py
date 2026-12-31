@@ -17,6 +17,8 @@ defines it is graph work in INC-004.
 
 from __future__ import annotations
 
+from rey_lib.repository_map.records import MODULE_SYMBOL_NAME, SYMBOL_KIND_MODULE
+
 from collections import Counter
 
 from pathlib import Path
@@ -284,6 +286,11 @@ def extract_js_symbols(
             exported=False, owner=qualified.rpartition(".")[0],
         ))
 
+    if _js_module_statements(root):
+        symbols.append(SymbolRecord(
+            source_path=recorded_path, source_line=1, source_column=0,
+            name=MODULE_SYMBOL_NAME, symbol_kind=SYMBOL_KIND_MODULE, exported=False,
+            end_line=root.end_point[0] + 1, end_column=root.end_point[1]))
     symbols.sort(key=lambda symbol: (symbol.source_line, symbol.source_column, symbol.name))
     return SymbolInventory(path=recorded_path, language=language, symbols=tuple(symbols))
 
@@ -1334,6 +1341,69 @@ def _js_binding(node: Node) -> tuple[str, Node, Node] | None:
         name = name[1:-1]
     # A segment holds no dot, so such a key names nothing.
     return (name, name_node, binder) if name and "." not in name else None
+
+
+_JS_DECLARATION_STATEMENTS = frozenset({
+    "import_statement", "function_declaration", "generator_function_declaration",
+    "class_declaration", "abstract_class_declaration", "interface_declaration",
+    "type_alias_declaration", "enum_declaration", "ambient_declaration",
+    "function_signature", "internal_module", "comment", "empty_statement",
+    "hash_bang_line",
+})
+_JS_LITERALS = frozenset({"number", "string", "true", "false", "null", "undefined", "regex"})
+
+
+def _js_is_constant(node: Node | None) -> bool:
+    """Whether a value is written out in literals, evaluating nothing else."""
+    if node is None or node.type in _JS_LITERALS:
+        return True
+    parts = [child for child in node.named_children if child.type != "comment"]
+    if node.type == "template_string":
+        return all(child.type != "template_substitution" for child in parts)
+    if node.type in ("as_expression", "satisfies_expression", "parenthesized_expression"):
+        return bool(parts) and _js_is_constant(parts[0])
+    if node.type == "unary_expression":
+        return _js_is_constant(node.child_by_field_name("argument"))
+    if node.type == "binary_expression":
+        return (_js_is_constant(node.child_by_field_name("left"))
+                and _js_is_constant(node.child_by_field_name("right")))
+    if node.type == "array":
+        return all(_js_is_constant(child) for child in parts)
+    if node.type == "object":
+        return all(
+            child.type == "pair"
+            and child.child_by_field_name("key").type != "computed_property_name"
+            and _js_is_constant(child.child_by_field_name("value"))
+            for child in parts)
+    return False
+
+
+def _js_is_executable(node: Node) -> bool:
+    """Whether a module statement is behaviour, not a declaration or constant."""
+    if node.type in _JS_DECLARATION_STATEMENTS:
+        return False
+    if node.type == "expression_statement":
+        return node.named_children[0].type not in ("string", "internal_module")
+    if node.type in ("lexical_declaration", "variable_declaration"):
+        return not all(
+            one.child_by_field_name("name").type == "identifier"
+            and _js_is_constant(one.child_by_field_name("value"))
+            for one in node.named_children if one.type == "variable_declarator")
+    return True
+
+
+def _js_module_statements(root: Node) -> list[Node]:
+    """Return the file's module-level behaviour in source order (#3308)."""
+    statements: list[Node] = []
+    for node in root.named_children:
+        if node.type == "export_statement":
+            value = node.child_by_field_name("value")
+            node = node.child_by_field_name("declaration")
+            if node is None and value is not None and value.type != "identifier":
+                node = None if _js_is_constant(value) else value
+        if node is not None and _js_is_executable(node):
+            statements.append(node)
+    return statements
 
 
 def _js_recorded_bodies(root: Node) -> list[tuple[Node, str]]:

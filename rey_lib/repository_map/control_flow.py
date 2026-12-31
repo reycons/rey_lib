@@ -6,6 +6,8 @@ cleanup copies include their continuation so abrupt exits cannot become normal o
 """
 from __future__ import annotations
 
+from rey_lib.repository_map.records import MODULE_SYMBOL_NAME
+
 import ast
 import dis
 from types import CodeType
@@ -326,7 +328,11 @@ class PythonFlow(FlowGraph):
 
 def python_control_flow(path: Any, language: str, source_path: str | None = None) -> list[FlowFact]:
     """Extract functions already recognized by the existing Python inventory."""
-    from rey_lib.repository_map.python_extractor import _parse, _recorded_bodies
+    from rey_lib.repository_map.python_extractor import (
+        _module_behaviour,
+        _parse,
+        _recorded_bodies,
+    )
     from rey_lib.files import read_text_file
     facts = []
     source = read_text_file(path)
@@ -342,13 +348,17 @@ def python_control_flow(path: Any, language: str, source_path: str | None = None
                 declarations(value)
     compiler_refused = False
     try:
-        declarations(compile(tree, str(path), "exec", dont_inherit=True))
+        module_code = compile(tree, str(path), "exec", dont_inherit=True)
+        compiled.append(module_code)
+        declarations(module_code)
     except SyntaxError:
         # The source parser may accept a body the compiler refuses, e.g. a
         # misplaced nonlocal. No compiler-derived call facts are then claimed.
         compiler_refused = True
-    for owner, name in _recorded_bodies(tree):
-        if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    module = _module_behaviour(tree)
+    module_bodies = [] if module is None else [(module, MODULE_SYMBOL_NAME)]
+    for owner, name in _recorded_bodies(tree) + module_bodies:
+        if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
             continue
         graph = PythonFlow(source_path or path.as_posix(), name, owner.lineno, owner.col_offset)
         graph.source_lines = source_lines
@@ -637,13 +647,63 @@ class JavaScriptFlow(FlowGraph):
         self.edge(key, targets["raise"], "exception")
         return self.expression(node, key, targets, ctx)
 
+    def callbacks(self, roots: Any, published: set, error: str) -> None:
+        """Add the statements of each callback to the step that holds it (#3308).
+
+        A function that has its own published flow is left to it, and so is
+        everything inside a class. Outer callbacks are added first, so an inner
+        one is held by a step of the outer one.
+        """
+        pending = list(reversed(roots))
+        while pending:
+            node = pending.pop()
+            if node.type in ("class", "class_declaration", "abstract_class_declaration"):
+                continue
+            if (node.start_point, node.end_point) in published:
+                continue
+            pending.extend(reversed(node.named_children))
+            if node.type not in ("arrow_function", "function_expression",
+                                 "generator_function", "method_definition"):
+                continue
+            body = node.child_by_field_name("body")
+            if body is None or body.type != "statement_block" or all(
+                    child.type == "comment" for child in body.named_children):
+                continue
+            holders = self._holding_steps(self.pos(node))
+            ctx = f"/callback@{node.start_point[0]}:{node.start_point[1]}"
+            end = self.make(node, "callback_end", ctx, "callback end")
+            start = self.statement(body, end, {"return": end, "raise": error}, ctx)
+            for holder in holders:
+                self.edge(holder, start, "callback")
+
+    def _holding_steps(self, span: tuple[int, int, int, int]) -> list[str]:
+        """Return the keys of the innermost published steps that contain a span."""
+        line, column, end_line, end_column = span
+        holding = {
+            key: ((row["source_line"], row["source_column"]),
+                  (-row["end_line"], -row["end_column"]))
+            for key, row in self.nodes.items()
+            if row["kind"] not in ("entry", "exit", "exception_exit", "callback_end")
+            and (row["source_line"], row["source_column"]) <= (line, column)
+            and (end_line, end_column) <= (row["end_line"], row["end_column"])
+        }
+        innermost = max(holding.values(), default=None)
+        return sorted(key for key, value in holding.items() if value == innermost)
+
 
 def javascript_control_flow(path: Any, language: str, source_path: str | None = None) -> list[FlowFact]:
     """Use the same owners, positions and parser as JS return/argument extraction."""
-    from rey_lib.repository_map.js_extractor import _parse, _js_recorded_bodies, _js_owner_position
+    from rey_lib.repository_map.js_extractor import (
+        _js_module_statements,
+        _js_owner_position,
+        _js_recorded_bodies,
+        _parse,
+    )
     facts = []
     root = _parse(path, language)
-    for owner, name in _js_recorded_bodies(root):
+    recorded = _js_recorded_bodies(root)
+    published = {(tuple(owner.start_point), tuple(owner.end_point)) for owner, _ in recorded}
+    for owner, name in recorded:
         line, column = _js_owner_position(owner)
         graph = JavaScriptFlow(source_path or path.as_posix(), name, line, column)
         syntax = _syntax_values(owner)
@@ -658,5 +718,17 @@ def javascript_control_flow(path: Any, language: str, source_path: str | None = 
             start = graph.statement(body, end, {"return": end, "raise": error}, "")
             entry = graph.make(syntax, "entry", "entry", name)
             graph.edge(entry, start)
+        graph.callbacks(syntax.named_children, published, error)
+        facts.extend(graph.facts())
+    statements = _js_module_statements(root)
+    if statements:
+        graph = JavaScriptFlow(source_path or path.as_posix(), MODULE_SYMBOL_NAME, 1, 0)
+        span = (1, 0, root.end_point[0] + 1, root.end_point[1])
+        end = graph.node("exit", span, "return / end", "exit")
+        error = graph.node("exception_exit", span, "propagate exception", "exception")
+        values = [_syntax_values(statement) for statement in statements]
+        start = graph.sequence(values, end, {"return": end, "raise": error}, "")
+        graph.edge(graph.node("entry", span, MODULE_SYMBOL_NAME, "entry"), start)
+        graph.callbacks(values, published, error)
         facts.extend(graph.facts())
     return facts

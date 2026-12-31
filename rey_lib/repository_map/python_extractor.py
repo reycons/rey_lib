@@ -10,6 +10,8 @@ hand them to us as executable nodes in the first place.
 
 from __future__ import annotations
 
+from rey_lib.repository_map.records import MODULE_SYMBOL_NAME, SYMBOL_KIND_MODULE
+
 import ast
 import io
 import tokenize
@@ -320,6 +322,12 @@ def extract_python_symbols(
             decorators=_decorators_of(node, source_text),
             class_keywords=_class_keywords_of(node, source_text) if is_class else ()))
 
+    module = _module_behaviour(tree)
+    if module is not None:
+        symbols.append(SymbolRecord(
+            source_path=recorded_path, source_line=1, source_column=0,
+            name=MODULE_SYMBOL_NAME, symbol_kind=SYMBOL_KIND_MODULE, exported=False,
+            end_line=module.end_lineno, end_column=module.end_col_offset))
     symbols.sort(key=lambda symbol: (symbol.source_line, symbol.source_column, symbol.name))
     module_docstring = ast.get_docstring(tree, clean=False)
     if module_docstring is not None:
@@ -1647,6 +1655,51 @@ def _nested_declarations(tree: ast.Module) -> list[tuple[ast.stmt, str, str]]:
                 found.append((child, name, kind))
             pending.append((child, name, is_class))
     return found
+
+
+def _is_constant(node: ast.expr | None) -> bool:
+    """Whether a value is written out in literals, evaluating nothing else."""
+    if node is None or isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_constant(element) for element in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None and _is_constant(key) for key in node.keys) and all(
+            _is_constant(value) for value in node.values)
+    if isinstance(node, ast.UnaryOp):
+        return _is_constant(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _is_constant(node.left) and _is_constant(node.right)
+    return False
+
+
+def _is_executable(node: ast.stmt) -> bool:
+    """Whether a module statement is behaviour, not a declaration or constant."""
+    if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef,
+                         ast.ClassDef, ast.Pass)):
+        return False
+    if type(node).__name__ == "TypeAlias":
+        return False
+    if isinstance(node, ast.Expr):
+        return not isinstance(node.value, ast.Constant)
+    if isinstance(node, ast.Assign):
+        return not (all(isinstance(target, (ast.Name, ast.Tuple)) for target in node.targets)
+                    and _is_constant(node.value))
+    if isinstance(node, ast.AnnAssign):
+        return not (isinstance(node.target, ast.Name) and _is_constant(node.value))
+    return True
+
+
+def _module_behaviour(tree: ast.Module) -> ast.Module | None:
+    """Return the file's module-level behaviour as one body, or None (#3308)."""
+    body = [node for node in tree.body if _is_executable(node)]
+    if not body:
+        return None
+    module = ast.Module(body=body, type_ignores=[])
+    module.lineno, module.col_offset = 1, 0
+    module.end_lineno = tree.body[-1].end_lineno
+    module.end_col_offset = tree.body[-1].end_col_offset
+    return module
 
 
 def _recorded_bodies(tree: ast.Module) -> list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]]:
