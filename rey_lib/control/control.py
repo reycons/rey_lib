@@ -33,6 +33,7 @@ exactly as it did before.
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Mapping, Optional, Sequence
 
 from rey_lib.db.connection import shared_connection, connection_owner
@@ -1379,6 +1380,8 @@ class Control:
             "parent_run_id": None,
             "started_from": None,
             "started_to":   None,
+            "process_domain": process_domain,
+            "process_id":   process_id,
             "limit":        limit,
         }, required=required)
 
@@ -1766,7 +1769,7 @@ class Control:
         """
         rows = self._call_rows("get_database_object_reach", {
             "catalog": catalog, "provider": provider, "schema": schema, "name": name,
-            "object_type": object_type, "signature": signature, "process_domain": process_domain, "process_id": process_id,
+            "object_type": object_type, "signature": signature,
             "limit": limit,
         }, required=True)
         return dict(rows[0]) if rows else None
