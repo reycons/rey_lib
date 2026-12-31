@@ -563,6 +563,7 @@ def index_definition(
 
 def schema_metadata(
 	conn: Any, schema: str, *, database_name: str = "",
+    table: str = "",
 ) -> dict[str, Any]:
 	"""The schema's structure facts, in the shape every provider answers (backlog 725).
 
@@ -575,7 +576,7 @@ def schema_metadata(
 	"""
 	from rey_lib.db._sqlalchemy import inspect_schema_structure  # noqa: PLC0415
 
-	return inspect_schema_structure(conn, schema)
+	return inspect_schema_structure(conn, schema, **({"table": table} if table else {}))
 
 
 def table_column_catalog(

@@ -675,6 +675,7 @@ def table_column_catalog(
 
 def schema_metadata(
 	conn: pyodbc.Connection, schema: str, *, database_name: str = "",
+    table: str = "",
 ) -> dict[str, Any]:
 	"""The schema's structure facts, in the shape every provider answers (backlog 725).
 
@@ -689,7 +690,8 @@ def schema_metadata(
 	object.
 	"""
 	db = _database_prefix(database_name)
-	where = {"schema": schema}
+	where = {"schema": schema, **({"table": table} if table else {})}
+	only = " AND t.name = :table" if table else ""
 	tables: dict[str, dict[str, Any]] = {
 		str(row["name"]): {
 			"name": str(row["name"]), "primary_key": {}, "foreign_keys": [], "indexes": [],
@@ -698,7 +700,7 @@ def schema_metadata(
 		for row in fetch_rows(
 			conn,
 			f"SELECT t.name AS name FROM {db}sys.tables t JOIN {db}sys.schemas s "
-			"ON s.schema_id = t.schema_id WHERE s.name = :schema ORDER BY t.name",
+			f"ON s.schema_id = t.schema_id WHERE s.name = :schema{only} ORDER BY t.name",
 			where,
 		)
 	}
@@ -712,7 +714,7 @@ def schema_metadata(
 		f"JOIN {db}sys.index_columns ic ON ic.object_id = k.parent_object_id "
 		"AND ic.index_id = k.unique_index_id "
 		f"JOIN {db}sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
-		"WHERE s.name = :schema ORDER BY t.name, k.name, ic.key_ordinal",
+		f"WHERE s.name = :schema{only} ORDER BY t.name, k.name, ic.key_ordinal",
 		where,
 	):
 		table = tables.get(str(row["table_name"]))
@@ -742,7 +744,7 @@ def schema_metadata(
 		f"JOIN {db}sys.schemas rs ON rs.schema_id = rt.schema_id "
 		f"JOIN {db}sys.columns rc ON rc.object_id = fkc.referenced_object_id "
 		"AND rc.column_id = fkc.referenced_column_id "
-		"WHERE s.name = :schema ORDER BY t.name, fk.name, fkc.constraint_column_id",
+		f"WHERE s.name = :schema{only} ORDER BY t.name, fk.name, fkc.constraint_column_id",
 		where,
 	):
 		table = tables.get(str(row["table_name"]))
@@ -766,7 +768,7 @@ def schema_metadata(
 		f"JOIN {db}sys.schemas s ON s.schema_id = t.schema_id "
 		f"JOIN {db}sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id "
 		f"JOIN {db}sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id "
-		"WHERE s.name = :schema AND i.name IS NOT NULL AND i.type > 0 "
+		f"WHERE s.name = :schema{only} AND i.name IS NOT NULL AND i.type > 0 "
 		"AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND ic.key_ordinal > 0 "
 		"ORDER BY t.name, i.name, ic.key_ordinal",
 		where,
@@ -786,16 +788,16 @@ def schema_metadata(
 		f"SELECT t.name AS table_name, cc.name AS check_name FROM {db}sys.check_constraints cc "
 		f"JOIN {db}sys.tables t ON t.object_id = cc.parent_object_id "
 		f"JOIN {db}sys.schemas s ON s.schema_id = t.schema_id "
-		"WHERE s.name = :schema ORDER BY t.name, cc.name",
+		f"WHERE s.name = :schema{only} ORDER BY t.name, cc.name",
 		where,
 	):
 		table = tables.get(str(row["table_name"]))
 		if table is not None:
 			table["check_constraints"].append({"name": row["check_name"]})
-	views = [{"name": str(row["name"])} for row in fetch_rows(
+	views = [] if only else [{"name": str(row["name"])} for row in fetch_rows(
 		conn,
 		f"SELECT v.name AS name FROM {db}sys.views v JOIN {db}sys.schemas s "
-		"ON s.schema_id = v.schema_id WHERE s.name = :schema ORDER BY v.name",
+		f"ON s.schema_id = v.schema_id WHERE s.name = :schema{only} ORDER BY v.name",
 		where,
 	)]
 	return {"tables": list(tables.values()), "views": views}

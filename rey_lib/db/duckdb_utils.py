@@ -930,6 +930,7 @@ def table_native_definition(
 
 def schema_metadata(
     conn: duckdb.DuckDBPyConnection, schema: str, *, database_name: str = "",
+    table: str = "",
 ) -> dict[str, Any]:
     """The schema's structure facts, in the shape every provider answers (backlog 725).
 
@@ -943,11 +944,12 @@ def schema_metadata(
     constraints here. No column facts and no view definitions; nothing here
     constructs a database object.
     """
-    where = {"schema": schema}
+    where = {"schema": schema, **({"table": table} if table else {})}
+    only = " AND table_name = :table" if table else ""
     names = [str(row["table_name"]) for row in fetch_rows(
         conn,
         "SELECT table_name FROM duckdb_tables() WHERE schema_name = :schema "
-        "AND database_name = current_database() AND NOT internal ORDER BY table_name",
+        f"AND database_name = current_database() AND NOT internal{only} ORDER BY table_name",
         where,
     )]
     tables: dict[str, dict[str, Any]] = {
@@ -959,7 +961,7 @@ def schema_metadata(
         conn,
         "SELECT table_name, constraint_type, constraint_name, constraint_column_names, "
         "referenced_table, referenced_column_names FROM duckdb_constraints() "
-        "WHERE schema_name = :schema AND database_name = current_database() "
+        f"WHERE schema_name = :schema AND database_name = current_database(){only} "
         "ORDER BY table_name, constraint_index",
         where,
     ):
@@ -984,7 +986,7 @@ def schema_metadata(
     for row in fetch_rows(
         conn,
         "SELECT table_name, index_name, is_unique, expressions FROM duckdb_indexes() "
-        "WHERE schema_name = :schema AND database_name = current_database() "
+        f"WHERE schema_name = :schema AND database_name = current_database(){only} "
         "ORDER BY table_name, index_name",
         where,
     ):
@@ -997,7 +999,7 @@ def schema_metadata(
             "column_names": [part.strip() for part in expressions.split(",") if part.strip()],
             "unique": bool(row["is_unique"]),
         })
-    views = [{"name": str(row["view_name"])} for row in fetch_rows(
+    views = [] if only else [{"name": str(row["view_name"])} for row in fetch_rows(
         conn,
         "SELECT view_name FROM duckdb_views() WHERE schema_name = :schema "
         "AND database_name = current_database() AND NOT internal ORDER BY view_name",

@@ -246,6 +246,7 @@ def list_database_objects(
 
 def schema_metadata(
     conn: BigQueryConnection, schema: str, *, database_name: str = "",
+    table: str = "",
 ) -> dict[str, Any]:
     """One dataset's tables and views, in the shape every provider answers (backlog 725).
 
@@ -263,6 +264,8 @@ def schema_metadata(
     views: list[dict[str, Any]] = []
     for item in listed:
         name = str(item.table_id)
+        if table and name != table:
+            continue
         if str(item.table_type or "").upper() in _VIEW_TYPES:
             views.append({"name": name})
         else:

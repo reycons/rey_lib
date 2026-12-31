@@ -1102,7 +1102,7 @@ def inspect_schema(conn: Any, schema: str) -> dict[str, Any]:
         }
 
 
-def inspect_schema_structure(conn: Any, schema: str) -> dict[str, Any]:
+def inspect_schema_structure(conn: Any, schema: str, table: str = "") -> dict[str, Any]:
     """The schema's structure facts in the shape every provider answers (backlog 725).
 
     The provider-side implementation of ``schema_metadata`` for the providers
@@ -1118,19 +1118,23 @@ def inspect_schema_structure(conn: Any, schema: str) -> dict[str, Any]:
 
     with _reading(conn):
         inspector = inspect(core_connection(conn))
-        names = inspector.get_table_names(schema=schema)
+        # A named table is read alone: no listing of the schema, and no views.
+        only = {"filter_names": [table]} if table else {}
+        names = [] if table else inspector.get_table_names(schema=schema)
         # Each fact is read once for the whole schema, not once per table (#3217):
         # one table's opening reads this, and per table it was five queries each.
         read: dict[str, Any] = {}
-        if names:
+        if names or table:
             for fact in ("pk_constraint", "foreign_keys", "indexes",
                          "unique_constraints", "check_constraints"):
-                read[fact] = getattr(inspector, f"get_multi_{fact}")(schema=schema)
+                read[fact] = getattr(inspector, f"get_multi_{fact}")(schema=schema, **only)
 
         def of(fact: str, table_name: str) -> Any:
             """One fact's entries for one table."""
             return read[fact].get((schema, table_name)) or []
 
+        if table and (schema, table) in read["pk_constraint"]:
+            names = [table]
         tables: list[dict[str, Any]] = []
         for table_name in names:
             pk = read["pk_constraint"].get((schema, table_name)) or {}
@@ -1164,7 +1168,7 @@ def inspect_schema_structure(conn: Any, schema: str) -> dict[str, Any]:
                     for ck in of("check_constraints", table_name)
                 ],
             })
-        views = [{"name": str(name)} for name in inspector.get_view_names(schema=schema)]
+        views = [] if table else [{"name": str(name)} for name in inspector.get_view_names(schema=schema)]
         return {"tables": tables, "views": views}
 
 

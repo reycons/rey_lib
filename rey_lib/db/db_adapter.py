@@ -856,6 +856,7 @@ class DBAdapter:
     @_one_operation
     def get_schema_metadata(
         self, conn: Any, schema: str, *, database_name: str = "",
+        table: str = "",
     ) -> dict[str, Any]:
         """Return one schema's structure facts, in one shape for every provider.
 
@@ -872,6 +873,9 @@ class DBAdapter:
                 can read one other than the connected database (SQL Server);
                 empty for the connected one (backlog 727).
 
+            table: One table to read alone; neither the schema's other tables
+                nor its views are then read. Empty reads the whole schema.
+
         Returns:
             ``{"tables": [...], "views": [...]}``, each in name order
             (backlog 278).
@@ -882,7 +886,7 @@ class DBAdapter:
         # The provider answers the structure facts (backlog 725); this only
         # dispatches and keeps the common contract and order.
         read = self._require_provider_capability(conn, "schema_metadata")
-        inspected = read(conn, schema, database_name=database_name)
+        inspected = read(conn, schema, database_name=database_name, **({"table": table} if table else {}))
         # ORDERED HERE, whatever the provider answered (backlog 278).
         return {
             "tables": sorted(inspected.get("tables") or [], key=lambda item: item["name"]),

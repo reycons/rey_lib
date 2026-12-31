@@ -3025,7 +3025,7 @@ class DatabaseTable(DatabaseObject):
             DatabaseError: When the schema holds no such table.
         """
         read = adapter.get_schema_metadata(
-            conn, identity.schema, database_name=identity.catalog,
+            conn, identity.schema, database_name=identity.catalog, table=identity.name,
         )
         for entry in read.get("tables") or []:
             if str(entry.get("name") or "") == identity.name:
@@ -3507,6 +3507,7 @@ class DatabaseTable(DatabaseObject):
     @classmethod
     def _definition(
         cls, conn: Any, identity: DatabaseObjectIdentity, adapter: Any, *, database_name: str = "",
+        catalog_columns: Any = None,
     ) -> str:
         """This table's own DDL (backlog 695).
 
@@ -3526,7 +3527,7 @@ class DatabaseTable(DatabaseObject):
             ).rstrip()
             _found(definition, identity)
             return definition if definition.endswith(";") else definition + ";"
-        columns = adapter.table_column_catalog(
+        columns = catalog_columns if catalog_columns is not None else adapter.table_column_catalog(
             conn, identity.schema, identity.name, database_name=database_name,
         )
         _found(columns, identity)
@@ -5720,7 +5721,7 @@ def _table(
             for entry in read.get("check_constraints") or []
         ),
         ddl=_table_ddl(
-            adapter, handle, connection, catalog, schema, name, database_name,
+            adapter, handle, connection, catalog, schema, name, database_name, catalog_columns,
         ),
         initial_select=_initial_select(adapter, handle, catalog, schema, name, columns),
     )
@@ -6268,13 +6269,15 @@ def _found(read: Any, identity: DatabaseObjectIdentity) -> None:
 def _table_ddl(
     adapter: Any, handle: Any, connection: str, catalog: str, schema: str, name: str,
     database_name: str = "",
+    catalog_columns: Any = None,
 ) -> str:
     """One table's DDL, as the table writes it, or nothing when it cannot be produced."""
     identity = DatabaseObjectIdentity(
         connection=connection, catalog=catalog, schema=schema, name=name,
     )
     try:
-        return DatabaseTable.read_ddl(handle, identity, adapter, database_name=database_name)
+        return DatabaseTable.read_ddl(handle, identity, adapter, database_name=database_name,
+                                        catalog_columns=catalog_columns)
     except Exception:
         return ""
 
