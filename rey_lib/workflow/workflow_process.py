@@ -523,7 +523,6 @@ class PathContainer(WorkflowContainer):
             WorkflowStep.first_entry(name, operation, application, self.application_process.name),
             application=application, workflow=workflow)
         self.place(step, after)
-        workflow.select_object({"key": step.key})
         self._completed()
         return step
 
@@ -558,7 +557,6 @@ class PathContainer(WorkflowContainer):
                                  application=self.application_process.application,
                                  workflow=workflow)
         self.place(group, after)
-        workflow.select_object({"key": group.key})
         self._completed()
         return group
 
@@ -585,7 +583,7 @@ class PathContainer(WorkflowContainer):
             AppError: When the source holds no such step, the step refuses this
                 container, or ``to`` names no position.
         """
-        moved = source.member(name)
+        moved = source.member_of_kind(name, WorkflowStep.member_kind)
         moved.belongs_with(self)
         self.position(to, arriving=True)
         self.insert(source.take(moved), to)
@@ -688,7 +686,7 @@ class WorkflowStepGroup(PathContainer):
     #: What it answers to an operate command (#2132, #2165): its mode, its On/Off and
     #: its own members.
     operations = ("update", "set_enabled", "add_step", "remove_step", "move_step",
-                  "add_group", "remove_group", "move_group", "rename")
+                  "add_group", "remove_group", "move_group")
 
     def actions(self) -> list[dict[str, Any]]:
         """Its own controls (#2204): every part's, then its +/- (#2131), which its
@@ -741,11 +739,6 @@ class WorkflowStepGroup(PathContainer):
         Raises:
             AppError: When a member does not belong with ``container``.
         """
-        if container in self.held_groups:
-            raise AppError(f"group '{self.name}' cannot move into itself or a group it holds.")
-        if (self.container is not None and self.application_process is not None
-                and container.application_process is not self.application_process):
-            raise AppError(f"group '{self.name}' moves only within its own Application's box.")
         for member in self.members:
             member.belongs_with(container)
 
@@ -810,7 +803,7 @@ class WorkflowStepGroup(PathContainer):
         return {**self.domain_read(), "mode_hint": self.mode_hint, "form": self.form(),
                 "expanded": self.workflow.shows_members(self),
                 "child_types": list(self.child_types),
-                "selected": self.selected, "key": self.key, "edit": self.edit()}
+                "selected": self.selected, "key": self.key}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204): its mode beside what every
@@ -1110,7 +1103,7 @@ class WorkflowProcess(PathContainer):
     saved_ids_key = "processes"
     #: What it answers to an operate command (#2132, #2165): its On/Off and its path.
     operations = ("set_enabled", "add_step", "remove_step", "move_step", "add_group",
-                  "remove_group", "move_group", "rename")
+                  "remove_group", "move_group")
 
     def subject_reference(self) -> dict[str, Any]:
         """This Application path as a subject (#1955, #2152): its Workflow supplies its

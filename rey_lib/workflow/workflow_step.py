@@ -341,7 +341,6 @@ class WorkflowPart(ABC):
             "child_types": list(self.child_types),
             "selected": self.selected,
             "key": self.key,
-            "edit": self.edit(),
         }
 
     def presented_settings(self) -> list[dict[str, Any]]:
@@ -533,97 +532,12 @@ class WorkflowPart(ABC):
     _identifying = threading.Lock()
     #: A temporary key, wherever a text such as a map arrangement states one.
     temporary_key = re.compile(r"(?:process|step|group):[0-9a-f]{32}")
-    #: The attribute this part's name is held in.
-    name_attribute: str = "name"
-    #: How each child type is added: label, icon, operation, arguments, required inputs.
-    child_edits = MappingProxyType({
-        "application": ("Application", "process", "add_process", {},
-                        ("application", "name")),
-        "step": ("Step", "step", "add_step", {}, ("operation", "name")),
-        "serial group": ("Serial group", "sequential", "add_group",
-                         {"mode": "sequential"}, ("name",)),
-        "parallel group": ("Parallel group", "parallel", "add_group",
-                           {"mode": "parallel"}, ("name",)),
-    })
 
     def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
         """Take its own saved id: the next the save answered under its key (#2211).
         A container then gives each of its members theirs."""
         self.governed_id = next(saved[self.saved_ids_key])
         self._temporary_id = None
-
-    def rename(self, name: str) -> None:
-        """Give a step, Step Group or Application another name, as itself (#3323).
-
-        Its ids do not change. A name must not be blank, nor one another step or
-        group uses -- for an Application, another Application. A path selection that
-        named it names it still.
-
-        Raises:
-            AppError: While a direction runs, or for a blank or used name.
-        """
-        workflow = self.workflow._editing()
-        workflow.require_free_name(name, f"{self.member_kind} '{self.member_name}': a renamed part")
-        held = (workflow.processes if self.container is workflow
-                else (*workflow.held_steps, *workflow.held_groups))
-        if any(one is not self and one.member_name == name for one in held):
-            raise AppError(f"{workflow.switch_label} already has a {self.member_kind} '{name}'.")
-        old = self.member_name
-        selections = (workflow._selected, workflow._direction_selected)
-        selected = (any(old in one.values() for one in selections)
-                    and workflow._part_named(old) is self)
-        setattr(self, self.name_attribute, name)
-        if selected:
-            for one in selections:
-                one.update({selector: name for selector, value in one.items() if value == old})
-        workflow.renumber()
-        self._changed(self, None)
-
-    def edit(self) -> Optional[dict[str, Any]]:
-        """What a reader may change here, each with its command; None while running."""
-        workflow = self.workflow
-        if workflow.directing:
-            return None
-
-        def command(key: str, operation: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-            return {"command": "operate", "object": key, "operation": operation,
-                    "arguments": dict(arguments)}
-
-        def inputs(*names: str) -> dict[str, list[str]]:
-            return {name: ["arguments", name] for name in names}
-
-        add = []
-        for child in self.child_types:
-            label, icon, operation, arguments, required = self.child_edits[child]
-            entry = {"type": child, "label": label, "icon": icon,
-                     "command": command(self.key, operation, arguments),
-                     "inputs": inputs(*required)}
-            if "operation" in required:
-                entry["application"] = self.application_process.application.name
-            add.append(entry)
-        container = self.container
-        if container is None:
-            return {"add": add, "remove": None, "rename": None, "destinations": []}
-
-        def accepts(candidate: Any) -> bool:
-            try:
-                self.belongs_with(candidate)
-            except AppError:
-                return False
-            return True
-
-        contents = [one.member_name for one in (*self.held_groups, *self.held_steps)
-                    if one is not self]
-        return {
-            "add": add,
-            "remove": {"command": command(container.key, f"remove_{self.member_kind}",
-                                          {"name": self.member_name}),
-                       "contents": contents},
-            "rename": {"command": command(self.key, "rename", {}), "inputs": inputs("name")},
-            "destinations": [workflow.key] if container is workflow else [
-                one.key for one in (*workflow.processes, *workflow.held_groups)
-                if accepts(one)],
-        }
 
     #: The operations it answers to an operate command (#2205), each its own method.
     operations: tuple[str, ...] = ()
@@ -987,9 +901,8 @@ class WorkflowStep(WorkflowPart):
     member_kind = "step"
     #: Its saved id is answered among the steps (#2211).
     saved_ids_key = "steps"
-    name_attribute = "id"
     #: What it answers to an operate command (#1325, #1330, #2165).
-    operations = ("update", "apply_selection", "set_enabled", "rename")
+    operations = ("update", "apply_selection", "set_enabled")
 
     def belongs_with(self, container: Any) -> None:
         """Refuse a container whose Application does not publish its operation (#2217):
