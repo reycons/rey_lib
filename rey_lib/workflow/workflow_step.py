@@ -1116,7 +1116,10 @@ class WorkflowStep(WorkflowPart):
                 "process_name": self.process_name,
                 "enabled": self.enabled, "apply_only": self.apply_only,
                 "always_run": self.always_run, "state": self.state,
-                "run_id": self.current_run.run_id if self.current_run is not None else None}
+                "run_id": self.current_run.run_id if self.current_run is not None else None,
+                # What a live Tree places it by (#3323).
+                "key": self.key, "governed_id": self.governed_id, "container": self.container_key,
+                "subject_reference": self.subject_reference()}
 
     def step_reads(self) -> list[dict[str, Any]]:
         """Its own domain read, which its Application lists among its steps (#2229)."""
