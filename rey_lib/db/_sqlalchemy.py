@@ -607,7 +607,10 @@ class ReyConnection:
         if session is None:
             return self._engine.connect()
         if _has_transaction(session):
-            raise DatabaseError(
+            # A paged read declines, so the run takes the transaction's own session.
+            from rey_lib.errors.error_utils import UnsupportedDatabaseCapabilityError
+
+            raise UnsupportedDatabaseCapabilityError(
                 "this query has a transaction open: commit or roll it back first")
         # An earlier statement leaves SQLAlchemy a transaction of its own even in
         # autocommit, where the server holds none; the read cannot be set up over it.

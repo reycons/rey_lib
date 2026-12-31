@@ -397,6 +397,10 @@ class DatabaseQuery:
     # A script's results, executed once and retained (at most RESULT_ROW_LIMIT rows each)
     # so a later page is read from here and no statement runs again (#1418). Released
     # when the statement or connection is replaced; None when nothing is retained.
+    # The one object this query's statements run through. A transaction stays with
+    # the object that began it, so it lasts as long as the open query (#3217).
+    _runner: Optional["DatabaseQuery"] = field(
+        default=None, init=False, repr=False, compare=False)
     _script: Optional[list[dict[str, Any]]] = field(default=None, init=False, repr=False,
                                                     compare=False)
     _save_control: Any = field(default=None, init=False, repr=False, compare=False)
@@ -924,7 +928,9 @@ class DatabaseQuery:
                 raise DatabaseError("This script's results are no longer held; run it "
                                     "again to see them. Nothing was executed.")
             return self._run_script(handle, statements)
-        as_written = DatabaseQuery(written)
+        self._runner = self._runner or DatabaseQuery(written)
+        as_written = self._runner
+        as_written.statement = written
         page = None
         if self.pageable:
             try:
@@ -984,7 +990,8 @@ class DatabaseQuery:
         retained: list[dict[str, Any]] = []
         # One runner for the whole script: a transaction a statement leaves open
         # stays with its DatabaseQuery and is rolled back when that ends (#3217).
-        runner = DatabaseQuery(statements[0])
+        self._runner = self._runner or DatabaseQuery(statements[0])
+        runner = self._runner
         for at, statement in enumerate(statements, 1):
             runner.statement = statement
             try:
