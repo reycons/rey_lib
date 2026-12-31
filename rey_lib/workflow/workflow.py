@@ -720,6 +720,7 @@ class Workflow(WorkflowContainer):
         # name it already holds (``_adopt``), before it holds the process.
         process = self.member_from(WorkflowProcess.first_entry(name, application))
         self.place(process, after)
+        self.select_object({"key": process.key})
         self._completed()
         return process
 
@@ -807,6 +808,43 @@ class Workflow(WorkflowContainer):
         # Application that does not publish its operation, before anything moves.
         destination.move_in(source, step, to)
         self._completed()
+
+    def move_member(self, object: str, container: str, to: int) -> None:
+        """Move the part keyed ``object`` to position ``to`` of ``container`` (#3323).
+
+        Within its own container it is reordered; in another, a step or group moves
+        there as itself.
+
+        Raises:
+            AppError: When no part or container has that key, or the move is refused.
+        """
+        moved = next((one for one in (*self.processes, *self.held_groups, *self.held_steps)
+                      if one.key == object), None)
+        if moved is None:
+            raise AppError(f"{self.switch_label} holds no member {object!r}.")
+        destination = self if container == self.key else self.container_keyed(container)
+        if moved.container is destination:
+            getattr(destination, f"move_{moved.member_kind}")(moved.member_name, to)
+        else:
+            self.move_step_to_process(moved.member_name, moved.container, destination, to)
+
+    def edit(self) -> Optional[dict[str, Any]]:
+        """Its own edit facts, the one move command and the Applications it may add."""
+        facts = super().edit()
+        if facts is None:
+            return None
+        facts["move"] = {
+            "command": {"command": "operate", "object": self.key,
+                        "operation": "move_member", "arguments": {}},
+            "inputs": {name: ["arguments", name] for name in ("object", "container", "to")}}
+        facts["applications"] = [
+            {"key": one.name, "label": one.label or one.name, "icon": one.icon,
+             "operations": [
+                 {"name": operation.name, "description": operation.description}
+                 for operation in one.workflow_operations
+                 if one.approved_implementation(operation.name) is not None]}
+            for one in self._applications.values()]
+        return facts
 
     def require_free_name(self, name: str, what: str) -> None:
         """Refuse a blank name.
@@ -1196,7 +1234,7 @@ class Workflow(WorkflowContainer):
     member_kind = "workflow"
     #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).
     operations = ("set_enabled", "add_process", "remove_process", "move_process", "save",
-                  "select", "toggle_group", "save_cli_command")
+                  "select", "toggle_group", "save_cli_command", "move_member")
 
     def answers_to(self, identifier: str) -> bool:
         """Whether a selector naming ``identifier`` names it (#2165, #2225): its own name
