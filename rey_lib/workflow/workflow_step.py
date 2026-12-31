@@ -27,6 +27,7 @@ import csv
 import io
 import json
 import re
+import uuid
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from types import MappingProxyType
@@ -103,6 +104,15 @@ class WorkflowPart(ABC):
     #: constructed from an execution configuration. The Workflow's is its workflow_id.
     governed_id: Any = None
     ordinal: int
+
+    def __init__(self) -> None:
+        """Give this object its live identity: new for each object, never persisted."""
+        self._live_guid = uuid.uuid4().hex
+
+    @property
+    def live_guid(self) -> str:
+        """Which live object this is, for as long as it lives; not ``governed_id``."""
+        return self._live_guid
 
     # -- the common contract of a Workflow execution object (#2300) ----------------------
     # Declared here, as ``ordinal`` is; each part implements what it owns.
@@ -325,6 +335,7 @@ class WorkflowPart(ABC):
         shows; the Workflow, whose projection is asked with its runtime context, adds its
         own beside this."""
         return {
+            "live_guid": self.live_guid,
             "subject_reference": self.subject_reference(),
             "enabled": self.enabled,
             "switch_state": self.switch_state,
@@ -624,6 +635,7 @@ class WorkflowStep(WorkflowPart):
         """
         if not id:
             raise AppError("a workflow step is missing required 'id'.")
+        super().__init__()
         self.id = id
         self.governed_id = governed_id
         self.process_name = process_name

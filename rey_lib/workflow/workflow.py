@@ -203,6 +203,7 @@ class Workflow(WorkflowContainer):
             When the governed id or the name is missing, or a process already
             belongs to another workflow.
         """
+        super().__init__()
         self.workflow_id = self._identity(workflow_id)
         if not name:
             raise AppError("a workflow is missing required 'name'.")

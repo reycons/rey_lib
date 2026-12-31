@@ -636,6 +636,7 @@ class WorkflowStepGroup(PathContainer):
             raise AppError("A Workflow step group requires a name.")
         if mode not in GROUP_MODES:
             raise AppError(f"step group '{name}': mode must be sequential or parallel.")
+        super().__init__()
         self.name = name
         self.mode = mode
         # Held before its On/Off is assigned: assigning it switches what it holds, and as
@@ -800,7 +801,9 @@ class WorkflowStepGroup(PathContainer):
     def projection(self) -> dict[str, Any]:
         """What it shows (#2204): its domain read, with its mode's hint, its editor and
         whether its Workflow's map shows its members (#2131)."""
-        return {**self.domain_read(), "mode_hint": self.mode_hint, "form": self.form(),
+        return {
+            "live_guid": self.live_guid,
+            **self.domain_read(), "mode_hint": self.mode_hint, "form": self.form(),
                 "expanded": self.workflow.shows_members(self),
                 "child_types": list(self.child_types),
                 "selected": self.selected, "key": self.key}
@@ -1074,6 +1077,7 @@ class WorkflowProcess(PathContainer):
         """
         if not name:
             raise AppError("a workflow process is missing required 'name'.")
+        super().__init__()
         self.name = name
         # Held before its On/Off is assigned: assigning it switches what it holds, and as
         # it is made it holds none (its path is held below, each member as its entry states).
