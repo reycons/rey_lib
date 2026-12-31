@@ -798,8 +798,7 @@ class WorkflowStepGroup(PathContainer):
                 # Its participation in the path its Workflow releases, and its container
                 # (#2131, #2204, #2206).
                 "on_path": self.workflow.on_path(self),
-                "container": self.container_key,
-                "key": self.key, "governed_id": self.governed_id}
+                "container": self.container_key}
 
     def group_reads(self) -> list[dict[str, Any]]:
         """Its own domain read, then its members' group reads (#2229)."""
@@ -1173,10 +1172,7 @@ class WorkflowProcess(PathContainer):
         its steps as its path composes them (#2229)."""
         return {"ordinal": self.ordinal, "name": self.name,
                 "application": self.application.name, "enabled": self.enabled,
-                "steps": self.step_reads(),
-                # What a live Tree places it by (#3323).
-                "key": self.key, "governed_id": self.governed_id, "container": self.container_key,
-                "subject_reference": self.subject_reference()}
+                "steps": self.step_reads()}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204): its Application beside what

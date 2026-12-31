@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from typing import Any, Callable, Final, Mapping
 
-from rey_lib.tree.live_workflow import LiveWorkflowTree
 from rey_lib.errors.error_utils import ConfigError
 import rey_lib.tree as _tree
 from rey_lib.tree.persisted import persisted_tree
@@ -182,11 +181,7 @@ def tree_children(
         The enabled children, in the order their source gave them.
     """
     sources = _tree.rey_lib_sources(source_request) if source_request is not None else _tree.rey_lib_sources()
-    persisted = persisted_tree()
-    if source_request is not None:
-        # #3323: an open Workflow is read from its live object.
-        persisted = LiveWorkflowTree(persisted, source_request)
-    traversal = TreeTraversal(persisted, sources)
+    traversal = TreeTraversal(persisted_tree(), sources)
     return [
         child for child in traversal.children(ctx, record, projection, fresh, assemble)
         if _true(child.get("is_enabled"))

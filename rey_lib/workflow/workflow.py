@@ -1283,11 +1283,7 @@ class Workflow(WorkflowContainer):
                 **super().projection(),
                 "name": self.name,
                 # Each object's reference and its own selected state, for the notice.
-                "selection": [{"reference": one.subject_reference(), "selected": one.selected,
-                               # What a live Tree shows of it: a change here is read again (#3323).
-                               "key": one.key, "container": one.container_key,
-                               "name": getattr(one, one.name_attribute),
-                               "ordinal": getattr(one, "ordinal", None)}
+                "selection": [{"reference": one.subject_reference(), "selected": one.selected}
                               for one in (self, *self.processes, *self.held_groups,
                                           *self.held_steps)],
                 # Its map's title (#1720): its own name and the type of map it is, presented
