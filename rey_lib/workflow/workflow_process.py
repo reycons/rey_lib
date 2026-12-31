@@ -573,17 +573,22 @@ class PathContainer(WorkflowContainer):
         self._completed()
 
     def move_in(self, source: "PathContainer", name: str, to: int) -> None:
-        """Take its source's member step ``name`` into its own members at position ``to``
-        (0-based), the step itself -- its identity, settings and references kept (#1325,
-        #2217). The step refuses this container first where its Application does not
-        publish the step's operation, and the position is checked before the source lets
-        it go, so a refused move changes nothing.
+        """Take its source's member ``name``, a step or a group (#3333), into its own
+        members at position ``to`` (0-based), the member itself -- its identity, settings
+        and references kept (#1325, #2217). The member refuses this container first where
+        it does not belong with it, and the position is checked before the source lets it
+        go, so a refused move changes nothing.
 
         Raises:
-            AppError: When the source holds no such step, the step refuses this
-                container, or ``to`` names no position.
+            AppError: When the source is this container or holds no such member, the
+                member refuses this container, or ``to`` names no position.
         """
-        moved = source.member_of_kind(name, WorkflowStep.member_kind)
+        moved = source.member(name)
+        if source is self:
+            raise AppError(
+                f"{moved.member_kind} '{name}' is already in {self.switch_label}; a "
+                f"{moved.member_kind} moves within its {self.member_kind} with "
+                f"move_{moved.member_kind}.")
         moved.belongs_with(self)
         self.position(to, arriving=True)
         self.insert(source.take(moved), to)
@@ -735,11 +740,20 @@ class WorkflowStepGroup(PathContainer):
     def belongs_with(self, container: Any) -> None:
         """Refuse a ``container`` of another Application (#2539): a Step Group belongs with
         what every member of it belongs with, each member stating its own -- however deep
-        its groups nest, and whether or not the group is yet held by an Application.
+        its groups nest, and whether or not the group is yet held by an Application. Once
+        held, it stays within its Application instance and outside itself (#3333).
 
         Raises:
-            AppError: When a member does not belong with ``container``.
+            AppError: When ``container`` is this group or within it, or in another
+                Application instance than the one holding it, or a member does not belong
+                with ``container``.
         """
+        if any(one is container for one in self.held_groups):
+            raise AppError(f"{self.switch_label} cannot be moved into itself or a group "
+                           f"it contains.")
+        if self.process is not None and container.application_process is not self.process:
+            raise AppError(f"{self.switch_label} moves only within its own application box, "
+                           f"{self.process.switch_label}.")
         for member in self.members:
             member.belongs_with(container)
 

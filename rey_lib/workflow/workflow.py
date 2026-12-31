@@ -793,14 +793,36 @@ class Workflow(WorkflowContainer):
             if not any(one is container for one in (*self.processes, *self.held_groups)):
                 raise AppError(f"workflow '{self.name}' holds no such "
                                f"{container.member_kind} '{container.member_name}'.")
-        if source is destination:
-            raise AppError(
-                f"workflow '{self.name}': step '{step}' is already in "
-                f"{source.switch_label}; a step moves within its {source.member_kind} "
-                f"with move_step.")
         # The destination takes it in from the source (#2217): the step refuses an
         # Application that does not publish its operation, before anything moves.
-        destination.move_in(source, step, to)
+        moved = source.member_of_kind(step, WorkflowStep.member_kind)
+        destination.move_in(source, moved.member_name, to)
+        self._completed()
+
+    def move_part(self, part: str, container: str, to: int) -> None:
+        """Move one step or Step Group, the object itself with everything it holds, to
+        another process or Step Group (#3333), each named by its projection key.
+
+        A part moves within its container with ``PathContainer.move_step`` or
+        ``move_group``. It keeps its live and governed ids, its name and its settings.
+        Nothing is written: Save sends it under its new container.
+
+        Args:
+            part: The key of the step or group.
+            container: The key of the process or group it moves to.
+            to: Its position among all the members of that container, 0 to their count.
+
+        Raises:
+            AppError: While a direction runs; when the Workflow holds no such part or
+                container, the part is already in that container or does not belong with
+                it, or ``to`` names no position.
+        """
+        self._editing()
+        moved = next((one for one in (*self.held_steps, *self.held_groups)
+                      if one.key == part), None)
+        if moved is None:
+            raise AppError(f"{self.switch_label} holds no step or group {part!r}.")
+        self.container_keyed(container).move_in(moved.container, moved.member_name, to)
         self._completed()
 
     def require_free_name(self, name: str, what: str) -> None:
@@ -1183,7 +1205,7 @@ class Workflow(WorkflowContainer):
     #: What it is: the top of its containers, which its parts find as their Workflow.
     member_kind = "workflow"
     #: What it answers to an operate command (#1325, #1735, #2131, #2168, #2174).
-    operations = ("set_enabled", "add_process", "remove_process", "move_process", "save",
+    operations = ("set_enabled", "add_process", "remove_process", "move_process", "move_part", "save",
                   "select", "toggle_group", "save_cli_command")
 
     def answers_to(self, identifier: str) -> bool:
