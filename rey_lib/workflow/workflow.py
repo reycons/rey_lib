@@ -1001,11 +1001,11 @@ class Workflow(WorkflowContainer):
         """
         try:
             self._save_definition()
-        except AppError as exc:
+        except (AppError, ConnectionError) as exc:
             raise AppError(f"Workflow and Map layout not saved: {exc}") from exc
         try:
             self._map_layout().save(_LAYOUT_SCOPE, _LAYOUT_SCOPE)
-        except AppError as exc:
+        except (AppError, ConnectionError) as exc:
             raise AppError(f"Workflow saved; Map layout not saved: {exc}") from exc
         finally:
             self._changed(self, None)
