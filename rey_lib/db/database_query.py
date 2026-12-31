@@ -982,9 +982,13 @@ class DatabaseQuery:
         the statement. Nothing is executed again to answer a later page.
         """
         retained: list[dict[str, Any]] = []
+        # One runner for the whole script: a transaction a statement leaves open
+        # stays with its DatabaseQuery and is rolled back when that ends (#3217).
+        runner = DatabaseQuery(statements[0])
         for at, statement in enumerate(statements, 1):
+            runner.statement = statement
             try:
-                results = DatabaseQuery(statement).run(handle, limit=RESULT_ROW_LIMIT)
+                results = runner.run(handle, limit=RESULT_ROW_LIMIT)
             except DatabaseError as failure:
                 retained.append({"error": (f"Statement {at} of {len(statements)} failed: "
                                            f"{failure.display_message}")})
