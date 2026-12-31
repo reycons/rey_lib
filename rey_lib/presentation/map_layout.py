@@ -150,36 +150,6 @@ class MapLayout:
             raise ConfigError("This map has no saved layout to open.")
         held["geometry"] = json.loads(json.dumps(held["saved"]))
 
-    def restate(self, names: dict[str, str]) -> None:
-        """Replace each old part key with its new one in every held arrangement.
-
-        A saved copy that named an old key is written back alone, at its held
-        revision. A held edit is never written.
-        """
-        def renamed(geometry: Any) -> Any:
-            text = json.dumps(geometry)
-            for old, new in names.items():
-                text = text.replace(old, new)
-            restated = json.loads(text)
-            # A view is restored only where its element ids match in sorted order.
-            if isinstance(restated, dict) and "elements" in restated:
-                restated["elements"] = sorted(restated["elements"])
-            return restated
-
-        changed = []
-        for key, held in self._held.items():
-            saved = renamed(held["saved"])
-            if saved != held["saved"]:
-                changed.append((json.loads(key), held))
-            held.update(geometry=renamed(held["geometry"]), saved=saved)
-        for scope, held in changed:
-            self._control.save_map_layout(scope["reading"], self._subject, scope["focus"],
-                                          held["saved"], held["revision"])
-            row = self._control.map_layout(scope["reading"], self._subject, scope["focus"])
-            if not row:
-                raise ConfigError("The saved map layout could not be recovered.")
-            held["revision"] = int(row["revision"])
-
     def projection(self, current: MapLayoutScope) -> dict[str, Any]:
         """The ``current`` arrangement's geometry and the exact commands it permits."""
         held = self._arrangement(current, current)

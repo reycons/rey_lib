@@ -27,8 +27,6 @@ import csv
 import io
 import json
 import re
-import threading
-import uuid
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from types import MappingProxyType
@@ -205,13 +203,8 @@ class WorkflowPart(ABC):
 
     @property
     def key(self) -> str:
-        """Its projection key: ``kind:governed id``, or ``kind:temporary id`` until Save."""
-        if self.governed_id is not None:
-            return f"{self.member_kind}:{self.governed_id}"
-        with self._identifying:
-            if self._temporary_id is None:
-                self._temporary_id = uuid.uuid4().hex
-            return f"{self.member_kind}:{self._temporary_id}"
+        """Its projection key, ``kind:N``."""
+        return f"{self.member_kind}:{self.ordinal}"
 
     @property
     def workflow(self) -> Any:
@@ -527,17 +520,11 @@ class WorkflowPart(ABC):
     #: The key the persistence contract answers its saved id under (#2211):
     #: ``processes``, ``groups`` or ``steps``.
     saved_ids_key: str = ""
-    #: What a part not yet saved is named by: one id for its life until Save.
-    _temporary_id: Optional[str] = None
-    _identifying = threading.Lock()
-    #: A temporary key, wherever a text such as a map arrangement states one.
-    temporary_key = re.compile(r"(?:process|step|group):[0-9a-f]{32}")
 
     def take_saved_ids(self, saved: Mapping[str, Iterator[Any]]) -> None:
         """Take its own saved id: the next the save answered under its key (#2211).
         A container then gives each of its members theirs."""
         self.governed_id = next(saved[self.saved_ids_key])
-        self._temporary_id = None
 
     #: The operations it answers to an operate command (#2205), each its own method.
     operations: tuple[str, ...] = ()

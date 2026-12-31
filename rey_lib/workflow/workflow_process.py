@@ -786,7 +786,7 @@ class WorkflowStepGroup(PathContainer):
                 "name": self.name, "ordinal": self.ordinal, "mode": self.mode,
                 "enabled": self.enabled, "switch_state": self.switch_state,
                 "included": self.included, "state": self.state,
-                "process": None if self.process is None else self.process.key,
+                "process": None if self.process is None else self.process.ordinal,
                 "members": [member.key for member in self.members],
                 # Its participation in the path its Workflow releases, and its container
                 # (#2131, #2204, #2206).
