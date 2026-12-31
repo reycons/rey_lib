@@ -281,6 +281,13 @@ class WorkflowPart(ABC):
         the containment it states, not where any map draws it."""
         return None if self.container is None else self.container.key
 
+    def listing_read(self) -> dict[str, Any]:
+        """Where a reader lists this part: its key, live identity, saved row and container
+        (#3333). A part not yet saved has no ``governed_id``.
+        """
+        return {"key": self.key, "live_guid": self.live_guid,
+                "governed_id": self.governed_id, "container": self.container_key}
+
     def switch_field(self, subject: Optional[str] = None, selected: Optional[str] = None,
                      references: Optional[Mapping[str, Mapping[str, Any]]] = None
                      ) -> dict[str, Any]:
@@ -1039,7 +1046,8 @@ class WorkflowStep(WorkflowPart):
                 "process_name": self.process_name,
                 "enabled": self.enabled, "apply_only": self.apply_only,
                 "always_run": self.always_run, "state": self.state,
-                "run_id": self.current_run.run_id if self.current_run is not None else None}
+                "run_id": self.current_run.run_id if self.current_run is not None else None,
+                **self.listing_read()}
 
     def step_reads(self) -> list[dict[str, Any]]:
         """Its own domain read, which its Application lists among its steps (#2229)."""

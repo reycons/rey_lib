@@ -1324,7 +1324,11 @@ class Workflow(WorkflowContainer):
                 **super().projection(),
                 "name": self.name,
                 # Each object's reference and its own selected state, for the notice.
-                "selection": [{"reference": one.subject_reference(), "selected": one.selected}
+                "selection": [{"reference": one.subject_reference(), "selected": one.selected,
+                               "key": one.key, "container": one.container_key,
+                               "name": one.member_name,
+                               "order": None if one.container is None
+                               else one.container.position_of(one)}
                               for one in (self, *self.processes, *self.held_groups,
                                           *self.held_steps)],
                 # Its map's title (#1720): its own name and the type of map it is, presented
