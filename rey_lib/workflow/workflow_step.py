@@ -286,7 +286,10 @@ class WorkflowPart(ABC):
         (#3333). A part not yet saved has no ``governed_id``.
         """
         return {"key": self.key, "live_guid": self.live_guid,
-                "governed_id": self.governed_id, "container": self.container_key}
+                "governed_id": self.governed_id, "container": self.container_key,
+                "subject_reference": self.subject_reference(),
+                "order": None if self.container is None
+                else self.container.position_of(self)}
 
     def switch_field(self, subject: Optional[str] = None, selected: Optional[str] = None,
                      references: Optional[Mapping[str, Mapping[str, Any]]] = None

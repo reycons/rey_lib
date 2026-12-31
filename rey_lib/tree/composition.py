@@ -181,7 +181,11 @@ def tree_children(
         The enabled children, in the order their source gave them.
     """
     sources = _tree.rey_lib_sources(source_request) if source_request is not None else _tree.rey_lib_sources()
-    traversal = TreeTraversal(persisted_tree(), sources)
+    from rey_lib.tree.live_workflow import LiveWorkflowTree
+
+    stored = persisted_tree()
+    traversal = TreeTraversal(
+        stored if source_request is None else LiveWorkflowTree(stored, source_request), sources)
     return [
         child for child in traversal.children(ctx, record, projection, fresh, assemble)
         if _true(child.get("is_enabled"))

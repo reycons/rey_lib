@@ -1208,7 +1208,8 @@ class WorkflowProcess(PathContainer):
         its steps as its path composes them (#2229)."""
         return {"ordinal": self.ordinal, "name": self.name,
                 "application": self.application.name, "enabled": self.enabled,
-                "steps": self.step_reads(), **self.listing_read()}
+                "steps": self.step_reads(), "application_icon": self.application.icon,
+                **self.listing_read()}
 
     def explained(self) -> dict[str, Any]:
         """Itself as an explain gesture names it (#1925, #2204): its Application beside what
