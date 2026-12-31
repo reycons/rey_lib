@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from rey_lib.encryption import sha256_text
+from rey_lib.files.error_utils import InputError
 from rey_lib.files.json import render_json
 from rey_lib.profiling.csv_profile import normalized_header
 

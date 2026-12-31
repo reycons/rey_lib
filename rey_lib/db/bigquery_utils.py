@@ -53,7 +53,12 @@ from google.api_core.client_options import ClientOptions
 from google.cloud import bigquery
 from google.cloud.bigquery import dbapi
 
-from rey_lib.errors.error_utils import AppError, ConfigError, DatabaseError
+from rey_lib.errors.error_utils import (
+    AppError,
+    ConfigError,
+    DatabaseError,
+    UnsupportedDatabaseCapabilityError,
+)
 from rey_lib.logs import AppLogger
 
 __all__ = [
@@ -558,8 +563,6 @@ def _refuse_unpageable(
     a bad request and declined without having run. Any other failure is not a
     declination and is reported as the failure it is.
     """
-    from rey_lib.errors.error_utils import UnsupportedDatabaseCapabilityError
-
     _logger.debug("attempting bigquery dry run project=%s", conn.client.project)
     try:
         _run(conn, statement, values, job_config=bigquery.QueryJobConfig(dry_run=True))

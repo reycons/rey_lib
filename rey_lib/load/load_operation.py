@@ -111,7 +111,6 @@ _logger = AppLogger(__name__)
 
 def load_files(
     ctx: Any, run_log,
-    conn: Any,
     data_source: Any,
     load_cfg: Any,
 ) -> int:
